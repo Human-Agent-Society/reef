@@ -98,7 +98,7 @@ from reef.harness.tree import HarnessTree
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.inference.startup import serving_evaluation
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
-from reef.storage.data.store import NewItem
+from reef.storage.data.items import NewItem
 from reef.storage.data.tasks import files_digest
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore, StoredEvaluation

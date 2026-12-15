@@ -6,7 +6,8 @@ use it. The store has create, read, query, update and delete, and each operation
 one owner only. Training state, such as train counts, is not data and stays in the scenario
 storage.
 
-This module defines the item values, the metadata rules, the ``DataStore`` plugin base and an in-memory store.
+This module defines the ``DataStore`` plugin base and an in-memory store. ``items`` and ``sets`` define the values,
+``metadata`` the metadata rules, and ``queries`` the checks of a read's arguments.
 ``reef.storage.sql.data.store`` implements the store in a SQL database.
 """
 
@@ -14,8 +15,6 @@ from __future__ import annotations
 
 import copy
 import logging
-import math
-import re
 import shutil
 import tempfile
 import time
@@ -24,19 +23,28 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import replace
 from pathlib import Path
 from threading import RLock
-from typing import Any, Literal, Self, get_args
+from typing import Any, Self
 
-from reef.core.errors import MissingResourceError, ReefError, ResourceConflictError
-from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
 from reef.core.job_data import JobData, TaskFiles
 from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
-from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
-from reef.core.values import canonical_json, require_integer
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex
+from reef.core.values import canonical_json
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
+from reef.storage.data.items import (
+    DeletedItem,
+    ItemConflictError,
+    ItemGroup,
+    ItemKind,
+    ItemNotFoundError,
+    ItemUse,
+    NewItem,
+    ScenarioArchivedError,
+    StoredItem,
+)
 from reef.storage.data.job_data import (
     JOB_DATA_PREFIX,
     JobDataReader,
@@ -48,23 +56,46 @@ from reef.storage.data.job_data import (
     write_job_data,
     write_job_data_batches,
 )
+from reef.storage.data.metadata import (
+    RolloutCallTotals,
+    check_item_id,
+    check_owner,
+    created_metadata,
+    declared_item_id,
+    group_value,
+    patched_metadata,
+    record_link_scope,
+    record_source,
+    sum_evaluation_calls,
+)
+from reef.storage.data.queries import (
+    MAX_QUERY_LIMIT,
+    check_deleted_listing,
+    check_filters,
+    check_groups,
+    check_query,
+    check_sets,
+)
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
-from reef.storage.data.task_collections import TaskCollection, check_names
-from reef.storage.data.tasks import FILES_DIGEST_PATTERN, SPLIT_NAMES, TaskFileStore
+from reef.storage.data.sets import (
+    HOLD_ITEM_KINDS,
+    ScenarioHold,
+    StoredSet,
+    check_hold,
+    check_set_attributes,
+    check_set_key,
+    existing_set,
+    held_sets,
+    in_set,
+)
+from reef.storage.data.task_collections import TaskCollection
+from reef.storage.data.tasks import FILES_DIGEST_PATTERN, TaskFileStore
 
-ItemKind = Literal["trajectory", "task", "record", "artifact"]
-ITEM_KINDS: tuple[ItemKind, ...] = get_args(ItemKind)
-#: The metadata keys that Reef reads. ``kind``, ``owner``, ``origin`` and an evaluation call's ``evaluation_id`` are set
-#: at creation and never change.
-FIXED_KEYS = ("kind", "owner", "origin", "evaluation_id")
-#: What made a record item, its ``origin.source``: a scenario's own traffic, or a call of an evaluation rollout. A record
-#: item without ``source`` is ``inference``.
-RECORD_SOURCES = ("inference", "evaluation")
-#: The most items that one query returns.
-MAX_QUERY_LIMIT = 1000
 #: The task directories that a data store reads from the task file store at the same time. A remote store downloads
 #: each directory, and one download at a time takes minutes for some thousand tasks.
 TASK_PATH_READERS = 8
+
+
 #: The batches of a job's samples that a data store reads at the same time by default (``storage.job_data_writers``,
 #: ``write_job_directory_batches``). Each holds its batch in memory until it is written.
 JOB_DATA_WRITERS = 4
@@ -73,597 +104,10 @@ JOB_DATA_WRITERS = 4
 logger = logging.getLogger(__name__)
 
 
-class ItemConflictError(ResourceConflictError):
-    """An item ID that the owner already stores with other content."""
-
-
-class ItemNotFoundError(MissingResourceError):
-    """An item ID that the owner does not store."""
-
-
-class SetNotFoundError(MissingResourceError):
-    """A set name of a kind that the owner has no stored set for (``StoredSet``)."""
-
-
-class ScenarioArchivedError(ReefError):
-    """A write of record items for a generation of their scenario that is no longer current."""
-
-
-def check_owner(owner: object) -> str:
-    """Return ``owner`` if it is a valid owner: a non-empty string without ``/``, other than ``.`` and ``..``.
-
-    These are the rules of a scenario name. Raise ``ValueError`` otherwise.
-    """
-    if not isinstance(owner, str) or not owner or "/" in owner or owner in (".", ".."):
-        raise ValueError(f"owner must be a non-empty name without '/', got {owner!r}")
-    return owner
-
-
-def check_item_id(item_id: object) -> str:
-    """Return ``item_id`` if it is a non-empty string; raise ``ValueError`` otherwise."""
-    if not isinstance(item_id, str) or not item_id:
-        raise ValueError(f"an item ID must be a non-empty string, got {item_id!r}")
-    return item_id
-
-
-def check_scenarios(value: object, kind: ItemKind) -> dict[str, str]:
-    """Return ``value`` as the ``scenarios`` metadata of an item of ``kind``, or raise ``ValueError``.
-
-    ``scenarios`` maps each scenario name (the rules of ``check_owner``) to a split, ``train`` or ``eval``. A
-    trajectory and a record are always ``train``. An artifact has no ``scenarios``: a scenario uses an artifact
-    item by importing it, so its ``scenarios`` is always empty.
-    """
-    if not isinstance(value, Mapping):
-        raise ValueError("metadata.scenarios must be an object from scenario name to split")
-    if kind == "artifact" and value:
-        raise ValueError("a scenario uses an artifact item by importing it, so metadata.scenarios is empty")
-    scenarios: dict[str, str] = {}
-    for scenario, split in value.items():
-        check_owner(scenario)
-        if split not in SPLIT_NAMES:
-            raise ValueError(f"metadata.scenarios.{scenario} must be train or eval, got {split!r}")
-        if kind != "task" and split != "train":
-            raise ValueError(f"a {kind} is always train, so metadata.scenarios.{scenario} must be train")
-        scenarios[scenario] = split
-    return scenarios
-
-
-def check_set_names(metadata: Mapping[str, Any]) -> None:
-    """Raise ``ValueError`` unless each key of ``SET_KEYS`` that ``metadata`` has is on an item of the set's item
-    kind (``HOLD_ITEM_KINDS``) and is a list of distinct non-empty strings: ``benchmarks`` of a task, the benchmarks
-    that it is in (RFC #1312), and ``trajectory_sets`` of a trajectory, the trajectory sets that it is in."""
-    for set_kind, key in SET_KEYS.items():
-        if key not in metadata:
-            continue
-        if metadata["kind"] != HOLD_ITEM_KINDS[set_kind]:
-            raise ValueError(f"only a {HOLD_ITEM_KINDS[set_kind]} item has metadata.{key}")
-        if not isinstance(metadata[key], list):
-            raise ValueError(f"metadata.{key} must be a list of distinct non-empty strings")
-        check_names(metadata[key], f"metadata.{key}")
-
-
-def check_origin(value: object) -> dict[str, str | None]:
-    """Return ``{scenario, artifact_id}``.
-
-    ``scenario`` is a valid scenario name. ``artifact_id`` is a non-empty string, or null when a record names no
-    artifact. Raise ``ValueError`` for other shapes.
-    """
-    if not isinstance(value, Mapping) or set(value) != {"scenario", "artifact_id"}:
-        raise ValueError("metadata.origin must be {scenario, artifact_id}")
-    check_owner(value["scenario"])
-    if value["artifact_id"] is not None and not (isinstance(value["artifact_id"], str) and value["artifact_id"]):
-        raise ValueError("metadata.origin.artifact_id must be a non-empty string or null")
-    return {key: value[key] for key in ("scenario", "artifact_id")}
-
-
-def check_record_origin(value: object) -> dict[str, Any]:
-    """Return ``value`` as the ``origin`` of a record item, or raise ``ValueError``.
-
-    The origin is ``{scenario, artifact_id}`` (``check_origin``), with an optional ``source`` from
-    ``RECORD_SOURCES``. The origin of an evaluation call also has ``evaluation``: the non-empty ``evaluation_id``
-    and each field of the call's ``EvaluationCallSummary``, which its constructor checks. ``caller`` and ``label``
-    may be absent, as in a call kept before RFC #1293: the call is then an agent call without a label. The summary
-    is in the metadata so that a reader of the calls of an evaluation needs no content.
-    """
-    if not isinstance(value, Mapping):
-        raise ValueError("metadata.origin must be {scenario, artifact_id}")
-    source = value.get("source", "inference")
-    if source not in RECORD_SOURCES:
-        raise ValueError(f"metadata.origin.source must be one of {', '.join(RECORD_SOURCES)}, got {source!r}")
-    keys = {"scenario", "artifact_id"} | ({"source"} if "source" in value else set())
-    if source == "evaluation":
-        keys.add("evaluation")
-    if set(value) != keys:
-        raise ValueError(
-            "metadata.origin of a record is {scenario, artifact_id}, with an optional source, and evaluation exactly "
-            "when the source is evaluation"
-        )
-    origin: dict[str, Any] = check_origin({key: value[key] for key in ("scenario", "artifact_id")})
-    if "source" in value:
-        origin["source"] = source
-    if source == "evaluation":
-        location = value["evaluation"]
-        names = ("evaluation_id", *(entry.name for entry in fields(EvaluationCallSummary)))
-        optional = {"caller", "label"}
-        if not isinstance(location, Mapping) or not set(names) - optional <= set(location) <= set(names):
-            raise ValueError("metadata.origin.evaluation must be {" + ", ".join(names) + "}")
-        names = tuple(name for name in names if name in location)
-        if not isinstance(location["evaluation_id"], str) or not location["evaluation_id"]:
-            raise ValueError("metadata.origin.evaluation.evaluation_id must be a non-empty string")
-        try:
-            EvaluationCallSummary(**{name: location[name] for name in names[1:]})
-        except TypeError as exc:
-            raise ValueError(f"metadata.origin.evaluation is no call summary: {exc}") from exc
-        origin["evaluation"] = {name: location[name] for name in names}
-    return origin
-
-
-def record_source(metadata: Mapping[str, Any]) -> str:
-    """The source of the record item with ``metadata`` (``RECORD_SOURCES``): ``inference`` when its origin has none."""
-    return metadata["origin"].get("source", "inference")
-
-
-#: The totals of the kept calls of one evaluation rollout, by the attempt and the ``Caller`` that made them. An
-#: attempt and caller without a call is no key.
-RolloutCallTotals = dict[tuple[int, Caller], EvaluationCallTotals]
-
-
-def sum_evaluation_calls(metadata: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str, int, int], RolloutCallTotals]:
-    """Add up the evaluation calls among the items with ``metadata``: the ``RolloutCallTotals`` of each rollout
-    ``(origin scenario, evaluation_id, task_index, repeat)`` that one of them belongs to. An item that is no
-    evaluation call adds nothing. Each item counts once, so a caller gives each item once."""
-    summed: dict[tuple[str, str, int, int], RolloutCallTotals] = {}
-    for value in metadata:
-        if value["kind"] != "record" or record_source(value) != "evaluation":
-            continue
-        origin = value["origin"]
-        call = origin["evaluation"]
-        rollout = summed.setdefault(
-            (origin["scenario"], call["evaluation_id"], call["task_index"], call["repeat"]), {}
-        )
-        key = (call["attempt"], call.get("caller", "agent"))
-        found = rollout.get(key)
-        rollout[key] = EvaluationCallTotals(
-            (0 if found is None else found.count) + 1,
-            (0 if found is None else found.failed) + (call["status"] != 200),
-            (0 if found is None else found.prompt_tokens) + (call.get("prompt_tokens") or 0),
-            (0 if found is None else found.completion_tokens) + (call.get("completion_tokens") or 0),
-        )
-    return summed
-
-
-def declared_item_id(payload: Mapping[str, Any], metadata: Mapping[str, Any]) -> str | None:
-    """The item ID of the record that a record item's call says it follows (``declared_parent``): the record of the
-    same origin scenario with that receipt, or None. A store links the call to it when the content continues it."""
-    parent = declared_parent(payload)
-    return None if parent is None else f"{metadata['origin']['scenario']}/{parent}"
-
-
-def record_link_scope(metadata: Mapping[str, Any]) -> str:
-    """The calls that a record item with ``metadata`` can link to (RFC #1054): those of the same scope.
-
-    The scope of a scenario's own call is its origin scenario. The scope of an agent call of an evaluation is its
-    evaluation attempt, ``<scenario>/<evaluation_id>:<task_index>:<repeat>:<attempt>``, and the scope of a verifier
-    call that attempt with ``:verifier``. A scenario name has no ``/``, so an evaluation call never links to a
-    scenario's own call, nor a scenario's own call to an evaluation call.
-    """
-    origin = metadata["origin"]
-    if record_source(metadata) != "evaluation":
-        return origin["scenario"]
-    location = origin["evaluation"]
-    rollout = ":".join(str(location[name]) for name in ("evaluation_id", "task_index", "repeat", "attempt"))
-    caller = location.get("caller", "agent")
-    return f"{origin['scenario']}/{rollout}" + ("" if caller == "agent" else f":{caller}")
-
-
-def created_metadata(owner: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
-    """The metadata that an item of ``owner`` is created with, from the client's ``metadata``.
-
-    ``kind`` is required. ``owner``, when given, must be ``owner``; it is set when it is missing. ``scenarios``
-    defaults to ``{}``. ``origin`` is required for a record (``check_record_origin``). An evaluation call, a record
-    whose origin source is ``evaluation``, has empty ``scenarios`` and the ``evaluation_id`` of its origin, and no
-    other record item has ``evaluation_id``. An artifact may have an origin, with a non-null
-    ``artifact_id``, when a scenario made it (``reef.storage.data.artifact_items``); a trajectory or a task may have one
-    when a trainer's stage made it (``check_stage_origin``). A trajectory that an evaluation's verifier wrote has
-    empty ``scenarios``, an ``evaluation_id`` and ``evaluation`` (``check_evaluation_trajectory``), and no origin; no
-    other item but an evaluation call has ``evaluation_id``. A task may have ``benchmarks``, and a trajectory ``trajectory_sets`` (``check_set_names``).
-    Other keys are kept as they are. Raise ``ValueError``
-    for metadata that breaks these rules.
-    """
-    if not isinstance(metadata, Mapping):
-        raise ValueError("metadata must be an object")
-    kind = metadata.get("kind")
-    if kind not in ITEM_KINDS:
-        raise ValueError(f"metadata.kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
-    if metadata.get("owner", owner) != owner:
-        raise ValueError(f"metadata.owner must be {owner!r}, the owner that creates the item")
-    created = copy.deepcopy(dict(metadata))
-    created["owner"] = owner
-    created["scenarios"] = check_scenarios(metadata.get("scenarios", {}), kind)
-    check_set_names(created)
-    if kind == "record":
-        created["origin"] = check_record_origin(metadata.get("origin"))
-        evaluation = created["origin"].get("evaluation")
-        if evaluation is not None and created["scenarios"]:
-            raise ValueError("an evaluation call is the data of no scenario, so metadata.scenarios is empty")
-        if created.get("evaluation_id") != (None if evaluation is None else evaluation["evaluation_id"]):
-            raise ValueError("metadata.evaluation_id is the evaluation of an evaluation call, and only of one")
-    elif kind == "artifact" and "origin" in metadata:
-        origin = check_origin(metadata["origin"])
-        if origin["artifact_id"] is None:
-            raise ValueError("an artifact item's metadata.origin names its artifact_id")
-        created["origin"] = origin
-    elif "origin" in metadata:
-        created["origin"] = check_stage_origin(metadata["origin"])
-    if kind != "record" and ("evaluation_id" in metadata or "evaluation" in metadata):
-        if kind != "trajectory" or "origin" in metadata or created["scenarios"]:
-            raise ValueError(
-                "only an evaluation call or a trajectory of an evaluation's verifier has an evaluation_id; such a "
-                "trajectory has empty scenarios and no origin"
-            )
-        created["evaluation"] = check_evaluation_trajectory(metadata.get("evaluation"), metadata.get("evaluation_id"))
-    return created
-
-
-def check_evaluation_trajectory(value: object, evaluation_id: object) -> dict[str, Any]:
-    """Return ``value`` as the ``evaluation`` of a trajectory that an evaluation's verifier wrote (RFC #1293), or
-    raise ``ValueError``: ``{evaluation_id, task_index, repeat, attempt, index, name}``, the fields of its
-    ``EvaluationTrajectory`` with the non-empty ``evaluation_id``, which is also the item's ``evaluation_id``."""
-    names = ("evaluation_id", "task_index", "repeat", "attempt", "index", "name")
-    if not isinstance(value, Mapping) or set(value) != set(names):
-        raise ValueError("metadata.evaluation must be {" + ", ".join(names) + "}")
-    if not isinstance(evaluation_id, str) or not evaluation_id or value["evaluation_id"] != evaluation_id:
-        raise ValueError("metadata.evaluation.evaluation_id is the item's non-empty evaluation_id")
-    for name in ("task_index", "repeat", "index"):
-        require_integer(value[name], f"metadata.evaluation.{name}")
-    require_integer(value["attempt"], "metadata.evaluation.attempt", minimum=1)
-    if not isinstance(value["name"], str) or not value["name"]:
-        raise ValueError("metadata.evaluation.name is a non-empty string")
-    return {name: value[name] for name in names}
-
-
-def check_stage_origin(value: object) -> dict[str, Any]:
-    """Return ``value`` as the ``origin`` of a trajectory or a task that a trainer's stage made, or raise
-    ``ValueError``: ``{scenario, component, records}``, the scenario (the rules of ``check_owner``), the trainer's
-    component (``""`` for the only trainer of a scenario) and the IDs of the records that the sample came from."""
-    if not isinstance(value, Mapping) or set(value) != {"scenario", "component", "records"}:
-        raise ValueError("a stage sample's metadata.origin must be {scenario, component, records}")
-    check_owner(value["scenario"])
-    records = value["records"]
-    if (
-        not isinstance(value["component"], str)
-        or not isinstance(records, list)
-        or not all(isinstance(record_id, str) and record_id for record_id in records)
-    ):
-        raise ValueError("metadata.origin.component is a string and metadata.origin.records a list of record IDs")
-    return {"scenario": value["scenario"], "component": value["component"], "records": list(records)}
-
-
-def merge_patch(target: Any, patch: Any) -> Any:
-    """Apply the JSON merge patch ``patch`` to ``target`` (RFC 7386) and return the result; ``target`` stays."""
-    if not isinstance(patch, Mapping):
-        return copy.deepcopy(patch)
-    merged = copy.deepcopy(dict(target)) if isinstance(target, Mapping) else {}
-    for key, value in patch.items():
-        if value is None:
-            merged.pop(key, None)
-        else:
-            merged[key] = merge_patch(merged.get(key), value)
-    return merged
-
-
-def patched_metadata(metadata: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
-    """``metadata`` with the JSON merge patch ``patch`` applied, or ``ValueError``.
-
-    The patch may not change a key of ``FIXED_KEYS``, or an ``artifact_id`` that the item has already. The patched ``scenarios`` must be valid for the
-    item's kind; removing ``scenarios`` leaves it empty. A record item that its origin scenario uses stays in it:
-    that scenario's record store keeps the record. An evaluation call stays in no scenario. Only ``DataStore.delete_scenario`` removes that use.
-    The patched ``benchmarks`` and ``trajectory_sets`` must pass ``check_set_names``.
-    """
-    if not isinstance(patch, Mapping):
-        raise ValueError("a metadata patch must be an object")
-    patched = merge_patch(metadata, patch)
-    for key in FIXED_KEYS:
-        if patched.get(key) != metadata.get(key):
-            raise ValueError(f"metadata.{key} is set at creation and never changes")
-    if metadata.get("artifact_id") not in (None, patched.get("artifact_id")):
-        raise ValueError("metadata.artifact_id is set once and never changes")
-    patched["scenarios"] = check_scenarios(patched.get("scenarios", {}), metadata["kind"])
-    check_set_names(patched)
-    if metadata["kind"] == "record":
-        origin = metadata["origin"]["scenario"]
-        if origin in metadata["scenarios"] and origin not in patched["scenarios"]:
-            raise ValueError(f"a record item stays in {origin!r}, the scenario that made it")
-        if record_source(metadata) == "evaluation" and patched["scenarios"]:
-            raise ValueError("an evaluation call is the data of no scenario, so metadata.scenarios stays empty")
-    return patched
-
-
-@dataclass(frozen=True)
-class NewItem:
-    """An item that a client creates.
-
-    Values: ``item_id`` passes ``check_item_id``. ``content`` is a JSON object for a trajectory, a record or an
-    artifact. For a task, it is the path of a task directory, or a ``TaskFilesReference`` to a directory that the
-    owner's task file partition holds; the directory has the name ``item_id``. ``metadata`` is the client's
-    metadata, which ``created_metadata`` checks against the owner.
-
-    Purpose: the input of ``DataStore.create``.
-    """
-
-    item_id: str
-    content: Mapping[str, Any] | Path | TaskFilesReference
-    metadata: Mapping[str, Any]
-
-
-@dataclass(frozen=True)
-class StoredItem:
-    """An item in a data store.
-
-    Values: ``sequence`` is a positive int, the position of the item in the order the store received its items.
-    ``owner`` and ``item_id`` identify the item; no two items of one owner have the same ``item_id``.
-    ``metadata`` passes ``created_metadata`` for ``owner``, and its ``kind`` is the item's kind. ``digest`` is the
-    SHA-256 of the content: ``json_digest`` of the JSON content, without ``created_at`` for a record
-    (``record_digest``), or the task file store's digest of a task directory. A trajectory, a record or an artifact has its JSON ``content``, except in the result of a ``query``
-    without content. A task has no ``content``: the task file store
-    keeps its directory under ``digest``, in the owner's partition (``task_partition``). ``inserted`` is True only
-    in the result of the ``create`` that stored the item.
-
-    Purpose: what ``DataStore`` returns. Training reads a scenario's items, and clients read and query them.
-    """
-
-    sequence: int
-    owner: str
-    item_id: str
-    metadata: Mapping[str, Any]
-    digest: str
-    content: Mapping[str, Any] | None = field(default=None, compare=False)
-    inserted: bool = field(default=False, compare=False)
-
-    @property
-    def kind(self) -> ItemKind:
-        return self.metadata["kind"]
-
-    @property
-    def scenarios(self) -> Mapping[str, str]:
-        return self.metadata["scenarios"]
-
-
-#: A metadata key that ``DataStore.groups`` can group by: 1 to 64 letters, digits and underscores.
-GROUP_KEY = re.compile(r"[A-Za-z0-9_]{1,64}")
-
-
-@dataclass(frozen=True)
-class ItemGroup:
-    """The items of one owner and kind that have one value under one metadata key.
-
-    Values: ``value`` is the string under the key, or None for the items whose metadata has no string there.
-    ``item_count`` is a positive int. ``first_sequence`` and ``last_sequence`` are the smallest and the largest
-    sequence of the group's items, so ``first_sequence <= last_sequence``. ``metadata`` is the metadata of the item at
-    ``first_sequence``.
-
-    The items of one set (``DataStore.sets``) are a group too: ``value`` is then the set's name.
-
-    Purpose: ``DataStore.groups`` and ``DataStore.sets`` return it. A client lists the groups or the sets of an
-    owner's items without reading each item.
-    """
-
-    value: str | None
-    item_count: int
-    first_sequence: int
-    last_sequence: int
-    metadata: Mapping[str, Any]
-
-    def __post_init__(self) -> None:
-        if self.value is not None and not isinstance(self.value, str):
-            raise ValueError("a group's value is a string or None")
-        for name in ("item_count", "first_sequence", "last_sequence"):
-            number = getattr(self, name)
-            if isinstance(number, bool) or not isinstance(number, int) or number < 1:
-                raise ValueError(f"a group's {name} is a positive int")
-        if self.first_sequence > self.last_sequence:
-            raise ValueError("a group's first_sequence is at most its last_sequence")
-
-
-@dataclass(frozen=True)
-class DeletedItem:
-    """An item that ``DataStore.delete`` removed, and that ``DataStore.restore`` can bring back.
-
-    Values: ``item`` is the item as it was at the delete, without its content: its sequence, ID, metadata and
-    digest. ``deleted_at`` is the time of the delete, in seconds since the epoch, a finite number.
-
-    Purpose: ``DataStore.deleted_items`` and ``DataStore.read_deleted`` return it. A client lists the deleted items of
-    an owner, and chooses the ones to restore.
-    """
-
-    item: StoredItem
-    deleted_at: float
-
-    def __post_init__(self) -> None:
-        if self.item.content is not None:
-            raise ValueError("a deleted item is listed without its content")
-        if isinstance(self.deleted_at, bool) or not isinstance(self.deleted_at, (int, float)):
-            raise ValueError("a deleted item's deleted_at is a number of seconds")
-        if not math.isfinite(self.deleted_at):
-            raise ValueError("a deleted item's deleted_at is finite")
-
-
-#: The kinds of sets that a scenario holds, each with the kind of its items: a benchmark is a set of tasks, and a
-#: trajectory set is a set of trajectories.
-HOLD_ITEM_KINDS: Mapping[str, ItemKind] = {"benchmark": "task", "trajectory_set": "trajectory"}
-#: The metadata key of an item that lists the sets of each kind that the item is in (``check_set_names``): the
-#: benchmarks of a task, and the trajectory sets of a trajectory. An item can be in many sets of its kind.
-SET_KEYS: Mapping[str, str] = {"benchmark": "benchmarks", "trajectory_set": "trajectory_sets"}
-
-
-#: The most bytes of the canonical JSON of the attributes of a stored set.
-MAX_SET_ATTRIBUTES_BYTES = 16384
-
-
-def check_set_attributes(attributes: object) -> dict[str, Any]:
-    """Return ``attributes`` as a dict if it is the attributes of a ``StoredSet``: a JSON object of at most
-    ``MAX_SET_ATTRIBUTES_BYTES`` bytes as canonical JSON, whose ``title``, when present, is a non-empty string, and
-    whose ``source``, when present, is an object with a non-empty string ``kind``. Raise ``ValueError`` otherwise."""
-    if not isinstance(attributes, Mapping) or not all(isinstance(key, str) for key in attributes):
-        raise ValueError("a set's attributes are a JSON object")
-    checked = dict(attributes)
-    try:
-        size = len(canonical_json(checked).encode("utf-8"))
-    except (TypeError, ValueError) as error:
-        raise ValueError("a set's attributes are a JSON object") from error
-    if size > MAX_SET_ATTRIBUTES_BYTES:
-        raise ValueError(f"a set's attributes have at most {MAX_SET_ATTRIBUTES_BYTES} bytes as JSON")
-    title = checked.get("title")
-    if "title" in checked and (not isinstance(title, str) or not title):
-        raise ValueError("attributes.title is a non-empty string")
-    source = checked.get("source")
-    if "source" in checked and (
-        not isinstance(source, Mapping) or not isinstance(source.get("kind"), str) or not source["kind"]
-    ):
-        raise ValueError("attributes.source is an object with a non-empty string kind")
-    return checked
-
-
-def check_set_key(kind: object, name: object, source_key: object) -> None:
-    """Raise ``ValueError`` unless ``kind`` is a key of ``HOLD_ITEM_KINDS``, and ``name`` and ``source_key`` are each
-    None or a non-empty string."""
-    if kind not in HOLD_ITEM_KINDS:
-        raise ValueError(f"a set's kind is one of {', '.join(HOLD_ITEM_KINDS)}")
-    for label, value in (("name", name), ("source_key", source_key)):
-        if value is not None and (not isinstance(value, str) or not value):
-            raise ValueError(f"a set's {label} is a non-empty string")
-
-
-@dataclass(frozen=True)
-class StoredSet:
-    """A set of items as a stored object of the data store (RFC #2047): a benchmark or a trajectory set that exists
-    apart from its items and from where they come.
-
-    Values: ``kind`` is ``benchmark`` or ``trajectory_set`` (``HOLD_ITEM_KINDS``). ``name`` is a non-empty string, the
-    set's ID: the string in ``benchmarks`` or ``trajectory_sets`` of the metadata of each of its items
-    (``held_sets``). The store gives a new set a UUID as its name unless the caller gives one, so the name says
-    nothing about the set's source. ``source_key`` is None or a non-empty string that names the one thing that the
-    set is for; an owner has at most one set of a kind with a given ``source_key``. ``attributes`` is a JSON object
-    (``check_set_attributes``): ``title`` is the set's shown name, ``source`` says where its items come from, and
-    Reef reads no other key. ``created_at`` is the time of the create, in seconds since the epoch.
-
-    A set can have no item. A set of items that no create made has no ``StoredSet``: it is only the name in the
-    metadata of its items, as before RFC #2047.
-
-    Purpose: ``DataStore.create_set``, ``DataStore.stored_sets`` and ``DataStore.update_set`` return it. A writer
-    finds the set of a source with ``source_key`` and builds no name, and a reader gets the source from
-    ``attributes`` and parses no name.
-    """
-
-    kind: str
-    name: str
-    source_key: str | None
-    attributes: Mapping[str, Any]
-    created_at: float
-
-    def __post_init__(self) -> None:
-        check_set_key(self.kind, self.name, self.source_key)
-        if self.name is None:
-            raise ValueError("a set's name is a non-empty string")
-        check_set_attributes(self.attributes)
-        if isinstance(self.created_at, bool) or not isinstance(self.created_at, int | float):
-            raise ValueError("a set's created_at is a number of seconds")
-
-    def to_json(self) -> dict[str, Any]:
-        return {
-            "kind": self.kind,
-            "name": self.name,
-            "source_key": self.source_key,
-            "attributes": dict(self.attributes),
-            "created_at": self.created_at,
-        }
-
-
-def existing_set(named: StoredSet | None, keyed: StoredSet | None) -> StoredSet | None:
-    """The stored set that a create finds: ``named`` has the create's name and ``keyed`` its ``source_key``, each
-    None when the owner has no such set. Raise ``ValueError`` when they are two different sets."""
-    if named is not None and keyed is not None and named.name != keyed.name:
-        raise ValueError(f"the set {named.name!r} and the set of this source_key, {keyed.name!r}, are two sets")
-    return named or keyed
-
-
-def held_sets(metadata: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
-    """The sets that an item with ``metadata`` is in, with their kind (a key of ``HOLD_ITEM_KINDS``): the names under
-    the kind's key of ``SET_KEYS``, none when the key is missing. None for an item of a kind that no set has."""
-    for set_kind, item_kind in HOLD_ITEM_KINDS.items():
-        if metadata["kind"] == item_kind:
-            return set_kind, tuple(metadata.get(SET_KEYS[set_kind], ()))
-    return None
-
-
-@dataclass(frozen=True)
-class ItemUse:
-    """One use of an item by a scenario.
-
-    Values: ``sequence`` is a positive int, the sequence of the use: it increases across the store, and a new use
-    and a use whose split changes get a new one. ``item`` is the used item. ``split`` is ``train`` or ``eval``.
-    ``held_set`` is the name of the set that the scenario holds and through which it uses the item: a benchmark for
-    a task, a trajectory set for a trajectory. It is None for the use that the item's own ``scenarios`` metadata
-    gives. So a scenario has at most one use of an item with None, and at most one for each set of the item and
-    split.
-
-    Purpose: ``DataStore.scenario_items`` returns it. A trainer reads its scenario's items by the sequences.
-    """
-
-    sequence: int
-    item: StoredItem
-    split: str
-    held_set: str | None = None
-
-    def __post_init__(self) -> None:
-        if isinstance(self.sequence, bool) or not isinstance(self.sequence, int) or self.sequence < 1:
-            raise ValueError("a use's sequence is a positive int")
-        if self.split not in SPLIT_NAMES:
-            raise ValueError(f"a use's split is one of {', '.join(SPLIT_NAMES)}")
-        if self.held_set is not None and (not isinstance(self.held_set, str) or not self.held_set):
-            raise ValueError("a use's held_set is None or a non-empty string")
-
-
-@dataclass(frozen=True)
-class ScenarioHold:
-    """A scenario's hold of one set of items (RFC #1420).
-
-    Values: ``scenario`` and ``name`` are non-empty strings. ``kind`` is ``benchmark`` or ``trajectory_set``
-    (``HOLD_ITEM_KINDS``): ``name`` is then a benchmark, the task items of the owner whose ``benchmarks`` metadata
-    has it, or a trajectory set, the trajectory items whose ``trajectory_sets`` metadata has it. ``split`` is
-    ``train`` or ``eval``, and ``train`` for a trajectory set: a trajectory always trains. A scenario can hold one
-    benchmark in both splits, as two holds. ``item_count`` is a
-    non-negative int, the number of items of the set when the value was made. The scenario uses each of those items
-    in ``split`` through the set (``ItemUse.held_set``); the membership is live, so an item that joins the set
-    later is used too.
-
-    Purpose: ``DataStore.hold`` and ``DataStore.holds`` return it, and the routes of a scenario's benchmarks and
-    trajectory sets give it to a client.
-    """
-
-    scenario: str
-    kind: str
-    name: str
-    split: str
-    item_count: int
-
-    def __post_init__(self) -> None:
-        check_hold(self.scenario, self.kind, self.name, self.split)
-        if isinstance(self.item_count, bool) or not isinstance(self.item_count, int) or self.item_count < 0:
-            raise ValueError("a hold's item_count is a non-negative int")
-
-    def to_json(self) -> dict[str, Any]:
-        return {
-            "scenario": self.scenario,
-            "kind": self.kind,
-            "name": self.name,
-            "split": self.split,
-            "item_count": self.item_count,
-        }
-
-
 #: How long a data store keeps a job data directory that no job used: 7 days.
 JOB_DIRECTORY_TTL_SECONDS = 7 * 24 * 3600.0
+
+
 #: How long a data store keeps a deleted item before ``maintain`` purges it: 30 days.
 DELETED_ITEM_TTL_SECONDS = 30 * 24 * 3600.0
 
@@ -1284,125 +728,6 @@ class DataStore(Plugin, JobDataReader, ABC):
     @abstractmethod
     def close(self) -> None:
         """Release the store's resources. A second call does nothing."""
-
-
-def check_hold(scenario: object, kind: object, name: object, split: object = "train") -> None:
-    """Raise ``ValueError`` unless the arguments name a hold by a scenario of the set ``name`` of ``kind`` in
-    ``split``: a benchmark in ``train`` or ``eval``, or a trajectory set in ``train``."""
-    if kind not in HOLD_ITEM_KINDS:
-        raise ValueError(f"a hold's kind is one of {', '.join(HOLD_ITEM_KINDS)}")
-    for label, value in (("scenario", scenario), ("name", name)):
-        if not isinstance(value, str) or not value:
-            raise ValueError(f"a hold's {label} is a non-empty string")
-    if split not in SPLIT_NAMES:
-        raise ValueError(f"a hold's split is one of {', '.join(SPLIT_NAMES)}")
-    if kind == "trajectory_set" and split != "train":
-        raise ValueError("a hold of a trajectory set is in the train split")
-
-
-def check_groups(owner: str, kind: object, key: object, scenario: object, before: object, limit: object) -> None:
-    """Raise ``ValueError`` unless the arguments of ``DataStore.groups`` are valid."""
-    check_query(owner, kind, scenario, 0, limit)
-    if kind is None:
-        raise ValueError("groups need a kind")
-    check_group_key(key)
-    if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 1):
-        raise ValueError("before must be a positive int")
-
-
-def check_group_key(key: object) -> None:
-    """Raise ``ValueError`` unless ``key`` is a metadata key that groups items (``GROUP_KEY``)."""
-    if not isinstance(key, str) or not GROUP_KEY.fullmatch(key):
-        raise ValueError("key must be 1 to 64 letters, digits and underscores")
-
-
-def in_set(metadata: Mapping[str, Any], set_kind: str, name: str) -> bool:
-    """Whether an item with ``metadata`` is in the set ``name`` of ``set_kind`` (``held_sets``)."""
-    found = held_sets(metadata)
-    return found is not None and found[0] == set_kind and name in found[1]
-
-
-def check_sets(owner: str, kind: object, scenario: object, before: object, before_name: object, limit: object) -> None:
-    """Raise ``ValueError`` unless the arguments of ``DataStore.sets`` are valid."""
-    check_filters(owner, None, scenario, None, None, 0)
-    if kind not in HOLD_ITEM_KINDS:
-        raise ValueError(f"a set kind is one of {', '.join(HOLD_ITEM_KINDS)}, got {kind!r}")
-    if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 1):
-        raise ValueError("before must be a positive int")
-    if before_name is not None and (before is None or not isinstance(before_name, str) or not before_name):
-        raise ValueError("before_name must be a non-empty string, and it needs before")
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_QUERY_LIMIT:
-        raise ValueError(f"limit must be an int from 1 to {MAX_QUERY_LIMIT}")
-
-
-def check_deleted_listing(owner: str, kind: object, before: object, limit: object) -> None:
-    """Check the arguments of ``DataStore.deleted_items``; ``ValueError`` for a bad one."""
-    check_owner(owner)
-    if kind is not None and kind not in ITEM_KINDS:
-        raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
-    if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 1):
-        raise ValueError("before is a positive int")
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_QUERY_LIMIT:
-        raise ValueError(f"limit is 1 to {MAX_QUERY_LIMIT}")
-
-
-def group_value(metadata: Mapping[str, Any], key: str) -> str | None:
-    """The value of the group of ``key`` that an item with ``metadata`` is in: its string under ``key``, else None."""
-    value = metadata.get(key)
-    return value if isinstance(value, str) else None
-
-
-def check_query(
-    owner: str,
-    kind: object,
-    scenario: object,
-    after: object,
-    limit: object,
-    *,
-    origin: object = None,
-    request_type: object = None,
-    group: object = None,
-    benchmark: object = None,
-    trajectory_set: object = None,
-    id_prefix: object = None,
-    before: object = None,
-) -> None:
-    """Raise ``ValueError`` unless the arguments of ``DataStore.query`` are valid."""
-    if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 1):
-        raise ValueError("before must be a positive int")
-    check_filters(owner, kind, scenario, origin, request_type, after)
-    if benchmark is not None and (not isinstance(benchmark, str) or not benchmark):
-        raise ValueError("benchmark must be a non-empty benchmark name")
-    if trajectory_set is not None and (not isinstance(trajectory_set, str) or not trajectory_set):
-        raise ValueError("trajectory_set must be a non-empty trajectory set name")
-    if id_prefix is not None and (not isinstance(id_prefix, str) or not id_prefix):
-        raise ValueError("id_prefix must be a non-empty string")
-    if group is not None:
-        if not isinstance(group, tuple) or len(group) != 2:
-            raise ValueError("group must be a pair (key, value)")
-        check_group_key(group[0])
-        if group[1] is not None and not isinstance(group[1], str):
-            raise ValueError("a group value is a string or None")
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_QUERY_LIMIT:
-        raise ValueError(f"limit must be an int from 1 to {MAX_QUERY_LIMIT}")
-
-
-def check_filters(
-    owner: str, kind: object, scenario: object, origin: object, request_type: object, after: object
-) -> None:
-    """Raise ``ValueError`` unless the filters of ``DataStore.query`` and ``DataStore.count`` are valid."""
-    check_owner(owner)
-    if kind is not None and kind not in ITEM_KINDS:
-        raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
-    for name in (scenario, origin):
-        if name is not None:
-            check_owner(name)
-    if (origin is not None or request_type is not None) and kind != "record":
-        raise ValueError("origin and request_type filter record items: give kind='record'")
-    if request_type is not None and request_type not in tuple(RequestType):
-        raise ValueError(f"request_type must be one of {', '.join(RequestType)}, got {request_type!r}")
-    if isinstance(after, bool) or not isinstance(after, int) or after < 0:
-        raise ValueError("after must be a non-negative int")
 
 
 def generation_origin(

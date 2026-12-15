@@ -1,0 +1,189 @@
+"""The sets of the data store: a stored set of items (``StoredSet``, RFC #2047) and a scenario's hold of a set
+(``ScenarioHold``, RFC #1420), with their checks.
+
+A benchmark is a set of task items, and a trajectory set is a set of trajectory items (``HOLD_ITEM_KINDS``). An item
+lists its sets in its metadata (``SET_KEYS``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from reef.core.errors import MissingResourceError
+from reef.core.values import canonical_json
+from reef.storage.data.items import ItemKind
+from reef.storage.data.tasks import SPLIT_NAMES
+
+
+class SetNotFoundError(MissingResourceError):
+    """A set name of a kind that the owner has no stored set for (``StoredSet``)."""
+
+
+#: The kinds of sets that a scenario holds, each with the kind of its items: a benchmark is a set of tasks, and a
+#: trajectory set is a set of trajectories.
+HOLD_ITEM_KINDS: Mapping[str, ItemKind] = {"benchmark": "task", "trajectory_set": "trajectory"}
+
+
+#: The metadata key of an item that lists the sets of each kind that the item is in (``check_set_names``): the
+#: benchmarks of a task, and the trajectory sets of a trajectory. An item can be in many sets of its kind.
+SET_KEYS: Mapping[str, str] = {"benchmark": "benchmarks", "trajectory_set": "trajectory_sets"}
+
+
+#: The most bytes of the canonical JSON of the attributes of a stored set.
+MAX_SET_ATTRIBUTES_BYTES = 16384
+
+
+def check_set_attributes(attributes: object) -> dict[str, Any]:
+    """Return ``attributes`` as a dict if it is the attributes of a ``StoredSet``: a JSON object of at most
+    ``MAX_SET_ATTRIBUTES_BYTES`` bytes as canonical JSON, whose ``title``, when present, is a non-empty string, and
+    whose ``source``, when present, is an object with a non-empty string ``kind``. Raise ``ValueError`` otherwise."""
+    if not isinstance(attributes, Mapping) or not all(isinstance(key, str) for key in attributes):
+        raise ValueError("a set's attributes are a JSON object")
+    checked = dict(attributes)
+    try:
+        size = len(canonical_json(checked).encode("utf-8"))
+    except (TypeError, ValueError) as error:
+        raise ValueError("a set's attributes are a JSON object") from error
+    if size > MAX_SET_ATTRIBUTES_BYTES:
+        raise ValueError(f"a set's attributes have at most {MAX_SET_ATTRIBUTES_BYTES} bytes as JSON")
+    title = checked.get("title")
+    if "title" in checked and (not isinstance(title, str) or not title):
+        raise ValueError("attributes.title is a non-empty string")
+    source = checked.get("source")
+    if "source" in checked and (
+        not isinstance(source, Mapping) or not isinstance(source.get("kind"), str) or not source["kind"]
+    ):
+        raise ValueError("attributes.source is an object with a non-empty string kind")
+    return checked
+
+
+def check_set_key(kind: object, name: object, source_key: object) -> None:
+    """Raise ``ValueError`` unless ``kind`` is a key of ``HOLD_ITEM_KINDS``, and ``name`` and ``source_key`` are each
+    None or a non-empty string."""
+    if kind not in HOLD_ITEM_KINDS:
+        raise ValueError(f"a set's kind is one of {', '.join(HOLD_ITEM_KINDS)}")
+    for label, value in (("name", name), ("source_key", source_key)):
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError(f"a set's {label} is a non-empty string")
+
+
+@dataclass(frozen=True)
+class StoredSet:
+    """A set of items as a stored object of the data store (RFC #2047): a benchmark or a trajectory set that exists
+    apart from its items and from where they come.
+
+    Values: ``kind`` is ``benchmark`` or ``trajectory_set`` (``HOLD_ITEM_KINDS``). ``name`` is a non-empty string, the
+    set's ID: the string in ``benchmarks`` or ``trajectory_sets`` of the metadata of each of its items
+    (``held_sets``). The store gives a new set a UUID as its name unless the caller gives one, so the name says
+    nothing about the set's source. ``source_key`` is None or a non-empty string that names the one thing that the
+    set is for; an owner has at most one set of a kind with a given ``source_key``. ``attributes`` is a JSON object
+    (``check_set_attributes``): ``title`` is the set's shown name, ``source`` says where its items come from, and
+    Reef reads no other key. ``created_at`` is the time of the create, in seconds since the epoch.
+
+    A set can have no item. A set of items that no create made has no ``StoredSet``: it is only the name in the
+    metadata of its items, as before RFC #2047.
+
+    Purpose: ``DataStore.create_set``, ``DataStore.stored_sets`` and ``DataStore.update_set`` return it. A writer
+    finds the set of a source with ``source_key`` and builds no name, and a reader gets the source from
+    ``attributes`` and parses no name.
+    """
+
+    kind: str
+    name: str
+    source_key: str | None
+    attributes: Mapping[str, Any]
+    created_at: float
+
+    def __post_init__(self) -> None:
+        check_set_key(self.kind, self.name, self.source_key)
+        if self.name is None:
+            raise ValueError("a set's name is a non-empty string")
+        check_set_attributes(self.attributes)
+        if isinstance(self.created_at, bool) or not isinstance(self.created_at, int | float):
+            raise ValueError("a set's created_at is a number of seconds")
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "source_key": self.source_key,
+            "attributes": dict(self.attributes),
+            "created_at": self.created_at,
+        }
+
+
+def existing_set(named: StoredSet | None, keyed: StoredSet | None) -> StoredSet | None:
+    """The stored set that a create finds: ``named`` has the create's name and ``keyed`` its ``source_key``, each
+    None when the owner has no such set. Raise ``ValueError`` when they are two different sets."""
+    if named is not None and keyed is not None and named.name != keyed.name:
+        raise ValueError(f"the set {named.name!r} and the set of this source_key, {keyed.name!r}, are two sets")
+    return named or keyed
+
+
+def held_sets(metadata: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
+    """The sets that an item with ``metadata`` is in, with their kind (a key of ``HOLD_ITEM_KINDS``): the names under
+    the kind's key of ``SET_KEYS``, none when the key is missing. None for an item of a kind that no set has."""
+    for set_kind, item_kind in HOLD_ITEM_KINDS.items():
+        if metadata["kind"] == item_kind:
+            return set_kind, tuple(metadata.get(SET_KEYS[set_kind], ()))
+    return None
+
+
+@dataclass(frozen=True)
+class ScenarioHold:
+    """A scenario's hold of one set of items (RFC #1420).
+
+    Values: ``scenario`` and ``name`` are non-empty strings. ``kind`` is ``benchmark`` or ``trajectory_set``
+    (``HOLD_ITEM_KINDS``): ``name`` is then a benchmark, the task items of the owner whose ``benchmarks`` metadata
+    has it, or a trajectory set, the trajectory items whose ``trajectory_sets`` metadata has it. ``split`` is
+    ``train`` or ``eval``, and ``train`` for a trajectory set: a trajectory always trains. A scenario can hold one
+    benchmark in both splits, as two holds. ``item_count`` is a
+    non-negative int, the number of items of the set when the value was made. The scenario uses each of those items
+    in ``split`` through the set (``ItemUse.held_set``); the membership is live, so an item that joins the set
+    later is used too.
+
+    Purpose: ``DataStore.hold`` and ``DataStore.holds`` return it, and the routes of a scenario's benchmarks and
+    trajectory sets give it to a client.
+    """
+
+    scenario: str
+    kind: str
+    name: str
+    split: str
+    item_count: int
+
+    def __post_init__(self) -> None:
+        check_hold(self.scenario, self.kind, self.name, self.split)
+        if isinstance(self.item_count, bool) or not isinstance(self.item_count, int) or self.item_count < 0:
+            raise ValueError("a hold's item_count is a non-negative int")
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "scenario": self.scenario,
+            "kind": self.kind,
+            "name": self.name,
+            "split": self.split,
+            "item_count": self.item_count,
+        }
+
+
+def check_hold(scenario: object, kind: object, name: object, split: object = "train") -> None:
+    """Raise ``ValueError`` unless the arguments name a hold by a scenario of the set ``name`` of ``kind`` in
+    ``split``: a benchmark in ``train`` or ``eval``, or a trajectory set in ``train``."""
+    if kind not in HOLD_ITEM_KINDS:
+        raise ValueError(f"a hold's kind is one of {', '.join(HOLD_ITEM_KINDS)}")
+    for label, value in (("scenario", scenario), ("name", name)):
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"a hold's {label} is a non-empty string")
+    if split not in SPLIT_NAMES:
+        raise ValueError(f"a hold's split is one of {', '.join(SPLIT_NAMES)}")
+    if kind == "trajectory_set" and split != "train":
+        raise ValueError("a hold of a trajectory set is in the train split")
+
+
+def in_set(metadata: Mapping[str, Any], set_kind: str, name: str) -> bool:
+    """Whether an item with ``metadata`` is in the set ``name`` of ``set_kind`` (``held_sets``)."""
+    found = held_sets(metadata)
+    return found is not None and found[0] == set_kind and name in found[1]

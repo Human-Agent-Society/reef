@@ -13,7 +13,8 @@ from tests.support.task_service_stubs import task_for
 from reef.artifact import SnapshotRef
 from reef.core.job_data import TaskSample, TrajectorySample
 from reef.core.tasks import write_harbor_task
-from reef.storage.data.store import DataStore, MemoryDataStore, NewItem
+from reef.storage.data.items import NewItem
+from reef.storage.data.store import DataStore, MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id

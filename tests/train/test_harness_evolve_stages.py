@@ -27,7 +27,7 @@ from reef.core.trajectory.atif import recorded_payload, recorded_payloads, sourc
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import InferenceSamples
-from reef.storage.data.store import NewItem
+from reef.storage.data.items import NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData

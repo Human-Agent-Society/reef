@@ -1218,6 +1218,13 @@ hosts must all reach the same ones.
      - ``config`` and ``directory``, the value of ``storage.task-file-dir``
      - ``LocalTaskFileStore``, in the same file
 
+A ``DataStore`` of your own imports its base from ``reef.storage.data.store``. The values and checks that
+``store`` held before now live beside it: the item values and ``ITEM_KINDS`` in ``reef.storage.data.items``,
+the sets and their errors in ``reef.storage.data.sets``, the metadata rules in ``reef.storage.data.metadata``,
+and the checks of a read's arguments in ``reef.storage.data.queries``. Import each name from its module:
+``store`` binds some of them for its own use, so an old import can still work by chance, but no name is
+defined there any longer.
+
 The artifact backend is the store that an object store such as S3 or GCS replaces. Its members:
 
 .. list-table::

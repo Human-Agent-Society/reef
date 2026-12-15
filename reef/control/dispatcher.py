@@ -56,7 +56,8 @@ from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.artifact_items import request_artifact_copy
-from reef.storage.data.store import DataStore, MemoryDataStore, check_owner
+from reef.storage.data.metadata import check_owner
+from reef.storage.data.store import DataStore, MemoryDataStore
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.records import RecordAccess, RecordRetention

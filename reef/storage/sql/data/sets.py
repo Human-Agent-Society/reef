@@ -12,17 +12,16 @@ from sqlalchemy import and_, delete, exists, func, insert, literal, or_, select,
 from sqlalchemy.engine import Connection
 
 from reef.core.values import canonical_json
-from reef.storage.data.store import (
+from reef.storage.data.items import ItemGroup
+from reef.storage.data.metadata import check_owner
+from reef.storage.data.queries import MAX_QUERY_LIMIT, check_sets
+from reef.storage.data.sets import (
     HOLD_ITEM_KINDS,
-    MAX_QUERY_LIMIT,
-    ItemGroup,
     ScenarioHold,
     StoredSet,
     check_hold,
-    check_owner,
     check_set_attributes,
     check_set_key,
-    check_sets,
     existing_set,
     held_sets,
 )

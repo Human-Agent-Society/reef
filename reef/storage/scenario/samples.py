@@ -26,15 +26,9 @@ from pathlib import Path
 from typing import Any, cast
 
 from reef.core.job_data import SAMPLE_KINDS, Sample, SampleKind, TaskSample, TrajectorySample
-from reef.storage.data.store import (
-    MAX_QUERY_LIMIT,
-    DataStore,
-    ItemConflictError,
-    ItemUse,
-    MemoryDataStore,
-    NewItem,
-    StoredItem,
-)
+from reef.storage.data.items import ItemConflictError, ItemUse, NewItem, StoredItem
+from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.storage.data.store import DataStore, MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore, SplitName, TaskFileStore
 
 #: Marks the ID of a consumed sample in a commit, so that it cannot be a record ID.

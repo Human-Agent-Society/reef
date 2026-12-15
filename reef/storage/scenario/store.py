@@ -18,7 +18,8 @@ from typing import Any, Self
 from reef.core.errors import ReefError
 from reef.core.plugins import Plugin
 from reef.core.serving_config import ServingConfig
-from reef.storage.data.store import DataStore, check_owner
+from reef.storage.data.metadata import check_owner
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore, TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore

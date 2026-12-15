@@ -16,7 +16,7 @@ from reef.core.http.auth import holds_service_token
 from reef.core.http.payload import read_object
 from reef.core.records_types import RequestType
 from reef.inference.api.service import TrafficWeights
-from reef.storage.data.store import check_owner
+from reef.storage.data.metadata import check_owner
 from reef.train.service.worker import cancel_scenario_job
 
 

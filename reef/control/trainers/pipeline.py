@@ -106,7 +106,7 @@ from reef.samples.generated_tasks.training import TASK_STORE_NAME, readable_task
 from reef.samples.service import QueuedSampleSets, Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.job_data import JobDataRef, SampleBatches
-from reef.storage.data.store import MAX_QUERY_LIMIT
+from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.samples import (

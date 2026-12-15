@@ -20,7 +20,7 @@ giving it (RFC #1219).
 An evaluation of ``s`` keeps each model call of its rollouts as an evaluation call: a record item of ``o`` whose
 origin source is ``evaluation`` (``evaluation_call_item``). It is the data of no scenario, so its ``scenarios`` stays
 empty, and no record store, trainer or record route of ``s`` reads it. It links only to the calls of the same
-evaluation attempt and caller (``reef.storage.data.store.record_link_scope``), and ``prune_records`` keeps it. A trajectory
+evaluation attempt and caller (``reef.storage.data.metadata.record_link_scope``), and ``prune_records`` keeps it. A trajectory
 that the verifier of a rollout wrote is a trajectory item of ``o`` with empty ``scenarios``
 (``evaluation_trajectory_item``, RFC #1293).
 """
@@ -43,15 +43,10 @@ from reef.storage.data.item_kinds import (
     evaluation_trajectory_id,
     record_digest,
 )
-from reef.storage.data.store import (
-    MAX_QUERY_LIMIT,
-    DataStore,
-    ItemConflictError,
-    NewItem,
-    StoredItem,
-    group_value,
-    record_source,
-)
+from reef.storage.data.items import ItemConflictError, NewItem, StoredItem
+from reef.storage.data.metadata import group_value, record_source
+from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 
 #: The most record items that one ``used_records`` call reads, and that a read by ID reads at once.

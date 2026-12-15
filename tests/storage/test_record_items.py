@@ -11,7 +11,8 @@ from tests.support.conversations import conversation
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary
 from reef.core.records_types import AgentRecord, RequestType
 from reef.storage.data.item_kinds import copied_record
-from reef.storage.data.store import MemoryDataStore, ScenarioArchivedError
+from reef.storage.data.items import ScenarioArchivedError
+from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import (
     ItemRecordStore,

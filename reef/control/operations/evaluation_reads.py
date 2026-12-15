@@ -51,7 +51,9 @@ from reef.evaluation.service.worker import (
 )
 from reef.storage.coordination.work_queue import JsonValue, WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
-from reef.storage.data.store import DataStore, RolloutCallTotals, StoredItem, record_source, sum_evaluation_calls
+from reef.storage.data.items import StoredItem
+from reef.storage.data.metadata import RolloutCallTotals, record_source, sum_evaluation_calls
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
 from reef.storage.scenario.record_items import (
     evaluation_call_items,

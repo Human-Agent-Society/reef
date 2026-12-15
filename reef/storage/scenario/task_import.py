@@ -22,7 +22,8 @@ from harbor.models.task.task import Task as HarborTaskLoader
 from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks.split import read_split_manifest
-from reef.storage.data.store import DataStore, NewItem
+from reef.storage.data.items import NewItem
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import SplitName, TaskFileStore
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore

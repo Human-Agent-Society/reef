@@ -20,25 +20,17 @@ from reef.core.trajectory.index import ParentCandidate, call_key
 from reef.core.trajectory.payloads import call_shape
 from reef.core.values import canonical_json
 from reef.storage.data.item_kinds import TaskFilesReference
-from reef.storage.data.segments import SegmentLine
-from reef.storage.data.store import (
-    SET_KEYS,
-    ItemConflictError,
-    ItemNotFoundError,
-    NewItem,
-    ScenarioArchivedError,
-    StoredItem,
+from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem, ScenarioArchivedError, StoredItem
+from reef.storage.data.metadata import (
     check_item_id,
     check_owner,
     declared_item_id,
-    generation_origin,
-    held_sets,
     patched_metadata,
-    prepared_items,
     record_link_scope,
-    replaced_task_digest,
-    replaced_trajectory_digest,
 )
+from reef.storage.data.segments import SegmentLine
+from reef.storage.data.sets import SET_KEYS, held_sets
+from reef.storage.data.store import generation_origin, prepared_items, replaced_task_digest, replaced_trajectory_digest
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
