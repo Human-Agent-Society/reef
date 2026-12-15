@@ -299,6 +299,7 @@ def test_a_new_owner_gets_the_artifact_items_that_a_copy_made_for_the_default_ow
         dispatcher.close()
 
 
+@pytest.mark.integration
 def test_a_copy_reads_the_items_of_all_artifacts_in_one_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
