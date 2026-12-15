@@ -51,6 +51,13 @@ logger = logging.getLogger(__name__)
 class ScenarioLifecycle(ABC):
     """The registry owner's part in loading, replacing and unloading scenarios."""
 
+    def bind_procedures(self, scenario: Scenario) -> None:
+        """Attach any durable procedure state before workers can read the scenario from the registry.
+
+        A failure closes the new instance and leaves the registry unchanged.
+        """
+        return
+
     @abstractmethod
     def scenario_loaded(self, instance: Scenario) -> None:
         """React to a scenario that the registry loaded from durable state or created.
@@ -635,8 +642,7 @@ class ScenarioRegistry:
             return tuple(self._scenarios.values())
 
     def apply_stored_settings(self, instance: Scenario) -> None:
-        """Select the activation rule, the serving config and ``serves`` that are stored for the scenario on a newly
-        built instance.
+        """Apply the stored settings and bind the procedures before publishing a newly built instance.
 
         The instance runs the training mode of its recipe (``Recipe.training_mode``), which the factory gave it.
         Reef stores no mode of its own (RFC #2117): the stored ``ScenarioSettings.training_mode`` is ignored.
@@ -647,8 +653,8 @@ class ScenarioRegistry:
         deployment's values, and the stored config stays for a person to change.
         Any other failure closes the instance.
         """
-        settings = self._storage.read_settings(instance.name)
         try:
+            settings = self._storage.read_settings(instance.name)
             rule = self.activation_rule(instance.name, settings)
             instance.set_activation_rule(rule)
             instance.set_serves(settings.serves)
@@ -660,6 +666,7 @@ class ScenarioRegistry:
                     instance.name,
                     exc,
                 )
+            self.lifecycle.bind_procedures(instance)
         except BaseException:
             instance.close()
             raise

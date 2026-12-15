@@ -637,7 +637,6 @@ class Dispatcher(
         if not self.services.runs_control:
             # Another process runs control: this one loaded the scenario only to make its samples.
             return
-        self.bind_procedures(instance)
         self.scenario_committed(instance)
         self.local_workers.resume(instance)
         if any(component_trainer.trainer.holds_untrained_records() for component_trainer in instance.trainers):
@@ -682,7 +681,6 @@ class Dispatcher(
         """A failure rebuilt ``instance``: queue a record selection again for the records after its progress. Its
         workers keep the failure until the samples come and the next cycle runs."""
         if self.services.runs_control:
-            self.bind_procedures(instance)
             self.request_samples(instance, "reload")
 
     def close_replaced(self, instance: Scenario) -> None:

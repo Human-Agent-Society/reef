@@ -745,6 +745,52 @@ def test_durable_recipe_commands_replay_and_refuse_a_stale_step(tmp_path: Path) 
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("reloading", [False, True], ids=["load", "reload"])
+def test_failed_journal_read_never_exposes_an_unbound_trainer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reloading: bool
+) -> None:
+    from reef.control.scenario.scenario import Scenario
+    from reef.control.trainers import procedure
+    from reef.storage.sql.scenario.tasks import SQLTaskStore
+
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
+    recipe = {
+        **MOUNTED,
+        "recipes": {"study": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+    }
+    with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
+        registry = control.registry
+        original = control.create_scenario("math", recipe=recipe)[0] if reloading else None
+        visible: list[Scenario | None] = []
+        closed: list[Scenario] = []
+        close = Scenario.close
+
+        def fail_read(store: SQLTaskStore, key: str) -> None:
+            # The sample worker reads the table without the per-scenario lock.
+            visible.append(registry.get_loaded("math"))
+            raise OSError("journal unavailable")
+
+        def record_close(instance: Scenario) -> None:
+            closed.append(instance)
+            close(instance)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(procedure, "read_journal", fail_read)
+            patch.setattr(Scenario, "close", record_close)
+            with pytest.raises(OSError, match="journal unavailable"):
+                if reloading:
+                    registry.reload("math")
+                else:
+                    control.create_scenario("math", recipe=recipe)
+        assert visible == [original]
+        assert registry.get_loaded("math") is original
+        assert len(closed) == 1 and closed[0] is not original
+        current = registry.require("math")
+        assert current.trainer.pipeline.transitions is not None
+        control.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
+
+
+@pytest.mark.integration
 def test_data_takes_a_command_while_control_is_down_and_recovers_a_lost_ack(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
