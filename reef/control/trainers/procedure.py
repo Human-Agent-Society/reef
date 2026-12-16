@@ -76,7 +76,7 @@ class ProcedureTransitions:
             saved = None
             if self.same_mount and (not self.restoring or self.initial_state == state):
                 saved = read_journal(self.journal.store, "outbox")
-            if saved is None:
+            if saved is None or "expired" in saved:
                 previous = {}
             elif "calls" in saved:
                 previous = saved["calls"]
@@ -98,6 +98,16 @@ class ProcedureTransitions:
                 pending = previous[calls[0].call_id]
             elif state.get("request_id") is None and saved is not None and "calls" not in saved:
                 pending = saved
+        elif state.get("status") == "stopped":
+            # A crash between committing expiry and dispatch must not orphan calls. Only replay cancellations.
+            expired = [call.to_json() for call in calls if call.deadline == 0]
+            if self.restoring and self.same_mount and not expired:
+                saved = read_journal(self.journal.store, "outbox")
+                if saved and "expired" in saved:
+                    expired = saved["expired"]
+            if expired:
+                pending = {"expired": [*expired]}
+                remaining.extend(decision_from_json(value) for value in expired if value.get("deadline") == 0)
         self.version = self.journal.commit(
             changes=changes, state=state, outbox=pending, item=item, expected_version=self.version
         )

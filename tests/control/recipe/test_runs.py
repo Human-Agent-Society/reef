@@ -943,3 +943,54 @@ def test_retry_training_before_first_tick_restores_the_independent_evaluation() 
     control.give(restored, CommandGiven("finish", {}))
     result = runs(restored)[0]["result"]
     assert result["1"]["evaluation_id"] == "e1" and result["2"]["artifact_id"] == "model"
+
+
+CUTOFF = "2099-01-01T08:00:00+08:00"
+CUTOFF_SECONDS = 4070908800.0
+TIMED = {"study": {**DIRECTED, "config": {"deadline": CUTOFF, "kinds": ["evaluate"]}}}
+
+
+@pytest.mark.parametrize("state", ["waiting", "running", "paused"])
+def test_deadline_ends_the_run_on_restore_without_restarting_work(state: str, monkeypatch) -> None:
+    control = StateOnly()
+    recipe = runner(recipes=TIMED)
+    control.give(recipe, start())
+    assert recipe.status()["procedure"]["step_options"]["deadline"] == CUTOFF
+    if state != "waiting":
+        [call] = control.give(recipe, CommandGiven("step", SCORE))
+        assert call.deadline == CUTOFF_SECONDS
+        assert decision_from_json(call.to_json()) == call
+        if state == "paused":
+            control.give(recipe, CallFinished(call.call_id, error="failed"))
+    restored = runner(recipes=TIMED)
+    monkeypatch.setattr("reef.control.recipe.runs.time.time", lambda: CUTOFF_SECONDS)
+    with pytest.raises(ValueError, match="deadline"):
+        control.give(restored, CommandGiven("retry" if state == "paused" else "step", SCORE))
+    cleanup = control.give(restored, TimePassed(CUTOFF_SECONDS))
+    if state == "running":
+        assert [c.call_id for c in cleanup] == [call.call_id]
+        assert cleanup[0].deadline == 0
+    else:
+        assert not cleanup
+    assert restored.status()["procedure"]["status"] == "stopped"
+    assert runs(restored)[0]["error"] == "recipe deadline reached"
+    assert not control.give(restored, TimePassed(CUTOFF_SECONDS + 1))
+    control.give(restored, CommandGiven("restart", {}))
+    with pytest.raises(ValueError, match="deadline"):
+        control.give(restored, start(request_id="again"))
+
+
+def test_deadline_cancels_each_parallel_attempt_by_its_original_id(monkeypatch) -> None:
+    from tests.support.run_programs import Concurrent
+
+    monkeypatch.setattr(Concurrent, "deadline", CUTOFF_SECONDS)
+    control = StateOnly()
+    recipe = runner(recipes=CONCURRENT)
+    control.give(recipe, start())
+    submit = CommandGiven("step", {**SCORE, "expected_run_id": tree(recipe)["active_run_id"], "expected_step": 1})
+    [a] = control.give(recipe, submit)
+    [b] = control.give(recipe, submit)
+    cancellations = control.give(recipe, TimePassed(CUTOFF_SECONDS))
+    assert [(c.call_id, c.deadline) for c in cancellations] == [(a.call_id, 0), (b.call_id, 0)]
+    assert not control.give(recipe, CallFinished(b.call_id, result={"evaluation_id": "late"}))
+    assert recipe.status()["procedure"]["status"] == "stopped"

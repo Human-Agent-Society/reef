@@ -104,6 +104,11 @@ class Recipe(Plugin):
         """Resume from compact state. A record-only recipe has no steps."""
         return Finish("record only"), None
 
+    @property
+    def deadline(self) -> float | None:
+        """The last instant for this invocation, in UTC epoch seconds, or None for no time limit."""
+        return None
+
     def allows_parallel_steps(self, state: JsonValue) -> bool:
         """Opt a named checkpoint into additional guarded steps while work runs.
 

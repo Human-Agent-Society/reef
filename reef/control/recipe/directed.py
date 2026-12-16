@@ -20,8 +20,10 @@ The state holds each step that the procedure took, in order, so a client reads t
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, ClassVar, Self, get_args
 
 from reef.control.recipe.base import Recipe
@@ -57,7 +59,8 @@ class DirectedSettings:
     Values: ``kinds`` is a non-empty frozenset of the step kinds that a client can give. ``max_steps`` is a positive
     int: the procedure finishes after this many steps. ``max_iterations`` is a positive int: the procedure takes no
     training after this many, and finishes when its last iteration ends. Each is None for no such limit, and a config
-    has at least one of them. Without ``train``, it must have ``max_steps``.
+    has either a count limit or a timezone-qualified ISO timestamp in ``deadline``. A count limit without
+    ``train`` must include ``max_steps``.
     ``max_concurrent_rollouts`` is a positive int, the highest limit of an evaluation step,
     or None for no limit of the procedure's own.
 
@@ -68,13 +71,26 @@ class DirectedSettings:
     kinds: frozenset[StepKind] = frozenset(get_args(StepKind))
     max_concurrent_rollouts: int | None = None
     max_iterations: int | None = None
+    deadline: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.kinds, frozenset) or not self.kinds or not self.kinds.issubset(get_args(StepKind)):
             raise PluginConfigError(f"kinds is a non-empty list of {list(get_args(StepKind))}")
-        if self.max_steps is None and self.max_iterations is None:
-            raise PluginConfigError("the config has max_steps, max_iterations or both")
-        if self.max_steps is None and "train" not in self.kinds:
+        if self.deadline is not None:
+            if self.max_steps is not None or self.max_iterations is not None:
+                raise PluginConfigError("deadline replaces max_steps and max_iterations")
+            try:
+                if not isinstance(self.deadline, str) or not re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+                    self.deadline,
+                ):
+                    raise ValueError
+                datetime.fromisoformat(self.deadline).timestamp()
+            except (ValueError, OverflowError) as exc:
+                raise PluginConfigError("deadline must be a timestamp with a time zone") from exc
+        elif self.max_steps is None and self.max_iterations is None:
+            raise PluginConfigError("the config has max_steps, max_iterations or both, or a deadline")
+        elif self.max_steps is None and "train" not in self.kinds:
             raise PluginConfigError("max_steps is required when train is disabled")
         for key, value in (
             ("max_steps", self.max_steps),
@@ -86,7 +102,7 @@ class DirectedSettings:
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> DirectedSettings:
-        keys = {"kinds", "max_steps", "max_iterations", "max_concurrent_rollouts"}
+        keys = {"deadline", "kinds", "max_steps", "max_iterations", "max_concurrent_rollouts"}
         unknown = sorted(set(config) - keys)
         if unknown:
             raise PluginConfigError(f"unknown keys {unknown}: expected {', '.join(sorted(keys))}")
@@ -98,6 +114,7 @@ class DirectedSettings:
             frozenset(kinds),
             config.get("max_concurrent_rollouts"),
             config.get("max_iterations"),
+            config.get("deadline"),
         )
 
 
@@ -183,6 +200,11 @@ class Directed(Recipe):
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         return cls(DirectedSettings.from_config(config))
 
+    @property
+    def deadline(self) -> float | None:
+        value = self.settings.deadline
+        return None if value is None else datetime.fromisoformat(value).timestamp()
+
     async def run(self, ctx: RunContext) -> Checkpoint:
         """Wait for the next command or record the result of the previously authorized step."""
         if ctx.command is not None:
@@ -216,8 +238,14 @@ class Directed(Recipe):
         available = None if limit is None else max(0, limit - len(steps))
         return {
             "kinds": [] if available == 0 else [*sorted(kinds)],
-            "remaining_steps": available,
-            "remaining_trainings": remaining,
+            **(
+                {"deadline": self.settings.deadline}
+                if self.settings.deadline
+                else {
+                    "remaining_steps": available,
+                    "remaining_trainings": remaining,
+                }
+            ),
             "max_concurrent_rollouts": self.settings.max_concurrent_rollouts,
         }
 

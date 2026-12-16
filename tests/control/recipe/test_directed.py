@@ -119,6 +119,9 @@ def test_a_client_finishes_the_procedure_with_a_reason() -> None:
     [
         ({}, "the config has max_steps, max_iterations or both"),
         ({"max_iterations": 0}, "max_iterations is a positive integer"),
+        ({"deadline": "2099-01-01T00:00:00"}, "time zone"),
+        ({"deadline": "2099-02-30T00:00:00Z"}, "time zone"),
+        ({"deadline": "2099-01-01T00:00:00Z", "max_steps": 2}, "deadline replaces"),
         ({"max_steps": 0}, "max_steps is a positive integer"),
         ({"max_steps": 2, "kinds": []}, "kinds is a non-empty list"),
         ({"max_steps": 2, "kinds": [[]]}, "kinds is a non-empty list"),

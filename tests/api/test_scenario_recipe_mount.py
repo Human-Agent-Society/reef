@@ -1046,13 +1046,18 @@ def test_memory_trainer_recovers_a_lost_selection_during_journal_restore(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("expire", [False, True])
 def test_control_restores_each_concurrent_call_from_the_journal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expire: bool
 ) -> None:
-    from reef.control.recipe.interface import CallFinished
+    from tests.support.run_programs import Concurrent
+
+    from reef.control.recipe.interface import CallFinished, TimePassed
     from reef.control.trainers.recipe_calls import RecipeCalls
     from reef.storage.sql.scenario.recipe_journal import read_journal
 
+    if expire:
+        monkeypatch.setattr(Concurrent, "deadline", 4070908800.0)
     settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
@@ -1075,12 +1080,20 @@ def test_control_restores_each_concurrent_call_from_the_journal(
         assert first.key != second.key
         journal = control.registry.require("math").trainer.pipeline.transitions.journal
         assert len(read_journal(journal.store, "outbox")["calls"]) == 2
+        if expire:
+            control.registry.require("math").trainer.pipeline.give(TimePassed(4070908800.0))
+            assert len(read_journal(journal.store, "outbox")["expired"]) == 2
     resumed = RecipeCalls()
     with closing(assembly.build_dispatcher(settings, recipe_calls=resumed, **options)) as restored:
         # Resolve the same trainer as the background preload before waiting for its calls.
         with restored.registry.lock_for("math"):
             trainer = restored.registry.require("math").trainer
         pipeline = trainer.pipeline
+        if expire:
+            replayed = [resumed.submitted.get(timeout=5) for _ in range(2)]
+            assert [(c.key, c.decision.deadline) for c in replayed] == [(first.key, 0), (second.key, 0)]
+            assert pipeline.status()["procedure"]["status"] == "stopped"
+            return
         assert [resumed.submitted.get(timeout=5) for _ in range(2)] == [first, second]
         resumed.deliver(second, CallFinished(second.decision.call_id, result={"evaluation_id": "e2"}))
         trainer.produce_samples()

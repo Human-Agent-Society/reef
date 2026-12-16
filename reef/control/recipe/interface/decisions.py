@@ -22,6 +22,12 @@ from reef.samples.generated_tasks.training import TaskToStore
 from reef.samples.service.making import SetToMake
 
 
+def check_deadline(deadline: float | None) -> None:
+    """A finite UTC time in seconds since the epoch, or None for a call without a deadline."""
+    if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)):
+        raise ValueError("deadline must be finite epoch seconds")
+
+
 def check_ids(ids: tuple[str, ...], name: str) -> None:
     """Raise ``ValueError`` unless ``ids`` is a non-empty tuple of distinct non-empty strings."""
     if not ids or not all(isinstance(item, str) and item for item in ids) or len(set(ids)) != len(ids):
@@ -266,6 +272,8 @@ class GenerateTasks(RecipeDecision):
 class StartEvaluation(RecipeDecision):
     """Start an evaluation of an artifact of the recipe's scenario; its end arrives as ``CallFinished(call_id)``.
 
+    At or after ``deadline`` (epoch seconds), control may only cancel this call. None imposes no cutoff.
+
     Values: ``call_id`` is a non-empty ID that the recipe chooses. ``request`` is the JSON body of an evaluation
     request of the scenario, ``artifact_id`` and the evaluation's settings, without ``start_id``: control makes the
     start ID from ``call_id``. So a ``call_id`` starts at most one evaluation, and a decision that repeats a
@@ -281,8 +289,10 @@ class StartEvaluation(RecipeDecision):
     call_id: str
     request: Mapping[str, Any]
     cancel: bool = False
+    deadline: float | None = None
 
     def __post_init__(self) -> None:
+        check_deadline(self.deadline)
         check_name(self.call_id, "call_id")
         if type(self.cancel) is not bool:
             raise ValueError("cancel must be a boolean")
@@ -291,6 +301,7 @@ class StartEvaluation(RecipeDecision):
 
     def fields_json(self) -> dict[str, Any]:
         return {
+            **({"deadline": self.deadline} if self.deadline is not None else {}),
             "call_id": self.call_id,
             "request": dict(self.request),
             **({"cancel": self.cancel} if self.cancel else {}),
@@ -300,6 +311,8 @@ class StartEvaluation(RecipeDecision):
 @dataclass(frozen=True)
 class ProcessTrajectories(RecipeDecision):
     """Ask the deployment's trajectory processor for one run; its end arrives as ``CallFinished(call_id)``.
+
+    At or after ``deadline`` (epoch seconds), control may only cancel this call. None imposes no cutoff.
 
     Values: ``call_id`` is a non-empty ID that the recipe chooses. ``request`` is the processor's JSON request, such
     as the evaluation whose trajectories the run reads and the steps that it applies. Control does not read it. A
@@ -313,17 +326,25 @@ class ProcessTrajectories(RecipeDecision):
     kind: ClassVar[str] = "process_trajectories"
     call_id: str
     request: Mapping[str, Any]
+    deadline: float | None = None
 
     def __post_init__(self) -> None:
+        check_deadline(self.deadline)
         check_name(self.call_id, "call_id")
 
     def fields_json(self) -> dict[str, Any]:
-        return {"call_id": self.call_id, "request": dict(self.request)}
+        return {
+            **({"deadline": self.deadline} if self.deadline is not None else {}),
+            "call_id": self.call_id,
+            "request": dict(self.request),
+        }
 
 
 @dataclass(frozen=True)
 class RequestTraining(RecipeDecision):
     """File a training request of the recipe's scenario; control answers with ``CallFinished(call_id)``.
+
+    At or after ``deadline`` (epoch seconds), control may only cancel this call. None imposes no cutoff.
 
     Values: ``call_id`` is a non-empty ID that the recipe chooses. ``request`` is the JSON body of a training request
     (``POST /reef/train``): its ``text``, its trajectory sets or benchmarks in ``sets``, ``train_from`` and
@@ -340,8 +361,10 @@ class RequestTraining(RecipeDecision):
     call_id: str
     request: Mapping[str, Any]
     cancel_request_id: str | None = None
+    deadline: float | None = None
 
     def __post_init__(self) -> None:
+        check_deadline(self.deadline)
         check_name(self.call_id, "call_id")
         command_sets(self.request)
         if self.cancel_request_id is not None:
@@ -349,6 +372,7 @@ class RequestTraining(RecipeDecision):
 
     def fields_json(self) -> dict[str, Any]:
         return {
+            **({"deadline": self.deadline} if self.deadline is not None else {}),
             "call_id": self.call_id,
             "request": dict(self.request),
             **({"cancel_request_id": self.cancel_request_id} if self.cancel_request_id else {}),
@@ -507,11 +531,18 @@ def decision_from_json(value: Mapping[str, Any]) -> RecipeDecision:
     if kind == GenerateTasks.kind:
         return GenerateTasks(value["call_id"], dict(value["request"]))
     if kind == ProcessTrajectories.kind:
-        return ProcessTrajectories(value["call_id"], dict(value["request"]))
+        return ProcessTrajectories(value["call_id"], dict(value["request"]), deadline=value.get("deadline"))
     if kind == RequestTraining.kind:
-        return RequestTraining(value["call_id"], dict(value["request"]), value.get("cancel_request_id", None))
+        return RequestTraining(
+            value["call_id"],
+            dict(value["request"]),
+            value.get("cancel_request_id", None),
+            deadline=value.get("deadline"),
+        )
     if kind == StartEvaluation.kind:
-        return StartEvaluation(value["call_id"], dict(value["request"]), value.get("cancel", False))
+        return StartEvaluation(
+            value["call_id"], dict(value["request"]), value.get("cancel", False), deadline=value.get("deadline")
+        )
     if kind == SaveTaskResults.kind:
         return SaveTaskResults(tuple(TaskRolloutResult.from_document(result) for result in value["results"]))
     if kind == StorePublishedTasks.kind:
