@@ -65,7 +65,7 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
-from reef.core.training_request import TrainingRequest
+from reef.core.training_request import TrainingRequest, TrainingSource
 from reef.core.trajectory.atif import source_record_id
 from reef.harness.tree import TreePatch
 from reef.samples.context import PipelineContext
@@ -79,6 +79,7 @@ from reef.train.backend import ArtifactTextFiles, ComponentArtifacts
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs import Jobs
 from reef.train.manager import MANAGER_REQUEST_PREFIX, MANAGER_SESSION, Train, TrainFrom, TrainingManager
+from reef.train.service.worker import scenario_jobs
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample
 
@@ -102,7 +103,7 @@ def inference(receipt, scenario="s"):
 
 
 def train_body(receipt, samples=()):
-    """The ``POST /reef/train`` body of the request ``receipt``, which names the sample IDs ``samples``."""
+    """An internal queue payload with already resolved members."""
     body = {"text": receipt, "session": "session-1", "artifact_id": "artifact-1"}
     return {**body, "samples": list(samples)} if samples else body
 
@@ -124,10 +125,19 @@ def make_samples(trainer):
     return produce_samples(trainer)
 
 
+def select_set(dispatcher, name, ids):
+    """Put the fixture's trajectories in a set before submitting the public command."""
+    scenario = dispatcher.get_or_create_scenario("s")
+    store = dispatcher.storage.sample_store("s", scenario.store)
+    store.data.update(store.owner, list(ids), {"trajectory_sets": [name]})
+    return {"sets": [{"name": name}]}
+
+
 def file_request(dispatcher, receipt, samples=()):
     """Queue the request ``receipt`` of scenario "s", which names ``samples``, through the dispatcher; return
     its ID."""
-    return dispatcher.accept_request("s", train_body(receipt, samples), request_id=receipt).id
+    selection = select_set(dispatcher, receipt, samples) if samples else {}
+    return dispatcher.accept_request("s", {**train_body(receipt), **selection}, request_id=receipt).id
 
 
 def report(receipt):
@@ -178,7 +188,7 @@ def training_requests():
 
 
 def file(training_requests, receipt, samples=()):
-    """Queue the request ``receipt``, which names ``samples``, as ``POST /reef/train`` does."""
+    """Queue a resolved request for a pipeline test."""
     return training_requests.file(request(receipt, samples))
 
 
@@ -1089,7 +1099,7 @@ def test_the_job_of_a_request_lists_the_requests_parameters_and_its_times(tmp_pa
         "session": "session-1",
         "artifact_id": "artifact-1",
         "parameters": {"learning_rate": 0.5},
-        "samples": list(stored_samples_of(dispatcher, "a")),
+        **select_set(dispatcher, "demo", stored_samples_of(dispatcher, "a")),
     }
 
     async def run():
@@ -1106,6 +1116,7 @@ def test_the_job_of_a_request_lists_the_requests_parameters_and_its_times(tmp_pa
     job = asyncio.run(run())
     # The recipe gives no job parameters, so the job's are the request's.
     assert job["parameters"] == {"learning_rate": 0.5}
+    assert job["sources"] == [{"kind": "set", "name": "demo", "count": 1}]
     assert job["request"] == {"id": "train-1", "text": "Prefer tests first", "parameters": {"learning_rate": 0.5}}
     assert (job["sample_count"], job["sample_kind"]) == (1, "trajectory")
     assert job["created_at"] <= job["started_at"] <= job["ended_at"]
@@ -1187,7 +1198,11 @@ def test_a_request_that_names_train_from_starts_its_job_there_and_leaves_the_tra
     assert checkpoint != creation
 
     async def file_with_train_from(receipt, sample_receipt, train_from):
-        body = {**train_body(receipt, stored_samples_of(dispatcher, sample_receipt)), "train_from": train_from}
+        body = {
+            **train_body(receipt),
+            **select_set(dispatcher, receipt, stored_samples_of(dispatcher, sample_receipt)),
+            "train_from": train_from,
+        }
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
             return response.status, await response.text()
@@ -1240,7 +1255,11 @@ def test_a_request_whose_start_the_component_refuses_fails_and_the_next_request_
         raise ValueError("these weights do not load")
 
     monkeypatch.setattr(component, "import_start", refuse)
-    refused = {**train_body("one", stored_samples_of(dispatcher, "a")), "train_from": creation}
+    refused = {
+        **train_body("one"),
+        **select_set(dispatcher, "one", stored_samples_of(dispatcher, "a")),
+        "train_from": creation,
+    }
     dispatcher.accept_request("s", refused, request_id="one")
     file_request(dispatcher, "two", stored_samples_of(dispatcher, "b"))
 
@@ -1261,7 +1280,7 @@ class GatedManager(TrainingManager):
     def actions(self, view):
         if not self.open.is_set() or not view.untrained_samples or view.waiting_requests or view.jobs:
             return ()
-        return (Train(view.untrained_samples, "train what waits"),)
+        return (Train((TrainingSource("set", "manager"),), "train what waits"),)
 
 
 def managed_dispatcher(tmp_path, component, manager, **options):
@@ -1301,6 +1320,7 @@ def test_a_training_manager_decides_the_jobs_of_a_scenario_in_auto_mode(tmp_path
         assert (view.scenario, view.job_samples, view.selection_serves, view.jobs) == ("s", 1, True, ())
         assert view.training_start is not None and component.submitted == []
 
+        select_set(dispatcher, "manager", samples[:1])
         manager.open.set()
         assert became_true(lambda: [event for _, event in job_events(dispatcher)].count("finished") >= 1)
         first = component.submitted[0]
@@ -1322,10 +1342,14 @@ def test_reef_runs_a_managers_actions_and_drops_a_request_above_its_job_limit(tm
         samples = stored_samples_of(dispatcher, "a", "b")
         assert became_true(lambda: [view.untrained_samples for view in dispatcher.manager_views()] == [samples[:1]])
         [view] = dispatcher.manager_views()
-        dispatcher.run_manager_action(view, Train(samples[:1], "first"), job_limit=1)
-        dispatcher.run_manager_action(view, Train(samples[1:], "second"), job_limit=1)
+        select_set(dispatcher, "first", samples[:1])
+        select_set(dispatcher, "second", samples[1:])
+        dispatcher.run_manager_action(view, Train((TrainingSource("set", "first"),), "first"), job_limit=1)
+        dispatcher.run_manager_action(view, Train((TrainingSource("set", "second"),), "second"), job_limit=1)
         assert [request.text for request in scenario.training_requests.queued()] == ["first"]
-        dispatcher.run_manager_action(view, Train(samples[1:], "second", train_from=view.training_start), job_limit=2)
+        dispatcher.run_manager_action(
+            view, Train((TrainingSource("set", "second"),), "second", train_from=view.training_start), job_limit=2
+        )
         second = scenario.training_requests.queued()[1]
         assert (second.text, second.train_from) == ("second", view.training_start)
         [view] = dispatcher.manager_views()
@@ -1621,7 +1645,7 @@ def test_manual_collects_the_failures_each_request_step_carries(tmp_path, open_d
             dispatcher.accept_record(inference("fails-1"))
             dispatcher.accept_record(report("fails-1"))
             samples = await asyncio.to_thread(stored_samples_of, dispatcher, "fails-1")
-            body = {"agent_record_id": "ask-1", "samples": list(samples), **train_body("do it")}
+            body = {"agent_record_id": "ask-1", **select_set(dispatcher, "fails1", samples), **train_body("do it")}
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
             assert response.status == 200, await response.text()
             assert await asyncio.to_thread(became_true, lambda: len(evaluation_rows()) == 1)
@@ -1633,7 +1657,7 @@ def test_manual_collects_the_failures_each_request_step_carries(tmp_path, open_d
                 dispatcher.accept_record(inference(receipt))
                 dispatcher.accept_record(report(receipt))
             samples = await asyncio.to_thread(stored_samples_of, dispatcher, "fails-2", "fails-3")
-            body = {"agent_record_id": "ask-2", "samples": list(samples), **train_body("again")}
+            body = {"agent_record_id": "ask-2", **select_set(dispatcher, "fails2", samples), **train_body("again")}
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
             assert response.status == 200, await response.text()
             assert await asyncio.to_thread(became_true, lambda: len(evaluation_rows()) == 2)
@@ -1719,7 +1743,12 @@ def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_
     calls = RecipeCalls()
     runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
     trainer = scenario.trainer.pipeline.store.trainer
-    body = {"text": "round 1", "session": "", "artifact_id": "", "samples": list(stored_samples_of(dispatcher, "a"))}
+    samples = dispatcher.storage.sample_store("s", scenario.store)
+    ids = list(stored_samples_of(dispatcher, "a"))
+    samples.data.update(samples.owner, ids, {"trajectory_sets": ["round-data"]})
+    body = {"text": "round 1", "session": "", "artifact_id": "", "sets": [{"name": "round-data", "scenario": "s"}]}
+    with pytest.raises(ValueError, match="select training data with sets"):
+        RequestTraining("bad", {**body, "samples": ["t1"]})
     call = RecipeCall("s", trainer, RequestTraining("round-1", body))
     ends: list[tuple[str | None, str | None]] = []
     pipeline = scenario.trainer.pipeline
@@ -1733,13 +1762,16 @@ def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_
 
     runner.make(call)
     runner.make(call)
-    accepted = CallFinished("round-1", result={"request_id": call.key, "samples": len(body["samples"])})
+    accepted = CallFinished("round-1", result={"request_id": call.key, "samples": len(ids)})
     assert calls.take("s", trainer) == [accepted, accepted], "the same call again gets the answer of the first"
     assert became_true(lambda: [job.request_id for job in component.submitted] == [call.key])
 
     # The recipe gets the job's end with the request that the job answered and the artifact that it made.
     assert became_true(lambda: bool(ends))
     assert ends == [(call.key, dispatcher.list_artifacts("s")[0]["artifact_id"])]
+    [job] = scenario_jobs(dispatcher.queue, "s")
+    assert job["request"]["id"] == call.key
+    assert job["sources"] == [{"kind": "set", "name": "round-data", "scenario": "s", "count": 1}]
 
     runner.make(RecipeCall("s", trainer, RequestTraining("round-2", {**body, "train_from": "no-such-artifact"})))
     [refused] = calls.take("s", trainer)

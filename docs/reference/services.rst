@@ -432,6 +432,8 @@ Train once on what the person asked for; the item ID is the request ID, and the 
        the parameters of the request's training job, merged into the recipe's; at most ``MAX_PARAMETERS_BYTES`` bytes of JSON. Left out when empty; missing reads as ``{}``.
    ``samples`` : list of string
        the distinct non-empty IDs of the samples that the request's job trains; not empty when present. Left out when empty; missing reads as none.
+   ``sources`` : list of object
+       control's snapshot. Each entry gives the source ``kind`` (set or benchmark), its ``name``, optional set ``scenario`` and non-empty ``positions`` (distinct zero-based indices in ``samples``). Sources can overlap. Missing on old requests.
    ``train_from`` : string
        the non-empty ID of the artifact that the request's job starts from. Left out when null; when it is missing, the job starts from the scenario's training start.
    ``isolated`` : boolean
@@ -473,6 +475,8 @@ Run one training job on the named training component, and record each checkpoint
        the job data directory in the data store (``JobDataRef.to_dict``), with the keys ``data_id``, ``uri`` and ``key`` (non-empty strings), ``sample_count`` (integer from 0) and ``kind`` (``"trajectory"``, ``"task"``, or null for data without samples). Each of these keys must be present.
    ``parameters`` : object
        the job's training parameters.
+   ``sources`` : list of object
+       the request's selectors (kind, name and scenario when applicable) with a positive ``count`` each. Absent for automatic jobs, old jobs and requests with no samples.
    ``request`` : object, a ``JobRequestSummary``, or null
        the training request that the job trains; null for a job that the training mode ``auto`` made without a request, and in a job check. Missing reads as null.
    ``component`` : string or null

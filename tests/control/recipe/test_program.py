@@ -22,7 +22,7 @@ class Compare(Recipe):
 
     async def run(self, ctx: RunContext) -> JsonValue:
         baseline = await ctx.run_recipe("baseline")
-        job = await ctx.train({"train_from": baseline, "samples": ctx.inputs["samples"]})
+        job = await ctx.train({"train_from": baseline, **ctx.inputs})
         score = await ctx.evaluate({"artifact_id": job["artifact_id"]})
         if score["improved"]:
             processed = await ctx.process({"evaluation_id": score["evaluation_id"]})
@@ -32,11 +32,11 @@ class Compare(Recipe):
 
 @pytest.mark.unit
 def test_each_replay_returns_only_the_next_action_and_then_the_program_result() -> None:
-    inputs: dict[str, JsonValue] = {"samples": ["s"]}
+    inputs: dict[str, JsonValue] = {"sets": [{"name": "s"}]}
     history: list[dict[str, JsonValue]] = []
     actions: list[tuple[Action, JsonValue]] = [
         (RunRecipe("baseline", {}), "m0"),
-        (Step("train", {"train_from": "m0", "samples": ["s"]}), {"artifact_id": "m1"}),
+        (Step("train", {"train_from": "m0", "sets": [{"name": "s"}]}), {"artifact_id": "m1"}),
         (Step("evaluate", {"artifact_id": "m1"}), {"improved": True, "evaluation_id": "e1"}),
         (Step("process", {"evaluation_id": "e1"}), {"set": "kept"}),
         (RunRecipe("report", {"set": "kept"}), ["m1", 0.75]),
@@ -46,7 +46,7 @@ def test_each_replay_returns_only_the_next_action_and_then_the_program_result() 
         assert action == expected
         history.append({"action": action_json(expected), "result": result})
     assert history[-1]["action"] == {"kind": "recipe", "request": {"name": "report", "inputs": {"set": "kept"}}}
-    assert history[1]["action"] == {"kind": "train", "request": {"train_from": "m0", "samples": ["s"]}}
+    assert history[1]["action"] == {"kind": "train", "request": {"train_from": "m0", "sets": [{"name": "s"}]}}
     assert advance(Compare(), inputs, history) == RunResult(["m1", 0.75])
 
     history[2]["result"] = {"improved": False}
@@ -74,12 +74,20 @@ def test_replay_refuses_an_incomplete_entry_or_a_different_action(entry: dict[st
 def test_replay_compares_json_types_and_requires_object_results_for_steps() -> None:
     history: list[dict[str, JsonValue]] = [
         {"action": action_json(RunRecipe("baseline", {})), "result": None},
-        {"action": action_json(Step("train", {"samples": [1], "train_from": None})), "result": None},
+        {"action": action_json(Step("train", {"parameters": {"n": 1}, "train_from": None})), "result": None},
     ]
     with pytest.raises(ValueError, match="differs from history at index 1"):
-        advance(Compare(), {"samples": [True]}, history)
+        advance(Compare(), {"parameters": {"n": True}}, history)
     with pytest.raises(ValueError, match="result of a train step"):
-        advance(Compare(), {"samples": [1]}, history)
+        advance(Compare(), {"parameters": {"n": 1}}, history)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field", ["samples", "sample_ids", "sources"])
+def test_recipe_cannot_submit_member_ids(field: str) -> None:
+    history: list[dict[str, JsonValue]] = [{"action": action_json(RunRecipe("baseline", {})), "result": "m0"}]
+    with pytest.raises(ValueError, match="select training data with sets"):
+        advance(Compare(), {"sets": [{"name": "s"}], field: ["x"]}, history)
 
 
 class ChangeLocalCopies(Compare):
@@ -172,25 +180,25 @@ def test_program_inputs_must_be_acyclic() -> None:
 
 @pytest.mark.unit
 def test_sequence_forwards_inputs_to_children_and_uses_fixed_requests() -> None:
-    sample_ids = ["s1"]
+    sets = [{"name": "s1"}]
     program = Sequence.from_config(
         {
             "steps": [
                 {"kind": "evaluate", "request": {"artifact_id": "m0"}},
                 {"kind": "recipe", "name": "child"},
                 {"kind": "process", "request": {"evaluation_id": "e0"}},
-                {"kind": "train", "request": {"samples": sample_ids}},
+                {"kind": "train", "request": {"sets": sets}},
             ]
         }
     )
-    sample_ids.append("s2")
+    sets.append({"name": "s2"})
     inputs: dict[str, JsonValue] = {"evaluation_id": "e1"}
     history: list[dict[str, JsonValue]] = []
     actions: list[tuple[Action, JsonValue]] = [
         (Step("evaluate", {"artifact_id": "m0"}), {"evaluation_id": "e2"}),
         (RunRecipe("child", inputs), None),
         (Step("process", {"evaluation_id": "e0"}), {"set": "s3"}),
-        (Step("train", {"samples": ["s1"]}), {"artifact_id": "m1"}),
+        (Step("train", {"sets": [{"name": "s1"}]}), {"artifact_id": "m1"}),
     ]
     for action, result in actions:
         assert advance(program, inputs, history) == action

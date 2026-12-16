@@ -394,7 +394,7 @@ The example assumes the `isolated SFT recipe <../user-guide/recipes/recipe-file.
 .. code:: json
 
    {"command": "run", "arguments": {
-     "name": "fit", "request_id": "fit-1", "inputs": {"start": "M0", "samples": ["sample-1"]}
+     "name": "fit", "request_id": "fit-1", "inputs": {"start": "M0", "sets": [{"name": "examples"}]}
    }}
 
 If the response is lost, see `Find a run by request ID`_ or resend the same command. The same ID, name

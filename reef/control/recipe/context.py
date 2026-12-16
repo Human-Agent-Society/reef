@@ -9,6 +9,7 @@ from typing import Any, Literal, Self, get_args
 
 from reef.core.errors import ReefError
 from reef.core.job_data import SampleKind
+from reef.core.training_request import command_sets
 from reef.core.values import JsonValue, require_text
 
 StepKind = Literal["evaluate", "process", "train"]
@@ -174,6 +175,8 @@ class RunContext:
 
     async def step(self, kind: StepKind, request: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
         """Request one step and return the object that describes its completed work."""
+        if kind == "train":
+            command_sets(request)
         result = await ActionRequest(Step(kind, object_copy(request)))
         if not isinstance(result, dict):
             raise ValueError(f"the history result of a {kind} step must be a JSON object")

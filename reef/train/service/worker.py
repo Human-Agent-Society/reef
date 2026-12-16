@@ -97,6 +97,7 @@ from reef.core.messages import (
     read_optional_object,
     read_texts,
 )
+from reef.core.training_request import SourceCounts, source_fields
 from reef.core.weight_layout import ArtifactFormat
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.observability.base import (
@@ -397,6 +398,8 @@ def job_json(item: WorkItem) -> dict[str, JsonValue]:
     - ``parameters``: the job's parameters, a JSON object: the recipe's parameters for the kind of the job's
       samples, with the request's parameters merged in. They hold the training ``method`` and the
       ``scheduling`` when the recipe or the request gives them.
+    - ``sources``: selected inputs and their counts at admission, when known. Sources may overlap.
+      Automatic jobs have no explicit selection.
     - ``sample_count``: the number of samples in the job's data, an integer from 0.
     - ``sample_kind``: ``"trajectory"`` or ``"task"``, the kind of the job's samples, which one job never mixes;
       None for data with no sample.
@@ -423,6 +426,7 @@ def job_json(item: WorkItem) -> dict[str, JsonValue]:
         "error": item.error,
         "parameters": dict(payload.parameters),
         "sample_count": payload.sample_count,
+        **source_fields(payload.sources),
         "sample_kind": payload.sample_kind,
         "request": None if payload.request is None else payload.request.to_json(),
         "train_from_artifact_id": payload.train_from_artifact_id,
@@ -465,6 +469,7 @@ def request_json(item: WorkItem) -> dict[str, JsonValue]:
 
     - ``id``: the request's ID, which the ``request.id`` of its job repeats.
     - ``text``: what the person asked.
+    - ``sources``: the selectors and counts at admission, when known.
     - ``sample_count``: the number of samples that the request names, 0 or more.
     - ``train_from``: the artifact that the job starts from, or None.
     - ``created_at``: the ISO 8601 UTC time at which control stored the request.
@@ -480,6 +485,7 @@ def request_json(item: WorkItem) -> dict[str, JsonValue]:
         "id": request.id,
         "text": request.text,
         "sample_count": len(request.samples),
+        **source_fields(request.source_counts),
         "train_from": request.train_from,
         "created_at": utc_time(item.created_at),
         "state": "failed" if failure is not None else "consumed" if item.final else "queued",
@@ -747,12 +753,15 @@ class JobQueueComponent(TrainingComponent):
             return
         self.require_checked(job)
         request: JobRequestSummary | None = None
+        sources: SourceCounts = ()
         if job.request_id is not None:
             held = self.queue.read(TRAINING_REQUESTS_QUEUE, job.request_id)
-            filed = None if held is None else request_of(held)
+            filed = None if held is None or held.scenario != job.scenario else request_of(held)
+            if filed is not None:
+                sources = filed.source_counts
             text, parameters = ("", {}) if filed is None else (filed.text, dict(filed.parameters))
             request = JobRequestSummary(job.request_id, text, parameters)
-        payload = JobPayload.of(job, request)
+        payload = JobPayload.of(job, request, sources)
         self.queue.append(
             JOB_KIND_CONTRACT.new_work(JOBS_QUEUE, job.job_id, job.scenario, job_kind(self.name), payload)
         )

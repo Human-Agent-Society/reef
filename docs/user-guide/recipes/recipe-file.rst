@@ -437,17 +437,16 @@ The mounted recipe builds the samples and jobs. The named recipe supplies the ob
 one training request. Calling it leaves the mounted stages, backend and activation rule in place. The backend
 checks the job parameters. A named recipe needs no separate ``jobs`` or ``samples`` section.
 
-Mount the file as ``recipe.yaml`` on scenario ``demo``. Choose a training trajectory from
-`List samples <../../reference/http-api-training.rst#list-samples>`__ and an artifact from
+Mount the file as ``recipe.yaml`` on scenario ``demo``. Choose a trajectory set and an artifact from
 `the scenario <../../reference/http-api-artifacts.rst#get-reef-scenarios-scenario-artifacts>`__.
-Replace ``sample-1`` and ``M0`` with their IDs. Send the command with a new request ID.
+Replace ``examples`` and ``M0`` with their IDs. Send the command with a new request ID.
 
 .. code:: bash
 
    reef scenario mount demo recipe.yaml --url "$REEF_URL"
    curl -sS -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
      -d '{"command":"run","arguments":{"name":"fit","request_id":"fit-1",
-          "inputs":{"start":"M0","samples":["sample-1"]}}}' \
+          "inputs":{"start":"M0","sets":[{"name":"examples"}]}}}' \
      "$REEF_URL/reef/scenarios/demo/recipe/commands"
 
 The command starts the run. Poll `the client contract <../../reference/http-api-scenarios.rst#read-the-client-contract>`__.
@@ -488,12 +487,11 @@ Start automatically
 Set one ``run_policy.trigger``. Its ``name`` must be an entrypoint. A trigger waits while a tree is active,
 including while a recipe waits for a client. Pick one condition.
 
-- ``{name: fit, inputs: {start: M0}, new_samples: 1}`` passes one new training sample to ``fit`` as
-  ``inputs.sample_ids``. The trigger waits while a job runs. It can select 1 to 10,000 samples and tracks up
-  to 10,000 offered IDs that still await training. Use a batch size the trainer accepts.
-- ``{name: fit, inputs: {start: M0, samples: [sample-1]}, interval_seconds: 3600}`` starts on the first
-  idle poll and then at most once per hour. Missed intervals produce one start. Each start here trains
-  again on the same sample.
+- ``{name: fit, inputs: {start: M0, sets: [{name: examples}]}, new_samples: 1}`` starts when a new sample
+  is available. The threshold controls timing only. Each run trains the whole configured set. The trigger
+  waits while a job runs and can track up to 10,000 pending samples.
+- ``{name: fit, inputs: {start: M0, sets: [{name: examples}]}, interval_seconds: 3600}`` starts on the first
+  idle poll and then at most once per hour. Missed intervals produce one start.
 
 See `Call another recipe <recipe-classes.rst#call-another-recipe>`__ for a comparison with two settings.
 

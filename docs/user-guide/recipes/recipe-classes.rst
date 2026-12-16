@@ -500,13 +500,13 @@ trains on two batches in sequence. The second job starts from the first job's ar
    class TwoBatches(Recipe):
        async def run(self, ctx: RunContext) -> JsonValue:
            start = ctx.inputs["start"]
-           first = await ctx.run_recipe("fit", {"start": start, "samples": ctx.inputs["first"]})
+           first = await ctx.run_recipe("fit", {"start": start, "sets": ctx.inputs["first"]})
            if not isinstance(first, dict) or not isinstance(first.get("artifact_id"), str):
                raise ValueError("fit must return an artifact ID")
-           return await ctx.run_recipe("fit", {"start": first["artifact_id"], "samples": ctx.inputs["second"]})
+           return await ctx.run_recipe("fit", {"start": first["artifact_id"], "sets": ctx.inputs["second"]})
 
 Install the class where Reef loads recipes. Add it to ``recipes`` beside ``fit`` and include its name in
-``run_policy.entrypoints``. Pass ``start`` and two lists of sample IDs, ``first`` and ``second``.
+``run_policy.entrypoints``. Pass ``start`` and two lists of set references, ``first`` and ``second``.
 Use ``config_field`` for settings. A class with its own config format can override
 ``from_config(cls, config)`` and raise ``PluginConfigError`` for invalid settings.
 
@@ -552,18 +552,16 @@ A named weight recipe
 
 ``WeightTrainingRecipe.run`` requests one job. It accepts either form of ``inputs``.
 
-- ``{"start": "M0", "samples": ["sample-1"]}`` supplies a pinned start and distinct sample IDs.
-  A data trigger supplies ``sample_ids`` in place of ``samples``. An optional ``evaluation`` belongs to the caller.
+- ``{"start": "M0", "sets": [{"benchmark": "coding"}]}`` selects a benchmark's train tasks.
+  An optional ``evaluation`` belongs to the caller.
 - ``{"request": {"train_from": "M0", "sets": [{"name": "examples"}]}}`` selects trajectory sets.
-  The request can include ``samples``, ``text``, ``session`` and ``artifact_id``.
+  The request can include ``text``, ``session`` and ``artifact_id``.
 
 The recipe supplies its own objective and job parameters for the installed backend. Callers cannot
 override them through ``inputs``. Control merges these parameters over the mounted trainer's defaults.
 The trainer checks the samples and builds the job. The recipe returns ``job_id`` and ``artifact_id``.
 
-A set identifies trajectory data. A trainer that only builds task jobs identifies task data.
-When the trainer cannot determine the kind from sample IDs before dispatch, the recipe must supply
-identical parameters for both kinds. A task-only recipe requires a task-only trainer.
+The selectors determine the job kind. A request cannot mix trajectory sets and benchmarks.
 
 Call another recipe
 ~~~~~~~~~~~~~~~~~~~
@@ -571,7 +569,7 @@ Call another recipe
 ``AutoResearcher`` compares named recipes against the same starting artifact. For example, use the
 `isolated SFT file <recipe-file.rst#train-one-isolated-candidate>`__ on Tinker. Replace ``recipes``
 and ``run_policy`` with the sections below. Choose a task from the scenario's evaluation split,
-a supported harness and a training sample.
+a supported harness and a training set.
 
 .. code:: yaml
 
@@ -580,7 +578,7 @@ a supported harness and a training sample.
        implementation: reef.control.recipe.research:AutoResearcher
        config:
          candidates: [small, large]
-         samples: [sample-1]
+         sets: [{name: examples}]
          target_score: 0.8
          evaluation:
            task_names: [holdout]
@@ -615,9 +613,9 @@ Every requested rollout must have a score. The first run returns the best ``arti
 ``evaluation_id`` and ``recipe``, plus all ``results`` in order. Ties keep the earlier entry.
 A null ``recipe`` means the baseline won. The comparison reports the winner and leaves selection to you.
 
-To supply samples at start, move ``samples`` from ``research.config`` to the run inputs. To vary data by
-candidate, omit the shared samples and use ``reef.control.recipe.research:TrainAndScore`` with each
-candidate's ``config.samples`` and optional ``config.parameters``. This child trains and scores its own artifact.
+To supply sets at start, move ``sets`` from ``research.config`` to the run inputs. To vary data by
+candidate, omit the shared sets and use ``reef.control.recipe.research:TrainAndScore`` with each
+candidate's ``config.sets`` and optional ``config.parameters``. This child trains and scores its own artifact.
 The parent supplies the same ``start`` and ``evaluation`` to each child and uses its returned score.
 
 Combine built-in recipes

@@ -52,7 +52,7 @@ def test_the_same_start_and_evaluation_apply_to_every_candidate_until_the_target
     for name, rate in (("small", 0.00001), ("large", 0.00002)):
         recipes[name] = {
             "implementation": "reef.control.recipe.research:TrainAndScore",
-            "config": {"samples": ["s1"], "parameters": {"learning_rate": rate}},
+            "config": {"sets": [{"name": "s1"}], "parameters": {"learning_rate": rate}},
         }
     catalog = RunSettings.from_config(
         {"recipes": recipes, "entrypoints": ["research"], "kinds": ["train", "evaluate"], "isolated_training": True}
@@ -73,7 +73,7 @@ def test_the_same_start_and_evaluation_apply_to_every_candidate_until_the_target
                 "session": "",
                 "artifact_id": "",
                 "train_from": "m0",
-                "samples": ["s1"],
+                "sets": [{"name": "s1"}],
                 "parameters": {"learning_rate": 0.00001 if number == 1 else 0.00002},
                 "isolated": True,
             }
@@ -127,9 +127,9 @@ def test_invalid_studies_fail_at_configuration(change: dict[str, Any]) -> None:
     "config",
     [
         {},
-        {"samples": ["s", "s"]},
-        {"samples": ["s"], "train_from": "override"},
-        {"samples": ["s"], "parameters": []},
+        {"sets": [{"name": "s"}, {"name": "s"}]},
+        {"sets": [{"name": "s"}], "train_from": "override"},
+        {"sets": [{"name": "s"}], "parameters": []},
     ],
 )
 def test_invalid_training_candidates_fail_at_configuration(config: dict[str, Any]) -> None:
@@ -138,7 +138,7 @@ def test_invalid_training_candidates_fail_at_configuration(config: dict[str, Any
 
 
 def test_validate_inputs_before_spending_any_training_budget() -> None:
-    child = TrainAndScore.from_config({"samples": ["s"]})
+    child = TrainAndScore.from_config({"sets": [{"name": "s"}]})
     with pytest.raises(ValueError, match="start"):
         advance(child, {"evaluation": EVALUATION}, [])
     with pytest.raises(ValueError, match="evaluation"):
@@ -186,7 +186,7 @@ def test_the_parent_scores_a_plain_weight_recipe_on_the_baseline_tasks() -> None
             "recipes": {
                 "research": {
                     "implementation": "reef.control.recipe.research:AutoResearcher",
-                    "config": {"candidates": ["fit"], "evaluation": EVALUATION, "samples": ["s1"]},
+                    "config": {"candidates": ["fit"], "evaluation": EVALUATION, "sets": [{"name": "s1"}]},
                 },
                 "fit": {
                     "implementation": "reef.control.recipe:WeightTrainingRecipe",
@@ -207,7 +207,7 @@ def test_the_parent_scores_a_plain_weight_recipe_on_the_baseline_tasks() -> None
     [train] = control.give(runner, CallFinished(baseline.call_id, result=evaluated("m0", 0.4)))
     assert isinstance(train, RequestTraining)
     assert train.request["isolated"] is True
-    assert train.request["train_from"] == "m0" and train.request["samples"] == ["s1"]
+    assert train.request["train_from"] == "m0" and train.request["sets"] == [{"name": "s1"}]
     assert train.request["parameters"] == {"objective": "sft", "learning_rate": 0.0002}
     assert control.give(runner, CallFinished(train.call_id, result={"request_id": "req"})) == []
     [followup] = control.give(runner, JobEnded("j", JobOutcome("j", "tinker", "finished"), "req", "m1"))
@@ -221,13 +221,12 @@ def test_the_parent_scores_a_plain_weight_recipe_on_the_baseline_tasks() -> None
     assert parent["result"]["mean_score"] == 0.9
 
 
-@pytest.mark.parametrize("key", ["samples", "sample_ids"])
-def test_a_run_can_supply_the_shared_sample_ids_once(key: str) -> None:
-    inputs: dict[str, JsonValue] = {"start": "m0", key: ["s1"]}
+def test_a_run_can_supply_the_shared_sets_once() -> None:
+    inputs: dict[str, JsonValue] = {"start": "m0", "sets": [{"name": "s1"}]}
     action = action_json(Step("evaluate", {**EVALUATION, "artifact_id": "m0"}))
     history: list[dict[str, JsonValue]] = [{"action": action, "result": evaluated("m0", 0.25)}]
     assert advance(AutoResearcher.from_config(RESEARCH), inputs, history) == RunRecipe(
-        "small", {"start": "m0", "samples": ["s1"], "evaluation": EVALUATION}
+        "small", {"start": "m0", "sets": [{"name": "s1"}], "evaluation": EVALUATION}
     )
-    with pytest.raises(ValueError, match="supply samples once"):
-        advance(AutoResearcher.from_config({**RESEARCH, "samples": ["configured"]}), inputs, [])
+    with pytest.raises(ValueError, match="supply sets once"):
+        advance(AutoResearcher.from_config({**RESEARCH, "sets": [{"name": "configured"}]}), inputs, [])

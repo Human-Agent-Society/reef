@@ -187,6 +187,16 @@ class ReefACE(Method):
                     raise TimeoutError(f"Reef did not produce a sample for {report_id}")
                 time.sleep(0.1)
             request_id = f"slb-train-{receipt}"
+            # Keep the record set and add an episode set so the next update cannot replay earlier episodes.
+            data = f"/reef/namespaces/{self.scenario_path}/data"
+            item = self.client.get(f"{data}/{quote(sample['sample_id'], safe='')}")
+            sets = item["metadata"]["trajectory_sets"]
+            if request_id not in sets:
+                self.client.post(
+                    f"{data}/metadata",
+                    self.proxy.scenario,
+                    {"ids": [item["id"]], "patch": {"trajectory_sets": [*sets, request_id]}},
+                )
             self.client.post(
                 "/reef/train",
                 self.proxy.scenario,
@@ -195,7 +205,7 @@ class ReefACE(Method):
                     "text": "Learn from the attached serving episode.",
                     "session": result.task_id,
                     "artifact_id": source_artifact,
-                    "samples": [sample["sample_id"]],
+                    "sets": [{"name": request_id, "scenario": self.proxy.scenario}],
                 },
             )
             while True:

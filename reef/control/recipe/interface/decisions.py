@@ -15,6 +15,7 @@ from typing import Any, ClassVar
 
 from reef.control.recipe.interface.plan import JobPlan
 from reef.core.job_data import Sample, sample_from_dict, sample_to_dict
+from reef.core.training_request import command_sets
 from reef.core.values import JsonValue
 from reef.samples.generated_tasks.results import TaskRolloutResult
 from reef.samples.generated_tasks.training import TaskToStore
@@ -325,7 +326,7 @@ class RequestTraining(RecipeDecision):
     """File a training request of the recipe's scenario; control answers with ``CallFinished(call_id)``.
 
     Values: ``call_id`` is a non-empty ID that the recipe chooses. ``request`` is the JSON body of a training request
-    (``POST /reef/train``): its ``text``, the ``sets`` and ``samples`` that its job trains, ``train_from`` and
+    (``POST /reef/train``): its ``text``, its trajectory sets or benchmarks in ``sets``, ``train_from`` and
     ``parameters``. Control makes the request's ID from ``call_id``. So a ``call_id`` files at most one request, and
     a decision that repeats a ``call_id`` gets the answer of the first one.
 
@@ -342,6 +343,7 @@ class RequestTraining(RecipeDecision):
 
     def __post_init__(self) -> None:
         check_name(self.call_id, "call_id")
+        command_sets(self.request)
         if self.cancel_request_id is not None:
             check_name(self.cancel_request_id, "cancel_request_id")
 

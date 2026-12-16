@@ -44,7 +44,7 @@ class RunTrigger:
     interval from the last accepted start. A late poll coalesces all missed intervals into one start.
 
     A data trigger takes the first ``new_samples`` eligible IDs in storage order, between one and
-    ``MAX_PENDING_SAMPLES``, as ``inputs.sample_ids``. Its cursor counts starts and tracks offered IDs still untrained.
+    ``MAX_PENDING_SAMPLES``, to decide when to start. Configured inputs select the datasets. Only the cursor keeps pending IDs.
     Wait for jobs to release their samples before pruning the cursor. At capacity wait for samples to
     drain rather than silently dropping IDs. An ID removed from the cursor and later reintroduced counts
     as newly available.
@@ -60,12 +60,12 @@ class RunTrigger:
         object.__setattr__(self, "inputs", object_copy(self.inputs))
         if (self.interval_seconds is None) == (self.new_samples is None):
             raise ValueError("a trigger requires exactly one of interval_seconds and new_samples")
+        if self.inputs.keys() & {"sample_ids", "samples"}:
+            raise ValueError("use sets for training inputs")
         if self.new_samples is not None:
             require_integer(self.new_samples, "new_samples", minimum=1)
             if self.new_samples > MAX_PENDING_SAMPLES:
                 raise ValueError(f"new_samples cannot exceed {MAX_PENDING_SAMPLES}")
-            if "sample_ids" in self.inputs:
-                raise ValueError("a new_samples trigger supplies inputs.sample_ids")
         else:
             seconds = self.interval_seconds
             if (
@@ -119,7 +119,6 @@ class RunTrigger:
             selected, pending = sample_batch(control, previous.get("pending"), self.new_samples)
             if len(selected) < self.new_samples or len(pending) > MAX_PENDING_SAMPLES:
                 return None
-            inputs["sample_ids"] = list(selected)
             occurrence = starts + 1
             cursor = {"starts": occurrence, "pending": list(pending)}
         identity = canonical_json([self.name, self.interval_seconds, self.new_samples, inputs, occurrence])
