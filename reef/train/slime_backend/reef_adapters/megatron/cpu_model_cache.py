@@ -47,8 +47,6 @@ from reef.train.slime_backend.reef_adapters.megatron.lora import is_megatron_lor
 BACKEND = "slime"
 #: The tag of a shard's copies in its own ``TensorBackuper``.
 SHARD_TAG = "reef_base_shard"
-#: The alignment of each tensor in a shard file: a multiple of every element size.
-TENSOR_ALIGNMENT = 64
 #: The failures of a restore or a backup after which the normal loader writes every tensor; Slime's ``TensorBackuper``
 #: asserts, and torch raises ``RuntimeError``.
 SHARD_ERRORS = (*BYPASS_ERRORS, RuntimeError, AssertionError)
@@ -69,7 +67,8 @@ class TensorSlot:
     """One tensor's place in a shard file.
 
     Values: ``name`` is the tensor's name in Slime's ``named_params_and_buffers``; ``dtype`` and ``shape`` are the
-    tensor's; its bytes are the ``size_bytes`` bytes from ``offset``, a multiple of ``TENSOR_ALIGNMENT``.
+    tensor's; its bytes are the ``size_bytes`` bytes from ``offset``, a multiple of the element size of ``dtype``, so
+    that the bytes view as ``dtype``.
     Purpose: ``scan_tensors`` makes it; ``view`` gives the tensor's view of a shard file.
     """
 
@@ -91,9 +90,9 @@ class TensorSlot:
 class ShardPlan:
     """The base tensors of one rank's load, and their places in its shard file.
 
-    Values: ``slots`` is non-empty, in Slime's order, with distinct names at aligned offsets in increasing order that
-    do not overlap. ``layout`` is the JSON object that names the conversion and the slots (``RankShard.layout``).
-    Construction checks the slots and raises ``ValueError``.
+    Values: ``slots`` is non-empty, in Slime's order, with distinct names, in increasing order of offset, and without
+    overlap; each offset is a multiple of its slot's element size. ``layout`` is the JSON object that names the
+    conversion and the slots (``RankShard.layout``). Construction checks the slots and raises ``ValueError``.
     Purpose: ``plan_shard`` makes it before a load; ``restored`` and ``backup_shard`` map the slots onto a file.
     """
 
@@ -103,7 +102,7 @@ class ShardPlan:
     def __post_init__(self) -> None:
         end = 0
         for slot in self.slots:
-            if slot.offset < end or slot.offset % TENSOR_ALIGNMENT:
+            if slot.offset < end or slot.offset % slot.dtype.itemsize:
                 raise ValueError("shard slots must be aligned, in order and apart")
             end = slot.offset + slot.size_bytes
         if not self.slots or len({slot.name for slot in self.slots}) != len(self.slots):
@@ -172,10 +171,12 @@ def scan_tensors(args: Any, model: Any) -> tuple[tuple[TensorSlot, ...], list[li
         if tensor.layout != torch.strided or tensor.is_meta or tensor.is_quantized:
             raise CpuModelCacheBypassError("the load writes a tensor that is not dense")
         names.add(name)
+        # Start each tensor at the next multiple of its element size, with no padding after it.
+        offset += -offset % tensor.dtype.itemsize
         slot = TensorSlot(name, tensor.dtype, tuple(tensor.shape), offset)
         slots.append(slot)
         descriptions.append([name, str(tensor.dtype), list(tensor.shape), offset, partition_attributes(tensor)])
-        offset += -(-slot.size_bytes // TENSOR_ALIGNMENT) * TENSOR_ALIGNMENT
+        offset += slot.size_bytes
     if not slots:
         raise CpuModelCacheBypassError("the load writes no tensor")
     return tuple(slots), descriptions
@@ -279,9 +280,9 @@ def backup_shard(plan: ShardPlan, mapping: mmap.mmap, args: Any, model: Any) -> 
 
 
 def restored(plan: ShardPlan, mapping: mmap.mmap, args: Any, model: Any) -> bool:
-    """Whether ``TensorBackuper.restore`` copied the shard in ``mapping`` into every base tensor of ``model``, in place.
-    After a failure, which can leave some tensors restored, the caller's normal load writes them all. The views of
-    ``mapping`` end with this call, so the caller can unmap it."""
+    """Whether ``TensorBackuper.restore`` copied the shard in ``mapping`` into every base tensor of ``model``, in
+    place. After a failure, which can leave some tensors restored, the caller's normal load writes them all. The views
+    of ``mapping`` end with this call, so the caller can unmap it."""
     try:
         backuper, _ = shard_backuper(plan, mapping, args, model)
         backuper.restore(SHARD_TAG)

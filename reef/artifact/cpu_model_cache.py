@@ -31,8 +31,10 @@ shared-memory mount has its own entry.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
+import math
 import mmap
 import os
 import re
@@ -42,6 +44,7 @@ import stat
 import sys
 import time
 from collections.abc import Iterator, Mapping
+from configparser import ConfigParser
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from functools import cached_property
@@ -53,13 +56,11 @@ from reef.core.errors import ReefError
 logger = logging.getLogger(__name__)
 
 CPU_MODEL_CACHE_ENV = "REEF_CPU_MODEL_CACHE"
-#: The values that turn the cache on and off, in lower case, as ``reef.core.config`` reads a boolean setting.
-TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
-FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 MODEL_FILE = "model.safetensors"
 INDEX_FILE = "model.safetensors.index.json"
 CONFIG_FILE = "config.json"
 WEIGHT_SUFFIX = ".safetensors"
+SHA256_NAME = re.compile(r"[0-9a-f]{64}")
 LOCK_NAME = "lock"
 QUOTA_NAME = "quota"
 ENTRY_NAME = "entry"
@@ -67,25 +68,26 @@ FILL_NAME = re.compile(r"fill-[0-9a-f]{16}")
 WEIGHTS_NAME = "weights"
 SHARDS_NAME = "shards"
 SHARD_DATA = "data"
-STAGE_NAME = re.compile(r"stage-[0-9a-f]{64}")
+STAGE_NAME = re.compile(f"stage-{SHA256_NAME.pattern}")
 MANIFEST_NAME = "manifest.json"
-#: The version of the manifests; an entry or a shard of another version is no hit. Version 3 dropped the shards that a
-#: load with a custom Megatron init hook could publish; version 4 records each file as a fixed-length digest.
+#: Version 4 stores a fixed-length digest per file. A different version causes a cache miss.
 MANIFEST_FORMAT = 4
-#: A record of the length of every ``file_record``, for the size of a manifest before its files exist.
-PLACEHOLDER_RECORD = "0" * 64
-MAX_INDEX_BYTES = 64 << 20
-MAX_MANIFEST_BYTES = 64 << 20
+#: Size the manifest before the files exist. Every file record has this length.
+PLACEHOLDER_RECORD = hashlib.sha256().hexdigest()
+#: Bound each JSON read before parsing an index, config or manifest.
+MAX_METADATA_BYTES = 64 << 20
+#: Limit the copy buffer and recheck memory after each chunk of a copy or reservation.
 COPY_CHUNK_BYTES = 16 << 20
+#: Leave this share of both host and cgroup memory for workers and other processes.
 MEMORY_HEADROOM_FRACTION = 0.25
-#: How many times, and how far apart, a process tries to take a lock to stage its shard after its normal load.
+NO_MEMORY_HEADROOM = "the model would leave too little memory available"
+#: Writers finishing together can sleep for up to half a second per lock. Readers never wait.
 LEASE_ATTEMPTS = 50
 LEASE_RETRY_SECONDS = 0.01
 MEMINFO = Path("/proc/meminfo")
 MOUNTINFO = Path("/proc/self/mountinfo")
 CGROUP = Path("/proc/self/cgroup")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
-SHA256_NAME = re.compile(r"[0-9a-f]{64}")
 
 #: The form of an entry: a copy of the model's files, or rank shards.
 EntryKind = Literal["full", "shards"]
@@ -195,16 +197,16 @@ class SourceModel:
 
 
 def read_small_file(path: Path) -> bytes:
-    """Read a regular index or config file, following links, up to ``MAX_INDEX_BYTES``."""
+    """Read a regular index or config file, following links, up to ``MAX_METADATA_BYTES``."""
     if not path.is_file():
         raise CpuModelCacheBypassError("the model metadata must be a regular file")
     # A replacement between the check and open must not leave a worker waiting for a pipe writer.
     with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise CpuModelCacheBypassError("the model metadata changed before the read")
-        content = stream.read(MAX_INDEX_BYTES + 1)
-    if len(content) > MAX_INDEX_BYTES:
-        raise CpuModelCacheBypassError(f"{path.name} is larger than {MAX_INDEX_BYTES} bytes")
+        content = stream.read(MAX_METADATA_BYTES + 1)
+    if len(content) > MAX_METADATA_BYTES:
+        raise CpuModelCacheBypassError(f"{path.name} is larger than {MAX_METADATA_BYTES} bytes")
     return content
 
 
@@ -298,17 +300,15 @@ class RankShard:
 
 
 def cache_switched_on(environ: Mapping[str, str] | None = None) -> bool:
-    """Read the cache switch from ``environ`` or the current process. An unset switch enables caching.
-    An invalid or empty value disables it."""
+    """Read the switch from ``environ`` or the current process. Unset enables caching. Invalid values disable it."""
     value = (os.environ if environ is None else environ).get(CPU_MODEL_CACHE_ENV)
     if value is None:
         return True
-    switch = value.strip().lower()
-    if switch in TRUE_VALUES:
-        return True
-    if switch not in FALSE_VALUES:
+    switch = ConfigParser.BOOLEAN_STATES.get(value.strip().lower())
+    if switch is None:
         logger.warning("%s is not a boolean. The CPU model cache is off.", CPU_MODEL_CACHE_ENV)
-    return False
+        return False
+    return switch
 
 
 def cpu_model_cache_root() -> Path:
@@ -323,6 +323,7 @@ def cpu_model_cache_enabled() -> bool:
     try:
         mount = str(cpu_model_cache_root().parent)
         for line in MOUNTINFO.read_text().splitlines():
+            # Linux mountinfo lists the mount point in field five and the filesystem type after the separator.
             fields = line.split()
             if len(fields) > 4 and fields[4] == mount and " - tmpfs " in line:
                 return True
@@ -331,30 +332,12 @@ def cpu_model_cache_enabled() -> bool:
     return False
 
 
-def cgroup_has_memory_for(size_bytes: int) -> bool:
-    """Check visible cgroup v2 hard limits, including any shared by the worker's ancestors."""
-    for line in CGROUP.read_text().splitlines():
-        if not line.startswith("0::/"):
-            continue
-        relative = Path(line.removeprefix("0::/"))
-        if relative.is_absolute() or ".." in relative.parts:
-            return False
-        for part in (relative, *relative.parents):
-            directory = CGROUP_ROOT / part
-            try:
-                limit = (directory / "memory.max").read_text().strip()
-            except FileNotFoundError:
-                continue
-            if limit != "max":
-                available = int(limit) - int((directory / "memory.current").read_text())
-                if available - size_bytes < int(limit) * MEMORY_HEADROOM_FRACTION:
-                    return False
-    return True
+def spare_memory_bytes() -> int:
+    """Return the tightest memory budget across the host and visible cgroup v2 limits, including ancestors.
 
-
-def has_memory_for(size_bytes: int) -> bool:
-    """Whether ``MEMORY_HEADROOM_FRACTION`` of the host's memory stays available when ``size_bytes`` more of it are in
-    use, by ``MemTotal`` and ``MemAvailable`` of ``MEMINFO``."""
+    Subtract the reserve from each available amount, rounding the reserve up to whole bytes. A negative result
+    means a fill must first release memory. Unreadable limits and invalid cgroup paths cause a cache bypass.
+    """
     kibibytes: dict[str, int] = {}
     for line in MEMINFO.read_text().splitlines():
         name, _, amount = line.partition(":")
@@ -362,13 +345,31 @@ def has_memory_for(size_bytes: int) -> bool:
             kibibytes[name] = int(amount.strip().removesuffix("kB"))
     if len(kibibytes) != 2:
         raise CpuModelCacheBypassError("the host does not report its available memory")
-    remaining = (kibibytes["MemAvailable"] << 10) - size_bytes
-    return remaining >= (kibibytes["MemTotal"] << 10) * MEMORY_HEADROOM_FRACTION and cgroup_has_memory_for(size_bytes)
+    total_bytes = kibibytes["MemTotal"] << 10
+    spare_bytes = (kibibytes["MemAvailable"] << 10) - math.ceil(total_bytes * MEMORY_HEADROOM_FRACTION)
+    for line in CGROUP.read_text().splitlines():
+        if not line.startswith("0::/"):
+            continue
+        relative = Path(line.removeprefix("0::/"))
+        if relative.is_absolute() or ".." in relative.parts:
+            raise CpuModelCacheBypassError(NO_MEMORY_HEADROOM)
+        for part in (relative, *relative.parents):
+            directory = CGROUP_ROOT / part
+            try:
+                limit = (directory / "memory.max").read_text().strip()
+            except FileNotFoundError:
+                continue
+            if limit != "max":
+                limit_bytes = int(limit)
+                used_bytes = int((directory / "memory.current").read_text())
+                headroom_bytes = math.ceil(limit_bytes * MEMORY_HEADROOM_FRACTION)
+                spare_bytes = min(spare_bytes, limit_bytes - used_bytes - headroom_bytes)
+    return spare_bytes
 
 
-def check_capacity(root: Path, size_bytes: int) -> None:
-    """Check the change in bytes against free space and memory. A smaller replacement has a negative change."""
-    space = os.statvfs(root)
+def check_capacity(size_bytes: int) -> None:
+    """Check free space and memory for the change in bytes. A smaller replacement has a negative change."""
+    space = os.statvfs(cpu_model_cache_root())
     if space.f_bavail * space.f_frsize < size_bytes:
         raise CpuModelCacheBypassError("the cache file system has no room for the model")
     check_memory(size_bytes)
@@ -376,8 +377,8 @@ def check_capacity(root: Path, size_bytes: int) -> None:
 
 def check_memory(size_bytes: int) -> None:
     """Stop a fill if its remaining bytes would use the headroom on the host or in a visible cgroup."""
-    if not has_memory_for(size_bytes):
-        raise CpuModelCacheBypassError("the model would leave too little memory available")
+    if size_bytes > spare_memory_bytes():
+        raise CpuModelCacheBypassError(NO_MEMORY_HEADROOM)
 
 
 def reserve_bytes(descriptor: int, size_bytes: int) -> None:
@@ -494,9 +495,9 @@ def is_read_only_file(status: os.stat_result) -> bool:
 
 def read_manifest(path: Path) -> dict[str, object]:
     """The JSON object in the manifest ``path``; raise ``ValueError`` unless it is a read-only file of this user
-    (``is_read_only_file``) of at most ``MAX_MANIFEST_BYTES``, and ``OSError`` when it cannot be read."""
+    (``is_read_only_file``) of at most ``MAX_METADATA_BYTES``, and ``OSError`` when it cannot be read."""
     status = os.lstat(path)
-    if not is_read_only_file(status) or status.st_size > MAX_MANIFEST_BYTES:
+    if not is_read_only_file(status) or status.st_size > MAX_METADATA_BYTES:
         raise ValueError("a cache manifest must be a small read-only file")
     manifest = json.loads(path.read_bytes())
     if not isinstance(manifest, dict):
@@ -541,7 +542,7 @@ def remove_abandoned_stages(shards: Path) -> None:
     hit without stages takes no quota lock. A busy quota lock or a failed removal never prevents the read."""
     with suppress(CpuModelCacheBypassError, OSError):
         if any(STAGE_NAME.fullmatch(name) for name in os.listdir(shards)):
-            with shard_quota(shards.parents[1], wait=False):
+            with shard_quota(wait=False):
                 unallocated_stage_bytes(shards)
 
 
@@ -589,11 +590,17 @@ def entry_kind(entry: Path, model: SourceModel) -> EntryKind | None:
 def copy_verified(file: WeightFile, target: Path) -> str:
     """Copy ``file`` to the new file ``target``, make the copy read-only, and return its record (``file_record``).
 
-    The copy computes the SHA-256 of the bytes that it copies. Raise ``CpuModelCacheBypassError`` when they are not
-    the bytes that ``file`` names, or when the source changed during the copy.
+    Size the buffer from the memory left after accounting for the file and the reserve. Bypass the cache if
+    there is too little room, if the source changes or if the copy fails its SHA-256 check.
     """
     digest = hashlib.sha256()
-    buffer = bytearray(min(file.size_bytes, COPY_CHUNK_BYTES))
+    buffer_bytes = min(file.size_bytes, COPY_CHUNK_BYTES, spare_memory_bytes() - file.size_bytes)
+    if buffer_bytes < min(file.size_bytes, io.DEFAULT_BUFFER_SIZE):
+        raise CpuModelCacheBypassError(NO_MEMORY_HEADROOM)
+    try:
+        buffer = bytearray(buffer_bytes)
+    except MemoryError:
+        raise CpuModelCacheBypassError(NO_MEMORY_HEADROOM) from None
     view = memoryview(buffer)
     copied_bytes = 0
     with open(create_file(target), "wb") as copy, open(file.source, "rb") as source:
@@ -642,17 +649,18 @@ def full_entry_bytes(model: SourceModel) -> int:
     return model.total_bytes + len(entry_manifest(model, "full", dict.fromkeys(names, PLACEHOLDER_RECORD)))
 
 
-def replace_entry(root: Path, model: SourceModel, kind: EntryKind, size_bytes: int) -> None:
-    """Replace the entry in ``root`` with a new entry of ``model``, while the caller holds the lock exclusive: a
-    verified copy for ``full``, and an empty shards directory for ``shards``.
+def replace_entry(root: Path, content: SourceModel | RankShard) -> None:
+    """Publish a verified model copy or an empty directory for rank shards under the exclusive lock.
 
-    ``size_bytes`` is what the new entry will hold with its manifests: ``full_entry_bytes``, or for ``shards`` the
-    entry with the first shard (``shards_entry_bytes``). The old entry and every fill that a crashed process left go
-    first, so the cache holds one model at most. The fill writes a new directory and renames it to ``ENTRY_NAME`` when
-    it is complete; on a failure, it removes its directory. Raise ``CpuModelCacheBypassError`` when the file system of
-    the cache or the host's memory has no room for ``size_bytes``; the old entry then stays when even its removal
-    would not make room.
+    Check space for the full model or the first shard, including manifests. If removing the old entry would
+    still leave too little space, keep it and raise ``CpuModelCacheBypassError``. Otherwise remove it first
+    so the cache holds at most one model. Rename the new directory only when complete.
     """
+    kind: EntryKind
+    if isinstance(content, RankShard):
+        model, kind, size_bytes = content.source.model, "shards", shards_entry_bytes(content)
+    else:
+        model, kind, size_bytes = content, "full", full_entry_bytes(content)
     for name in os.listdir(root):
         if FILL_NAME.fullmatch(name):
             remove_owned(root / name)
@@ -661,10 +669,10 @@ def replace_entry(root: Path, model: SourceModel, kind: EntryKind, size_bytes: i
         # Keep a usable entry if even releasing it could not make room. A mapping may outlive a loader, so the check
         # after the removal uses the actual free space again.
         previous_bytes = tree_bytes(entry) if stat.S_ISDIR(os.lstat(entry).st_mode) else 0
-        check_capacity(root, size_bytes - previous_bytes)
+        check_capacity(size_bytes - previous_bytes)
         remove_owned(entry)
-    check_capacity(root, size_bytes)
-    fill = root / f"fill-{secrets.token_hex(8)}"
+    check_capacity(size_bytes)
+    fill = root / f"fill-{secrets.token_hex(8)}"  # Eight bytes give the 16 hex digits that FILL_NAME matches.
     fill.mkdir(mode=0o700)
     try:
         records: dict[str, str] | None = None
@@ -674,7 +682,7 @@ def replace_entry(root: Path, model: SourceModel, kind: EntryKind, size_bytes: i
             (fill / SHARDS_NAME).mkdir(mode=0o700)
         write_read_only(fill / MANIFEST_NAME, entry_manifest(model, kind, records))
         # Check the actual headroom with the entire entry in memory before publishing it.
-        check_capacity(fill, 0)
+        check_capacity(0)
         fill.rename(entry)
     finally:
         if os.path.lexists(fill):
@@ -712,7 +720,7 @@ def open_entry(directory: Path, held: ExitStack, *, fill: bool) -> tuple[Path, s
         if entry_kind(entry, model) == "full":
             outcome = "hit"
         else:
-            replace_entry(root, model, "full", full_entry_bytes(model))
+            replace_entry(root, model)
             outcome = "fill"
         if not try_lock(lock, exclusive=False) or entry_kind(entry, model) != "full":
             raise CpuModelCacheBypassError("another process replaced the cached model")
@@ -834,7 +842,7 @@ def lease_shards(root: Path, lock: int, shard: RankShard) -> Path:
             unlock(lock)
         elif kind is None and try_lock(lock, exclusive=True):
             if entry_kind(entry, model) is None:
-                replace_entry(root, model, "shards", shards_entry_bytes(shard))
+                replace_entry(root, shard)
             if try_lock(lock, exclusive=False) and entry_kind(entry, model) == "shards":
                 return entry / SHARDS_NAME
             unlock(lock)
@@ -843,12 +851,12 @@ def lease_shards(root: Path, lock: int, shard: RankShard) -> Path:
 
 
 @contextmanager
-def shard_quota(root: Path, *, wait: bool = True) -> Iterator[None]:
+def shard_quota(*, wait: bool = True) -> Iterator[None]:
     """Keep the set of shard paths stable while a rank counts or publishes them.
 
     Readers try once. No rank holds this lock during a memory reservation, tensor transfer or GPU synchronization.
     """
-    quota = open_lock(root, QUOTA_NAME)
+    quota = open_lock(cpu_model_cache_root(), QUOTA_NAME)
     try:
         for _ in range(LEASE_ATTEMPTS):
             if try_lock(quota, exclusive=True):
@@ -876,6 +884,7 @@ def unallocated_stage_bytes(shards: Path, own_stage: Path | None = None) -> int:
             remove_owned(stage)
         else:
             status = os.lstat(stage / SHARD_DATA)
+            # Linux reports st_blocks in 512-byte units regardless of the file system's block size.
             unallocated_bytes += max(0, status.st_size - status.st_blocks * 512)
     return unallocated_bytes
 
@@ -896,7 +905,7 @@ def book_stage(shards: Path, shard: RankShard) -> tuple[Path, int]:
             raise CpuModelCacheBypassError("another process cached the shard")
         remove_owned(published)
     published_shard_bytes = shard.size_bytes + len(shard_manifest(shard, PLACEHOLDER_RECORD))
-    check_capacity(shards, published_shard_bytes + unallocated_stage_bytes(shards))
+    check_capacity(published_shard_bytes + unallocated_stage_bytes(shards))
     try:
         path.mkdir(mode=0o700)
     except FileExistsError:
@@ -929,13 +938,13 @@ def open_stage(shard: RankShard, held: ExitStack) -> ShardStage:
     shards = lease_shards(root, lock, shard)
     if read_shard(shards / f"shard-{shard.digest}", shard) is not None:
         raise CpuModelCacheBypassError("another process cached the shard")
-    with shard_quota(root):
+    with shard_quota():
         path, descriptor = book_stage(shards, shard)
     held.callback(os.close, descriptor)
     try:
         reserve_bytes(descriptor, shard.size_bytes)
         # Another user or mount may have allocated memory since we booked this shard.
-        check_capacity(path, 0)
+        check_capacity(0)
         mapping = mmap.mmap(descriptor, shard.size_bytes, access=mmap.ACCESS_WRITE)
     except BaseException:
         discard_stage(path)
@@ -959,8 +968,8 @@ def publish_stage(stage: ShardStage, shard: RankShard) -> None:
         raise CpuModelCacheBypassError("the model changed during the conversion")
     os.fchmod(stage.descriptor, 0o400)
     manifest = shard_manifest(shard, file_record(os.fstat(stage.descriptor)))
-    with shard_quota(cpu_model_cache_root()):
-        check_capacity(stage.path, len(manifest) + unallocated_stage_bytes(stage.path.parent, stage.path))
+    with shard_quota():
+        check_capacity(len(manifest) + unallocated_stage_bytes(stage.path.parent, stage.path))
         write_read_only(stage.path / MANIFEST_NAME, manifest)
         stage.path.rename(stage.path.parent / f"shard-{shard.digest}")
 
@@ -1026,7 +1035,7 @@ def discard_stage(path: Path) -> None:
     """Remove the stage ``path`` under the quota lock, while its descriptor still holds the stage's lock, so that no
     rank that counts the stages sees it go. When the quota lock stays busy or the removal fails, the stage stays; once
     its descriptor closes, nobody holds its lock, and the next booking removes it (``stage_is_stale``)."""
-    with suppress(CpuModelCacheBypassError, OSError), shard_quota(path.parents[2]):
+    with suppress(CpuModelCacheBypassError, OSError), shard_quota():
         remove_owned(path)
 
 

@@ -6,6 +6,7 @@ import builtins
 import errno
 import fcntl
 import hashlib
+import io
 import json
 import logging
 import os
@@ -290,7 +291,7 @@ def test_a_directory_that_the_cache_cannot_trust_is_read_directly(
         link.unlink()
         link.symlink_to(renamed)
     elif change == "large-index":
-        monkeypatch.setattr(cpu_model_cache, "MAX_INDEX_BYTES", len(INDEX) - 1)
+        monkeypatch.setattr(cpu_model_cache, "MAX_METADATA_BYTES", len(INDEX) - 1)
 
     assert load(directory) is directory
     assert not cpu_cache.exists()
@@ -356,14 +357,51 @@ def test_memory_pressure_stops_a_copy_before_the_next_chunk(tmp_path, monkeypatc
     (file,) = cpu_model_cache.read_source_model(directory).files
     target = tmp_path / "partial"
 
-    def available(size_bytes: int) -> bool:
+    def spare_bytes() -> int:
         # Another cache consumes the remaining headroom after the first chunk.
-        return not target.exists() or target.stat().st_size < chunk
+        return file.size_bytes + chunk if not target.exists() or target.stat().st_size < chunk else 0
 
-    monkeypatch.setattr(cpu_model_cache, "has_memory_for", available)
+    monkeypatch.setattr(cpu_model_cache, "spare_memory_bytes", spare_bytes)
     with pytest.raises(cpu_model_cache.CpuModelCacheBypassError, match="too little memory"):
         cpu_model_cache.copy_verified(file, target)
     assert target.stat().st_size == chunk
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("limit", ["host", "cgroup"])
+def test_copy_buffer_respects_the_tightest_memory_limit(tmp_path, monkeypatch, cpu_cache, limit) -> None:
+    # Four chunks of RAM leave three after the 25% reserve. Two hold the file and one holds the copy buffer.
+    chunk = io.DEFAULT_BUFFER_SIZE
+    payload = bytes(2 * chunk)
+    directory = snapshot(tmp_path / "home", {MODEL_FILE: payload}, index=None)
+    (file,) = cpu_model_cache.read_source_model(directory).files
+    total = 4 * chunk
+    if limit == "host":
+        cpu_model_cache.MEMINFO.write_text(f"MemTotal: {total >> 10} kB\nMemAvailable: {total >> 10} kB\n")
+    else:
+        group = cpu_model_cache.CGROUP_ROOT / "jobs" / "slime"
+        group.mkdir(parents=True)
+        (group / "memory.max").write_text(str(total))
+        (group / "memory.current").write_text("0")
+
+    allocate = mock.Mock(wraps=bytearray)
+    monkeypatch.setattr(cpu_model_cache, "bytearray", allocate, raising=False)
+    cpu_model_cache.copy_verified(file, tmp_path / "copy")
+    allocate.assert_called_once_with(chunk)
+    assert (tmp_path / "copy").read_bytes() == payload
+
+    allocate.side_effect = MemoryError
+    with pytest.raises(cpu_model_cache.CpuModelCacheBypassError, match="too little memory"):
+        cpu_model_cache.copy_verified(file, tmp_path / "exhausted")
+    assert not (tmp_path / "exhausted").exists()
+
+    # One byte short of a default I/O buffer, bypass before trying to allocate.
+    monkeypatch.setattr(cpu_model_cache, "spare_memory_bytes", lambda: file.size_bytes + chunk - 1)
+    allocate.reset_mock()
+    with pytest.raises(cpu_model_cache.CpuModelCacheBypassError, match="too little memory"):
+        cpu_model_cache.copy_verified(file, tmp_path / "short")
+    allocate.assert_not_called()
+    assert not (tmp_path / "short").exists()
 
 
 @pytest.mark.unit
@@ -378,9 +416,10 @@ def test_a_rank_stops_reserving_pages_when_another_cache_uses_the_headroom(monke
 
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(os, "posix_fallocate", reserve, raising=False)
-    monkeypatch.setattr(cpu_model_cache, "has_memory_for", lambda size: not allocated)
+    size_bytes = 2 * chunk + 1
+    monkeypatch.setattr(cpu_model_cache, "spare_memory_bytes", lambda: 0 if allocated else size_bytes)
     with pytest.raises(cpu_model_cache.CpuModelCacheBypassError, match="too little memory"):
-        cpu_model_cache.reserve_bytes(3, 2 * chunk + 1)
+        cpu_model_cache.reserve_bytes(3, size_bytes)
     assert allocated == chunk
 
 

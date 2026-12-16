@@ -243,6 +243,25 @@ def test_a_cold_load_publishes_a_shard_that_fresh_models_restore_without_the_loa
 
 
 @pytest.mark.unit
+def test_shard_aligns_each_tensor_to_its_element_size(tmp_path, cpu_cache, slime) -> None:
+    tensors = {"odd": torch.tensor([1, 2, 3], dtype=torch.bfloat16), "scale": torch.tensor([0.5, -4.0])}
+    args = arguments(snapshot(tmp_path / "home", tensors))
+    for _ in range(2):
+        model = torch.nn.ParameterDict({name: torch.zeros_like(value) for name, value in tensors.items()})
+        load(slime, args, model)
+        assert all(torch.equal(model[name], value) for name, value in tensors.items())
+
+    assert len(slime.calls) == 1
+    [shard] = published_shards(cpu_cache)
+    # Six bytes of bfloat16, then float32 from the next multiple of four, and no padding after it.
+    layout = json.loads((shard / "manifest.json").read_text())["key"]["layout"]
+    assert [tensor[3] for tensor in layout["tensors"]] == [0, 8]
+    assert (shard / "data").stat().st_size == 16
+    with pytest.raises(ValueError, match="aligned"):
+        cpu_model_cache.ShardPlan((cpu_model_cache.TensorSlot("scale", torch.float32, (2,), 6),), {})
+
+
+@pytest.mark.unit
 def test_each_tensor_parallel_rank_on_a_host_restores_its_own_shard(tmp_path, cpu_cache, slime) -> None:
     directory = snapshot(tmp_path / "home")
     args = arguments(directory)
