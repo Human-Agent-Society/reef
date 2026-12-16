@@ -246,32 +246,18 @@ Slime retention keeps the checkpoint that the next job starts from. A job fails 
 CPU model cache for cross-job weight reuse
 ------------------------------------------
 
-The cache is on by default. Workers running as the same user on the same Linux ``/dev/shm`` mount
-share one base model. Set ``REEF_CPU_MODEL_CACHE=0`` before starting Reef or its workers to disable
-reads and writes. Either host in a remote deployment can disable the cache. Existing files stay
-until replacement or unmount.
+Reef caches one base model in CPU memory by default. Jobs can share it when they run as the same user
+on the same Linux ``/dev/shm`` mount. Use a trusted Hugging Face snapshot whose safetensors files link
+to immutable blobs named by SHA-256.
 
-Use a trusted Hugging Face snapshot. Each top-level weight file must link to an immutable blob
-named by its SHA-256. Use ``model.safetensors`` alone or exactly the shards listed in
-``model.safetensors.index.json``.
+- **Slime** reuses converted weights for the same checkpoint and parallel layout with standard Megatron initialization.
+- **SGLang and vLLM** share the original files. Slime can also load them. If you filter engine plugins, include ``reef``.
 
-- **Slime training** reuses converted Megatron shards when the source and parallel layout match.
-  Custom Megatron initialization hooks skip the cache.
-- **SGLang and vLLM** share the original files across their default safetensors loaders. This includes
-  managed engines, Slime's SGLang rollouts and standalone ``reef serve --inference.backend sglang``
-  or ``reef serve --inference.backend vllm``. If you set ``VLLM_PLUGINS`` or standalone
-  ``SGLANG_PLUGINS``, include ``reef``.
-- **Tinker and Spindle** manage training weights outside Reef. Hosted samplers and proxies also
-  load no weights in Reef. A Reef engine serving the same model can still use the cache.
+Look for ``CPU model cache hit`` or ``CPU model cache shard hit`` in the next job's logs.
+If the cache is busy or memory is low, Reef loads the source weights.
 
-Slime can convert cached serving files. A serving engine needs the original files and can replace
-idle training shards with them. Budget for one of these forms at a time. Reef checks shared memory
-space and aims to leave 25% of host memory and each visible cgroup v2 memory limit available.
-It rechecks during a fill because other processes can allocate memory concurrently.
-
-Start two jobs on the same host with the same snapshot. Look for ``CPU model cache fill`` and then
-``CPU model cache hit`` in worker logs, or ``CPU model cache shard fill`` and ``CPU model cache shard hit``
-for converted shards. A ``bypass`` gives the reason a worker used its normal loader.
+To disable caching, set ``REEF_CPU_MODEL_CACHE=0`` before starting workers. Existing files
+remain until replacement or unmount.
 
 Restart and recovery
 --------------------
