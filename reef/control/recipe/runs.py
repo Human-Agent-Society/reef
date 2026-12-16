@@ -591,13 +591,7 @@ class StepRunner(RecipeAlgorithm):
                         tree.cursor = fire.cursor
                         decisions.extend(self.start(run, tree, fire.request_id, trigger.name, fire.inputs, "trigger"))
             elif first_tick:
-                decisions.extend(
-                    self.asked(attempt, attempt.step)
-                    for attempt in run.attempts()
-                    if attempt.status == "running"
-                    and attempt.step
-                    and (not attempt.request_id or attempt.early_stop_reason)
-                )
+                decisions.extend(self.pending_calls(run))
             return tuple(decisions)
 
         for attempt in run.attempts():
@@ -643,7 +637,7 @@ class StepRunner(RecipeAlgorithm):
 
     def store(self, run: RunState) -> tuple[RecipeDecision, ...]:
         if run.next_number is not None:
-            # Keep the oldest live step visible to serial clients. Drain siblings before exposing retry.
+            # Keep the oldest running step visible to serial clients.
             attempts = sorted(run.attempts(), key=lambda item: (item.status == "paused", item.number))
             primary = attempts[0]
             tree = self.tree(run)
@@ -656,6 +650,14 @@ class StepRunner(RecipeAlgorithm):
                 raise ValueError("parallel recipe state exceeds the size limit")
         self.run = run
         return (PutState(self.key, run.to_json()),)
+
+    def pending_calls(self, run: RunState) -> tuple[RecipeDecision, ...]:
+        """Restore calls still awaiting a response, including pending cancellations."""
+        return tuple(
+            self.asked(attempt, attempt.step)
+            for attempt in run.attempts()
+            if attempt.status == "running" and attempt.step and (not attempt.request_id or attempt.early_stop_reason)
+        )
 
     def asked(self, run: RunState, step: Step) -> RecipeDecision:
         call_id = call_id_for(self.key, run)
@@ -973,7 +975,7 @@ class StepRunner(RecipeAlgorithm):
                 raise ValueError("stop applies to the entire recipe tree and cannot target a child run")
         if "expected_step" in args and (policy is not None or command == "step"):
             expected = args.pop("expected_step")
-            if command == EARLY_STOP and type(expected) is int:
+            if command in (EARLY_STOP, RETRY) and type(expected) is int:
                 for peer in run.peers:
                     if peer.number == expected:
                         run = run.focus(peer)
@@ -997,6 +999,12 @@ class StepRunner(RecipeAlgorithm):
                 return ()
             stopping = replace(run, early_stop_reason=reason)
             return (*self.store(stopping), self.asked(stopping, run.step))
+        if policy is not None and command == RETRY and (run.peers or "expected_attempt" in args):
+            if set(arguments) != {"expected_run_id", "expected_step", "expected_attempt"}:
+                raise ValueError("a concurrent retry requires expected_run_id, expected_step and expected_attempt")
+            attempt = args.pop("expected_attempt")
+            if type(attempt) is not int or attempt != run.attempt:
+                raise ValueError("expected_attempt must match the paused attempt")
         if policy is not None and command in (STOP, RETRY, RESTART) and args:
             raise ValueError(f"{command} takes only run and step guards")
         if command == RETRY:
@@ -1007,9 +1015,11 @@ class StepRunner(RecipeAlgorithm):
                 tree.actions += 1
                 run = replace(run, procedure=tree.snapshot())
             retried = replace(run, status="running", reason=None, attempt=run.attempt + 1)
+            # A retry can be the first event after restore, before the first clock tick.
+            pending = () if self.ready else self.pending_calls(run)
             decision = self.asked(retried, step)
             self.ready = True
-            return (*self.store(retried), decision)
+            return (*self.store(retried), *pending, decision)
         if command == STOP:
             if run.status not in ("running", "waiting", "paused"):
                 raise ValueError(f"the procedure is {run.status} already")
@@ -1095,7 +1105,7 @@ class StepRunner(RecipeAlgorithm):
                 available.add(RESTART)
             if run.early_stop_reason is None and self.can_stop_early(run, active):
                 available.add(EARLY_STOP)
-            if run.status == "paused":
+            if run.status == "paused" or any(peer.status == "paused" for peer in run.peers):
                 available.add(RETRY)
             if run.peers:
                 for peer, item in zip(run.peers, state["peers"], strict=True):

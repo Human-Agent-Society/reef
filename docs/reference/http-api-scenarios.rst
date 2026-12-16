@@ -410,14 +410,14 @@ returns 400 without using the request ID.
 For other commands on named recipes, guard the request with ``arguments.expected_run_id`` for the active
 call and ``arguments.expected_step`` for its step number. Read the current values from
 ``status.procedure.procedure.active_run_id`` and ``status.procedure.number``. Supply both guards for ``early_stop``
-and for an additional ``step`` while running. Otherwise the guards are optional.
+and for an additional ``step`` while running. A concurrent ``retry`` requires the three guards below.
 Omit ``expected_run_id`` when there is no active call. A delayed command with a stale guard fails.
 
 - ``step`` gives a waiting ``Directed`` call its next ``kind`` and ``request``, with an optional ``note``.
   A running named recipe that advertises ``step`` can also accept independent work. Use the primary
   step number as the guard. Read the new status after each submission. The primary step is the
   oldest running step. Other attempts appear in ``peers`` with their own number, attempt and status.
-  If one fails, remaining work continues before the runner offers ``retry``. Wait for all steps before finishing.
+  If one fails, other steps continue. Wait for all steps before finishing.
   ``finish`` ends that call with a required ``reason``. A waiting parent then resumes.
 - ``early_stop`` requests cancellation of one running training or evaluation attempt. Use it only when
   ``available_commands`` lists it for the primary step or a peer allows it. Supply ``expected_run_id``, ``expected_step``, ``expected_attempt`` (the
@@ -427,6 +427,10 @@ Omit ``expected_run_id`` when there is no active call. A delayed command with a 
   the reason. The recipe receives the confirmed outcome. If normal completion wins, it receives that
   result instead. Check the run again if the response is lost.
 - ``retry`` makes a new attempt at a paused step and uses one more action. It can start a new job.
+  When ``peers`` is nonempty, supply ``expected_run_id``, ``expected_step`` and ``expected_attempt``.
+  Use the number and attempt of the paused step, even if the primary step is running.
+  A stale attempt or a running target is rejected. Only the selected attempt number increases.
+  For a single step the guards remain optional. If you supply the attempt, include all three guards.
 - ``stop`` stops the entire tree. If you supply ``expected_run_id``, the root must be active and the
   ID must match it. A child ID is refused. To stop the whole tree while a child is active, omit
   ``expected_run_id``. Cancel work already in progress separately.
