@@ -901,7 +901,7 @@ class Dispatcher(
             "text": action.reason,
             "session": MANAGER_SESSION,
             "artifact_id": view.training_start or "",
-            "samples": list(action.samples),
+            "sets": [source.selector() for source in action.sets],
         }
         if action.parameters:
             payload["parameters"] = dict(action.parameters)

@@ -17,11 +17,12 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import RunContext, object_copy
 from reef.core.evaluation import ArtifactEvaluationSettings, RolloutScores, mean_score
 from reef.core.plugins import PluginConfigError
+from reef.core.training_request import TrainingSource, request_sets
 from reef.core.values import JsonValue, require_text
 
 
 def distinct_names(value: object, field: str) -> tuple[str, ...]:
-    """Check and copy the ordered list of candidate names or sample IDs."""
+    """Check and copy the ordered list of candidate names."""
     if not isinstance(value, list) or not value:
         raise ValueError(f"{field} must be a non-empty list")
     names = tuple(require_text(name, field) for name in value)
@@ -78,23 +79,30 @@ async def evaluate_artifact(
     }
 
 
+def training_sets(value: object) -> tuple[TrainingSource, ...]:
+    sets = request_sets(value)
+    if not sets:
+        raise ValueError("supply trajectory sets or benchmarks")
+    return sets
+
+
 @dataclass(frozen=True, kw_only=True)
 class TrainAndScore(Recipe):
-    """Train once on the configured sample IDs with optional backend parameters, then score the new artifact.
+    """Train once on the configured sets with optional backend parameters, then score the new artifact.
 
     A parent supplies ``start`` and ``evaluation``. The child returns artifact_id, evaluation_id and mean_score.
     """
 
-    sample_ids: tuple[str, ...]
+    sets: tuple[TrainingSource, ...]
     parameters: dict[str, JsonValue]
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         try:
-            if set(config) - {"samples", "parameters"}:
-                raise ValueError("TrainAndScore takes samples and optional parameters")
+            if set(config) - {"sets", "parameters"}:
+                raise ValueError("TrainAndScore takes sets and optional parameters")
             return cls(
-                sample_ids=distinct_names(config.get("samples"), "samples"),
+                sets=training_sets(config.get("sets")),
                 parameters=object_copy(config.get("parameters", {})),
             )
         except ValueError as exc:
@@ -103,15 +111,17 @@ class TrainAndScore(Recipe):
     async def run(self, ctx: RunContext) -> JsonValue:
         start = require_text(ctx.inputs.get("start"), "start")
         evaluation = evaluation_request(ctx.inputs.get("evaluation"))
-        if "samples" in ctx.inputs and ctx.inputs["samples"] != list(self.sample_ids):
-            raise ValueError("the requested samples differ from TrainAndScore's configured samples")
+        if ctx.inputs.keys() & {"sample_ids", "samples"}:
+            raise ValueError("select training data with sets")
+        if "sets" in ctx.inputs and training_sets(ctx.inputs["sets"]) != self.sets:
+            raise ValueError("the requested sets differ from the configured sets")
         job = await ctx.train(
             {
                 "text": "Train one research candidate",
                 "session": "",
                 "artifact_id": "",
                 "train_from": start,
-                "samples": list(self.sample_ids),
+                "sets": [source.selector() for source in self.sets],
                 "parameters": self.parameters,
             }
         )
@@ -124,7 +134,7 @@ class AutoResearcher(Recipe):
     """Score the input artifact ``start``, then call the named candidates in order with the same start and evaluation.
 
     Config holds a nonempty list of distinct child names, one evaluation request without an artifact and an
-    optional finite target_score. For a plain weight recipe, supply samples in the config or the run inputs.
+    optional finite target_score. For a plain weight recipe, supply sets in the config or the run inputs.
     The parent scores each trained artifact unless the child already scored it, as TrainAndScore does.
     At the target or the end of the list, return the highest scoring entry and all the results in order.
     Ties keep the earlier entry. A null recipe names the baseline.
@@ -133,18 +143,18 @@ class AutoResearcher(Recipe):
     candidates: tuple[str, ...]
     evaluation: dict[str, JsonValue]
     target_score: float | None = None
-    sample_ids: tuple[str, ...] | None = None
+    sets: tuple[TrainingSource, ...] | None = None
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         try:
-            if set(config) - {"candidates", "evaluation", "target_score", "samples"}:
-                raise ValueError("AutoResearcher takes candidates, evaluation and optional target_score and samples")
+            if set(config) - {"candidates", "evaluation", "target_score", "sets"}:
+                raise ValueError("AutoResearcher takes candidates, evaluation and optional target_score and sets")
             return cls(
                 candidates=distinct_names(config.get("candidates"), "candidates"),
                 evaluation=evaluation_request(config.get("evaluation")),
                 target_score=score_value(config["target_score"], "target_score") if "target_score" in config else None,
-                sample_ids=distinct_names(config["samples"], "samples") if "samples" in config else None,
+                sets=training_sets(config["sets"]) if "sets" in config else None,
             )
         except ValueError as exc:
             raise PluginConfigError(f"invalid AutoResearcher config: {exc}") from exc
@@ -152,14 +162,15 @@ class AutoResearcher(Recipe):
     async def run(self, ctx: RunContext) -> JsonValue:
         start = require_text(ctx.inputs.get("start"), "start")
         inputs: dict[str, JsonValue] = {"start": start, "evaluation": self.evaluation}
-        sample_ids = self.sample_ids
-        for key in ("samples", "sample_ids"):
-            if key in ctx.inputs:
-                if sample_ids is not None:
-                    raise ValueError("supply samples once, in the recipe or the run inputs")
-                sample_ids = distinct_names(ctx.inputs[key], key)
-        if sample_ids is not None:
-            inputs["samples"] = list(sample_ids)
+        if ctx.inputs.keys() & {"samples", "sample_ids"}:
+            raise ValueError("select training data with sets")
+        sets = self.sets
+        if "sets" in ctx.inputs:
+            if sets is not None:
+                raise ValueError("supply sets once, in the recipe or the run inputs")
+            sets = training_sets(ctx.inputs["sets"])
+        if sets is not None:
+            inputs["sets"] = [source.selector() for source in sets]
         best = await evaluate_artifact(ctx, start, self.evaluation)
         best["recipe"] = None
         best_score = score_value(best["mean_score"], "mean_score")

@@ -603,20 +603,20 @@ class Samples(StateOnly):
 
 
 def test_sample_trigger_only_consumes_new_ids_on_a_start() -> None:
-    trigger = {"name": "study", "new_samples": 2}
+    trigger = {"name": "study", "new_samples": 2, "inputs": {"sets": [{"name": "data"}]}}
     recipe = runner(trigger=trigger)
     control = Samples()
     assert control.give(recipe, TimePassed(1)) == []
     control.ids = ("a", "b")
     [first] = control.give(recipe, TimePassed(31))
-    assert control.stored["recipe_runs"]["procedure"]["runs"][0]["inputs"] == {"sample_ids": ["a", "b"]}
+    assert control.stored["recipe_runs"]["procedure"]["runs"][0]["inputs"] == trigger["inputs"]
     control.ids = ("a", "b", "c", "d")
     assert control.give(recipe, TimePassed(61)) == []
     control.give(recipe, CallFinished(first.call_id, result={"mean_score": 1.0}))
     restored = runner(trigger=trigger)
     [second] = control.give(restored, TimePassed(91))
     assert second.call_id != first.call_id
-    assert control.stored["recipe_runs"]["procedure"]["runs"][0]["inputs"] == {"sample_ids": ["c", "d"]}
+    assert control.stored["recipe_runs"]["procedure"]["runs"][0]["inputs"] == trigger["inputs"]
     control.give(restored, CallFinished(second.call_id, result={"mean_score": 1.0}))
     assert control.give(restored, TimePassed(121)) == []
 
@@ -700,7 +700,7 @@ def running_experiment(training=False):
     control = StateOnly()
     recipe = runner(**EXPERIMENT)
     control.give(recipe, start())
-    train = {"kind": "train", "request": {"text": "fit", "session": "", "artifact_id": "", "samples": ["x"]}}
+    train = {"kind": "train", "request": {"text": "fit", "session": "", "artifact_id": "", "sets": [{"name": "x"}]}}
     [asked] = control.give(recipe, CommandGiven("step", train if training else SCORE))
     state = recipe.status()["procedure"]
     guard = {

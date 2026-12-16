@@ -17,9 +17,9 @@ class Study(Recipe):
         return cls()
 
     async def run(self, ctx: RunContext) -> JsonValue:
-        first = await ctx.run_recipe("fit", {"start": ctx.inputs["start"], "samples": ["first"]})
+        first = await ctx.run_recipe("fit", {"start": ctx.inputs["start"], "sets": [{"name": "first"}]})
         assert isinstance(first, dict)
-        return await ctx.run_recipe("fit", {"start": first["artifact_id"], "samples": ["second"]})
+        return await ctx.run_recipe("fit", {"start": first["artifact_id"], "sets": [{"name": "second"}]})
 
 
 class Experiment(Directed):

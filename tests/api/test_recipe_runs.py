@@ -10,7 +10,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.recipe_files import SFT_MOUNT
 from tests.support.training_deployment import LocalRuntime
-from tests.support.trajectory_uploads import HEADERS, TOKEN, atif, upload_trajectories
+from tests.support.trajectory_uploads import DATA, HEADERS, TOKEN, atif, upload_trajectories
 
 from reef.artifact import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
@@ -73,6 +73,8 @@ async def upload_example(client: TestClient, name: str) -> None:
     trajectory["steps"].append({"step_id": 2, "source": "agent", "message": "answer"})
     response = await upload_trajectories(client, HEADERS, lines=(json.dumps(trajectory) + "\n").encode())
     assert response.status == 201, await response.text()
+    selection = {"ids": [name], "patch": {"trajectory_sets": [name]}}
+    assert (await client.post(f"{DATA}/metadata", headers=HEADERS, json=selection)).status == 200
 
 
 async def command(client: TestClient, verb: str, **arguments: Any) -> dict[str, Any]:
@@ -182,7 +184,7 @@ def test_a_child_retries_after_a_service_restart_without_repeating_the_first_job
             assert (await response.json())["recipe"] == MOUNT
 
             # A live request cannot use an unselected candidate to sidestep the publication guard.
-            live = {"text": "Train a live job", "session": "", "artifact_id": "", "samples": ["first"]}
+            live = {"text": "Train a live job", "session": "", "artifact_id": "", "sets": [{"name": "first"}]}
             response = await client.post("/reef/train", headers=HEADERS, json={**live, "train_from": first_id})
             assert response.status == 400 and "isolated candidate" in await response.text()
             # Explicitly serving a candidate leaves the next ordinary job's default start unchanged.

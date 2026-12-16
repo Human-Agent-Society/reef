@@ -74,7 +74,8 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
                 dispatcher.registry.get("s").trainer.set_training_mode("manual")
             await upload_trajectories(client, HEADERS, "t2", "t3")
             for body in (
-                train_body("r0", "missing"),
+                train_body("r0", "t1"),
+                {**train_body("r0"), "sample_ids": ["t1"]},
                 {**train_body("r0"), "samples": []},
                 train_body("r0"),
                 {**train_body("r0"), "samples": ["t1", "t1"]},
@@ -82,8 +83,17 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
                 refused = await client.post("/reef/train", headers=train, json=body)
                 assert refused.status == 400, await refused.text()
 
-            # The job trains the named samples in store order; the others wait.
-            trained = await client.post("/reef/train", headers=train, json=train_body("r1", "t3", "t1"))
+            for name, selected in (("one", ["t1", "t3"]), ("again", ["t1"])):
+                patch = {"ids": selected, "patch": {"trajectory_sets": [name, "one"] if name == "again" else [name]}}
+                assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=patch)).status == 200
+            for key in ("samples", "sample_ids", "sources"):
+                for ids_field in ([], ["t1"]):
+                    bad = {**train_body("invalid"), key: ids_field, "sets": [{"name": "one"}]}
+                    assert (await client.post("/reef/train", headers=train, json=bad)).status == 400
+            # The job trains the set in store order. The other sample waits.
+            trained = await client.post(
+                "/reef/train", headers=train, json={**train_body("r1"), "sets": [{"name": "one"}]}
+            )
             assert trained.status == 200, await trained.text()
             async with asyncio.timeout(20):
                 while not recipe.batches:
@@ -98,7 +108,9 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
                     await asyncio.sleep(0.01)
             assert counts == {"t1": {"": 1}, "t2": {}, "t3": {"": 1}}
             # A trained sample can train again.
-            again = await client.post("/reef/train", headers=train, json=train_body("r2", "t1"))
+            again = await client.post(
+                "/reef/train", headers=train, json={**train_body("r2"), "sets": [{"name": "again"}]}
+            )
             assert again.status == 200, await again.text()
             async with asyncio.timeout(20):
                 while len(recipe.batches) < 2:
@@ -128,8 +140,12 @@ def test_a_request_trains_the_trajectories_of_the_sets_that_it_names(tmp_path):
                 refused = await client.post("/reef/train", headers=train, json={**train_body("r0"), "sets": sets})
                 assert refused.status == 400, sets
 
-            # The request trains its named samples and the set's trajectories, each once, in store order.
-            body = {**train_body("r1", "t4", "t1"), "sets": [{"name": "day-1"}]}
+            # Overlapping sets count a shared member only once in the job.
+            more = {"ids": ["t1", "t4"], "patch": {"trajectory_sets": ["day-2"]}}
+            assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=more)).status == 200
+            both = {"ids": ["t1"], "patch": {"trajectory_sets": ["day-1", "day-2"]}}
+            assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=both)).status == 200
+            body = {**train_body("r1"), "sets": [{"name": "day-1"}, {"name": "day-2"}]}
             trained = await client.post("/reef/train", headers=train, json=body)
             assert trained.status == 200, await trained.text()
             # A resend keeps the samples of the first send, also after the set changed.
@@ -137,7 +153,7 @@ def test_a_request_trains_the_trajectories_of_the_sets_that_it_names(tmp_path):
             assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=joined)).status == 200
             again = await client.post("/reef/train", headers=train, json=body)
             assert (again.status, (await again.json())["agent_record_id"]) == (200, "r1")
-            other = {**body, "samples": ["t2"]}
+            other = {**body, "sets": [{"name": "day-2"}]}
             assert (await client.post("/reef/train", headers=train, json=other)).status == 409
             async with asyncio.timeout(20):
                 while not recipe.batches:
@@ -145,13 +161,22 @@ def test_a_request_trains_the_trajectories_of_the_sets_that_it_names(tmp_path):
             assert [sample.trajectory["session_id"] for sample in recipe.batches[0].samples] == ["t1", "t3", "t4"]
 
             # The request listing shows each request with its state; a cancelled one keeps its error.
-            waiting = await client.post("/reef/train", headers=train, json=train_body("r2", "t2"))
+            waiting = await client.post(
+                "/reef/train", headers=train, json={**train_body("r2"), "sets": [{"name": "day-1"}]}
+            )
             assert waiting.status == 200, await waiting.text()
             cancelled = await client.post("/reef/scenarios/s/requests/r2/cancel", headers=AUTH, json={})
             assert cancelled.status == 200, await cancelled.text()
             listing = await (await client.get("/reef/scenarios/s/requests", headers=AUTH)).json()
             first, second = listing["requests"]
             assert (first["id"], first["sample_count"], first["state"] in ("queued", "consumed")) == ("r1", 3, True)
+            assert first["sources"] == [
+                {"kind": "set", "name": "day-1", "count": 2},
+                {"kind": "set", "name": "day-2", "count": 2},
+            ]
+            changed = {**body, "sets": [{"name": "another"}]}
+            assert (await client.post("/reef/train", headers=train, json=changed)).status == 409
+            assert second["sources"] == [{"kind": "set", "name": "day-1", "count": 3}]
             assert (second["id"], second["state"], second["error"]) == ("r2", "failed", "cancelled by request")
             assert (await client.get("/reef/scenarios/missing/requests", headers=AUTH)).status == 404
 

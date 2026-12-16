@@ -28,7 +28,7 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import Await, Checkpoint, Finish, RunContext, Step, StepKind
 from reef.core.evaluation import request_settings
 from reef.core.plugins import PluginConfigError
-from reef.core.training_request import TrainingRequest, request_sets
+from reef.core.training_request import TrainingRequest
 from reef.core.values import JsonValue
 
 STEP, FINISH = "step", "finish"
@@ -260,8 +260,7 @@ class Directed(Recipe):
                 raise ValueError(
                     f"the procedure took its {max_iterations} trainings: score the last artifact or finish"
                 )
-            TrainingRequest.from_json(request)
-            request_sets(request.get("sets"))
+            TrainingRequest.from_command(request)
         taken = Step(kind, request)
         iteration = trainings + 1 if kind == "train" else ended + 1
         entry = {

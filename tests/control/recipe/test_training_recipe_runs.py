@@ -14,7 +14,7 @@ from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 from reef.train.objectives import WeightAlgorithm, class_reference
 
 pytestmark = pytest.mark.unit
-INPUTS: dict[str, JsonValue] = {"start": "a0", "samples": ["one", "two"]}
+INPUTS: dict[str, JsonValue] = {"start": "a0", "sets": [{"name": "one"}, {"name": "two"}]}
 
 
 class TinkerMethod(WeightAlgorithm):
@@ -37,7 +37,7 @@ def test_a_weight_recipe_runs_its_own_objective_and_returns_only_the_completed_j
     assert isinstance(action, Step) and action.kind == "train"
     request = TrainingRequest.from_json(action.request)
     assert request.train_from == "a0"
-    assert request.samples == ("one", "two")
+    assert action.request["sets"] == INPUTS["sets"] and "samples" not in action.request
     assert request.parameters == {"objective": "sft", "learning_rate": 0.0001}
     assert "isolated" not in action.request
     result: dict[str, JsonValue] = {"request_id": "r", "job_id": "j", "artifact_id": "a1", "metrics": {"loss": 1.2}}
@@ -78,20 +78,20 @@ def test_a_full_request_can_select_trajectory_sets_without_guessing_the_kind() -
 @pytest.mark.parametrize("kind", ["task", "trajectory"])
 def test_a_known_kind_uses_exactly_its_parameters(kind: SampleKind) -> None:
     recipe = WeightTrainingRecipe(job_parameters={"objective": "method"}, job_parameter_kinds=(kind,))
-    inputs: dict[str, JsonValue] = {"start": "a0", "sample_ids": ["new"]}
+    inputs: dict[str, JsonValue] = {"start": "a0", "sets": [{"benchmark" if kind == "task" else "name": "new"}]}
     action = advance(recipe, RunContext(inputs, sample_kind=kind), [])
-    assert isinstance(action, Step) and action.request["samples"] == ["new"]
+    assert isinstance(action, Step) and action.request["sets"] == inputs["sets"]
     assert action.request["parameters"] == {"objective": "method"}
     other: SampleKind = "task" if kind == "trajectory" else "trajectory"
-    with pytest.raises(ValueError, match="no training parameters"):
+    with pytest.raises(ValueError, match="trainer cannot train"):
         advance(recipe, RunContext(inputs, sample_kind=other), [])
-    with pytest.raises(ValueError, match="unknown sample kind"):
-        advance(recipe, inputs, [])
+    assert advance(recipe, inputs, []) == action
 
 
 def test_a_task_recipe_requires_a_task_only_trainer() -> None:
     recipe = TaskRecipe()
-    action = advance(recipe, RunContext(INPUTS, sample_kind="task"), [])
+    inputs: dict[str, JsonValue] = {"start": "a0", "sets": [{"benchmark": "train"}]}
+    action = advance(recipe, RunContext(inputs, sample_kind="task"), [])
     assert isinstance(action, Step) and action.request["parameters"] == {"objective": "method"}
     with pytest.raises(ValueError, match="task-only"):
         advance(recipe, INPUTS, [])

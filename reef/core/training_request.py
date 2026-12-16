@@ -49,8 +49,8 @@ def parse_client(value: object) -> ClientReport:
 
 def request_parameter(request: TrainingRequest) -> dict[str, Any]:
     """``request`` as the ``request`` job parameter of a stage that reads training requests: its ID and its fields
-    without ``samples``, which the job data directory holds."""
-    fields = {key: value for key, value in request.to_json().items() if key != "samples"}
+    without the sample IDs or their source positions."""
+    fields = {key: value for key, value in request.to_json().items() if key not in ("samples", "sources")}
     return {"id": request.id, **fields}
 
 
@@ -66,50 +66,117 @@ def request_from_parameters(parameters: Mapping[str, Any]) -> TrainingRequest | 
 
 
 @dataclass(frozen=True)
-class TrainingRequestSet:
-    """A trajectory set that the body of ``POST /reef/train`` names in ``sets``.
+class TrainingSource:
+    """One selector of a training request.
 
-    Values: ``name`` is a non-empty set name. ``scenario`` is None or a non-empty scenario name. The value stands for
-    the trajectory items of the training scenario's owner whose metadata ``trajectory_sets`` holds ``name``, only
-    those that ``scenario`` uses when it is not None.
+    Values: a trajectory set has a name and an optional scenario filter. A benchmark has a name.
+    Both refer to the scenario owner's store. A benchmark selects its training uses in the active scenario.
 
-    JSON keys:
-
-    - ``name`` (string): the set's name; not empty.
-    - ``scenario`` (string): the scenario whose items of the set count. Missing, null or empty reads as None.
-
-    Purpose: ``request_sets`` reads them from the body, and ``reef.control.ingest.file_request`` adds the IDs of their
-    items to the request's ``samples``. A queued request holds no set, only the samples.
+    Purpose: admission records which selected IDs each source contributed. Job listings repeat the
+    selectors with counts, without exposing IDs or depending on current membership.
     """
 
+    kind: str
     name: str
     scenario: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.name:
-            raise MessageError("a set's name must be a non-empty string")
-        if self.scenario == "":
-            raise MessageError("a set's scenario must be None or a non-empty string")
+        if self.kind not in ("set", "benchmark"):
+            raise MessageError("unknown training source")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise MessageError("a set or benchmark needs a non-empty name")
+        if self.scenario is not None and (
+            self.kind != "set" or not isinstance(self.scenario, str) or not self.scenario
+        ):
+            raise MessageError("only a trajectory set can name a non-empty scenario")
+
+    def selector(self) -> dict[str, JsonValue]:
+        """The public selector. Only the queue stores the positions of resolved samples."""
+        if self.kind == "benchmark":
+            return {"benchmark": self.name}
+        return {"name": self.name, **({"scenario": self.scenario} if self.scenario else {})}
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            **({"scenario": self.scenario} if self.scenario else {}),
+        }
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> Self:
+        return cls(value.get("kind", ""), value.get("name", ""), value.get("scenario"))
 
 
-def request_sets(value: object) -> tuple[TrainingRequestSet, ...]:
-    """The sets of the ``sets`` key of a ``POST /reef/train`` body: none for a missing or null value, else a non-empty
-    list of distinct ``TrainingRequestSet`` objects in JSON. Raise ``MessageError`` for another value."""
+def command_sets(body: Mapping[str, Any]) -> tuple[TrainingSource, ...]:
+    """Validate selectors before a recipe step or an external command can supply inputs."""
+    if body.keys() & {"samples", "sample_ids", "sources", "datasets", "task_datasets"}:
+        raise MessageError("select training data with sets, using trajectory sets or benchmarks")
+    if "sets" in body and body["sets"] is None:
+        raise MessageError("sets must be a non-empty list")
+    return request_sets(body.get("sets"))
+
+
+def request_sets(value: object) -> tuple[TrainingSource, ...]:
+    """The distinct selectors of a train call. Tasks always use the training scenario's train split."""
     if value is None:
         return ()
     if not isinstance(value, list) or not value:
-        raise MessageError("sets must be a non-empty list of {name, scenario?}")
-    sets: list[TrainingRequestSet] = []
+        raise MessageError("sets must be a non-empty list")
+    sets: list[TrainingSource] = []
     for chosen in value:
-        if not isinstance(chosen, Mapping) or not isinstance(chosen.get("name"), str):
-            raise MessageError("each set must be {name, scenario?} with a string name")
-        scenario = chosen.get("scenario")
-        if scenario is not None and not isinstance(scenario, str):
-            raise MessageError("a set's scenario must be a string")
-        sets.append(TrainingRequestSet(chosen["name"], scenario or None))
+        if not isinstance(chosen, Mapping):
+            raise MessageError("each set must be an object")
+        if set(chosen) == {"benchmark"}:
+            sets.append(TrainingSource("benchmark", chosen["benchmark"]))
+        elif "name" in chosen and chosen.keys() <= {"name", "scenario"}:
+            scenario = chosen.get("scenario")
+            sets.append(TrainingSource("set", chosen["name"], None if scenario == "" else scenario))
+        else:
+            raise MessageError("each set must name a trajectory set or benchmark")
     if len(set(sets)) != len(sets):
         raise MessageError("sets must not name one set twice")
+    if len({source.kind for source in sets}) > 1:
+        raise MessageError("sets cannot mix trajectories and tasks")
     return tuple(sets)
+
+
+# Positions point into the request's distinct sample IDs. Overlapping sources share positions.
+SourceMembers = tuple[tuple[TrainingSource, tuple[int, ...]], ...]
+SourceCounts = tuple[tuple[TrainingSource, int], ...]
+
+
+def read_members(value: object, size: int) -> SourceMembers:
+    """Read a stored selection. Each source is non-empty and their union covers every sample."""
+    if not isinstance(value, list) or not value:
+        raise MessageError("sources must be a non-empty list")
+    members: dict[TrainingSource, tuple[int, ...]] = {}
+    covered: set[int] = set()
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise MessageError("a source must be an object")
+        source = TrainingSource.from_json(entry)
+        positions = entry.get("positions")
+        if (
+            source in members
+            or not isinstance(positions, list)
+            or not positions
+            or any(type(index) is not int or not 0 <= index < size for index in positions)
+            or len(set(positions)) != len(positions)
+        ):
+            raise MessageError("invalid source positions")
+        members[source] = tuple(positions)
+        covered.update(positions)
+    if len(covered) != size:
+        raise MessageError("sources must cover all samples")
+    return tuple(members.items())
+
+
+def source_fields(counts: SourceCounts) -> dict[str, JsonValue]:
+    """Omit sources for an older request with no saved selection."""
+    if not counts:
+        return {}
+    return {"sources": [{**source.to_json(), "count": count} for source, count in counts]}
 
 
 @dataclass(frozen=True)
@@ -117,9 +184,8 @@ class TrainingRequest(Message):
     """The payload of a ``training_requests`` item: what a person asks one training of the scenario to change.
 
     The JSON holds every field but ``id``, the request ID, because the item ID is the request ID; ``request_of`` sets
-    it, and it is empty when the caller gave none. ``from_json`` also checks the body of ``POST /reef/train``: it
-    ignores keys that are not listed here, such as an ``id`` that a client sent, and ``sets``, which control reads
-    with ``request_sets`` and adds to ``samples`` before it queues the request.
+    it, and it is empty when the caller gave none. ``from_command`` checks the external request. Control
+    resolves its sets and records their membership before it queues this internal message.
 
     JSON keys:
 
@@ -137,6 +203,9 @@ class TrainingRequest(Message):
       ``MAX_PARAMETERS_BYTES`` bytes of JSON. Left out when empty; missing reads as ``{}``.
     - ``samples`` (list of string): the distinct non-empty IDs of the samples that the request's job trains; not empty
       when present. Left out when empty; missing reads as none.
+    - ``sources`` (list of object): control's snapshot. Each entry gives the source ``kind`` (set or
+      benchmark), its ``name``, optional set ``scenario`` and non-empty
+      ``positions`` (distinct zero-based indices in ``samples``). Sources can overlap. Missing on old requests.
     - ``train_from`` (string): the non-empty ID of the artifact that the request's job starts from. Left out when
       null; when it is missing, the job starts from the scenario's training start.
     - ``isolated`` (boolean): true for a recipe's candidate job. Requires ``train_from``. Its checkpoints
@@ -158,10 +227,21 @@ class TrainingRequest(Message):
     samples: tuple[str, ...] = ()
     train_from: str | None = None
     isolated: bool = False
+    sources: SourceMembers = ()
+
+    @property
+    def source_counts(self) -> SourceCounts:
+        return tuple((source, len(positions)) for source, positions in self.sources)
+
+    @classmethod
+    def from_command(cls, body: Mapping[str, Any], *, request_id: str = "") -> tuple[Self, tuple[TrainingSource, ...]]:
+        """Parse a public or recipe command. Only persisted messages can contain resolved input IDs."""
+        sets = command_sets(body)
+        return cls.from_json(body, request_id=request_id), sets
 
     @classmethod
     def from_json(cls, value: Mapping[str, Any], *, request_id: str = "") -> Self:
-        """Check a request body and build the request, with ``request_id`` as its ID.
+        """Read a stored request or the fields checked by ``from_command``, with ``request_id`` as its ID.
 
         Keys that are not fields, such as an ``id`` that a client sent, are ignored. The text is kept as it is,
         missing ``requires`` give none, and a ``client`` report keeps only the entries that fit its shape. Every
@@ -217,6 +297,7 @@ class TrainingRequest(Message):
             samples=tuple(samples),
             train_from=train_from,
             isolated=isolated,
+            sources=read_members(value["sources"], len(samples)) if "sources" in value else (),
         )
 
     def to_json(self) -> dict[str, JsonValue]:
@@ -233,6 +314,11 @@ class TrainingRequest(Message):
             **({"client": client} if client else {}),
             **({"parameters": dict(self.parameters)} if self.parameters else {}),
             **({"samples": list(self.samples)} if self.samples else {}),
+            **(
+                {"sources": [{**source.to_json(), "positions": list(indices)} for source, indices in self.sources]}
+                if self.sources
+                else {}
+            ),
             **({"train_from": self.train_from} if self.train_from else {}),
             **({"isolated": True} if self.isolated else {}),
         }

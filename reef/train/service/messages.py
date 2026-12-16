@@ -25,6 +25,7 @@ from reef.core.messages import (
     read_text,
     read_texts,
 )
+from reef.core.training_request import SourceCounts, TrainingSource, source_fields
 from reef.core.values import JsonValue
 from reef.storage.data.job_data import JobDataKind
 from reef.storage.data.store import DataStore
@@ -67,6 +68,21 @@ class JobRequestSummary(Message):
         return cls(read_text(value, "id"), read_string(value, "text"), read_object(value, "parameters", {}))
 
 
+def read_source_counts(value: object) -> SourceCounts:
+    """Read only the summary. A job need not retain the request queue item."""
+    if not isinstance(value, list) or not value:
+        raise MessageError("sources must be a non-empty list")
+    counts: dict[TrainingSource, int] = {}
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise MessageError("each source must be an object")
+        source = TrainingSource.from_json(entry)
+        if source in counts:
+            raise MessageError("duplicate training source")
+        counts[source] = read_int(entry, "count", minimum=1)
+    return tuple(counts.items())
+
+
 @dataclass(frozen=True)
 class JobPayload(Message):
     """The payload of a ``jobs`` item: one training job for the training service to run.
@@ -82,6 +98,8 @@ class JobPayload(Message):
       ``uri`` and ``key`` (non-empty strings), ``sample_count`` (integer from 0) and ``kind`` (``"trajectory"``,
       ``"task"``, or null for data without samples). Each of these keys must be present.
     - ``parameters`` (object): the job's training parameters.
+    - ``sources`` (list of object): the request's selectors (kind, name and scenario when applicable) with a
+      positive ``count`` each. Absent for automatic jobs, old jobs and requests with no samples.
     - ``request`` (object, a ``JobRequestSummary``, or null): the training request that the job trains; null for a job
       that the training mode ``auto`` made without a request, and in a job check. Missing reads as null.
     - ``component`` (string or null): the non-empty name of the scenario component that the job trains. Missing reads
@@ -107,6 +125,7 @@ class JobPayload(Message):
     previous_job_id: str | None = None
     train_from_artifact_id: str | None = None
     model: str | None = None
+    sources: SourceCounts = ()
 
     def __post_init__(self) -> None:
         for name, value in (("backend", self.backend), ("start", self.start)):
@@ -133,7 +152,7 @@ class JobPayload(Message):
                 raise MessageError(f"{name} must be a non-empty string or null")
 
     @classmethod
-    def of(cls, job: TrainingJob, request: JobRequestSummary | None = None) -> JobPayload:
+    def of(cls, job: TrainingJob, request: JobRequestSummary | None = None, sources: SourceCounts = ()) -> JobPayload:
         """The payload of ``job``, with ``request``, the summary of the training request that it trains."""
         return cls(
             job.backend,
@@ -145,6 +164,7 @@ class JobPayload(Message):
             job.previous_job_id,
             job.train_from_artifact_id,
             job.model,
+            sources,
         )
 
     @property
@@ -185,6 +205,7 @@ class JobPayload(Message):
             "previous_job_id": self.previous_job_id,
             "train_from_artifact_id": self.train_from_artifact_id,
             "model": self.model,
+            **source_fields(self.sources),
         }
 
     @classmethod
@@ -200,6 +221,7 @@ class JobPayload(Message):
             read_optional_text(value, "previous_job_id"),
             read_optional_text(value, "train_from_artifact_id"),
             read_optional_text(value, "model"),
+            read_source_counts(value["sources"]) if "sources" in value else (),
         )
 
 

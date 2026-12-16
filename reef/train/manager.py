@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from reef.core.plugins import ConfiguredPlugin
+from reef.core.training_request import TrainingSource
 from reef.core.values import require_text
 
 #: The ``session`` of each training request that a manager's ``Train`` action files.
@@ -90,21 +91,26 @@ class ManagerView:
 class Train:
     """The action that files one training request.
 
-    Values: ``samples`` are the distinct IDs of the samples that the job trains, one or more. ``reason`` is the
+    Values: ``sets`` names one or more distinct trajectory sets or benchmarks. ``reason`` is the
     non-empty text of the request, which the job's commits keep. ``parameters`` go over the recipe's job parameters.
     ``train_from`` is the ID of the artifact that the job starts from; the job then runs beside the other jobs and
     does not move the training start. With None, the job continues the training start, one such job at a time.
     Purpose: a manager returns it; control files it as ``POST /reef/train`` does.
     """
 
-    samples: tuple[str, ...]
+    sets: tuple[TrainingSource, ...]
     reason: str
     parameters: Mapping[str, Any] = field(default_factory=dict)
     train_from: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.samples or len(set(self.samples)) != len(self.samples):
-            raise ValueError("a Train action names one or more distinct samples")
+        if (
+            not self.sets
+            or not all(isinstance(source, TrainingSource) for source in self.sets)
+            or len(set(self.sets)) != len(self.sets)
+            or len({source.kind for source in self.sets}) != 1
+        ):
+            raise ValueError("a Train action names distinct sets of one kind")
         require_text(self.reason, "reason")
 
 

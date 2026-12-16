@@ -59,11 +59,11 @@ def test_new_samples_take_one_batch_per_poll_and_do_not_count_evaluation_tasks()
     assert trigger.poll(1, None, control) is None
     control.ids += ("b", "c", "d")
     first = trigger.poll(2, None, control)
-    assert first and first.inputs == {"sample_ids": ["a", "b"], "seed": 42}
+    assert first and first.inputs == {"seed": 42} and first.cursor["pending"] == ["a", "b"]
     assert trigger.poll(3, None, control) == first
     restored = RunTrigger.from_config(config)
     second = restored.poll(4, json.loads(json.dumps(first.cursor)), control)
-    assert second and second.inputs["sample_ids"] == ["c", "d"]
+    assert second and second.inputs == {"seed": 42} and second.cursor["pending"] == ["a", "b", "c", "d"]
     assert second.request_id != first.request_id
     assert restored.poll(5, second.cursor, control) is None
     assert restored.due_in_seconds(5, second.cursor) > 0
@@ -77,7 +77,7 @@ def test_a_missing_last_id_does_not_skip_older_eligible_samples_or_repeat_pendin
     assert first
     control.ids = ("older", "a", "c")
     second = trigger.poll(2, first.cursor, control)
-    assert second and second.inputs == {"sample_ids": ["older", "c"]}
+    assert second and second.inputs == {} and set(second.cursor["pending"]) == {"older", "a", "c"}
     control.ids += ("d",)
     assert trigger.poll(3, second.cursor, control) is None
     control.ids = ("d", "e")
@@ -95,7 +95,7 @@ def test_a_job_hiding_a_sample_does_not_make_that_sample_new_on_release() -> Non
     assert trigger.poll(2, first.cursor, control) is None
     control.ids, control.busy = ("a", "b"), False
     second = trigger.poll(3, first.cursor, control)
-    assert second and second.inputs == {"sample_ids": ["b"]}
+    assert second and second.inputs == {} and second.cursor["pending"] == ["a", "b"]
 
 
 @pytest.mark.unit
@@ -107,7 +107,7 @@ def test_full_cursor_waits_until_pending_ids_drain(monkeypatch) -> None:
     assert trigger.poll(1, cursor, control) is None
     control.ids = ("b", "c")
     fire = trigger.poll(2, cursor, control)
-    assert fire and fire.inputs == {"sample_ids": ["c"]} and fire.cursor == {"starts": 3, "pending": ["b", "c"]}
+    assert fire and fire.inputs == {} and fire.cursor == {"starts": 3, "pending": ["b", "c"]}
 
 
 @pytest.mark.unit
