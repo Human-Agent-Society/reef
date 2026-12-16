@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import os
 
-from reef.artifact.cpu_model_cache import cpu_model_cache_enabled, log_bypass
 from reef.inference.engines.cpu_model_cache import CPU_MODEL_CACHE_HOOK_ENV, cpu_cached_weight_iterator
 
 
 def install_vllm_plugin() -> None:
     """Wrap the safetensors readers only in servers that Reef starts."""
-    if os.environ.get(CPU_MODEL_CACHE_HOOK_ENV) != "1" or not cpu_model_cache_enabled():
+    if os.environ.get(CPU_MODEL_CACHE_HOOK_ENV) != "1":
+        return
+    from reef.artifact.cpu_model_cache import cpu_model_cache_enabled, log_bypass
+
+    if not cpu_model_cache_enabled():
         return
     try:
         from vllm.model_executor.model_loader import default_loader as loader

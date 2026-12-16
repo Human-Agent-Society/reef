@@ -11,6 +11,7 @@ import types
 from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -212,17 +213,23 @@ def published_shards(cpu_cache: Path) -> list[Path]:
 
 @pytest.mark.unit
 def test_a_cold_load_publishes_a_shard_that_fresh_models_restore_without_the_loader(
-    tmp_path, cpu_cache, slime, caplog
+    tmp_path, monkeypatch, cpu_cache, slime, caplog
 ) -> None:
     directory = snapshot(tmp_path / "home")
     args = arguments(directory)
     cold = TinyModel()
+    scan = Mock(wraps=cpu_cache_core.read_source_model)
+    monkeypatch.setattr(cpu_cache_core, "read_source_model", scan)
 
     assert load(slime, args, cold) is None
     assert slime.calls == [str(directory)] and matches(cold)
+    # Without a full copy, the source is read for the shard's key and again before the publication.
+    assert scan.call_count == 2
+    scan.reset_mock()
     warm = TinyModel()
     assert load(slime, args, warm) is None
     assert slime.calls == [str(directory)] and matches(warm)
+    scan.assert_called_once_with(directory)
     # The shard is a copy: training either model changes neither the shard nor the other model.
     with torch.no_grad():
         cold.embedding.add_(1)
@@ -420,7 +427,7 @@ def test_a_job_with_a_custom_megatron_init_hook_neither_reads_nor_writes_the_cac
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("load_kind", ["critic", "expert-bias", "scalar-head", "adapter", "teacher"])
+@pytest.mark.parametrize("load_kind", ["critic", "expert-bias", "scalar-head", "adapter", "teacher", "plain-file"])
 def test_loads_that_a_restore_cannot_reproduce_run_the_loader_with_the_original_path(
     tmp_path, monkeypatch, cpu_cache, slime, load_kind
 ) -> None:
@@ -442,6 +449,11 @@ def test_loads_that_a_restore_cannot_reproduce_run_the_loader_with_the_original_
         monkeypatch.setattr(slime.common, "named_params_and_buffers", with_extra)
     elif load_kind == "teacher":
         path = snapshot(tmp_path / "teacher")
+    elif load_kind == "plain-file":
+        # Replace the symlink with the weight file itself, which Slime can read but the cache cannot use.
+        weights = directory / MODEL_FILE
+        weights.resolve().replace(weights)
+        monkeypatch.setattr(cpu_model_cache, "plan_shard", Mock(side_effect=AssertionError("unnecessary shard plan")))
 
     for _ in range(2):
         model = TinyModel()

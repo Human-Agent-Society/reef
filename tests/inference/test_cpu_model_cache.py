@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import subprocess
 import sys
 import types
 from contextlib import contextmanager
@@ -10,7 +11,6 @@ from contextlib import contextmanager
 import pytest
 
 from reef.artifact import cpu_model_cache
-from reef.inference.engines import cpu_model_cache as engine_cache
 from reef.inference.engines.cpu_model_cache import CPU_MODEL_CACHE_HOOK_ENV
 from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV, install_sglang_plugin
 from reef.inference.engines.vllm.plugin import install_vllm_plugin
@@ -77,7 +77,7 @@ def test_each_engine_reader_loads_the_cached_files_in_order_and_holds_them_until
 
     loader = types.SimpleNamespace(**dict.fromkeys(readers, read))
     monkeypatch.setitem(sys.modules, package, types.SimpleNamespace(**{module: loader}))
-    monkeypatch.setattr(engine_cache, "cpu_cached_model_weights", cached)
+    monkeypatch.setattr(cpu_model_cache, "cpu_cached_model_weights", cached)
     monkeypatch.setenv(CPU_MODEL_CACHE_HOOK_ENV, "1")
     monkeypatch.setenv(SWITCH, "0")
     install()
@@ -132,3 +132,19 @@ def test_only_an_engine_that_reef_starts_installs_the_cache_and_a_missing_reader
     monkeypatch.setitem(sys.modules, package, None)
     install()
     assert f"CPU model cache bypass for {engine}: ModuleNotFoundError" in caplog.text
+
+
+@pytest.mark.unit
+def test_plugins_skip_artifact_and_engine_imports_outside_reef(monkeypatch) -> None:
+    monkeypatch.delenv(CPU_MODEL_CACHE_HOOK_ENV, raising=False)
+    monkeypatch.delenv(REEF_SGLANG_PLUGIN_ENV, raising=False)
+    script = """
+import sys
+from reef.inference.engines.sglang.plugin import install_sglang_plugin
+from reef.inference.engines.vllm.plugin import install_vllm_plugin
+install_sglang_plugin()
+install_vllm_plugin()
+loaded = [name for name in sys.modules if name.startswith(("reef.artifact", "sglang", "vllm"))]
+assert not loaded, loaded
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)

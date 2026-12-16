@@ -94,7 +94,7 @@ class ShardPlan:
     Values: ``slots`` is non-empty, in Slime's order, with distinct names at aligned offsets in increasing order that
     do not overlap. ``layout`` is the JSON object that names the conversion and the slots (``RankShard.layout``).
     Construction checks the slots and raises ``ValueError``.
-    Purpose: ``plan_shard`` makes it before a load; ``restore_shard`` and ``backup_shard`` map the slots onto a file.
+    Purpose: ``plan_shard`` makes it before a load; ``restored`` and ``backup_shard`` map the slots onto a file.
     """
 
     slots: tuple[TensorSlot, ...]
@@ -260,12 +260,6 @@ def shard_backuper(plan: ShardPlan, mapping: mmap.mmap, args: Any, model: Any) -
     return backuper, views
 
 
-def restore_shard(plan: ShardPlan, mapping: mmap.mmap, args: Any, model: Any) -> None:
-    """Copy the shard in ``mapping`` into the base tensors of ``model``, in place (``TensorBackuper.restore``)."""
-    backuper, _ = shard_backuper(plan, mapping, args, model)
-    backuper.restore(SHARD_TAG)
-
-
 def backup_shard(plan: ShardPlan, mapping: mmap.mmap, args: Any, model: Any) -> None:
     """Copy the base tensors of ``model`` into the shard in ``mapping`` (``TensorBackuper.backup``).
 
@@ -285,10 +279,12 @@ def backup_shard(plan: ShardPlan, mapping: mmap.mmap, args: Any, model: Any) -> 
 
 
 def restored(plan: ShardPlan, mapping: mmap.mmap, args: Any, model: Any) -> bool:
-    """Whether ``restore_shard`` copied every tensor. After a failure, which can leave some tensors restored, the
-    caller's normal load writes them all."""
+    """Whether ``TensorBackuper.restore`` copied the shard in ``mapping`` into every base tensor of ``model``, in place.
+    After a failure, which can leave some tensors restored, the caller's normal load writes them all. The views of
+    ``mapping`` end with this call, so the caller can unmap it."""
     try:
-        restore_shard(plan, mapping, args, model)
+        backuper, _ = shard_backuper(plan, mapping, args, model)
+        backuper.restore(SHARD_TAG)
     except SHARD_ERRORS as error:
         log_bypass(BACKEND, error)
         return False
@@ -318,8 +314,10 @@ def load_base_weights(load: Any, args: Any, model: Any, path: str | Path, config
         if weights != source:
             return load(args, model, weights, config, get_hf_tensor)
     try:
+        # An ineligible source fails here, before the plan scans the tensors and hashes Slime's code.
+        shard_source = read_shard_source(source)
         plan = plan_shard(args, model, get_hf_tensor)
-        shard = RankShard(read_shard_source(source), plan.layout, plan.size_bytes)
+        shard = RankShard(shard_source, plan.layout, plan.size_bytes)
     except BYPASS_ERRORS as error:
         log_bypass(BACKEND, error)
         return load(args, model, path, config, get_hf_tensor)

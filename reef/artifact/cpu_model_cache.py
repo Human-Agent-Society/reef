@@ -536,19 +536,13 @@ def tree_bytes(path: Path) -> int:
 
 
 def remove_abandoned_stages(shards: Path) -> None:
-    """Remove each stage in ``shards`` whose writer is gone (``stage_is_stale``), while the caller holds the entry's
-    lock shared, so that a hit recovers the space even when no rank books another shard. A busy quota lock or a failed
-    removal never prevents the read."""
+    """Remove each stage in ``shards`` whose writer is gone, as a booking does (``unallocated_stage_bytes``), while the
+    caller holds the entry's lock shared, so that a hit recovers the space even when no rank books another shard. A
+    hit without stages takes no quota lock. A busy quota lock or a failed removal never prevents the read."""
     with suppress(CpuModelCacheBypassError, OSError):
-        stages = [shards / name for name in os.listdir(shards) if STAGE_NAME.fullmatch(name)]
-        if not stages:
-            return
-        with shard_quota(shards.parents[1], wait=False):
-            for stage in stages:
-                # A writer can publish or discard the stage between the listing and the quota lock.
-                with suppress(FileNotFoundError):
-                    if stage_is_stale(stage):
-                        remove_owned(stage)
+        if any(STAGE_NAME.fullmatch(name) for name in os.listdir(shards)):
+            with shard_quota(shards.parents[1], wait=False):
+                unallocated_stage_bytes(shards)
 
 
 # -- The entry --------------------------------------------------------------------------------------------------------
@@ -700,6 +694,9 @@ def open_entry(directory: Path, held: ExitStack, *, fill: bool) -> tuple[Path, s
     """
     # Recover an interrupted copy even if this source is ineligible. Only create a cache for an eligible source.
     existing = open_cache(held) if os.path.lexists(cpu_model_cache_root()) else None
+    # Without a full copy, a load that never fills misses before it reads the source.
+    if not fill and (existing is None or not (existing[0] / ENTRY_NAME / WEIGHTS_NAME).is_dir()):
+        return None
     model = read_source_model(directory)
     root, lock = open_cache(held) if existing is None else existing
     entry = root / ENTRY_NAME

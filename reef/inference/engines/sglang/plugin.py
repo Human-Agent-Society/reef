@@ -8,9 +8,7 @@ from contextlib import contextmanager
 from functools import wraps
 from typing import Any
 
-from reef.artifact.cpu_model_cache import cpu_model_cache_enabled, log_bypass
 from reef.inference.engines.cpu_model_cache import CPU_MODEL_CACHE_HOOK_ENV, cpu_cached_weight_iterator
-from reef.inference.interfaces import RuntimeLoadId
 
 REEF_SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
 
@@ -62,6 +60,9 @@ def install_runtime_load_id_updates() -> None:
     from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqOutput
     from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
     from sglang.srt.runtime_context import get_serving
+
+    # Imported here: it loads reef.artifact, which an SGLang process that Reef did not start never needs.
+    from reef.inference.interfaces import RuntimeLoadId
 
     if getattr(SchedulerWeightUpdaterManager, "_reef_runtime_load_id_updates_installed", False):
         return
@@ -179,6 +180,8 @@ def install_colocated_retract_offload() -> None:
 
 def install_cpu_model_cache() -> None:
     """Let the safetensors readers of SGLang's default loader read the CPU model cache."""
+    from reef.artifact.cpu_model_cache import cpu_model_cache_enabled, log_bypass
+
     if not cpu_model_cache_enabled():
         return
     try:
