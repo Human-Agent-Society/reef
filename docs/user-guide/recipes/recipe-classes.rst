@@ -879,7 +879,9 @@ On each submission, validate dependencies and reserve capacity in the checkpoint
 Store ``ctx.step_number`` with each request. Reef supplies the same number on completion, even after
 a retry or restart. Apply each result to the latest checkpoint and release only that step's capacity.
 Results can arrive in any order. Return a checkpoint with ``Await`` while other attempts remain.
-A failed attempt blocks further submissions until the other steps drain and the client retries it.
+A failed attempt keeps its reservation and blocks new steps. Other attempts keep running.
+After fixing the cause, retry the paused step with its run ID, step number and attempt number.
+The retry uses the saved request and reservation. It does not add a step.
 Drain concurrent steps before reverting to a version that only reads single-step state.
 
 Recover a run
@@ -897,7 +899,7 @@ using an ID from the parent or any child.
   (also ``job_id`` if a job ended). It has no final score or artifact. Count the trial against its limits.
   A worker can take time to release its resources.
 - An external failure, a direct cancellation or a step rejected with ``StepRejectedError`` pauses
-  the runner. Fix the cause and send ``retry`` for a new attempt, or send ``stop``.
+  the affected step. Fix the cause and send ``retry`` for a new attempt. Use ``stop`` only to end the whole run.
 - A job that produces no artifact normally pauses the runner. Set ``accepts_unpublished_training = True``
   to handle a rejected candidate or skipped job. Its result has a null ``artifact_id``, an ``outcome``
   of ``rejected`` or ``skipped`` and a ``reason``. Other failures still pause the runner.
