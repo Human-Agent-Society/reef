@@ -1800,6 +1800,11 @@ def test_replaying_a_training_call_reuses_an_old_request_only_in_its_scenario(tm
             accepted = CallFinished(decision.call_id, result={"request_id": request_id, "samples": 0})
             assert calls.take(scenario.name, "") == [accepted, accepted]
             assert [queued.id for queued in scenario.training_requests.queued()] == [request_id]
+            expired = RecipeCall(scenario.name, "", RequestTraining(decision.call_id, decision.request, deadline=0))
+            runner.make(expired)
+            runner.make(expired)
+            assert scenario.training_requests.failures() == {request_id: "cancelled by request"}
+            assert not calls.take(scenario.name, "")
 
 
 @pytest.mark.integration

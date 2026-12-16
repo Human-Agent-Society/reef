@@ -819,6 +819,9 @@ as in the first step, using the current step number. To end ``Directed`` early, 
    * - ``max_steps``
      - Finish after this many steps, even if the last artifact has no score.
      - none
+   * - ``deadline``
+     - Absolute cutoff with time zone, for example ``"2030-04-30T18:00:00Z"``.
+     - none
    * - ``max_iterations``
      - Take at most this many training steps. Finish when the last iteration ends.
      - none
@@ -829,7 +832,13 @@ as in the first step, using the current step number. To end ``Directed`` early, 
      - The highest limit of an evaluation step. A step that names no limit gets this one.
      - none
 
-Set ``max_steps``, ``max_iterations`` or both to positive integers. Only ``max_steps`` bounds the total number of
+Choose a deadline or count limits. With a deadline, the client can choose how many experiments to run.
+The cutoff also applies while waiting for commands, during a child call and after recovery. At expiry the
+runner refuses new work and retries. On the next clock event it stops the run and requests cancellation of
+outstanding training and evaluation calls. A custom trajectory processor can implement ``cancel`` for work
+already running. Resource release is asynchronous. Restarting the runner does not extend the deadline.
+
+For count limits, set ``max_steps``, ``max_iterations`` or both to positive integers. Only ``max_steps`` bounds the total number of
 steps. It is required if ``kinds`` excludes ``train``. A retry is another attempt at the same step.
 
 Each iteration has at most one training step. It ends when an evaluation of the new artifact returns a

@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
@@ -52,6 +53,10 @@ class TrajectoryProcessor(ABC):
     def start(self, scenario: str, owner: str, run_id: str, request: Mapping[str, JsonValue]) -> None:
         """Start the run ``run_id`` of ``request``, or do nothing when the processor holds a run ``run_id`` of the
         scenario. Raise ``ValueError`` for a request that the processor refuses."""
+
+    def cancel(self, scenario: str, owner: str, run_id: str) -> None:
+        """Cancel an existing run if supported. Never create a run during cleanup."""
+        return
 
     @abstractmethod
     def end(self, scenario: str, owner: str, run_id: str) -> Mapping[str, JsonValue] | None:
@@ -126,21 +131,25 @@ class RecipeCallRunner:
         processor refuses, and the answer of a training request that control queued. Keep an evaluation and a
         processor run open until it ends."""
         decision = call.decision
+        expired = decision.deadline is not None and time.time() >= decision.deadline
         try:
             if isinstance(decision, StartEvaluation):
                 stored = self.evaluations.start(
                     call.scenario,
                     {**decision.request, "start_id": call.key},
                     recipe_call=EvaluationRecipeCall(call.trainer, decision.call_id),
-                    existing_only=decision.cancel,
+                    existing_only=decision.cancel or expired,
                 )
-                if decision.cancel:
+                if decision.cancel or expired:
                     self.evaluations.cancel(call.scenario, stored.evaluation_id)
                 self.open_evaluations[(call.scenario, stored.evaluation_id)] = call
             elif isinstance(decision, RequestTraining):
                 # A restart can replay a request that an earlier version filed under the scenario-local ID.
                 previous = ScenarioTrainingRequests(self.dispatcher.queue, call.scenario).get(call.local_key)
                 request_id = call.key if previous is None else previous.id
+                if expired:
+                    self.dispatcher.cancel_request(call.scenario, request_id)
+                    return
                 if decision.cancel_request_id is not None:
                     if decision.cancel_request_id != request_id:
                         raise ValueError("the request does not belong to this recipe call")
@@ -157,6 +166,9 @@ class RecipeCallRunner:
                     raise ScenarioNotFoundError(f"unknown scenario {call.scenario!r}")
                 if self.processor is None:
                     raise ValueError("this deployment has no trajectory processor")
+                if expired:
+                    self.processor.cancel(call.scenario, owner, call.key)
+                    return
                 self.processor.start(call.scenario, owner, call.key, decision.request)
                 self.open_runs[(call.scenario, call.key)] = (call, owner)
         except (ReefError, ValueError, NotImplementedError) as exc:

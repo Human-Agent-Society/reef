@@ -8,6 +8,7 @@ and call IDs. Named calls share a policy and keep independent results under thei
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
@@ -61,6 +62,7 @@ RETRY, STOP, RESTART = "retry", "stop", "restart"
 ProcedureStatus = Literal["running", "waiting", "paused", "finished", "stopped"]
 EARLY_STOP = "early_stop"
 RUN = "run"
+EXPIRED = "recipe deadline reached"
 IDLE = "Waiting for a recipe run."
 MAX_STATE_BYTES = 4 * 1024 * 1024
 RunStatus = Literal["running", "waiting", "finished", "stopped", "failed"]
@@ -518,6 +520,7 @@ class StepRunner(RecipeAlgorithm):
             if any(type(recipe).can_stop_early is not Recipe.can_stop_early for recipe in self.recipes.values()):
                 self.commands.add(EARLY_STOP)
         self.run: RunState | None = None
+        self.timed = any(recipe.deadline is not None for recipe in self.recipes.values())
         self.now = 0.0
         self.ready = False
         self.history: list[JsonValue] = []
@@ -562,6 +565,37 @@ class StepRunner(RecipeAlgorithm):
         tree = RunTree("", runs=[RecipeRun("single", None, next(iter(self.recipes)), {})])
         return self.drive(tree, number)
 
+    def deadline(self, tree: RunTree) -> float | None:
+        """A suspended parent's cutoff continues to apply while its child runs."""
+        return min(
+            (
+                cutoff
+                for row in tree.runs
+                if row.status in ("running", "waiting") and (cutoff := self.recipes[row.name].deadline) is not None
+            ),
+            default=None,
+        )
+
+    def expired(self, cutoff: float | None) -> bool:
+        return cutoff is not None and max(time.time(), self.now) >= cutoff
+
+    def expire(self, run: RunState, tree: RunTree) -> tuple[RecipeDecision, ...]:
+        """Commit a terminal stop and cancel by the original IDs, even before acknowledgement."""
+        cancellations = [
+            self.asked(attempt, attempt.step, 0.0)
+            for attempt in run.attempts()
+            if attempt.status == "running" and attempt.step is not None
+        ]
+        # Preserve only the public steps already exposed by status, never private replay data.
+        active = tree.active
+        steps = active.state.get("steps") if active and isinstance(active.state, dict) else None
+        tree.end("stopped", EXPIRED)
+        if active and isinstance(steps, list):
+            active.result = {"steps": steps}
+        state = tree.snapshot() if self.settings is not None else run.procedure
+        stopped = RunState("stopped", run.following_number - 1, None, state, reason=EXPIRED)
+        return (*self.store(stopped), *cancellations)
+
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         if not isinstance(event, (TimePassed, CommandGiven, JobEnded, CallFinished)):
             return self.inner.handle(event, control)
@@ -570,6 +604,16 @@ class StepRunner(RecipeAlgorithm):
         run = self.run
         if run is None:
             raise ValueError("missing recipe run state")
+        if isinstance(event, TimePassed):
+            self.now = event.now
+        if self.timed and run.status in ("running", "paused", "waiting"):
+            tree = self.tree(run)
+            if self.expired(self.deadline(tree)):
+                if isinstance(event, CommandGiven):
+                    self.run = previous
+                    raise ValueError(EXPIRED)
+                inner = self.inner.handle(event, control) if isinstance(event, (TimePassed, JobEnded)) else ()
+                return (*initial, *inner, *self.expire(run, tree))
         if isinstance(event, CommandGiven):
             ready = self.ready
             try:
@@ -578,14 +622,13 @@ class StepRunner(RecipeAlgorithm):
                 self.run, self.ready = previous, ready
                 raise
         if isinstance(event, TimePassed):
-            self.now = event.now
             first_tick = not self.ready
             self.ready = True
             decisions = [*initial, *self.inner.handle(event, control)]
             trigger = self.settings.trigger if self.settings is not None else None
             if run.status == "waiting" and trigger is not None:
                 tree = self.tree(run)
-                if tree.active is None:
+                if tree.active is None and not self.expired(self.recipes[trigger.name].deadline):
                     fire = trigger.poll(event.now, tree.cursor, control)
                     if fire is not None:
                         tree.cursor = fire.cursor
@@ -632,7 +675,7 @@ class StepRunner(RecipeAlgorithm):
         run = RunState("running", number, following, state)
         if not self.ready:
             return self.store(run)
-        decision = self.asked(run, following)
+        decision = self.asked(run, following, self.deadline(tree))
         return (*self.store(run), decision)
 
     def store(self, run: RunState) -> tuple[RecipeDecision, ...]:
@@ -653,25 +696,28 @@ class StepRunner(RecipeAlgorithm):
 
     def pending_calls(self, run: RunState) -> tuple[RecipeDecision, ...]:
         """Restore calls still awaiting a response, including pending cancellations."""
+        cutoff = self.deadline(self.tree(run))
         return tuple(
-            self.asked(attempt, attempt.step)
+            self.asked(attempt, attempt.step, cutoff)
             for attempt in run.attempts()
             if attempt.status == "running" and attempt.step and (not attempt.request_id or attempt.early_stop_reason)
         )
 
-    def asked(self, run: RunState, step: Step) -> RecipeDecision:
+    def asked(self, run: RunState, step: Step, deadline: float | None) -> RecipeDecision:
         call_id = call_id_for(self.key, run)
         if step.kind == "evaluate":
-            return StartEvaluation(call_id, step.request, cancel=run.early_stop_reason is not None)
+            return StartEvaluation(call_id, step.request, cancel=run.early_stop_reason is not None, deadline=deadline)
         if step.kind == "process":
-            return ProcessTrajectories(call_id, step.request)
+            return ProcessTrajectories(call_id, step.request, deadline=deadline)
         request = dict(step.request)
         if "isolated" in request:
             raise ValueError("isolated is reserved for the runtime training policy")
         if self.settings is not None and self.settings.isolated:
             require_text(request.get("train_from"), "train_from for isolated training")
             request["isolated"] = True
-        return RequestTraining(call_id, request, cancel_request_id=run.request_id if run.early_stop_reason else None)
+        return RequestTraining(
+            call_id, request, cancel_request_id=run.request_id if run.early_stop_reason else None, deadline=deadline
+        )
 
     def pause(self, run: RunState, reason: str) -> tuple[RecipeDecision, ...]:
         return self.store(replace(run, status="paused", reason=reason, request_id=None, early_stop_reason=None))
@@ -772,6 +818,8 @@ class StepRunner(RecipeAlgorithm):
             while stack:
                 current = stack[-1]
                 recipe = self.recipes[current.name]
+                if self.expired(self.deadline(tree)):
+                    return self.expire(RunState("waiting", number, None, current.state, reason=EXPIRED), tree)
                 ctx = RunContext(
                     current.inputs,
                     algorithm_backend=self.algorithm_backend,
@@ -861,6 +909,8 @@ class StepRunner(RecipeAlgorithm):
         policy = self.settings
         if policy is None or name not in policy.entrypoints:
             raise ValueError(f"{name!r} is not a recipe entrypoint")
+        if self.expired(self.recipes[name].deadline):
+            raise ValueError(EXPIRED)
         if run.status != "waiting" or tree.active is not None:
             raise ValueError(f"a recipe can start only while waiting without an active run, currently {run.status}")
         decisions: list[RecipeDecision] = []
@@ -953,7 +1003,7 @@ class StepRunner(RecipeAlgorithm):
         if step.kind not in policy.kinds or (step.kind == "train" and not policy.isolated):
             raise ValueError(f"the recipe tree does not allow parallel {step.kind}")
         attempt = RunState("running", run.following_number, step, None)
-        decision = self.asked(attempt, step)
+        decision = self.asked(attempt, step, self.deadline(tree))
         active.state = json_copy(checkpoint.state)
         tree.actions += 1
         updated = replace(run, procedure=tree.snapshot(), peers=(*run.peers, attempt), next_number=attempt.number + 1)
@@ -998,7 +1048,7 @@ class StepRunner(RecipeAlgorithm):
                     raise ValueError("the attempt already has an early stop reason")
                 return ()
             stopping = replace(run, early_stop_reason=reason)
-            return (*self.store(stopping), self.asked(stopping, run.step))
+            return (*self.store(stopping), self.asked(stopping, run.step, self.deadline(tree)))
         if policy is not None and command == RETRY and (run.peers or "expected_attempt" in args):
             if set(arguments) != {"expected_run_id", "expected_step", "expected_attempt"}:
                 raise ValueError("a concurrent retry requires expected_run_id, expected_step and expected_attempt")
@@ -1017,7 +1067,7 @@ class StepRunner(RecipeAlgorithm):
             retried = replace(run, status="running", reason=None, attempt=run.attempt + 1)
             # A retry can be the first event after restore, before the first clock tick.
             pending = () if self.ready else self.pending_calls(run)
-            decision = self.asked(retried, step)
+            decision = self.asked(retried, step, self.deadline(tree))
             self.ready = True
             return (*self.store(retried), *pending, decision)
         if command == STOP:
@@ -1039,6 +1089,8 @@ class StepRunner(RecipeAlgorithm):
                 )
             )
         if command == RESTART:
+            if self.procedure is not None and self.expired(self.procedure.deadline):
+                raise ValueError(EXPIRED)
             if policy is not None:
                 if run.status != "stopped":
                     raise ValueError(f"only a stopped recipe runner restarts, currently {run.status}")
@@ -1070,7 +1122,17 @@ class StepRunner(RecipeAlgorithm):
         waits = self.run is None or self.run.status == "running"
         due = progress.due_in_seconds
         trigger = self.settings.trigger if self.settings is not None else None
-        if self.run is not None and self.run.status == "waiting" and trigger is not None:
+        if self.timed and self.run is not None and self.run.status in ("waiting", "paused", "running"):
+            cutoff = self.deadline(self.tree(self.run))
+            if cutoff is not None:
+                until_cutoff = max(0.0, cutoff - time.time())
+                due = until_cutoff if due is None else min(due, until_cutoff)
+        if (
+            self.run is not None
+            and self.run.status == "waiting"
+            and trigger is not None
+            and not self.expired(self.recipes[trigger.name].deadline)
+        ):
             tree = self.tree(self.run)
             if tree.active is None:
                 delay = trigger.due_in_seconds(self.now, tree.cursor)
