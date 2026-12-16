@@ -83,7 +83,7 @@ from reef.storage.scenario.commits import (
     parse_scenario_metadata,
     scenario_metadata_for,
 )
-from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
+from reef.storage.scenario.samples import consumed_sample_id, record_samples_set, stage_item_id
 from reef.train.component import JobStatus, SnapshotStart, TrainingJob
 from reef.train.jobs.traces import TraceJobData
 from reef.train.service.worker import (
@@ -1725,11 +1725,10 @@ def test_dispatcher_runs_the_weights_jobs_and_the_harness_on_their_own_workers(
 
 
 @pytest.mark.unit
-def test_a_manual_weights_trainer_submits_the_samples_that_its_request_names(
+def test_a_manual_weights_trainer_submits_the_samples_of_the_requested_set(
     tmp_path: Path, dispatchers: _Dispatchers
 ) -> None:
-    """In manual mode a weights stage trains only for a training request: the job carries the samples that
-    the request names and the request, and the submission consumes both."""
+    """The manual weights stage trains the selected record set and consumes the request and its records."""
     training = WeightsJobComponent(tmp_path / "checkpoints")
     dispatcher, _ = dispatchers.open(
         training=training, hold_local_cycles=True, recipe=two_trainer_recipe(training_mode="manual")
@@ -1743,9 +1742,13 @@ def test_a_manual_weights_trainer_submits_the_samples_that_its_request_names(
     held = tuple(stored.sample_id for stored in trainer.pipeline.store.page())
     # In a scenario of several components, a sample's name names its component first.
     assert held == (stage_item_id("agent", f"{WEIGHTS}:r1:0"),)
+    samples = dispatcher.storage.sample_store("agent", scenario.store)
+    # Both components write to the record set. Add the weights trajectory to its own set.
+    records = record_samples_set(samples.data, samples.owner, "agent")
+    samples.data.update(samples.owner, list(held), {"trajectory_sets": [records, "weights"]})
     dispatcher.accept_request(
         "agent",
-        {"text": "learn the tool", "session": "session-1", "artifact_id": "artifact-1", "samples": list(held)},
+        {"text": "learn the tool", "session": "session-1", "artifact_id": "artifact-1", "sets": [{"name": "weights"}]},
         request_id="t1",
     )
     assert append_commit(scenario, WEIGHTS) == [("i1", "r1")]
