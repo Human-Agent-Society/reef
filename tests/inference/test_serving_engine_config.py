@@ -125,10 +125,39 @@ def test_retracting_adapter_engines_share_prefixes_only_when_sglang_keys_them_by
             SGLangInferenceService.from_config(values)
 
 
-def test_only_sglang_variables_reach_the_engines_on_the_component_host():
-    environ = {"SGLANG_ENABLE_X": "1", "SLIME_HOST_IP": "10.0.0.5", "HTTP_PROXY": "http://proxy"}
-    assert engine_input(environ=environ)["env_vars"] == {"SGLANG_ENABLE_X": "1"}
+def test_only_sglang_variables_and_the_cpu_model_cache_switch_reach_the_engines_on_the_component_host():
+    environ = {
+        "SGLANG_ENABLE_X": "1",
+        "REEF_CPU_MODEL_CACHE": "0",
+        "REEF_UNRELATED": "1",
+        "SLIME_HOST_IP": "10.0.0.5",
+        "HTTP_PROXY": "http://proxy",
+    }
+    assert engine_input(environ=environ)["env_vars"] == {"SGLANG_ENABLE_X": "1", "REEF_CPU_MODEL_CACHE": "0"}
     assert engine_input("vllm", environ=environ)["env_vars"] == {}
+
+
+@pytest.mark.parametrize(
+    ("component", "control", "expected"),
+    [
+        (None, None, None),
+        ("1", None, "1"),
+        (None, "off", "0"),
+        ("0", "1", "0"),
+        ("yes", "0", "0"),
+        ("", "1", "0"),
+        ("1", "maybe", "0"),
+        (" On ", "TRUE", "1"),
+    ],
+)
+def test_either_host_can_disable_the_cpu_model_cache(monkeypatch, component, control, expected):
+    if component is None:
+        monkeypatch.delenv("REEF_CPU_MODEL_CACHE", raising=False)
+    else:
+        monkeypatch.setenv("REEF_CPU_MODEL_CACHE", component)
+    environ = {} if control is None else {"REEF_CPU_MODEL_CACHE": control}
+    config = SGLangInferenceService.from_config(engine_input(environ=environ)).config
+    assert engine_environment(config).get("REEF_CPU_MODEL_CACHE") == expected
 
 
 def test_router_options_configure_the_router_and_router_port_binds_it():

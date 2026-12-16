@@ -616,6 +616,74 @@ def test_a_rank_reserves_memory_before_it_allocates_the_pages(tmp_path, monkeypa
 
 
 @pytest.mark.unit
+def test_shard_publication_respects_other_ranks_pending_allocations(tmp_path, monkeypatch, cpu_cache, caplog) -> None:
+    directory = snapshot(tmp_path / "home", SHARDS)
+    publishing, pending = rank_shard(directory, 0), rank_shard(directory, 1, 1 << 20)
+    shards = cpu_cache / "entry" / "shards"
+    # Each stage stays sparse, as before the rank's posix_fallocate returns.
+    monkeypatch.setattr(cpu_model_cache, "reserve_bytes", lambda descriptor, size_bytes: None)
+    manifest_bytes = len(cpu_model_cache.shard_manifest(publishing, cpu_model_cache.PLACEHOLDER_RECORD))
+    space = SimpleNamespace(f_bavail=1 << 30, f_frsize=1)
+    monkeypatch.setattr(os, "statvfs", lambda path: space)
+
+    with staged_cpu_model_shard(pending, backend="slime") as pending_mapping:
+        status = (shards / f"stage-{pending.digest}" / "data").stat()
+        unallocated = status.st_size - status.st_blocks * 512
+        assert unallocated > 0
+        # A publication needs room for its manifest and the other rank's unallocated pages, not its own pages again.
+        with staged_cpu_model_shard(publishing, backend="slime") as mapping:
+            mapping[:] = shard_bytes(publishing)
+            space.f_bavail = manifest_bytes + unallocated - 1
+        assert cached(publishing) is None and not (shards / f"stage-{publishing.digest}").exists()
+        assert "shard fill" not in caplog.text
+        # A booking needs room for the shard as well.
+        space.f_bavail = publishing.size_bytes + manifest_bytes + unallocated - 1
+        assert not stage(publishing)
+        space.f_bavail += 1
+        with staged_cpu_model_shard(publishing, backend="slime") as mapping:
+            mapping[:] = shard_bytes(publishing)
+            space.f_bavail = manifest_bytes + unallocated
+        assert cached(publishing) == shard_bytes(publishing)
+        space.f_bavail = 1 << 30
+        pending_mapping[:] = shard_bytes(pending)
+    assert cached(pending) == shard_bytes(pending)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "allocated", ["fill-*/weights/*.safetensors", "fill-*/manifest.json", "entry/shards/stage-*/data"]
+)
+def test_a_fill_that_loses_the_memory_headroom_while_it_allocates_leaves_nothing(
+    tmp_path, cpu_cache, caplog, allocated
+) -> None:
+    directory = snapshot(tmp_path / "home", SHARDS)
+    shard = rank_shard(directory)
+    entry = cpu_cache / "entry"
+
+    def fill() -> bool:
+        if allocated.startswith("fill-"):
+            return load(directory) == entry / "weights"
+        return stage(shard) and cached(shard) == shard_bytes(shard)
+
+    def read_meminfo() -> str:
+        # Another cache uses some of the host memory after this fill starts.
+        available_kib = 200 if any(cpu_cache.glob(allocated)) else 900
+        return f"MemTotal: 1024 kB\nMemAvailable: {available_kib} kB\n"
+
+    with mock.patch.object(cpu_model_cache, "MEMINFO") as meminfo:
+        meminfo.read_text.side_effect = read_meminfo
+        assert not fill()
+    assert "too little memory" in caplog.text and " fill for " not in caplog.text
+    assert not any(cpu_cache.glob("fill-*"))
+    if allocated.startswith("fill-"):
+        assert not entry.exists()
+    else:
+        assert list((entry / "shards").iterdir()) == []
+    # Once the memory is back, the same fill succeeds.
+    assert fill()
+
+
+@pytest.mark.unit
 def test_ranks_stage_together_and_a_replica_of_a_rank_reads_its_own_files(tmp_path, cpu_cache, caplog) -> None:
     directory = snapshot(tmp_path / "home", SHARDS)
     first, second = rank_shard(directory, 0), rank_shard(directory, 1)

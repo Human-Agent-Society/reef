@@ -14,14 +14,15 @@ inode and modification time, and the config, so a changed or repaired blob misse
 A hit checks the manifests and the file metadata, and reads no weight bytes of the source.
 
 The cache is on by default. Setting ``REEF_CPU_MODEL_CACHE=0`` skips all cache reads and writes. A fill needs
-space on the shared-memory mount for the weights and manifests. It must leave ``MEMORY_HEADROOM_FRACTION`` of
-host memory and each visible cgroup v2 limit available. Otherwise the load reads its own files.
+space on the shared-memory mount for the weights and manifests. Reef checks ``MEMORY_HEADROOM_FRACTION`` against host
+memory and each visible cgroup v2 limit. Other users and mounts allocate independently, so Reef checks again after
+allocation. If a check fails, Reef discards the fill and the loader uses the source weights.
 
 Locks: every process that reads or writes the entry holds ``LOCK_NAME`` shared. A process that replaces the entry, for
 another model or form, takes it exclusive without waiting; while another process uses the entry, it reads its own
-files. A shard fill books its bytes under the short ``QUOTA_NAME`` lock, which counts the bytes that other stages
-reserved but have not allocated yet. No process holds a lock that others wait for while it loads. The next access
-that can hold ``LOCK_NAME`` removes a fill that a killed process left.
+files. A shard fill takes the short ``QUOTA_NAME`` lock to book its bytes and again to publish its manifest. Both
+checks include other ranks' pending allocations. No process holds a lock that others wait for while it
+loads. The next access that can hold ``LOCK_NAME`` removes a fill that a killed process left.
 
 The files occupy tmpfs memory until a replacement. Existing mappings keep unlinked pages alive longer. Each user and
 shared-memory mount has its own entry.
@@ -296,9 +297,10 @@ class RankShard:
 # -- Configuration and host checks ----------------------------------------------------------------------------------
 
 
-def cache_switched_on() -> bool:
-    """Use Reef's boolean spellings. An unset switch enables caching. An invalid or empty value disables it."""
-    value = os.environ.get(CPU_MODEL_CACHE_ENV)
+def cache_switched_on(environ: Mapping[str, str] | None = None) -> bool:
+    """Read the cache switch from ``environ`` or the current process. An unset switch enables caching.
+    An invalid or empty value disables it."""
+    value = (os.environ if environ is None else environ).get(CPU_MODEL_CACHE_ENV)
     if value is None:
         return True
     switch = value.strip().lower()
@@ -612,9 +614,16 @@ def copy_verified(file: WeightFile, target: Path) -> str:
 
 
 def copy_model(model: SourceModel, weights: Path) -> dict[str, str]:
-    """Copy the weight files and index of ``model`` into the new directory ``weights``, and return their records."""
+    """Copy the weight files and index of ``model`` into the new directory ``weights``, and return their records.
+
+    Recheck headroom after each file because other users can allocate memory during the copy.
+    The available memory already accounts for the copied pages.
+    """
     weights.mkdir(mode=0o700)
-    records = {file.name: copy_verified(file, weights / file.name) for file in model.files}
+    records: dict[str, str] = {}
+    for file in model.files:
+        records[file.name] = copy_verified(file, weights / file.name)
+        check_capacity(weights, 0)
     if model.index is not None:
         records[INDEX_FILE] = write_read_only(weights / INDEX_FILE, model.index)
     if read_source_model(model.directory) != model:
@@ -667,6 +676,8 @@ def replace_entry(root: Path, model: SourceModel, kind: EntryKind, size_bytes: i
         else:
             (fill / SHARDS_NAME).mkdir(mode=0o700)
         write_read_only(fill / MANIFEST_NAME, entry_manifest(model, kind, records))
+        # Check the actual headroom with the entire entry in memory before publishing it.
+        check_capacity(fill, 0)
         fill.rename(entry)
     finally:
         if os.path.lexists(fill):
@@ -851,32 +862,41 @@ def shard_quota(root: Path, *, wait: bool = True) -> Iterator[None]:
         os.close(quota)
 
 
+def unallocated_stage_bytes(shards: Path, own_stage: Path | None = None) -> int:
+    """Remove abandoned stages and sum the pending data allocations of all live stages except ``own_stage``.
+
+    The caller holds the quota lock. Free space and available memory already account for allocated blocks.
+    """
+    unallocated_bytes = 0
+    for name in os.listdir(shards):
+        stage = shards / name
+        if not STAGE_NAME.fullmatch(name) or stage == own_stage:
+            continue
+        if stage_is_stale(stage):
+            remove_owned(stage)
+        else:
+            status = os.lstat(stage / SHARD_DATA)
+            unallocated_bytes += max(0, status.st_size - status.st_blocks * 512)
+    return unallocated_bytes
+
+
 def book_stage(shards: Path, shard: RankShard) -> tuple[Path, int]:
     """Make the stage of ``shard`` in ``shards``, with its bytes reserved in its size, while the caller holds the
     quota lock; return its path and its data file's descriptor, locked exclusive.
 
-    First remove each stage that a crashed process left (``stage_is_stale``) and a published shard of this key that
-    failed its check. Raise ``CpuModelCacheBypassError`` when another process publishes or stages this shard, or when
-    the host has no room for this one with its manifest and the reserved bytes that other stages have not allocated
-    yet. A stage that this call cannot complete is gone when it raises.
+    First remove a published shard of this key that failed its check. Raise ``CpuModelCacheBypassError`` when another
+    process publishes or stages this shard, or when the host has no room for this one with its manifest and the
+    reserved bytes that other stages have not allocated yet (``unallocated_stage_bytes``). A stage that this call
+    cannot complete is gone when it raises.
     """
     published = shards / f"shard-{shard.digest}"
     path = shards / f"stage-{shard.digest}"
-    unallocated_bytes = 0
-    for name in os.listdir(shards):
-        item = shards / name
-        if item == published:
-            if read_shard(item, shard) is not None:
-                raise CpuModelCacheBypassError("another process cached the shard")
-            remove_owned(item)
-        elif STAGE_NAME.fullmatch(name):
-            if stage_is_stale(item):
-                remove_owned(item)
-            else:
-                status = os.lstat(item / SHARD_DATA)
-                unallocated_bytes += max(0, status.st_size - status.st_blocks * 512)
+    if os.path.lexists(published):
+        if read_shard(published, shard) is not None:
+            raise CpuModelCacheBypassError("another process cached the shard")
+        remove_owned(published)
     published_shard_bytes = shard.size_bytes + len(shard_manifest(shard, PLACEHOLDER_RECORD))
-    check_capacity(shards, published_shard_bytes + unallocated_bytes)
+    check_capacity(shards, published_shard_bytes + unallocated_stage_bytes(shards))
     try:
         path.mkdir(mode=0o700)
     except FileExistsError:
@@ -914,6 +934,8 @@ def open_stage(shard: RankShard, held: ExitStack) -> ShardStage:
     held.callback(os.close, descriptor)
     try:
         reserve_bytes(descriptor, shard.size_bytes)
+        # Another user or mount may have allocated memory since we booked this shard.
+        check_capacity(path, 0)
         mapping = mmap.mmap(descriptor, shard.size_bytes, access=mmap.ACCESS_WRITE)
     except BaseException:
         discard_stage(path)
@@ -925,9 +947,9 @@ def publish_stage(stage: ShardStage, shard: RankShard) -> None:
     """Make ``stage`` the published shard of ``shard``: read-only, with a manifest, renamed in one step.
 
     Raise ``CpuModelCacheBypassError`` while views of the mapping remain, which could write after the publication,
-    when the source changed since the load converted it, and when the host has no room for the manifest. The shard's
-    data already holds its pages, so the check counts the manifest alone, under the quota lock, from the check to the
-    rename.
+    when the source changed since the load converted it, and when the host has no room for the manifest and the
+    reserved bytes that other stages have not allocated yet. The shard's own data already holds its pages, so it does
+    not count again. The quota lock holds from the check to the rename.
     """
     try:
         stage.mapping.close()
@@ -938,7 +960,7 @@ def publish_stage(stage: ShardStage, shard: RankShard) -> None:
     os.fchmod(stage.descriptor, 0o400)
     manifest = shard_manifest(shard, file_record(os.fstat(stage.descriptor)))
     with shard_quota(cpu_model_cache_root()):
-        check_capacity(stage.path, len(manifest))
+        check_capacity(stage.path, len(manifest) + unallocated_stage_bytes(stage.path.parent, stage.path))
         write_read_only(stage.path / MANIFEST_NAME, manifest)
         stage.path.rename(stage.path.parent / f"shard-{shard.digest}")
 

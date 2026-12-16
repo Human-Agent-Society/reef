@@ -254,10 +254,10 @@ Use trusted Hugging Face snapshots whose safetensors files link to immutable blo
 Budget for Slime's local shards or SGLang's full checkpoint. Slime reuses shards when the source
 blobs and parallel layout match. It can also read SGLang's cached files and convert them again.
 
-Before adding weights, Reef checks that ``/dev/shm`` has space and at least 25% of host memory
-and each visible cgroup v2 memory limit would remain available. Jobs load from the source if
-these checks fail or the cache is unavailable. Slime also skips the cache for custom Megatron
-initialization hooks.
+Reef checks space in ``/dev/shm`` and aims to leave at least 25% of host memory and each visible
+cgroup v2 memory limit available. Other users and mounts can allocate memory concurrently, so
+Reef checks again before publishing weights. Jobs use the source weights if a check fails or
+the cache is unavailable. Slime also skips the cache for custom Megatron initialization hooks.
 
 Look for ``CPU model cache hit`` (files) or ``CPU model cache shard hit`` (restored weights) in worker
 logs. A ``fill`` writes a new entry or shard. A ``bypass`` skips the cache for that operation.

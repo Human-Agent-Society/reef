@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from reef.artifact.cpu_model_cache import CPU_MODEL_CACHE_ENV
 from reef.core.config import config_metadata, config_option
 from reef.core.errors import ReefError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights, WeightLayout
@@ -119,8 +120,10 @@ def serving_engine_config(
             lora_target_modules=list(artifact_format.adapter_target_modules),
             tokenizer_worker_num=1,
         )
-    # SGLang reads its own variables on the component's host.
-    env_vars = {name: value for name, value in environ.items() if name.startswith("SGLANG_")}
+    # Forward the control plane's cache switch to the component that launches SGLang.
+    env_vars = {
+        name: value for name, value in environ.items() if name.startswith("SGLANG_") or name == CPU_MODEL_CACHE_ENV
+    }
     return {**placement, "options": values, "env_vars": env_vars}
 
 
