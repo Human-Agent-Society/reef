@@ -120,6 +120,9 @@ reef-native = "reef.harness.runners.native.__main__:main"
 [project.entry-points."sglang.srt.plugins"]
 reef = "reef.inference.engines.sglang.plugin:install_sglang_plugin"
 
+[project.entry-points."vllm.general_plugins"]
+reef = "reef.inference.engines.vllm.plugin:install_vllm_plugin"
+
 [tool.setuptools]
 include-package-data = true
 

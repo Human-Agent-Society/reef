@@ -246,21 +246,32 @@ Slime retention keeps the checkpoint that the next job starts from. A job fails 
 CPU model cache for cross-job weight reuse
 ------------------------------------------
 
-The CPU model cache is on by default (``REEF_CPU_MODEL_CACHE=1``). Workers running as the same
-user on the same Linux ``/dev/shm`` mount share one model. Set ``REEF_CPU_MODEL_CACHE=0`` before
-starting workers to disable reads and writes. Existing files stay until replacement or unmount.
+The cache is on by default. Workers running as the same user on the same Linux ``/dev/shm`` mount
+share one base model. Set ``REEF_CPU_MODEL_CACHE=0`` before starting Reef or its workers to disable
+reads and writes. Either host in a remote deployment can disable the cache. Existing files stay
+until replacement or unmount.
 
-Use trusted Hugging Face snapshots whose safetensors files link to immutable blobs named by SHA-256.
-Budget for Slime's local shards or SGLang's full checkpoint. Slime reuses shards when the source
-blobs and parallel layout match. It can also read SGLang's cached files and convert them again.
+Use a trusted Hugging Face snapshot. Each top-level weight file must link to an immutable blob
+named by its SHA-256. Use ``model.safetensors`` alone or exactly the shards listed in
+``model.safetensors.index.json``.
 
-Reef checks space in ``/dev/shm`` and aims to leave at least 25% of host memory and each visible
-cgroup v2 memory limit available. Other users and mounts can allocate memory concurrently, so
-Reef checks again before publishing weights. Jobs use the source weights if a check fails or
-the cache is unavailable. Slime also skips the cache for custom Megatron initialization hooks.
+- **Slime training** reuses converted Megatron shards when the source and parallel layout match.
+  Custom Megatron initialization hooks skip the cache.
+- **SGLang and vLLM** share the original files across their default safetensors loaders. This includes
+  managed engines, Slime's SGLang rollouts and standalone ``reef serve --inference.backend sglang``
+  or ``reef serve --inference.backend vllm``. If you set ``VLLM_PLUGINS`` or standalone
+  ``SGLANG_PLUGINS``, include ``reef``.
+- **Tinker and Spindle** manage training weights outside Reef. Hosted samplers and proxies also
+  load no weights in Reef. A Reef engine serving the same model can still use the cache.
 
-Look for ``CPU model cache hit`` (files) or ``CPU model cache shard hit`` (restored weights) in worker
-logs. A ``fill`` writes a new entry or shard. A ``bypass`` skips the cache for that operation.
+Slime can convert cached serving files. A serving engine needs the original files and can replace
+idle training shards with them. Budget for one of these forms at a time. Reef checks shared memory
+space and aims to leave 25% of host memory and each visible cgroup v2 memory limit available.
+It rechecks during a fill because other processes can allocate memory concurrently.
+
+Start two jobs on the same host with the same snapshot. Look for ``CPU model cache fill`` and then
+``CPU model cache hit`` in worker logs, or ``CPU model cache shard fill`` and ``CPU model cache shard hit``
+for converted shards. A ``bypass`` gives the reason a worker used its normal loader.
 
 Restart and recovery
 --------------------

@@ -349,6 +349,42 @@ def test_a_smaller_replacement_can_restore_memory_headroom(tmp_path, monkeypatch
 
 
 @pytest.mark.unit
+def test_memory_pressure_stops_a_copy_before_the_next_chunk(tmp_path, monkeypatch, cpu_cache) -> None:
+    chunk = 1 << 16
+    directory = snapshot(tmp_path / "home", {MODEL_FILE: bytes(3 * chunk)}, index=None)
+    monkeypatch.setattr(cpu_model_cache, "COPY_CHUNK_BYTES", chunk)
+    (file,) = cpu_model_cache.read_source_model(directory).files
+    target = tmp_path / "partial"
+
+    def available(size_bytes: int) -> bool:
+        # Another cache consumes the remaining headroom after the first chunk.
+        return not target.exists() or target.stat().st_size < chunk
+
+    monkeypatch.setattr(cpu_model_cache, "has_memory_for", available)
+    with pytest.raises(cpu_model_cache.CpuModelCacheBypassError, match="too little memory"):
+        cpu_model_cache.copy_verified(file, target)
+    assert target.stat().st_size == chunk
+
+
+@pytest.mark.unit
+def test_a_rank_stops_reserving_pages_when_another_cache_uses_the_headroom(monkeypatch) -> None:
+    chunk = cpu_model_cache.COPY_CHUNK_BYTES
+    allocated = 0
+
+    def reserve(descriptor: int, offset: int, length: int) -> None:
+        nonlocal allocated
+        assert offset == allocated
+        allocated += length
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "posix_fallocate", reserve, raising=False)
+    monkeypatch.setattr(cpu_model_cache, "has_memory_for", lambda size: not allocated)
+    with pytest.raises(cpu_model_cache.CpuModelCacheBypassError, match="too little memory"):
+        cpu_model_cache.reserve_bytes(3, 2 * chunk + 1)
+    assert allocated == chunk
+
+
+@pytest.mark.unit
 def test_source_growth_before_the_copy_stops_the_fill(tmp_path, monkeypatch, cpu_cache) -> None:
     directory = snapshot(tmp_path / "home", SHARDS)
     copy_verified = cpu_model_cache.copy_verified

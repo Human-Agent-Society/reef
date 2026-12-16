@@ -10,8 +10,8 @@ from typing import Any
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from reef.artifact.cpu_model_cache import CPU_MODEL_CACHE_ENV, cache_switched_on
 from reef.execution.executor.placement import GpuBundles
+from reef.inference.engines.cpu_model_cache import cache_switch_environment
 from reef.inference.engines.process import (
     PORT_CONFLICT_ATTEMPTS,
     PORT_CONFLICT_SPREAD,
@@ -34,7 +34,7 @@ SGLANG_PLUGIN_NAME = "reef"
 def engine_environment(config: SGLangSettings) -> dict[str, str]:
     configured = config.env_vars.get("SGLANG_PLUGINS", os.environ.get("SGLANG_PLUGINS", ""))
     plugins = [name.strip() for name in configured.split(",") if name.strip()]
-    environment = {
+    return {
         "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
         "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
         "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
@@ -47,14 +47,11 @@ def engine_environment(config: SGLangSettings) -> dict[str, str]:
         "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
         "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
         **config.env_vars,
+        # Either the component or the engine settings can turn the CPU model cache off.
+        **cache_switch_environment(os.environ, config.env_vars),
         REEF_SGLANG_PLUGIN_ENV: "1",
         "SGLANG_PLUGINS": ",".join(dict.fromkeys((*plugins, SGLANG_PLUGIN_NAME))),
     }
-    # Either the component or the engine settings can disable caching.
-    if CPU_MODEL_CACHE_ENV in os.environ or CPU_MODEL_CACHE_ENV in config.env_vars:
-        enabled = cache_switched_on() and cache_switched_on(config.env_vars)
-        environment[CPU_MODEL_CACHE_ENV] = "1" if enabled else "0"
-    return environment
 
 
 class SGLangEngineGroup(EngineGroup):

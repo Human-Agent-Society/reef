@@ -11,6 +11,8 @@ are what the two engines share:
 * ``process``: process, port and Ray actor helpers.
 * ``recovery``: inference failure recovery: ``InferenceControl`` pauses and recovers an engine group
   (``InferenceEngineGroup``) around weight loads.
+* ``cpu_model_cache``: the adapter with which each engine's Reef plugin (``sglang.plugin``, ``vllm.plugin``) loads
+  safetensors files from the CPU model cache, and the cache switch that Reef gives the engines that it starts.
 
 The package imports no engine framework; each engine imports its own inside its subpackage. ``reef.inference.remote``
 runs these engines on another machine.

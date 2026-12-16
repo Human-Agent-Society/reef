@@ -462,6 +462,10 @@ jobs:
               entry.value for entry in reef.entry_points
               if entry.group == "sglang.srt.plugins" and entry.name == "reef"
           } == {"reef.inference.engines.sglang.plugin:install_sglang_plugin"}
+          assert {
+              entry.value for entry in reef.entry_points
+              if entry.group == "vllm.general_plugins" and entry.name == "reef"
+          } == {"reef.inference.engines.vllm.plugin:install_vllm_plugin"}
           inference = {
               canonicalize_name(requirement.name)
               for requirement in requirements

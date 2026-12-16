@@ -3,7 +3,7 @@
 ``install_cpu_model_cache`` wraps Slime's ``load_model_hf_weights``. For a load of the model that ``--hf-checkpoint``
 names, the wrapper (``load_base_weights``):
 
-1. lets the normal loader read SGLang's full cached copy, when the cache holds one of the same files;
+1. lets the normal loader read the same files from a full copy cached by SGLang or vLLM;
 2. else copies this rank's tensors in place from a rank shard of the same key, with a new Slime ``TensorBackuper``
    whose copies are views of the shard file, and runs no loader;
 3. else runs the normal loader, then backs the tensors that it wrote up into a new rank shard

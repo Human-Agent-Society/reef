@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
 
+from reef.inference.engines.cpu_model_cache import CPU_MODEL_CACHE_HOOK_ENV
 from reef.inference.engines.vllm import engine as engine_module
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.engine import ReefVLLMEngine
@@ -68,6 +70,18 @@ def test_server_command_line_carries_placement_reef_requirements_then_options(en
     assert environment["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] == "1"
     with pytest.raises(ValueError, match="needs 2 GPUs"):
         ReefVLLMEngine(engine.config, rank=1, gpu_ids=(3,))
+
+
+def test_only_the_server_gets_the_cache_hook_and_a_users_plugin_filter_stays(monkeypatch):
+    """The switch's way from the control plane to the server is in tests/inference/test_serving_engine_config.py."""
+    monkeypatch.delenv(CPU_MODEL_CACHE_HOOK_ENV, raising=False)
+    monkeypatch.delenv("REEF_CPU_MODEL_CACHE", raising=False)
+    environment = ReefVLLMEngine(VLLMSettings("model", 1, 1, 1), rank=0, gpu_ids=(0,)).server_environment()
+    assert environment[CPU_MODEL_CACHE_HOOK_ENV] == "1"
+    assert "REEF_CPU_MODEL_CACHE" not in environment and "VLLM_PLUGINS" not in environment
+    assert CPU_MODEL_CACHE_HOOK_ENV not in os.environ
+    filtered = VLLMSettings("model", 1, 1, 1, env_vars={"VLLM_PLUGINS": "telemetry"})
+    assert ReefVLLMEngine(filtered, rank=0, gpu_ids=(0,)).server_environment()["VLLM_PLUGINS"] == "telemetry"
 
 
 def test_version_round_trips_through_vllm_weight_routes(engine):

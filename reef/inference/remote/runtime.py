@@ -96,7 +96,9 @@ def serving_engine_config(
         if artifact_format.layout != "full":
             raise ValueError("inference.backend: vllm serves full weights only, not PEFT adapter artifacts")
         values.setdefault("trust_remote_code", True)
-        return {**placement, "options": values, "env_vars": {}}
+        # vLLM takes only the control plane's cache switch, so it can turn the cache off on the component.
+        cache_switch = {CPU_MODEL_CACHE_ENV: environ[CPU_MODEL_CACHE_ENV]} if CPU_MODEL_CACHE_ENV in environ else {}
+        return {**placement, "options": values, "env_vars": cache_switch}
     # Router options keep their native names after the router- prefix; the first router binds router-port.
     router_options = {
         name.removeprefix("router_"): values.pop(name) for name in list(values) if name.startswith("router_")

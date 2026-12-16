@@ -2,24 +2,30 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from reef.execution.executor.placement import GpuBundles
+from reef.inference.engines.cpu_model_cache import cache_switch_environment
 from reef.inference.engines.process import EngineGroup, EngineStartup
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.engine import ReefVLLMEngine
 
 
 def engine_environment(config: VLLMSettings) -> dict[str, str]:
-    """Ray must leave device visibility alone: every engine names its own GPUs."""
+    """Ray must leave device visibility alone: every engine names its own GPUs.
+
+    Either this process or the engine settings can turn the CPU model cache off for the engine actor.
+    """
     return {
         "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
         "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
         "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
         **config.env_vars,
+        **cache_switch_environment(os.environ, config.env_vars),
     }
 
 

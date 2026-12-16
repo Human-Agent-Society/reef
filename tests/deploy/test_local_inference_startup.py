@@ -106,7 +106,8 @@ parser = argparse.ArgumentParser()
 for key in ('model-path', 'served-model-name', 'host', 'port', 'tp'):
     parser.add_argument('--' + key, required=True)
 args = parser.parse_args()
-Path('engine.json').write_text(json.dumps({**vars(args), 'pid': os.getpid()}))
+hook = os.environ.get('REEF_CPU_MODEL_CACHE_HOOK')
+Path('engine.json').write_text(json.dumps({**vars(args), 'pid': os.getpid(), 'cpu_model_cache_hook': hook}))
 if os.environ.get('FAKE_SGLANG_WAIT'):
     time.sleep(60)
 class Handler(BaseHTTPRequestHandler):
@@ -198,6 +199,8 @@ def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
                     _wait_file(tmp_path / "engine.json", process, log_path)
                     engine = json.loads((tmp_path / "engine.json").read_text())
                     assert engine["model_path"] == engine["served_model_name"] == str(model)
+                    # The engine gets the hook marker, so its Reef plugin installs the CPU model cache.
+                    assert engine["cpu_model_cache_hook"] == "1"
                 if mode == "serve":
                     payload = {"model": str(model), "messages": [{"role": "user", "content": "hello"}]}
                     headers = {"Content-Type": "application/json", "x-reef-scenario": "local"}

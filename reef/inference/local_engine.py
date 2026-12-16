@@ -3,12 +3,14 @@
 A deployment that trains no weights and names ``inference.backend`` runs one
 SGLang or vLLM server on this host. The deployment does not start it: the inference worker starts it when the first
 scenario's record-only snapshot serves, with that scenario's model, and stops it at shutdown. The engine serves one
-base model. A scenario of another model fails its startup with an error that names both models.
+base model. A scenario of another model fails its startup with an error that names both models. The engine's Reef
+plugin loads the model through the CPU model cache (``reef.inference.engines.cpu_model_cache``).
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import threading
 import time
@@ -21,6 +23,7 @@ from typing import Any
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.sources import model_directory
 from reef.core.config import config_option
+from reef.inference.engines.cpu_model_cache import CPU_MODEL_CACHE_HOOK_ENV, cache_switch_environment
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import InferenceRuntime
 from reef.inference.registry import RuntimeFactory, config_string
@@ -43,8 +46,9 @@ class LocalEngineRuntime(InferenceProxyRuntime):
     Values: ``command`` is the engine's command line, in which the tokens ``{model_path}`` and
     ``{served_model_name}`` are replaced with a model's local directory and with the model as the scenario names it;
     ``base_url`` is the engine's HTTP address, and ``base_url + health_path`` answers 200 when the engine is ready;
-    ``ready_timeout_seconds`` bounds the start. Before the start, ``serving_model`` is None; after it, it is the one
-    model that the engine serves until ``shutdown``.
+    ``ready_timeout_seconds`` bounds the start. ``environ`` is the environment of the runtime's settings; its
+    ``REEF_CPU_MODEL_CACHE``, and this process's, can turn the CPU model cache off for the engine. Before the start,
+    ``serving_model`` is None; after it, it is the one model that the engine serves until ``shutdown``.
 
     Purpose: the inference worker calls ``endpoint_model_name`` for each record-only snapshot that serves. The first
     call starts the engine. Other service processes build the same runtime, never start it, and proxy to
@@ -59,6 +63,7 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         health_path: str,
         ready_timeout_seconds: float,
         inference_timeout_s: float = 300.0,
+        environ: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(base_url=base_url, inference_timeout_s=inference_timeout_s)
         if not command or not all(field in command for field in MODEL_FIELDS):
@@ -68,6 +73,8 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         self.command = tuple(command)
         self.health_url = self.base_url + health_path
         self.ready_timeout_seconds = ready_timeout_seconds
+        #: The cache switch of ``environ``, if it sets one. The runtime keeps no other variable of it.
+        self.cache_switch = cache_switch_environment(environ or {})
         #: The model that the engine serves, as the first scenario named it; None before the start.
         self.serving_model: str | None = None
         self.process: subprocess.Popen[bytes] | None = None
@@ -103,8 +110,14 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         bindings = {"{model_path}": str(directory), "{served_model_name}": model}
         command = [bindings.get(token, token) for token in self.command]
         logger.info("starting the local engine for model %s: %s", model, " ".join(command))
+        # Only the engine gets the hook marker; any Reef plugin of a built-in engine then installs the CPU model cache.
+        environment = {
+            **os.environ,
+            CPU_MODEL_CACHE_HOOK_ENV: "1",
+            **cache_switch_environment(os.environ, self.cache_switch),
+        }
         # The engine stays in this process's group, so the deployment stops it with the Reef server.
-        process = subprocess.Popen(command)
+        process = subprocess.Popen(command, env=environment)
         deadline = time.monotonic() + self.ready_timeout_seconds
         while time.monotonic() < deadline:
             if process.poll() is not None:
@@ -190,6 +203,7 @@ class LocalEngineRuntimeFactory(RuntimeFactory):
             health_path=config["health_path"],
             ready_timeout_seconds=config["ready_timeout_s"],
             inference_timeout_s=config["timeout_s"],
+            environ=environ,
         )
 
 

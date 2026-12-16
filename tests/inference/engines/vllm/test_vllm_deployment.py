@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -92,15 +93,19 @@ sys.modules.update(dict.fromkeys(('slime', 'megatron', 'torch', 'vllm', 'reef.tr
 from reef.inference.engines.vllm.service import VLLMInferenceService
 service = VLLMInferenceService.from_config(dict(model_path='model', num_gpus=1, gpus_per_engine=1, gpus_per_node=1))
 assert service.config.options['logprobs_mode'] == 'processed_logprobs'
-from reef.inference.engines.vllm import backend, control, engine, launch, service as service_module, worker
+from reef.inference.engines.vllm import backend, control, engine, launch, plugin, service as service_module, worker
 from reef.inference.interfaces import InferenceEngine
 assert engine.ReefVLLMEngine.__bases__ == (InferenceEngine,)
 assert not any(name.startswith(('slime.', 'reef.train.slime_backend.', 'reef.inference.engines.sglang')) for name in sys.modules)
+# vLLM runs the plugin in every vLLM process. Its module needs no vLLM, and a process that Reef did not start
+# returns at once.
+plugin.install_vllm_plugin()
 service.close()
 """,
         ],
         capture_output=True,
         text=True,
+        env={key: value for key, value in os.environ.items() if key != "REEF_CPU_MODEL_CACHE_HOOK"},
     )
     assert result.returncode == 0, result.stderr
 

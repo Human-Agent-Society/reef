@@ -2,7 +2,7 @@
 
 The cache holds at most one model, in one of two forms, in a private tmpfs directory of this user:
 
-- ``full``: a verified copy of the model directory's safetensors files and index. SGLang fills it with
+- ``full``: a verified copy of the model directory's safetensors files and index. SGLang and vLLM fill it with
   ``cpu_cached_model_weights``. A Slime load reads it with ``fill=False`` and never makes one.
 - ``shards``: rank shards. Each is one file of the bytes that one process's conversion of the model wrote into its
   parameters, in its parallel layout. Slime publishes one after a normal load (``staged_cpu_model_shard``), and a later
@@ -15,8 +15,8 @@ A hit checks the manifests and the file metadata, and reads no weight bytes of t
 
 The cache is on by default. Setting ``REEF_CPU_MODEL_CACHE=0`` skips all cache reads and writes. A fill needs
 space on the shared-memory mount for the weights and manifests. Reef checks ``MEMORY_HEADROOM_FRACTION`` against host
-memory and each visible cgroup v2 limit. Other users and mounts allocate independently, so Reef checks again after
-allocation. If a check fails, Reef discards the fill and the loader uses the source weights.
+memory and each visible cgroup v2 limit. Other users and mounts allocate independently, so Reef rechecks during
+allocation and before publication. If a check fails, Reef discards the fill and the loader uses the source weights.
 
 Locks: every process that reads or writes the entry holds ``LOCK_NAME`` shared. A process that replaces the entry, for
 another model or form, takes it exclusive without waiting; while another process uses the entry, it reads its own
@@ -371,6 +371,11 @@ def check_capacity(root: Path, size_bytes: int) -> None:
     space = os.statvfs(root)
     if space.f_bavail * space.f_frsize < size_bytes:
         raise CpuModelCacheBypassError("the cache file system has no room for the model")
+    check_memory(size_bytes)
+
+
+def check_memory(size_bytes: int) -> None:
+    """Stop a fill if its remaining bytes would use the headroom on the host or in a visible cgroup."""
     if not has_memory_for(size_bytes):
         raise CpuModelCacheBypassError("the model would leave too little memory available")
 
@@ -380,7 +385,11 @@ def reserve_bytes(descriptor: int, size_bytes: int) -> None:
     SIGBUS, which kills the process; ``posix_fallocate`` fails with an error instead."""
     if sys.platform != "linux":
         raise CpuModelCacheBypassError("rank shards need Linux posix_fallocate")
-    os.posix_fallocate(descriptor, 0, size_bytes)
+    # Independent cache directories can pass admission at the same time. Check between allocations.
+    for offset in range(0, size_bytes, COPY_CHUNK_BYTES):
+        remaining = size_bytes - offset
+        check_memory(remaining)
+        os.posix_fallocate(descriptor, offset, min(remaining, COPY_CHUNK_BYTES))
 
 
 # -- Files and locks -------------------------------------------------------------------------------------------------
@@ -590,7 +599,7 @@ def copy_verified(file: WeightFile, target: Path) -> str:
     the bytes that ``file`` names, or when the source changed during the copy.
     """
     digest = hashlib.sha256()
-    buffer = bytearray(COPY_CHUNK_BYTES)
+    buffer = bytearray(min(file.size_bytes, COPY_CHUNK_BYTES))
     view = memoryview(buffer)
     copied_bytes = 0
     with open(create_file(target), "wb") as copy, open(file.source, "rb") as source:
@@ -600,6 +609,7 @@ def copy_verified(file: WeightFile, target: Path) -> str:
         while chunk_bytes := source.readinto(buffer):
             if copied_bytes + chunk_bytes > file.size_bytes:
                 raise CpuModelCacheBypassError("a weight file grew during the copy")
+            check_memory(file.size_bytes - copied_bytes)
             digest.update(view[:chunk_bytes])
             copy.write(view[:chunk_bytes])
             copied_bytes += chunk_bytes
@@ -614,16 +624,9 @@ def copy_verified(file: WeightFile, target: Path) -> str:
 
 
 def copy_model(model: SourceModel, weights: Path) -> dict[str, str]:
-    """Copy the weight files and index of ``model`` into the new directory ``weights``, and return their records.
-
-    Recheck headroom after each file because other users can allocate memory during the copy.
-    The available memory already accounts for the copied pages.
-    """
+    """Copy the weight files and index of ``model`` into the new directory ``weights``, and return their records."""
     weights.mkdir(mode=0o700)
-    records: dict[str, str] = {}
-    for file in model.files:
-        records[file.name] = copy_verified(file, weights / file.name)
-        check_capacity(weights, 0)
+    records = {file.name: copy_verified(file, weights / file.name) for file in model.files}
     if model.index is not None:
         records[INDEX_FILE] = write_read_only(weights / INDEX_FILE, model.index)
     if read_source_model(model.directory) != model:

@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 import requests
 
+from reef.inference.engines.cpu_model_cache import CPU_MODEL_CACHE_HOOK_ENV, cache_switch_environment
 from reef.inference.engines.process import check_server_owner, node_address_and_port, ports_in_use, wait_ready
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.process import EngineProcess, launch_server
@@ -87,7 +89,14 @@ class ReefVLLMEngine(InferenceEngine):
         return arguments
 
     def server_environment(self) -> dict[str, str]:
-        environment = {"CUDA_VISIBLE_DEVICES": ",".join(str(gpu) for gpu in self.gpu_ids), **self.config.env_vars}
+        """The server's variables over this actor's. Reef's vLLM plugin installs the CPU model cache only in a server
+        with ``CPU_MODEL_CACHE_HOOK_ENV``. Either this actor or the engine settings can turn the cache off."""
+        environment = {
+            "CUDA_VISIBLE_DEVICES": ",".join(str(gpu) for gpu in self.gpu_ids),
+            **self.config.env_vars,
+            CPU_MODEL_CACHE_HOOK_ENV: "1",
+            **cache_switch_environment(os.environ, self.config.env_vars),
+        }
         if self.config.options.get("enable_lora"):
             environment["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
         return environment
