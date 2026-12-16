@@ -248,10 +248,11 @@ CPU model cache for cross-job weight reuse
 
 Reef caches one base model in CPU memory by default. Jobs can share it when they run as the same user
 on the same Linux ``/dev/shm`` mount. Use a trusted Hugging Face snapshot whose safetensors files link
-to immutable blobs named by SHA-256.
+to immutable blobs named by SHA-256. Keep the snapshot available. Reef checks it even on cache hits.
 
-- **Slime** reuses converted weights for the same checkpoint and parallel layout with standard Megatron initialization.
-- **SGLang and vLLM** share the original files. Slime can also load them. If you filter engine plugins, include ``reef``.
+- **Slime** reuses converted shards for the same checkpoint and parallel layout with standard Megatron initialization.
+- **SGLang and vLLM** share cached safetensors files. Serving can replace idle Slime shards with these files.
+  Slime then converts the cached files on each load. If you filter engine plugins, include ``reef``.
 
 Look for ``CPU model cache hit`` or ``CPU model cache shard hit`` in the next job's logs.
 If the cache is busy or memory is low, Reef loads the source weights.
