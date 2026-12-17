@@ -8,10 +8,11 @@ from tests.support.job_data import job_data_ref
 from reef.core.job_data import JobData
 from reef.core.messages import Message, MessageError
 from reef.observability.base import ExperimentRun
+from reef.protocol.training import jobs, queues
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
-from reef.train.component import SavedCheckpoint, TrainingJob
+from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob, job_id_for
 from reef.train.service.messages import (
     ArchiveCheckPayload,
     ArtifactCheckPayload,
@@ -97,8 +98,13 @@ def test_each_message_writes_the_json_of_before_and_reads_it_back(old: dict, mes
 
 @pytest.mark.unit
 def test_a_job_payload_gives_back_the_training_job_with_its_data_opened() -> None:
-    payload = JobPayload.from_json(old_job_payload(JOB, SUMMARY))
-    assert payload.training_job("j1", "s", MemoryDataStore(LocalTaskFileStore())) == JOB
+    store = MemoryDataStore(LocalTaskFileStore())
+    payload = jobs.JobPayload.from_json(old_job_payload(JOB, SUMMARY))
+    assert not store.job_directory_uses
+    bound = payload.training_job("j1", "s", store)
+    assert bound == JOB
+    assert bound.data.reader is store
+    assert set(store.job_directory_uses) == {JOB.data.key}
     assert (payload.sample_count, payload.sample_kind) == (0, None)
 
 
@@ -163,3 +169,47 @@ def test_the_metadata_of_an_item_reads_with_its_defaults() -> None:
     assert CheckMetadata.of(check) == CheckMetadata(12.5, False)
     with pytest.raises(MessageError, match="stored_content must be a list"):
         JobMetadata.of(WorkItem(JOBS_QUEUE, "j1", "s", job_kind("steps"), {}, metadata={"stored_content": "j1:1"}))
+
+
+@pytest.mark.unit
+def test_worker_and_component_imports_keep_the_same_protocol_types() -> None:
+    assert JobStatus is jobs.JobStatus
+    assert job_id_for is jobs.job_id_for
+    assert JobPayload is jobs.JobPayload
+    assert JobResult is jobs.JobResult
+    assert CheckPayload is jobs.CheckPayload
+    assert CheckResult is jobs.CheckResult
+    assert StoredCheckpoint is jobs.StoredCheckpoint
+    assert SavedCheckpoint is jobs.SavedCheckpoint
+    assert JobMetadata is queues.JobMetadata
+    assert CheckMetadata is queues.CheckMetadata
+    assert ExperimentRun is queues.ExperimentRun
+    assert JOBS_CONTRACT is queues.JOBS_CONTRACT
+    assert CHECKS_CONTRACT is queues.CHECKS_CONTRACT
+    assert JOB_KIND_CONTRACT is queues.JOB_KIND_CONTRACT
+    assert CHECK_KIND_CONTRACT is queues.CHECK_KIND_CONTRACT
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backend", ["steps", "slime", "custom-2"])
+def test_backend_selects_a_kind_independently_of_the_scenario_component(backend: str) -> None:
+    job = jobs.JobPayload.from_json({**old_job_payload(JOB), "backend": backend})
+    assert job.component == "policy"
+    kind = queues.job_kind(job.backend)
+    assert kind == f"training_job:{backend}"
+    assert queues.JOBS_CONTRACT.work_kind(kind).payload is jobs.JobPayload
+    check = queues.check_kind(job.backend)
+    assert check == f"training_check:{backend}"
+    assert queues.CHECKS_CONTRACT.work_kind(check).payload is jobs.CheckPayload
+    with pytest.raises(ValueError):
+        queues.JOBS_CONTRACT.work_kind(check)
+    with pytest.raises(ValueError):
+        queues.CHECKS_CONTRACT.work_kind(kind)
+
+
+@pytest.mark.unit
+def test_job_retries_reuse_the_id_from_before_the_protocol_move() -> None:
+    identity = {"key": "dataset-1"}
+    expected = "cd1ae8b37a0186a29d6eef2c8bd5f471263249d10f2a56cd19f432a7601382e2"
+    assert jobs.job_id_for("steps", "steps:base", identity, {"n": 3, "lr": 1e-5}) == expected
+    assert job_id_for("steps", "steps:base", identity, {"lr": 1e-5, "n": 3}) == expected

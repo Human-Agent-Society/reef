@@ -218,6 +218,7 @@ tests/train/test_distill_stage.py
 tests/train/test_entropic_advantages.py
 tests/train/test_harness_backend.py
 tests/train/test_harness_evolve_stages.py
+tests/train/test_job_messages.py
 tests/train/test_record_stage.py
 tests/train/test_record_stage_job_data_parity.py
 tests/train/test_reef_trainer_contracts.py

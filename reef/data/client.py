@@ -24,6 +24,7 @@ from reef.core.errors import ReefError
 from reef.core.values import JsonValue, require_integer, require_text, strict_json_object
 from reef.data.resources import RESOURCES, Resource
 from reef.data.wire import log_line, parse_log_line, task_incarnation, utc_time, work_item
+from reef.protocol.training.queues import JOBS_QUEUE
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import (
     NewWork,
@@ -686,7 +687,7 @@ class RemoteWorkQueue(WorkQueue):
 
     @contextmanager
     def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
-        if queue != "jobs" or self.lock_queue is None:
+        if queue != JOBS_QUEUE or self.lock_queue is None:
             raise ValueError("locked_item requires an explicitly configured local training jobs queue")
         with self.lock_queue.locked_item(queue, item_id) as item:
             yield item

@@ -11,7 +11,7 @@ from typing import Any, Self
 from reef.core.requirements import parse_requires
 from reef.core.values import JsonValue
 from reef.protocol.message import Message, MessageError
-from reef.protocol.training import TrainingSource, command_sets, request_sets
+from reef.protocol.training import SourceCounts, TrainingSource, command_sets, request_sets, source_fields
 
 ClientReport = dict[str, str | dict[str, bool]]
 
@@ -68,7 +68,6 @@ def request_from_parameters(parameters: Mapping[str, Any]) -> TrainingRequest | 
 
 # Positions point into the request's distinct sample IDs. Overlapping sources share positions.
 SourceMembers = tuple[tuple[TrainingSource, tuple[int, ...]], ...]
-SourceCounts = tuple[tuple[TrainingSource, int], ...]
 
 
 def read_members(value: object, size: int) -> SourceMembers:
@@ -95,13 +94,6 @@ def read_members(value: object, size: int) -> SourceMembers:
     if len(covered) != size:
         raise MessageError("sources must cover all samples")
     return tuple(members.items())
-
-
-def source_fields(counts: SourceCounts) -> dict[str, JsonValue]:
-    """Omit sources for an older request with no saved selection."""
-    if not counts:
-        return {}
-    return {"sources": [{**source.to_json(), "count": count} for source, count in counts]}
 
 
 @dataclass(frozen=True)

@@ -33,6 +33,7 @@ from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
 from reef.core.trajectory.index import RecordLink, TrajectoryIndex
 from reef.core.values import canonical_json
+from reef.protocol.training.jobs import JobLoader, JobPayload
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
 from reef.storage.data.items import (
     DeletedItem,
@@ -90,6 +91,7 @@ from reef.storage.data.sets import (
 )
 from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import FILES_DIGEST_PATTERN, TaskFileStore
+from reef.storage.data.training_job import TrainingJob
 
 #: The task directories that a data store reads from the task file store at the same time. A remote store downloads
 #: each directory, and one download at a time takes minutes for some thousand tasks.
@@ -112,7 +114,7 @@ JOB_DIRECTORY_TTL_SECONDS = 7 * 24 * 3600.0
 DELETED_ITEM_TTL_SECONDS = 30 * 24 * 3600.0
 
 
-class DataStore(Plugin, JobDataReader, ABC):
+class DataStore(Plugin, JobDataReader, JobLoader[TrainingJob], ABC):
     """The data of a deployment: items of content and metadata, each in one owner.
 
     Values: the state of a store is a finite set of ``StoredItem`` values. Within one owner, no two items have
@@ -720,6 +722,22 @@ class DataStore(Plugin, JobDataReader, ABC):
         ref = JobDataRef.from_dict(value, self)
         self.write_job_directory_use(ref.key, time.time())
         return ref
+
+    def open_training_job(self, job_id: str, scenario: str, payload: JobPayload) -> TrainingJob:
+        """Bind a queued job to this store and record the directory use once."""
+        return TrainingJob(
+            job_id,
+            payload.backend,
+            payload.start,
+            self.open_job_directory(payload.data),
+            payload.parameters,
+            scenario=scenario,
+            request_id=None if payload.request is None else payload.request.id,
+            component=payload.component,
+            previous_job_id=payload.previous_job_id,
+            train_from_artifact_id=payload.train_from_artifact_id,
+            model=payload.model,
+        )
 
     def delete_unused_job_directories(self, time: float) -> int:
         unused = self.job_directories_unused_since(time)

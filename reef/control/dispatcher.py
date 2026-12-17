@@ -54,6 +54,7 @@ from reef.core.values import JsonValue, deep_merge
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers, WorkerStoppedError
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.protocol.recipe.commands import RECIPE_COMMAND, CommandReply, RecipeCommandResult
+from reef.protocol.training.jobs import JobRequestSummary
 from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
@@ -78,7 +79,6 @@ from reef.train.manager import (
     TrainFrom,
     TrainingManager,
 )
-from reef.train.service.messages import JobRequestSummary
 from reef.train.service.worker import (
     JobExperimentRecorder,
     JobQueueComponent,

@@ -194,10 +194,10 @@ def test_a_page_with_a_missing_layer_or_a_malformed_line_is_refused(structure: M
         structure.read_structure(PAGE.replace("- **`api/`**:", "- `api/`:"))
 
 
-#: The services that run their queues from ``<package>/service/worker.py``, by service name.
-SERVICE_WORKERS = {
+#: The module that declares each service's queues during the migration to reef.protocol (RFC #2211).
+QUEUE_CONTRACT_MODULES = {
     "samples": "reef/samples/service/worker.py",
-    "training": "reef/train/service/worker.py",
+    "training": "reef/protocol/training/queues.py",
     "evaluation": "reef/evaluation/service/worker.py",
 }
 #: The module of each role that every serving engine under ``reef/inference/engines/`` has.
@@ -222,10 +222,10 @@ def package_names(directory: Path) -> set[str]:
 
 
 @pytest.mark.unit
-def test_each_queue_service_defines_the_contracts_of_its_queues_in_its_service_worker() -> None:
+def test_each_service_declares_its_queues_in_the_designated_contract_module() -> None:
     from reef.data.contracts import QUEUES
 
-    for service, path in SERVICE_WORKERS.items():
+    for service, path in QUEUE_CONTRACT_MODULES.items():
         tree = ast.parse((REPO_ROOT / path).read_text(encoding="utf-8"))
         defined = {
             target.id
@@ -238,8 +238,10 @@ def test_each_queue_service_defines_the_contracts_of_its_queues_in_its_service_w
             if isinstance(target, ast.Name)
         }
         module = importlib.import_module(path.removesuffix(".py").replace("/", "."))
-        queues = {getattr(module, name).name for name in defined}
-        assert queues == {queue.name for queue in QUEUES if service in queue.consumers}, service
+        queues = {getattr(module, name).name: getattr(module, name) for name in defined}
+        expected = {queue.name: queue for queue in QUEUES if service in queue.consumers}
+        assert queues.keys() == expected.keys(), service
+        assert all(queues[name] is contract for name, contract in expected.items()), service
 
 
 @pytest.mark.unit
