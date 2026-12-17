@@ -29,6 +29,7 @@ snapshot. A root that no artifact item starts holds the deployment's
 ``DefaultStart``: a few small text files that the configuration decides, and
 no weight file.
 
+The stored weight formats live in ``reef.protocol.weights``. This package reads and validates the files.
 An artifact of a weight component has one of three forms: its own weight files, a
 reference to a Hugging Face commit that holds them (``REFERENCE_FILE``, RFC #995), or
 a base root, which holds ``BASE_FILE`` alone and stands for the deployment's base

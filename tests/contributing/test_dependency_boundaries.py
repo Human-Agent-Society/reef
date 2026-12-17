@@ -702,7 +702,7 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "from reef.protocol.catalog import QUEUES, CONTRACTS; "
             "from reef.protocol.http import data, generator, headers, public, records, remote, scenarios; "
             "from reef.protocol.evaluation import calls, requests; "
-            "from reef.protocol import snapshot, components, commits; "
+            "from reef.protocol import snapshot, components, commits, weights; "
             "assert all(m.startswith('reef.protocol') for m in set(sys.modules) - before if m.startswith('reef.')); "
             "assert tuple(CONTRACTS.values()) == QUEUES; "
             "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', "
@@ -720,6 +720,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.core",
             "reef.protocol.artifact",
             "reef.protocol.components",
+            "reef.protocol.weights",
             "reef.protocol.snapshot",
             "reef.protocol.evaluation",
             "reef.protocol.inference",

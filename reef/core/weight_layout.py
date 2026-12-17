@@ -8,17 +8,15 @@ Training and inference both read these values, and neither imports the other.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from reef.core.plugins import ConfiguredPlugin
-
+from reef.protocol import weights
 from reef.protocol.artifact import WEIGHT_LAYOUTS, WeightLayout
 
-#: The directory of a snapshot in the ``"adapter"`` layout that holds its PEFT adapter.
-ADAPTER_DIR = "adapter"
+ADAPTER_DIR = weights.ADAPTER_DIR
+ArtifactFormat = weights.ArtifactFormat
 
 
 @dataclass(frozen=True)
@@ -40,66 +38,6 @@ class WeightFiles:
             raise TypeError("weight files path must be a Path")
         if self.layout not in WEIGHT_LAYOUTS:
             raise ValueError(f"weight files layout must be full or adapter, got {self.layout!r}")
-
-
-@dataclass(frozen=True)
-class ArtifactFormat:
-    """The weight files that each snapshot of a training component holds, which a serving runtime loads.
-
-    ``layout`` is ``"full"``, a Hugging Face checkpoint at the snapshot's root,
-    or ``"adapter"``, a PEFT adapter in the snapshot's ``adapter/`` directory
-    (the layouts of ``WeightFiles``). ``adapter_rank`` is the adapter's
-    positive LoRA rank, and ``adapter_target_modules`` the non-empty names of
-    the modules it adapts in the serving engine's naming (``("all",)`` for
-    every linear module); both are set exactly for ``"adapter"``. A training
-    component declares the value (``TrainingComponent.artifact_format``), and
-    the serving assembly reads it to configure the engines and to refuse a
-    serving runtime that cannot load the snapshots.
-    """
-
-    layout: WeightLayout
-    adapter_rank: int | None = None
-    adapter_target_modules: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        if self.layout not in WEIGHT_LAYOUTS:
-            raise ValueError(f"ArtifactFormat.layout must be 'full' or 'adapter', got {self.layout!r}")
-        if self.layout == "full":
-            if self.adapter_rank is not None or self.adapter_target_modules:
-                raise ValueError("a full-weight ArtifactFormat has no adapter rank or target modules")
-            return
-        rank = self.adapter_rank
-        if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
-            raise ValueError(f"an adapter ArtifactFormat needs a positive int adapter_rank, got {rank!r}")
-        modules = self.adapter_target_modules
-        if (
-            not isinstance(modules, tuple)
-            or not modules
-            or any(not isinstance(name, str) or not name for name in modules)
-        ):
-            raise ValueError("an adapter ArtifactFormat needs a non-empty tuple of module names")
-
-    def to_dict(self) -> dict[str, Any]:
-        """The value as a JSON object, which ``from_dict`` reads back to an equal value."""
-        return {
-            "layout": self.layout,
-            "adapter_rank": self.adapter_rank,
-            "adapter_target_modules": list(self.adapter_target_modules),
-        }
-
-    @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> ArtifactFormat:
-        """Read a ``to_dict`` value; raise ``ValueError`` for another shape."""
-        if (
-            not isinstance(value, Mapping)
-            or "layout" not in value
-            or set(value) - {"layout", "adapter_rank", "adapter_target_modules"}
-        ):
-            raise ValueError("a artifact format is an object of layout, adapter_rank and adapter_target_modules")
-        modules = value.get("adapter_target_modules", ())
-        if not isinstance(modules, (list, tuple)):
-            raise ValueError("a artifact format's adapter_target_modules is a list of module names")
-        return cls(value["layout"], value.get("adapter_rank"), tuple(modules))
 
 
 class ArtifactWeights(ConfiguredPlugin, ABC):

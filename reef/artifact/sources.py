@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import stat
 import unicodedata
@@ -30,10 +29,11 @@ from reef.artifact.composite import link_or_copy
 from reef.artifact.files import ArtifactFiles, DirectoryFiles, path_order
 from reef.core.config import config_option
 from reef.core.plugins import ConfiguredPlugin, PluginSettings
+from reef.protocol import weights
 
-#: The one file of a reference artifact: the Hugging Face revision whose files are the artifact's content.
-REFERENCE_FILE = "hf-reference.json"
-COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+COMMIT_SHA = weights.COMMIT_SHA
+REFERENCE_FILE = weights.REFERENCE_FILE
+HuggingFaceRevision = weights.HuggingFaceRevision
 
 
 class SourceFiles(ArtifactFiles):
@@ -273,52 +273,6 @@ def model_directory(model: str) -> Path:
     if model.startswith(("/", "~", ".")) or repository.count("/") != 1:
         raise ArtifactSourceError(f"the model {model!r} is no directory on this host and no Hugging Face repository")
     return download_huggingface_snapshot(parse_huggingface_source(model)).local_path
-
-
-@dataclass(frozen=True)
-class HuggingFaceRevision:
-    """One commit of a Hugging Face model repo (RFC #995).
-
-    Values: ``repo`` is ``org/name`` with both parts non-empty and no other ``/``; ``commit`` is a commit SHA of
-    40 lowercase hex digits. A commit names fixed bytes, so the files of a value never change while the repo exists.
-    Purpose: a reference import stores one in ``REFERENCE_FILE`` as ``{"uri": "hf://<repo>", "version": "<commit>"}``
-    (``to_dict``); a consumer that needs the files reads it back with ``read_reference``.
-    """
-
-    repo: str
-    commit: str
-
-    def __post_init__(self) -> None:
-        owner, separator, name = self.repo.partition("/")
-        if not separator or not owner or not name or "/" in name:
-            raise ValueError(f"a Hugging Face repo is org/name, got {self.repo!r}")
-        if not COMMIT_SHA.fullmatch(self.commit):
-            raise ValueError(f"a Hugging Face revision is a 40-digit commit SHA, got {self.commit!r}")
-
-    @property
-    def uri(self) -> str:
-        return f"hf://{self.repo}@{self.commit}"
-
-    @classmethod
-    def parse(cls, uri: str) -> HuggingFaceRevision:
-        """The revision ``hf://<repo>@<commit>`` names (``uri``); ``ValueError`` for another form."""
-        repo, separator, commit = uri.removeprefix("hf://").rpartition("@")
-        if not uri.startswith("hf://") or not separator:
-            raise ValueError(f"a Hugging Face revision is hf://<repo>@<commit>, got {uri!r}")
-        return cls(repo, commit)
-
-    def to_dict(self) -> dict[str, str]:
-        return {"uri": f"hf://{self.repo}", "version": self.commit}
-
-    @classmethod
-    def from_dict(cls, value: object) -> HuggingFaceRevision:
-        """Read a ``to_dict`` value; ``ValueError`` for another shape."""
-        if not isinstance(value, Mapping) or set(value) != {"uri", "version"}:
-            raise ValueError(f"{REFERENCE_FILE} is the object {{uri, version}}")
-        uri, version = value["uri"], value["version"]
-        if not isinstance(uri, str) or not uri.startswith("hf://") or not isinstance(version, str):
-            raise ValueError(f"{REFERENCE_FILE} names an hf:// repo and its commit")
-        return cls(uri.removeprefix("hf://"), version)
 
 
 def read_reference(directory: Path) -> HuggingFaceRevision | None:

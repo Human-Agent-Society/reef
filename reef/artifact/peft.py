@@ -17,24 +17,13 @@ from pathlib import Path
 from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
-from reef.core.errors import ReefError
+from reef.protocol.weights import ADAPTER_METADATA, METADATA_SCHEMA, AdapterArtifactError, adapter_metadata
 
 ADAPTER_CONFIG = "adapter_config.json"
 ADAPTER_WEIGHTS = ("adapter_model.safetensors", "adapter_model.bin")
-#: Training metadata Reef writes beside the PEFT files. Loaders ignore files
-#: they do not know, so an artifact carrying it still loads with plain
-#: ``transformers`` + ``peft``.
-ADAPTER_METADATA = "reef-adapter.json"
-#: Increase this when a field changes meaning. A reader that does not know
-#: the schema refuses the artifact instead of checking it against wrong rules.
-METADATA_SCHEMA = 1
 #: PEFT settings the metadata repeats from ``adapter_config.json``, so an
 #: export that disagrees with the config it wrote is caught before serving.
 _DECLARED_PEFT_KEYS = ("peft_type", "r", "lora_alpha", "lora_dropout", "target_modules")
-
-
-class AdapterArtifactError(ReefError):
-    """An artifact does not carry a servable PEFT adapter."""
 
 
 def read_peft_config(local_path: Path) -> Mapping[str, Any]:
@@ -70,14 +59,7 @@ def read_adapter_metadata(local_path: Path) -> Mapping[str, Any] | None:
         document = json.loads(metadata_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AdapterArtifactError(f"{ADAPTER_METADATA} is not readable JSON: {exc}") from exc
-    if not isinstance(document, Mapping):
-        raise AdapterArtifactError(f"{ADAPTER_METADATA} must contain a JSON object")
-    schema = document.get("schema")
-    if schema != METADATA_SCHEMA:
-        raise AdapterArtifactError(
-            f"{ADAPTER_METADATA} declares schema {schema!r}, but this Reef understands {METADATA_SCHEMA}"
-        )
-    return document
+    return adapter_metadata(document)
 
 
 def _comparable(value: Any) -> Any:
