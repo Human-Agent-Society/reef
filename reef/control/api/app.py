@@ -73,6 +73,20 @@ def get_dispatcher(app: web.Application) -> Dispatcher:
     return app[REQUEST_HANDLING_KEY].dispatcher
 
 
+def own_dispatcher(app: web.Application, dispatcher: Dispatcher) -> None:
+    """Close an app-owned dispatcher after its users stop, including when startup fails.
+
+    aiohttp unwinds the contexts it entered in reverse order. A failed startup skips
+    ordinary on_cleanup handlers, so enter the dispatcher's context first.
+    """
+
+    async def lifetime(app: web.Application) -> AsyncIterator[None]:
+        yield
+        await asyncio.to_thread(dispatcher.close)
+
+    app.cleanup_ctx.insert(0, lifetime)
+
+
 @web.middleware
 async def routed_routes_only(
     request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
@@ -206,10 +220,7 @@ def create_harness_app(
     app[REQUEST_HANDLING_KEY] = request_handling
     register_harness_routes(app, request_handling=request_handling, imports=QueuedImports(dispatcher.queue))
 
-    async def cleanup(app: web.Application) -> None:
-        await asyncio.to_thread(dispatcher.close)
-
-    app.on_cleanup.append(cleanup)
+    own_dispatcher(app, dispatcher)
     return app
 
 
@@ -468,11 +479,8 @@ def create_app(
             # The listening socket is closed by now: a harness cycle's calls through Reef fail from here on.
             app[REQUEST_HANDLING_KEY].dispatcher.stop_local_cycles()
 
-        async def cleanup(app: web.Application) -> None:
-            await asyncio.to_thread(app[REQUEST_HANDLING_KEY].dispatcher.close)
-
         app.on_shutdown.append(stop_local_cycles)
-        app.on_cleanup.append(cleanup)
+        own_dispatcher(app, dispatcher)
     return app
 
 
@@ -480,4 +488,5 @@ __all__ = [
     "RequestHandling",
     "create_app",
     "get_dispatcher",
+    "own_dispatcher",
 ]

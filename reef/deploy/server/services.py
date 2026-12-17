@@ -25,15 +25,15 @@ from __future__ import annotations
 import asyncio
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import AsyncIterator, Mapping
+from contextlib import ExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
 
 from aiohttp import web
 
 from reef.config.settings import ServiceSettings
-from reef.control.api.app import create_harness_app
+from reef.control.api.app import create_harness_app, own_dispatcher
 from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
 from reef.control.workers.serving import ServingWorker
 from reef.core.http.auth import evaluation_token_for
@@ -92,35 +92,37 @@ class InferenceApp(ServiceApp):
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
         live = deployment_objects(settings, environ, runs_training=False)
         runtime = live.runtime
-        coordination = open_service_coordination(settings)
+        resources = ExitStack()
+        resources.callback(close_runtimes, live.job_components(), runtime)
         try:
+            coordination = open_service_coordination(settings)
+            resources.callback(coordination.close)
             configure_queue_transport(coordination, environ, components=frozenset({"inference"}))
             backends = build_artifact_backend(settings) if runtime is not None and runtime.serves_requests else None
             # Records that this service appends are record items (RFC #1219), traced as the records that control
             # appends are.
             storage, data_store = open_scenario_storage(settings)
+            # Data shares the task file store with scenario storage and must close first.
+            # Close the final wrapper, which also closes the record observer.
+            resources.callback(lambda: storage.close())
+            resources.callback(data_store.close)
             record_observer = build_record_observer(settings.tracing_config, environ=environ)
             if record_observer is not None:
                 storage = ObservedScenarioStorage(storage, record_observer)
-        except BaseException:
-            coordination.close()
-            close_runtimes(live.job_components(), runtime)
-            raise
-        app = service_application(settings.tokens, evaluation_tokens=evaluation_token_for(settings.tokens))
-        add_inference_routes(
-            app,
-            deployment_replica(
-                coordination.served_models,
-                storage,
-                runtime,
-                upstream_api_key=settings.upstream_api_key,
-                inference_timeout_s=settings.inference_timeout_s,
-                for_codex=deployment_adapter(settings) == "codex",
-                connection_limit=settings.inference_connection_limit,
-            ),
-        )
-        if settings.routing_manifest is not None:
-            try:
+            app = service_application(settings.tokens, evaluation_tokens=evaluation_token_for(settings.tokens))
+            add_inference_routes(
+                app,
+                deployment_replica(
+                    coordination.served_models,
+                    storage,
+                    runtime,
+                    upstream_api_key=settings.upstream_api_key,
+                    inference_timeout_s=settings.inference_timeout_s,
+                    for_codex=deployment_adapter(settings) == "codex",
+                    connection_limit=settings.inference_connection_limit,
+                ),
+            )
+            if settings.routing_manifest is not None:
                 if live.training_facts is not None or live.harness_facts is not None:
                     raise ValueError(
                         "routing requires a deployment that trains nothing: no training.backend and no harness section"
@@ -132,34 +134,26 @@ class InferenceApp(ServiceApp):
                     for_codex=harness_adapter(live) == "codex",
                     environ=environ,
                 )
-            except BaseException:
-                data_store.close()
-                storage.close()
-                coordination.close()
-                close_runtimes(live.job_components(), runtime)
-                raise
+            if backends is not None:
+                worker = ServingWorker(
+                    live,
+                    backends,
+                    coordination,
+                    worker_id=instance_id("inference-startup"),
+                    local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
+                )
+                worker.start()
+                resources.callback(worker.stop)
+        except BaseException:
+            with suppress(Exception):
+                resources.close()
+            raise
 
-        worker = None
-        if backends is not None:
-            worker = ServingWorker(
-                live,
-                backends,
-                coordination,
-                worker_id=instance_id("inference-startup"),
-                local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
-            )
-            worker.start()
+        async def inference_lifetime(app: web.Application) -> AsyncIterator[None]:
+            yield
+            await asyncio.to_thread(resources.close)
 
-        async def close_inference(app: web.Application) -> None:
-            if worker is not None:
-                await asyncio.to_thread(worker.stop)
-            # The data store shares the storage's task file store, so it closes first.
-            data_store.close()
-            storage.close()
-            coordination.close()
-            close_runtimes(live.job_components(), runtime)
-
-        app.on_cleanup.append(close_inference)
+        app.cleanup_ctx.insert(0, inference_lifetime)
         return app
 
 
@@ -178,7 +172,8 @@ class DataServer(ServiceApp):
                 max_task_archive_bytes=settings.max_task_archive_bytes,
             )
         except BaseException:
-            dispatcher.close()
+            with suppress(Exception):
+                dispatcher.close()
             raise
 
 
@@ -188,15 +183,19 @@ class HarnessApp(ServiceApp):
 
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
         dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({"harness"}))
-        if harness_adapter(dispatcher.live) is None:
-            dispatcher.close()
-            raise ValueError("the deployment has no harness section, so it has no harness service")
-        return create_harness_app(
-            dispatcher,
-            tokens=settings.tokens,
-            console_origins=settings.console_origins,
-            inference_url=settings.harness_inference_url,
-        )
+        try:
+            if harness_adapter(dispatcher.live) is None:
+                raise ValueError("the deployment has no harness section, so it has no harness service")
+            return create_harness_app(
+                dispatcher,
+                tokens=settings.tokens,
+                console_origins=settings.console_origins,
+                inference_url=settings.harness_inference_url,
+            )
+        except BaseException:
+            with suppress(Exception):
+                dispatcher.close()
+            raise
 
 
 class TrainingApp(ServiceApp):
@@ -309,10 +308,11 @@ class TrainingApp(ServiceApp):
                 close_training()
             raise
 
-        async def cleanup(app: web.Application) -> None:
+        async def training_lifetime(app: web.Application) -> AsyncIterator[None]:
+            yield
             await asyncio.to_thread(close_training)
 
-        app.on_cleanup.append(cleanup)
+        app.cleanup_ctx.insert(0, training_lifetime)
         return app
 
 
@@ -328,19 +328,15 @@ class QueueServiceApp(ServiceApp):
         self.name = name
 
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
-        dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({self.name}))
         app = service_application(settings.tokens)
+        dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({self.name}))
 
         async def stop_taking_work(app: web.Application) -> None:
             # Shutdown hooks run right after the signal and before the HTTP drain, so a stop deadline starts here.
             dispatcher.workers.begin_stop()
 
-        async def close_dispatcher(app: web.Application) -> None:
-            # The workers can take long to stop, so the event loop does not wait on them.
-            await asyncio.to_thread(dispatcher.close)
-
         app.on_shutdown.append(stop_taking_work)
-        app.on_cleanup.append(close_dispatcher)
+        own_dispatcher(app, dispatcher)
         return app
 
 

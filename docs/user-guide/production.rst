@@ -118,6 +118,28 @@ Each process needs its own port, ``storage.artifact-work-dir`` and ``storage.art
 process, call ``curl -f http://<host>:<port>/healthz``. ``GET /reef/status`` on control shows the state of each
 scenario.
 
+Embed Reef in a Python service
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If you run your own aiohttp server, use the same settings for both layouts.
+Call ``reef.deploy.build_app(settings)`` for one process. For a split deployment,
+pass the name you would give to ``reef serve --service``.
+
+.. code-block:: python
+
+   from aiohttp import web
+   from reef.deploy import ServiceSettings, build_app
+
+
+   def data_service(settings: ServiceSettings) -> web.Application:
+       return build_app(settings, service="data")
+
+Add routes and middleware before you start the app. Use ``app.cleanup_ctx`` for
+background tasks that need Reef. They stop before Reef closes its stores.
+If you manage an ``AppRunner``, call ``await runner.cleanup()`` in a ``finally`` block
+even if ``await runner.setup()`` fails. You own any inference handler you pass
+to the combined app.
+
 Route the requests
 ~~~~~~~~~~~~~~~~~~
 
