@@ -29,7 +29,7 @@ from reef.core.trajectory.index import TrajectoryIndex, call_key, trajectory_cal
 from reef.core.trajectory.payloads import canonical_json
 from reef.deploy.server.startup import build_dispatcher
 from reef.storage.data import store as data_module
-from reef.storage.data.item_kinds import TaskFilesReference, json_digest, task_partition
+from reef.storage.data.item_kinds import TaskFilesReference, json_digest, run_call_id, task_partition
 from reef.storage.data.items import (
     DeletedItem,
     ItemConflictError,
@@ -49,6 +49,7 @@ from reef.storage.scenario.record_items import (
     evaluation_trajectory_item,
     evaluation_trajectory_items,
     record_item,
+    run_call_item,
     stored_evaluation_call,
 )
 from reef.storage.sql.data.schema import USES_TABLE
@@ -917,6 +918,8 @@ def test_evaluation_calls_of_one_scenario_do_not_wait_for_each_other(postgres_co
             # Another process writes evaluation calls of the scenario.
             store.lock_scenarios(holder, "acme", [], shared=["coding"])
             assert pool.submit(store.create, "acme", [first]).result(timeout=10)
+            # A call of another run locks the scenario shared too.
+            assert pool.submit(store.create, "acme", [run_call(1, "s1", 0)]).result(timeout=10)
             own = pool.submit(store.create, "acme", calls(1))
             with pytest.raises(FutureTimeoutError):
                 own.result(timeout=0.5)
@@ -1947,6 +1950,92 @@ def test_the_metadata_of_an_evaluation_call_is_checked(store, change, message):
         store.create("acme", [NewItem(plain.item_id, plain.content, {**plain.metadata, "evaluation_id": "e1"})])
     explicit = {**plain.metadata, "origin": {**plain.metadata["origin"], "source": "inference"}}
     assert store.create("acme", [NewItem(plain.item_id, plain.content, explicit)])[0].inserted
+
+
+def run_call(turns: int, session: str, index: int, run_id: str = "r1") -> NewItem:
+    """The record item of call ``index`` of session ``session`` of the generation run ``run_id`` of ``coding``: a
+    conversation of ``turns`` turns."""
+    record = conversation(run_call_id("generation", run_id, session, index), turns, scenario="coding")
+    return run_call_item(replace(record, artifact_id="a1"), "generation", run_id, session)
+
+
+def test_a_call_of_a_run_links_only_within_its_session_and_is_no_scenarios_data(store):
+    first, second, other_session, other_run = (
+        run_call(1, "s1", 0),
+        run_call(2, "s1", 1),
+        run_call(2, "s2", 0),
+        run_call(2, "s1", 0, run_id="r2"),
+    )
+    evaluation = evaluation_call(2, 1, 0)[1]
+    store.create("acme", [first, second, other_session, other_run, evaluation, *calls(1, 2)])
+    entries = {turns: call_key(conversation("c", turns).payload).entry_count for turns in (1, 2)}
+    ids = [item.item_id for item in (first, second, other_session, other_run)]
+    assert ids == [
+        "coding/generation:r1:s1:0",
+        "coding/generation:r1:s1:1",
+        "coding/generation:r1:s2:0",
+        "coding/generation:r2:s1:0",
+    ]
+    assert store.record_links("acme", [*ids, evaluation.item_id, "coding/call-2"]) == {
+        ids[0]: RecordLink(None, entries[1]),
+        ids[1]: RecordLink(ids[0], entries[2]),
+        # The same messages in another session, another run, an evaluation and the scenario's traffic link apart.
+        ids[2]: RecordLink(None, entries[2]),
+        ids[3]: RecordLink(None, entries[2]),
+        evaluation.item_id: RecordLink(None, entries[2]),
+        "coding/call-2": RecordLink("coding/call-1", entries[2]),
+    }
+    assert store.read("acme", ids[1]).content == second.content
+    found = store.query("acme", kind="record", id_prefix="coding/generation:r1:", content=False)
+    assert [item.item_id for item in found] == ids[:3]
+    assert all(item.scenarios == {} for item in found)
+    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["coding/call-1", "coding/call-2"]
+    with pytest.raises(ValueError, match="no scenario"):
+        store.update("acme", [ids[0]], {"scenarios": {"coding": "train"}})
+    # Pruning deletes and counts the scenario's own calls only.
+    assert store.prune_records(0) == 2
+    assert [item.item_id for item in store.query("acme", kind="record")] == [*ids, evaluation.item_id]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda metadata: {**metadata, "scenarios": {"coding": "train"}}, "no scenario"),
+        (lambda metadata: {**metadata, "evaluation_id": "e1"}, "evaluation_id"),
+        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "Generation"}}, "source"),
+        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "g" * 32}}, "source"),
+        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "inference"}}, "run exactly"),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {key: value for key, value in metadata["origin"].items() if key != "run"},
+            },
+            "run exactly",
+        ),
+        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r1"}}}, "origin.run"),
+        (
+            lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r:1", "session": "s1"}}},
+            "origin.run",
+        ),
+        (
+            lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r1", "session": "s/1"}}},
+            "origin.run",
+        ),
+        (
+            lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r1", "session": "s2"}}},
+            "call of a run is an inference with the ID",
+        ),
+        (
+            lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "replay"}},
+            "call of a run is an inference with the ID",
+        ),
+    ],
+)
+def test_the_metadata_of_a_call_of_a_run_is_checked(store, change, message):
+    item = run_call(1, "s1", 0)
+    with pytest.raises(ValueError, match=message):
+        store.create("acme", [NewItem(item.item_id, item.content, change(item.metadata))])
+    assert store.create("acme", [item])[0].inserted
 
 
 def benchmark_task(tmp_path, name: str, *benchmarks: str, **metadata) -> NewItem:

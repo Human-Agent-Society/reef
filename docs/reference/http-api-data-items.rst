@@ -22,6 +22,13 @@ Reef reads these metadata keys; other keys are the caller's:
        ``{scenario, artifact_id}`` of the scenario that made a record or artifact item. It cannot change, and its
        scenario stays in ``scenarios``.
 
+       A record that is a model call of a run, not the scenario's own traffic, also has ``source``, the kind of the
+       run: a lowercase name of at most 31 characters. Its ``scenarios`` is empty, so no trainer and no record route
+       of the scenario reads it, and Reef does not prune it. An evaluation call has the source ``evaluation``, with
+       ``evaluation``, the place of the call in its evaluation. A call of another kind of run has ``run``,
+       ``{id, session}``, and the ID ``<scenario>/<source>:<id>:<session>:<index>``. Calls link into trajectories
+       only within one session.
+
    ``benchmarks``, ``trajectory_sets`` : list
        Distinct names of the sets of a task or a trajectory. The trajectories that a scenario's stages make from
        its records are in the `stored set <#create-a-stored-set>`__ with the source key ``samples:<scenario>``.
