@@ -8,6 +8,7 @@ from reef.core.trajectory.index import RecordLink
 from reef.harness.run_calls import RunCalls
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.scenario.record_items import RunCallStore
 
 
 def turn(messages: list[dict[str, str]], reply: str, *, status: int = 200) -> CapturedTurn:
@@ -21,8 +22,10 @@ def test_each_captured_call_becomes_a_record_item_of_its_session(tmp_path):
     store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
     first = [{"role": "user", "content": "hi"}]
     second = [*first, {"role": "assistant", "content": "hello"}, {"role": "user", "content": "go on"}]
-    calls = RunCalls(store, "acme", "coding", "generation", "r1", "s1", artifact_id="a1", tags={"stage": "mine"})
-    other = RunCalls(store, "acme", "coding", "generation", "r1", "s2")
+    calls = RunCalls(
+        RunCallStore(store, "acme", "coding", "generation", "r1", "s1", artifact_id="a1"), tags={"stage": "mine"}
+    )
+    other = RunCalls(RunCallStore(store, "acme", "coding", "generation", "r1", "s2"))
     calls.call_captured(turn(first, "hello"))
     calls.call_captured(turn(second, "done"))
     other.call_captured(turn(second, "done"))
@@ -59,7 +62,7 @@ def test_each_captured_call_becomes_a_record_item_of_its_session(tmp_path):
 
 def test_a_call_that_the_store_refuses_does_not_stop_the_session(tmp_path, caplog):
     store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
-    calls = RunCalls(store, "acme", "coding", "generation", "r:1", "s1")
+    calls = RunCalls(RunCallStore(store, "acme", "coding", "generation", "r:1", "s1"))
     calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
     calls.close()
     assert store.query("acme", kind="record") == ()
@@ -68,10 +71,11 @@ def test_a_call_that_the_store_refuses_does_not_stop_the_session(tmp_path, caplo
 
 def test_a_call_after_the_end_of_a_generation_goes_to_the_current_one(tmp_path):
     store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
-    calls = RunCalls(store, "acme", "coding", "generation", "r1", "s1")
-    ended = calls.generation
+    session = RunCallStore(store, "acme", "coding", "generation", "r1", "s1")
+    calls = RunCalls(session)
+    ended = session.generation
     store.delete_scenario("acme", "coding")
     calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
     calls.close()
-    assert calls.generation != ended
+    assert session.generation != ended
     assert [item.item_id for item in store.query("acme", kind="record")] == ["coding/generation:r1:s1:0"]

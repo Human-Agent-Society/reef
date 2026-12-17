@@ -31,7 +31,7 @@ of the same session of the run, and ``prune_records`` keeps it.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, replace
 from itertools import batched
 from typing import Any, cast
@@ -46,8 +46,9 @@ from reef.storage.data.item_kinds import (
     evaluation_rollout_id_prefix,
     evaluation_trajectory_id,
     record_digest,
+    run_call_id,
 )
-from reef.storage.data.items import ItemConflictError, NewItem, StoredItem
+from reef.storage.data.items import ItemConflictError, NewItem, ScenarioArchivedError, StoredItem
 from reef.storage.data.metadata import group_value, record_source
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.store import DataStore
@@ -281,6 +282,66 @@ def read_as(item: StoredItem, scenario: str) -> AgentRecord:
     return copied_record(item.item_id, item.content, origin_of(item), scenario)
 
 
+class RunCallStore:
+    """Writes the model calls of one session of a run as record items in the data store (RFC #2246).
+
+    Values: ``data`` is the data store, ``owner`` the owner of ``scenario``, the scenario that the run belongs to.
+    ``source`` is the kind of the run, which is not ``evaluation`` (``reef.storage.data.metadata.RUN_SOURCE``),
+    ``run_id`` names the run, and ``session`` names the calls that can link to each other
+    (``reef.storage.data.metadata.check_record_origin``). ``artifact_id`` is the artifact that answers the calls, or
+    None. ``generation`` is the generation of ``scenario`` that the last call was written for.
+
+    Purpose: the code that starts a session of a run makes one and gives it to the recorder of the session's calls
+    (``reef.harness.run_calls.RunCalls``). One thread at a time calls ``append``.
+    """
+
+    def __init__(
+        self,
+        data: DataStore,
+        owner: str,
+        scenario: str,
+        source: str,
+        run_id: str,
+        session: str,
+        *,
+        artifact_id: str | None = None,
+    ) -> None:
+        self.data = data
+        self.owner = owner
+        self.scenario = scenario
+        self.source = source
+        self.run_id = run_id
+        self.session = session
+        self.artifact_id = artifact_id
+        self.generation = data.scenario_generation(owner, scenario)
+
+    def item_id(self, index: int) -> str:
+        """The ID of the record item of call ``index`` of the session."""
+        return f"{self.scenario}/{run_call_id(self.source, self.run_id, self.session, index)}"
+
+    def append(self, index: int, payload: Mapping[str, Any], started_at: float) -> None:
+        """Store call ``index`` of the session (``run_call_item``): ``payload`` is the request body with ``response``,
+        and ``started_at`` the start of the call in seconds. ``index`` is an integer from 0 that no other call of
+        the session has. ``ValueError`` for values that the data store refuses.
+
+        A call that comes after the end of the scenario's generation is written for the current one, as an
+        evaluation call is (``ScenarioCandidates.add_evaluation_call``)."""
+        record = AgentRecord(
+            run_call_id(self.source, self.run_id, self.session, index),
+            self.scenario,
+            RequestType.INFERENCE,
+            payload,
+            started_at,
+            artifact_id=self.artifact_id,
+        )
+        item = run_call_item(record, self.source, self.run_id, self.session)
+        try:
+            self.data.create(self.owner, [item], generation=self.generation)
+        except ScenarioArchivedError:
+            self.generation = self.data.scenario_generation(self.owner, self.scenario)
+            self.data.create(self.owner, [item], generation=self.generation)
+
+
 class ItemRecordStore(RecordStore):
     """The records of one scenario as its record items in the data store (RFC #1219).
 
@@ -489,6 +550,7 @@ class ItemRecordStore(RecordStore):
 __all__ = [
     "RECORD_PAGE_SIZE",
     "ItemRecordStore",
+    "RunCallStore",
     "evaluation_call_item",
     "evaluation_call_items",
     "evaluation_call_summary",

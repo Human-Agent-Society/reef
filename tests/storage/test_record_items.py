@@ -16,6 +16,7 @@ from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import (
     ItemRecordStore,
+    RunCallStore,
     evaluation_call_item,
     record_item,
     used_record,
@@ -220,6 +221,30 @@ def test_an_archive_ends_the_writes_of_the_open_records_and_the_loss_is_the_data
     with pytest.raises(ScenarioArchivedError):
         item_records.append(plain("late"))
     assert item_records.replay("math") == ()
+
+
+def test_the_calls_of_a_runs_session_are_record_items_that_the_scenario_never_reads(item_records):
+    data = item_records.data
+    session = RunCallStore(data, "acme", "math", "generation", "r1", "s1", artifact_id="a1")
+    session.append(0, dict(conversation("unused", 1).payload), 10.0)
+    # The generation of the scenario ends: the next call is written for the new one.
+    data.delete_scenario("acme", "math")
+    session.append(1, dict(conversation("unused", 2).payload), 11.0)
+    assert session.item_id(1) == "math/generation:r1:s1:1"
+    kept = data.query("acme", kind="record", id_prefix="math/generation:r1:s1:")
+    assert [item.item_id for item in kept] == [session.item_id(0), session.item_id(1)]
+    assert [item.content["created_at"] for item in kept] == [10.0, 11.0]
+    assert kept[1].content["payload"] == conversation("unused", 2).payload
+    assert kept[1].metadata["origin"] == {
+        "scenario": "math",
+        "artifact_id": "a1",
+        "source": "generation",
+        "run": {"id": "r1", "session": "s1"},
+    }
+    assert data.record_links("acme", [session.item_id(1)])[session.item_id(1)].parent == session.item_id(0)
+    assert ItemRecordStore(data, "acme", "math", data.scenario_generation("acme", "math")).replay("math") == ()
+    with pytest.raises(ValueError, match=r"origin\.run"):
+        RunCallStore(data, "acme", "math", "generation", "r:1", "s1").append(0, {"response": None}, 10.0)
 
 
 def test_a_copy_in_its_origin_has_the_item_id_and_the_item_references():

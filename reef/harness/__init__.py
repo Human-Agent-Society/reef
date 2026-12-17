@@ -29,8 +29,8 @@ The map, one subpackage per job:
 ``capture``
     the capture proxy between a harness and Reef: tags and receipts.
 ``run_calls``
-    the recorder that keeps each call that a capture proxy captures as a
-    record item of a run.
+    the recorder that gives each call that a capture proxy captures to the
+    store of a run's calls (``reef.storage.scenario.record_items.RunCallStore``).
 ``gateway``
     the loopback gateway an agent process reaches its model and its tools
     through, which meters each call.
@@ -39,8 +39,8 @@ The map, one subpackage per job:
     snapshot to a client, rendered for the scenario's adapter, and the import
     and merge of the client's files into a tree.
 
-This package depends on core values, runtime and artifact contracts, the data
-store, and sandbox execution, never on training, recipes, scenario coordination, or the
+This package depends on core values, runtime and artifact contracts, and
+sandbox execution, never on training, recipes, scenario coordination, or the
 Reef server. The evolution loop is ``reef.train.harness_backend``; versioning
 (staging, publishing, the commit history, recovery and activation) is Reef's
 artifact stack (``reef.artifact``, ``reef.control.scenario``).
