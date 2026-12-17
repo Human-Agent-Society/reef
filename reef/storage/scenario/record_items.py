@@ -92,11 +92,12 @@ def evaluation_call_item(scenario: str, artifact_id: str, evaluation_id: str, ca
     """The record item of ``call``, a call of evaluation ``evaluation_id`` of ``scenario`` to the candidate
     ``artifact_id``.
 
-    Its ID is ``<scenario>/<evaluation_call_id>``, with the call's caller. Its content is the record of an inference:
-    the payload is the request body with ``response``, the response body or null, and ``created_at`` is the call's
-    start. Its metadata is ``kind: record``, empty ``scenarios``, the ``evaluation_id``, and the origin ``{scenario,
-    artifact_id, source: evaluation, evaluation}``, where ``evaluation`` holds the ``evaluation_id`` and every field
-    of the call's summary.
+    It is the ``run_call_item`` of the evaluation: the run is ``evaluation_id``, and the session the rollout, the
+    attempt and the caller of the call, ``<task_index>:<repeat>:<attempt>`` with ``:verifier`` for a verifier call.
+    Its ID is ``<scenario>/<evaluation_call_id>``. Its content is the record of an inference: the payload is the
+    request body with ``response``, the response body or null, and ``created_at`` is the call's start. Its metadata
+    also has the ``evaluation_id``, and its origin ``call``: each field of the call's summary that the session does
+    not hold, so that a reader of the calls of an evaluation needs no content (``evaluation_call_location``).
     """
     summary = call.summary
     record_id = evaluation_call_id(
@@ -106,29 +107,25 @@ def evaluation_call_item(scenario: str, artifact_id: str, evaluation_id: str, ca
     record = AgentRecord(
         record_id, scenario, RequestType.INFERENCE, payload, summary.started_at, artifact_id=artifact_id
     )
+    session = f"{summary.task_index}:{summary.repeat}:{summary.attempt}"
+    item = run_call_item(
+        record, "evaluation", evaluation_id, session if summary.caller == "agent" else f"{session}:{summary.caller}"
+    )
+    held = ("task_index", "repeat", "attempt", "caller")
+    call_summary = {name: value for name, value in asdict(summary).items() if name not in held}
     return NewItem(
-        f"{scenario}/{record_id}",
-        record_content(record),
-        {
-            "kind": "record",
-            "scenarios": {},
-            "evaluation_id": evaluation_id,
-            "origin": {
-                "scenario": scenario,
-                "artifact_id": artifact_id,
-                "source": "evaluation",
-                "evaluation": {"evaluation_id": evaluation_id, **asdict(summary)},
-            },
-        },
+        item.item_id,
+        item.content,
+        {**item.metadata, "evaluation_id": evaluation_id, "origin": {**item.metadata["origin"], "call": call_summary}},
     )
 
 
 def run_call_item(record: AgentRecord, source: str, run_id: str, session: str) -> NewItem:
-    """The record item of ``record``, a model call of session ``session`` of the run ``run_id`` of the kind ``source``,
-    which is no evaluation (RFC #2246).
+    """The record item of ``record``, a model call of session ``session`` of the run ``run_id`` of the kind ``source``
+    (RFC #2246).
 
     ``record`` is an inference of the scenario that the run belongs to: its ID is a ``run_call_id`` of ``source``,
-    ``run_id`` and ``session``, and its payload the request body with ``response``, the response body or null. The
+    ``run_id`` and ``session``, or for an evaluation its ``evaluation_call_id``, and its payload the request body with ``response``, the response body or null. The
     item's ID is ``<scenario>/<record ID>``. Its metadata is ``kind: record``, empty ``scenarios``, and the origin
     ``{scenario, artifact_id, source, run: {id, session}}``. ``DataStore.create`` checks these values.
     """

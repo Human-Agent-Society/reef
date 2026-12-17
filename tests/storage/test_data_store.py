@@ -1616,27 +1616,29 @@ def evaluation_call(turns: int, attempt: int, index: int, status: int = 200, res
     return call, evaluation_call_item("coding", "a1", "e1", call)
 
 
-def run_form(item: NewItem) -> NewItem:
-    """``item``, an evaluation call, with the run form of its origin (RFC #2246): the same ID and content."""
+def earlier_form(item: NewItem) -> NewItem:
+    """``item``, an evaluation call, with the form of its origin from before RFC #2246: the same ID and content."""
     origin = dict(item.metadata["origin"])
-    location = origin.pop("evaluation")
-    caller = location.pop("caller")
-    session = ":".join(str(location.pop(name)) for name in ("task_index", "repeat", "attempt"))
-    origin["run"] = {
-        "id": location.pop("evaluation_id"),
-        "session": session if caller == "agent" else f"{session}:{caller}",
+    run, call = origin.pop("run"), origin.pop("call")
+    task_index, repeat, attempt, *caller = run["session"].split(":")
+    origin["evaluation"] = {
+        "evaluation_id": run["id"],
+        "task_index": int(task_index),
+        "repeat": int(repeat),
+        "attempt": int(attempt),
+        **call,
+        "caller": caller[0] if caller else "agent",
     }
-    origin["call"] = location
     return NewItem(item.item_id, item.content, {**item.metadata, "origin": origin})
 
 
-def test_an_evaluation_call_in_the_run_form_reads_and_links_as_one_in_the_form_before(store):
+def test_an_evaluation_call_links_to_the_calls_of_its_attempt_that_have_the_form_before(store):
     first, second = evaluation_call(1, 1, 0), evaluation_call(2, 1, 1)
     agent, _ = evaluation_call(1, 1, 0)
     judged = EvaluationCall(replace(agent.summary, caller="verifier", label="judge"), agent.request, agent.response)
     verifier = evaluation_call_item("coding", "a1", "e1", judged)
-    # One attempt holds a call of each form: the new call links to the stored one.
-    store.create("acme", [first[1], run_form(second[1]), run_form(verifier)])
+    # One attempt holds a call of each form: the new call links to the one that an earlier release stored.
+    store.create("acme", [earlier_form(first[1]), second[1], earlier_form(verifier)])
     entries = {turns: call_key(conversation("c", turns).payload).entry_count for turns in (1, 2)}
     assert store.record_links("acme", [second[1].item_id, verifier.item_id]) == {
         second[1].item_id: RecordLink(first[1].item_id, entries[2]),
@@ -1649,7 +1651,7 @@ def test_an_evaluation_call_in_the_run_form_reads_and_links_as_one_in_the_form_b
     totals = store.rollout_call_totals("acme", "coding", "e1", [(0, 0)])
     assert {key: total.count for key, total in totals[(0, 0)].items()} == {(1, "agent"): 2, (1, "verifier"): 1}
 
-    changed = run_form(evaluation_call(3, 1, 2)[1])
+    changed = evaluation_call(3, 1, 2)[1]
     for change, message in (
         (lambda origin: {**origin, "run": {**origin["run"], "session": "0:0"}}, "session"),
         (lambda origin: {**origin, "run": {**origin["run"], "session": "0:0:2"}}, "evaluation call has the ID"),
@@ -1913,7 +1915,7 @@ def test_a_verifier_call_links_apart_from_the_agent_calls_and_a_call_kept_before
     verifier_item = evaluation_call_item("coding", "a1", "e1", verifier)
     assert verifier_item.item_id == "coding/e1:0:0:1:verifier:0"
     # A call kept before RFC #1293 has no caller and no label in its metadata.
-    old = evaluation_call_item("coding", "a1", "e1", agent)
+    old = earlier_form(evaluation_call_item("coding", "a1", "e1", agent))
     location = {
         key: value for key, value in old.metadata["origin"]["evaluation"].items() if key not in ("caller", "label")
     }
@@ -1990,9 +1992,10 @@ def test_a_trajectory_that_a_verifier_wrote_is_no_scenarios_data(store):
     ],
 )
 def test_the_metadata_of_an_evaluation_call_is_checked(store, change, message):
-    _, item = evaluation_call(1, 1, 0)
+    item = earlier_form(evaluation_call(1, 1, 0)[1])
     with pytest.raises(ValueError, match=message):
         store.create("acme", [NewItem(item.item_id, item.content, change(item.metadata))])
+    assert store.create("acme", [item])[0].inserted
     plain = record_item(conversation("call-1", 1, scenario="coding"))
     with pytest.raises(ValueError, match="evaluation_id"):
         store.create("acme", [NewItem(plain.item_id, plain.content, {**plain.metadata, "evaluation_id": "e1"})])
