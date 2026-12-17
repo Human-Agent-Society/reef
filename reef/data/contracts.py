@@ -23,8 +23,8 @@ from dataclasses import dataclass
 
 from reef.core.values import require_text
 from reef.core.work.catalog import QUEUES
+from reef.core.work.queue import QueueContract
 from reef.execution.workers import SERVICE_NAMES
-from reef.protocol.queue import QueueContract
 
 
 @dataclass(frozen=True)

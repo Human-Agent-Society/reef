@@ -313,7 +313,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false,
-      "x-source": "reef/protocol/message.py#L72"
+      "x-source": "reef/core/work/queue.py#L26"
     },
     "ArtifactSelection": {
       "type": "object",
@@ -429,7 +429,7 @@
         }
       ],
       "description": "A serving request, or exactly {} to withdraw every route of the scenario.",
-      "x-source": "reef/protocol/inference.py#L330"
+      "x-source": "reef/core/work/inference.py#L276"
     },
     "ServeResult": {
       "type": "object",
@@ -441,7 +441,7 @@
         "minLength": 1
       },
       "description": "Published routes by model name. {} is a withdrawal or replaced request that published no route.",
-      "x-source": "reef/protocol/inference.py#L384"
+      "x-source": "reef/core/work/inference.py#L330"
     },
     "ScheduledStop": {
       "type": "object",
@@ -458,7 +458,7 @@
         "stop_after"
       ],
       "additionalProperties": false,
-      "x-source": "reef/protocol/inference.py#L141"
+      "x-source": "reef/core/work/inference.py#L93"
     },
     "StartupReport": {
       "type": "object",
@@ -516,7 +516,7 @@
       ],
       "additionalProperties": false,
       "description": "Startup report. at is epoch seconds. The source accepts any finite estimate_seconds, including negative values.",
-      "x-source": "reef/protocol/inference.py#L417"
+      "x-source": "reef/core/work/inference.py#L363"
     },
     "ServeArtifactRequest": {
       "type": "object",
@@ -544,7 +544,7 @@
         "component"
       ],
       "additionalProperties": false,
-      "x-source": "reef/protocol/inference.py#L478"
+      "x-source": "reef/core/work/inference.py#L424"
     },
     "ServeArtifactResult": {
       "type": "object",
@@ -564,7 +564,7 @@
         "served"
       ],
       "additionalProperties": false,
-      "x-source": "reef/protocol/inference.py#L538"
+      "x-source": "reef/core/work/inference.py#L484"
     },
     "RecordSelection": {
       "type": "object",
@@ -584,7 +584,7 @@
       ],
       "additionalProperties": false,
       "description": "The payload scenario is retained, but readers use the enclosing task scenario.",
-      "x-source": "reef/protocol/samples/queues.py#L434"
+      "x-source": "reef/core/work/samples.py#L433"
     },
     "SelectionProgress": {
       "type": "object",
@@ -716,7 +716,7 @@
         }
       ],
       "description": "Final counts for this attempt. If record_sequences is nonnull its first value must not exceed its last.",
-      "x-source": "reef/protocol/samples/queues.py#L538"
+      "x-source": "reef/core/work/samples.py#L537"
     },
     "SetToMake": {
       "type": "object",
@@ -848,7 +848,7 @@
       ],
       "additionalProperties": false,
       "description": "trainer is empty or equals component. Set IDs are distinct. source is omitted when unset; it names uploaded recipe source. samples and report_type name package.module:ClassName. The producer pages sets in groups of 32; the message class imposes no maximum.",
-      "x-source": "reef/protocol/samples/queues.py#L113"
+      "x-source": "reef/core/work/samples.py#L112"
     },
     "TaskFiles": {
       "type": "object",
@@ -1044,7 +1044,7 @@
       ],
       "additionalProperties": false,
       "description": "One MadeSet per requested set, in request order. Compare against the original SampleWork at completion.",
-      "x-source": "reef/protocol/samples/queues.py#L240"
+      "x-source": "reef/core/work/samples.py#L239"
     },
     "TaskWork": {
       "type": "object",
@@ -1134,7 +1134,7 @@
         }
       ],
       "description": "trainer is empty or equals component. A null generation sends outstanding results only. GenerationSettings is a recipe-owned JSON object.",
-      "x-source": "reef/protocol/samples/queues.py#L282"
+      "x-source": "reef/core/work/samples.py#L281"
     },
     "GeneratedTasks": {
       "type": "object",
@@ -1198,7 +1198,7 @@
         }
       ],
       "description": "Completed tasks are in the task store, not this result. error can be nonempty even when is_complete is true. Before completion, the server must compare generation with the stored TaskWork.generation and reject any mismatch with 422 generation_mismatch without changing state or storing the result. Values must match exactly, including null for a delivery-only task; this cross-message check is not enforceable by this standalone schema.",
-      "x-source": "reef/protocol/samples/queues.py#L365"
+      "x-source": "reef/core/work/samples.py#L364"
     },
     "Requirement": {
       "type": "object",
@@ -1358,7 +1358,7 @@
         ]
       },
       "description": "Queued TrainingRequest.to_json, without id or input-only sets. Nonempty parameters must encode to at most 16384 UTF-8 bytes under the source compact JSON encoding. Optional empty fields are omitted. isolated is emitted only when true.",
-      "x-source": "reef/protocol/training/requests.py#L122"
+      "x-source": "reef/protocol/training/requests.py#L116"
     },
     "RequestConsumed": {
       "type": "object",
@@ -1371,7 +1371,7 @@
         "consumed"
       ],
       "additionalProperties": false,
-      "x-source": "reef/protocol/training/requests.py#L290"
+      "x-source": "reef/core/work/requests.py#L34"
     },
     "JobRequestSummary": {
       "type": "object",
@@ -1518,7 +1518,7 @@
       ],
       "additionalProperties": false,
       "description": "Training job. start remains the existing backend-native or SnapshotStart.to_text string. Job/previous-job/request/artifact IDs remain distinct.",
-      "x-source": "reef/protocol/training/jobs.py#L213"
+      "x-source": "reef/core/work/jobs.py#L125"
     },
     "StoredCheckpoint": {
       "type": "object",
@@ -1556,7 +1556,7 @@
       ],
       "additionalProperties": false,
       "description": "Files have been stored before this checkpoint is appended. content is the shared artifact-store content name; path is training-component local. changed_parts is sorted. No artifact_path substitute is accepted.",
-      "x-source": "reef/protocol/training/jobs.py#L339"
+      "x-source": "reef/core/work/jobs.py#L251"
     },
     "JobResult": {
       "type": "object",
@@ -1573,7 +1573,7 @@
         "metrics"
       ],
       "additionalProperties": false,
-      "x-source": "reef/protocol/training/jobs.py#L389"
+      "x-source": "reef/core/work/jobs.py#L301"
     },
     "JobCheckPayload": {
       "type": "object",
@@ -1637,7 +1637,7 @@
           "$ref": "#/$defs/ArchiveCheckPayload"
         }
       ],
-      "x-source": "reef/protocol/training/jobs.py#L524"
+      "x-source": "reef/core/work/jobs.py#L436"
     },
     "CheckResult": {
       "type": "object",
@@ -1658,7 +1658,7 @@
       ],
       "additionalProperties": false,
       "description": "A nonnull refusal is a successful check with a negative domain answer; it is not a retryable transport failure. Archive answers null.",
-      "x-source": "reef/protocol/training/jobs.py#L563"
+      "x-source": "reef/core/work/jobs.py#L475"
     },
     "PolicyModel": {
       "type": "object",
@@ -1866,7 +1866,7 @@
         }
       ],
       "description": "Shared payload for rollout and template work; template repeat is 0. Exactly one of agent/tree is nonnull. The parent evaluation owns task order, concurrency and failure limits. selection values are artifact IDs; workers resolve scope through the parent and scenario.",
-      "x-source": "reef/protocol/evaluation/queues.py#L57"
+      "x-source": "reef/core/work/evaluation.py#L56"
     },
     "RolloutResult": {
       "type": "object",
@@ -1950,7 +1950,7 @@
         }
       ],
       "description": "A failed score is a finished rollout without a score, not transport failure. Rewards values remain unconstrained JSON because the source reader checks only the object.",
-      "x-source": "reef/protocol/evaluation/queues.py#L299"
+      "x-source": "reef/core/work/evaluation.py#L298"
     },
     "PreparedImage": {
       "type": "object",
@@ -2052,7 +2052,7 @@
         }
       ],
       "description": "{} means the builder returned None. An explicit empty image collection emits prepared_images: [] and task_digest; all non-None collections preserve both keys. task_digest here is a nonempty string or null, not restricted to SHA-256 by the source. Image (directory, source_image) pairs must be unique.",
-      "x-source": "reef/protocol/evaluation/queues.py#L376"
+      "x-source": "reef/core/work/evaluation.py#L375"
     },
     "ItemCount": {
       "type": "object",
@@ -2066,7 +2066,7 @@
         "items"
       ],
       "additionalProperties": false,
-      "x-source": "reef/protocol/data.py#L73"
+      "x-source": "reef/core/work/data.py#L73"
     },
     "DataImportRequest": {
       "type": "object",
@@ -2104,7 +2104,7 @@
       ],
       "additionalProperties": false,
       "description": "The enclosing scenario holds owner for a transfer. URI scheme allowlists and accessible destinations are service policy, not implied by the current :// parser.",
-      "x-source": "reef/protocol/data.py#L100"
+      "x-source": "reef/core/work/data.py#L100"
     },
     "DataExportRequest": {
       "type": "object",
@@ -2189,7 +2189,7 @@
         }
       ],
       "description": "Non-null ids exclude kind and scenario even when those keys would be null. Otherwise query fields can be absent or null. Explicit null optional keys are preserved. Duplicate IDs are not forbidden by the source.",
-      "x-source": "reef/protocol/data.py#L162"
+      "x-source": "reef/core/work/data.py#L162"
     },
     "ExportResult": {
       "type": "object",
@@ -2208,7 +2208,7 @@
         "bytes"
       ],
       "additionalProperties": false,
-      "x-source": "reef/protocol/data.py#L268"
+      "x-source": "reef/core/work/data.py#L268"
     },
     "DataSyncRequest": {
       "type": "object",
@@ -2222,7 +2222,7 @@
         "owner"
       ],
       "additionalProperties": false,
-      "x-source": "reef/protocol/data.py#L296"
+      "x-source": "reef/core/work/data.py#L296"
     },
     "HarnessSyncRequest": {
       "type": "object",
@@ -2249,7 +2249,7 @@
         "$ref": "#/$defs/JsonValue"
       },
       "description": "Preserve every client key: the deduplication hash covers the complete body. Control refuses a missing/null base after resolving the scenario; the message itself admits it.",
-      "x-source": "reef/protocol/harness.py#L111"
+      "x-source": "reef/core/work/harness.py#L110"
     },
     "HarnessImportAnswer": {
       "type": "object",
@@ -2340,7 +2340,7 @@
           "additionalProperties": false
         }
       ],
-      "x-source": "reef/protocol/harness.py#L210"
+      "x-source": "reef/core/work/harness.py#L209"
     },
     "RecipeCommand": {
       "type": "object",
@@ -2372,7 +2372,7 @@
         "expected_recipe_sha256"
       ],
       "additionalProperties": false,
-      "x-source": "reef/protocol/recipe/commands.py#L38"
+      "x-source": "reef/protocol/recipe/commands.py#L26"
     },
     "RecipeCommandResult": {
       "oneOf": [
@@ -2426,7 +2426,7 @@
           "additionalProperties": false
         }
       ],
-      "x-source": "reef/protocol/recipe/commands.py#L98"
+      "x-source": "reef/protocol/recipe/commands.py#L86"
     },
     "ScenarioCleanupResult": {
       "oneOf": [
@@ -2463,7 +2463,7 @@
           "additionalProperties": false
         }
       ],
-      "x-source": "reef/protocol/scenario.py#L25"
+      "x-source": "reef/core/work/scenario.py#L25"
     },
     "TaskMessage": {
       "description": "Typed message fragment containing only kind and its typed body. Transport fields belong outside this fragment. Queue-kind agreement and authorization are mandatory. EmptyMessage progress is a type declaration, not a requirement to append empty events.",

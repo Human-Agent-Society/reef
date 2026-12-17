@@ -1,12 +1,13 @@
 """Scenario, traffic and artifact requests shared by Control and inference."""
 
 from __future__ import annotations
+
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import cast
 
+from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
-from reef.protocol.data import check_owner
 
 #: The number of buckets for conversations. A weight is a number of buckets.
 BUCKET_COUNT = 100

@@ -2,6 +2,8 @@
 
 import pytest
 
+from reef.control.recipe.history import HistoryEntry, action_from_json, action_json
+from reef.core.work import commands
 from reef.protocol.recipe import (
     VERSION,
     Action,
@@ -11,7 +13,6 @@ from reef.protocol.recipe import (
     CommandSubmission,
     DirectCommand,
     Entry,
-    HistoryEntry,
     JsonValue,
     RecipeCommand,
     RecipeCommandResult,
@@ -19,9 +20,6 @@ from reef.protocol.recipe import (
     RecipeSnapshot,
     RunRecipe,
     Step,
-    action_from_json,
-    action_json,
-    commands,
 )
 from reef.storage.coordination import recipe_commands
 

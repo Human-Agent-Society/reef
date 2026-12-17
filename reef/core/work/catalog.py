@@ -7,16 +7,16 @@ objects by name for dispatch and the ordered tuple for documentation.
 from collections.abc import Mapping
 from types import MappingProxyType
 
-from reef.protocol.data import DATA_CONTRACT, DATA_SYNC_CONTRACT
-from reef.protocol.evaluation.queues import EVALUATIONS_CONTRACT
-from reef.protocol.harness import HARNESS_SYNC_CONTRACT
-from reef.protocol.inference import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
-from reef.protocol.queue import QueueContract
-from reef.protocol.recipe.commands import RECIPE_COMMAND_CONTRACT
-from reef.protocol.samples.queues import SAMPLES_CONTRACT
-from reef.protocol.scenario import SCENARIO_DELETES_CONTRACT
-from reef.protocol.training.queues import CHECKS_CONTRACT, JOBS_CONTRACT
-from reef.protocol.training.requests import TRAINING_REQUESTS_CONTRACT
+from reef.core.work.commands import RECIPE_COMMAND_CONTRACT
+from reef.core.work.data import DATA_CONTRACT, DATA_SYNC_CONTRACT
+from reef.core.work.evaluation import EVALUATIONS_CONTRACT
+from reef.core.work.harness import HARNESS_SYNC_CONTRACT
+from reef.core.work.inference import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
+from reef.core.work.queue import QueueContract
+from reef.core.work.requests import TRAINING_REQUESTS_CONTRACT
+from reef.core.work.samples import SAMPLES_CONTRACT
+from reef.core.work.scenario import SCENARIO_DELETES_CONTRACT
+from reef.core.work.training import CHECKS_CONTRACT, JOBS_CONTRACT
 
 QUEUES: tuple[QueueContract, ...] = (
     SERVING_CONTRACT,

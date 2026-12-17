@@ -1,6 +1,6 @@
 """Work queues: the one protocol through which control gives work to the samples, training and evaluation services.
 
-A producer submits ``NewWork``. The queue stores a ``WorkItem`` (see ``reef.protocol.queue``).
+A producer submits ``NewWork``. The queue stores a ``WorkItem`` (see ``reef.core.work.queue``).
 A worker takes the oldest item it can take, holds a lease on it while it works,
 extends the lease, adds progress, and finishes or fails it. An item whose lease expires goes back to the queue,
 so another worker continues it. A worker that stops gives its items back (``give_back``); such an attempt does not
@@ -31,7 +31,7 @@ from typing import ClassVar
 
 from reef.core.errors import ReefError
 from reef.core.values import JsonValue, require_text
-from reef.protocol.queue import (
+from reef.core.work.queue import (
     DEFERRED_ATTEMPTS,
     FINAL_STATES,
     HELD_STATES,

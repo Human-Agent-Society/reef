@@ -24,15 +24,15 @@ from collections.abc import Mapping
 
 from reef.core.plugins import import_plugin_class
 from reef.core.reports import Report
-from reef.execution.jobs import Failed
-from reef.protocol.samples import TaskSample
-from reef.protocol.samples.queues import (
+from reef.core.work.samples import (
     GENERATE_TASKS_KIND,
     GENERATE_TASKS_KIND_CONTRACT,
     SAMPLES_QUEUE,
     GeneratedTasks,
     TaskWork,
 )
+from reef.execution.jobs import Failed
+from reef.protocol.samples import TaskSample
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
     DELIVERY_RECEIPT,

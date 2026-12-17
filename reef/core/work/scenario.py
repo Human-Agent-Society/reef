@@ -6,9 +6,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Self
 
+from reef.core.work.queue import EmptyMessage, QueueContract, WorkKind
 from reef.protocol.base import JsonValue
-from reef.protocol.message import EmptyMessage, Message, MessageError, read_bool, read_texts
-from reef.protocol.queue import QueueContract, WorkKind
+from reef.protocol.message import Message, MessageError, read_bool, read_texts
 
 #: The queue of the cleanup items of deleted scenarios. Control's sweep takes them.
 DELETES_QUEUE = "scenario_deletes"

@@ -6,7 +6,8 @@ import pytest
 
 from reef.core.messages import MessageError
 from reef.core.training_request import TrainingRequest
-from reef.protocol.queue import WorkItem
+from reef.core.work import requests as work_requests
+from reef.core.work.queue import WorkItem
 from reef.protocol.training import TrainingSource, requests
 
 
@@ -125,7 +126,7 @@ def test_queue_restores_the_envelope_id_and_lists_counts_without_private_sample_
     with pytest.raises(MessageError, match="select training data with sets"):
         requests.TrainingRequest.from_command(payload)
     request = requests.TrainingRequest.from_json(payload, request_id="r1")
-    work = requests.request_work("demo", request)
+    work = work_requests.request_work("demo", request)
     assert (work.queue, work.kind, work.scenario, work.serial_key) == (
         "training_requests",
         "training_request:demo",
@@ -134,7 +135,7 @@ def test_queue_restores_the_envelope_id_and_lists_counts_without_private_sample_
     )
     assert work.payload == {**payload, "requires": []}
     item = WorkItem(work.queue, work.id, work.scenario, work.kind, {**work.payload, "id": "ignored"})
-    assert requests.request_of(item) == request
+    assert work_requests.request_of(item) == request
     assert requests.request_parameter(request) == {
         "id": "r1",
         "text": "train",
@@ -142,7 +143,7 @@ def test_queue_restores_the_envelope_id_and_lists_counts_without_private_sample_
         "session": "private",
         "requires": [],
     }
-    assert requests.request_json(item) == {
+    assert work_requests.request_json(item) == {
         "id": "r1",
         "text": "train",
         "sample_count": 2,
@@ -166,11 +167,11 @@ def test_a_consumed_request_keeps_the_reason_for_its_failure() -> None:
         result={"consumed": True},
         ended_at=2,
     )
-    assert requests.request_json(item)["state"] == "consumed"
+    assert work_requests.request_json(item)["state"] == "consumed"
     failed = replace(item, metadata={"failure": "cancelled by request"})
-    summary = requests.request_json(failed)
+    summary = work_requests.request_json(failed)
     assert (summary["state"], summary["error"]) == ("failed", "cancelled by request")
-    assert requests.RequestCancel(True, None).to_json("demo", "r1") == {
+    assert work_requests.RequestCancel(True, None).to_json("demo", "r1") == {
         "scenario": "demo",
         "request_id": "r1",
         "queued": True,

@@ -15,7 +15,7 @@ from reef.control.operations.harness_imports import (
     import_answer,
 )
 from reef.core.messages import MessageError
-from reef.protocol import harness
+from reef.core.work import harness
 from reef.storage.coordination.work_queue import WorkItem
 
 ANSWER = {

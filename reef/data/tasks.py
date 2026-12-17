@@ -20,9 +20,7 @@ from reef.core.messages import (
 )
 from reef.core.values import JsonValue, require_text
 from reef.core.work.catalog import CONTRACTS
-from reef.data.assignments import checked_metadata
-from reef.data.client import RevisionConflictError, check_path_identifier
-from reef.protocol.data import (
+from reef.core.work.data import (
     ARTIFACT_COPY_KIND,
     DATA_EXPORT_KIND,
     OWNER_SCOPED_KINDS,
@@ -30,7 +28,7 @@ from reef.protocol.data import (
     DataImportRequest,
     DataSyncRequest,
 )
-from reef.protocol.evaluation.queues import (
+from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
@@ -42,7 +40,7 @@ from reef.protocol.evaluation.queues import (
     rollout_of,
     template_item_id,
 )
-from reef.protocol.inference import (
+from reef.core.work.inference import (
     INFERENCE_OWNER_QUEUE,
     RECOVERY,
     SERVE_ARTIFACT_KIND,
@@ -50,16 +48,16 @@ from reef.protocol.inference import (
     STOP_SERVING_KIND,
     ServeArtifactRequest,
 )
-from reef.protocol.samples.queues import (
+from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload
+from reef.core.work.samples import (
     RECORD_SELECTION_KIND,
     SAMPLES_QUEUE,
     TRIGGER_METADATA_KEYS,
     RecordSelection,
     selection_key,
 )
-from reef.protocol.scenario import DELETE_KIND, cleanup_key
-from reef.protocol.training.jobs import CheckPayload, JobCheckPayload, JobPayload
-from reef.protocol.training.queues import (
+from reef.core.work.scenario import DELETE_KIND, cleanup_key
+from reef.core.work.training import (
     CHECKS_QUEUE,
     FAILED_METRICS_KEY,
     JOBS_QUEUE,
@@ -67,6 +65,8 @@ from reef.protocol.training.queues import (
     JobMetadata,
     check_kind,
 )
+from reef.data.assignments import checked_metadata
+from reef.data.client import RevisionConflictError, check_path_identifier
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, WorkConflictError, WorkItem, WorkQueue
 from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.sync import data_sync_key

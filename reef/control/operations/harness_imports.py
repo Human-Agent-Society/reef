@@ -20,9 +20,8 @@ from reef.artifact.artifact import ArtifactConflictError, ArtifactError, Artifac
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import
 from reef.core.errors import InternalError, ReefError, ScenarioNotFoundError
-from reef.execution.workers import QueueWorker
-from reef.protocol import harness
-from reef.protocol.harness import (
+from reef.core.work import harness
+from reef.core.work.harness import (
     HARNESS_SYNC_CONTRACT,
     HARNESS_SYNC_KIND,
     HARNESS_SYNC_KIND_CONTRACT,
@@ -32,6 +31,7 @@ from reef.protocol.harness import (
     HarnessSyncResult,
     ImportRefusal,
 )
+from reef.execution.workers import QueueWorker
 from reef.protocol.message import MessageError
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
 

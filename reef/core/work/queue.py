@@ -16,10 +16,27 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import combinations
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, Self, TypeVar
 
 from reef.protocol.base import JsonValue, require_text
 from reef.protocol.message import Message, MessageError
+
+
+@dataclass(frozen=True)
+class EmptyMessage(Message):
+    """The message of a payload or result that holds nothing: the JSON object ``{}``.
+
+    Purpose: queues whose item says everything by its scenario, kind and ID, such as a scenario delete. ``from_json``
+    accepts any object and ignores its keys, so that an item that once held keys still parses.
+    """
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        return cls()
+
 
 #: The state of a work item. ``finished`` and ``failed`` are final.
 WorkState = Literal["queued", "assigned", "running", "finished", "failed"]
@@ -374,6 +391,7 @@ __all__ = [
     "RUN_SCOPE",
     "WORK_STATES",
     "AnyWorkKind",
+    "EmptyMessage",
     "NewWork",
     "QueueContract",
     "WorkItem",

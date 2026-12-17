@@ -4,7 +4,7 @@ Control selects artifacts under its control lease. Inference publishes routes an
 The newest request of a scenario supplies its startup status and stays through queue cleanup.
 Direct route writes retain their control lease checks for callers that manage routes without startup work.
 
-The queue messages and contracts are defined in ``reef.protocol.inference``.
+The queue messages and contracts are defined in ``reef.core.work.inference``.
 """
 
 from __future__ import annotations
@@ -12,13 +12,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Mapping
 
-from reef.protocol.base import JsonValue, ReefError
-from reef.protocol.inference import (
+from reef.core.work.inference import (
     AUTOMATIC_RETRIES,
     INFERENCE_OWNER_CONTRACT,
     INFERENCE_OWNER_KIND_CONTRACT,
     INFERENCE_OWNER_QUEUE,
-    PHASES,
     RECOVERY,
     REDEPLOY,
     REPLACED,
@@ -36,18 +34,18 @@ from reef.protocol.inference import (
     ScheduledStop,
     ServeArtifactRequest,
     ServeArtifactResult,
-    ServedArtifact,
     ServePayload,
     ServeRequest,
     ServeResult,
-    StartupPhase,
     StartupReport,
     automatic_retry_count,
     is_recovery,
     read_selection,
     serving_serial_key,
 )
-from reef.protocol.queue import WorkItem
+from reef.core.work.queue import WorkItem
+from reef.protocol.base import JsonValue, ReefError
+from reef.protocol.inference import PHASES, ServedArtifact, StartupPhase
 
 
 class ControlLeaseConflictError(ReefError):

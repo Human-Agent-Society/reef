@@ -20,7 +20,7 @@ import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from reef.protocol.training.requests import (
+from reef.core.work.requests import (
     REQUEST_CANCELLED_ERROR,
     REQUEST_FAILURE_KEY,
     TRAINING_REQUEST_KIND_CONTRACT,
@@ -28,12 +28,12 @@ from reef.protocol.training.requests import (
     TRAINING_REQUESTS_QUEUE,
     RequestCancel,
     RequestConsumed,
-    TrainingRequest,
     request_failure,
     request_of,
     request_work,
     training_request_kind,
 )
+from reef.protocol.training.requests import TrainingRequest
 from reef.storage.coordination.work_queue import WorkConflictError, WorkItem, WorkQueue
 from reef.storage.scenario.records import RecordConflictError
 

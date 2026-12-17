@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from reef.core.plugins import PluginConfigError, import_plugin_class
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
-from reef.protocol.samples.queues import (
+from reef.core.work.samples import (
     MAKE_SAMPLES_KIND,
     MAKE_SAMPLES_KIND_CONTRACT,
     SAMPLES_QUEUE,

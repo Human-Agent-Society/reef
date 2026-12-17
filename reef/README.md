@@ -54,12 +54,12 @@ The features: samples, training, evaluation, serving and agents.
 
 - **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
   writes, and the stage that Reef runs around it.
-  - `service/`: runs record selections, makes samples and generates tasks using `protocol/samples/queues.py`.
+  - `service/`: runs record selections, makes samples and generates tasks using `core/work/samples.py`.
   - `generated_tasks/`: the samples class of a recipe that trains on generated tasks, with its task generator contract and
     training pool.
   - `generator/`: a process that `reef serve` starts beside the services. It uses `core/http/generator.py` to exchange tasks and rollouts.
 - **`train/`**: runs training. It sends the data of each job to a backend.
-  - `service/`: runs training jobs and checks with the messages in `protocol/training/`.
+  - `service/`: runs training jobs and checks with the messages in `core/work/jobs.py`.
   - `jobs/`: puts samples together into the data of one training job: the jobs class that a recipe writes.
   - `slime_backend/`: trains weights with Slime.
   - `tinker_backend/`: trains LoRA weights on Tinker.
@@ -91,23 +91,18 @@ Shared building blocks that the layers above use.
   - `evaluation/`: data types of evaluations: scores, requests, the base class of a recipe's `evaluation`, and model calls.
   - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
     It also provides web server setup, authentication, CORS and error responses.
-  - `work/`: Data and the service reference use the queue index in `catalog.py`.
+  - `work/`: internal messages and queue declarations, grouped by domain. `queue.py` defines work items,
+    kinds and contracts. Data and the service reference share the index in `catalog.py`.
   - `reports/`: data types of feedback reports.
   - `tasks/`: data types of Harbor tasks.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
-- **`protocol/`**: contracts shared by Reef and installed programs. `message.py` defines the message base class and
-  field readers. `headers.py` describes request headers and reports. `queue.py` defines the queue types. `data.py` defines data transfers,
-  artifact copies and scenario syncs. `harness.py` defines file sync requests and results. `scenario.py`
-  defines deletion requests and cleanup results. `artifact.py` defines component selections.
-  `weights.py` defines the layouts that training components publish and serving runtimes accept.
-  `inference.py` defines serving requests, routes and inference ownership. `records.py` defines records and their receipts.
-  Protocol modules import only the standard library and each other.
-  - `evaluation/`: evaluation requests, collections, calls, rollout and template messages, scores, images and harness inputs.
-  - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
-    command queue and public command receipts shared by clients, Data and Control.
-  - `samples/`: trajectory and task values, record selection, sample creation, designer requests and generator results.
-  - `training/`: request validation and receipts, input selectors, job and check messages, job data values, checkpoint progress,
-    queue contracts and worker metadata shared by Control, Data and Training.
+- **`protocol/`**: contracts for installed programs and API callers. These modules import only each other
+  and the standard library. `records.py` and `headers.py` describe recorded requests and reports.
+  `artifact.py`, `weights.py` and `inference.py` describe component selection, weight formats and served models.
+  - `evaluation/`: policy inputs, evaluations, collection results, model calls and scores.
+  - `recipe/`: entries, awaitable calls, results, commands and public snapshots.
+  - `samples/`: trajectories, tasks and generator requests and results.
+  - `training/`: input selectors, requests, job data, checkpoints and job status.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: commit records, recovery and record access for one scenario.
   - `data/`: user data items and the files of each training job.
@@ -140,7 +135,7 @@ subpackage, or change what a package does:
 3. Run `pytest tests/contributing/test_codebase_structure.py`. It fails if a package or a subpackage is missing from
    this page, if a module imports from a higher layer, or if the diagram is out of date. It also checks that parts
    of the same kind keep one layout:
-   - each work queue is defined under `protocol/` and registered in `core/work/catalog.py`;
+   - each work queue is defined under `core/work/` and registered in `core/work/catalog.py`;
    - `storage/sql/` has one subpackage for each storage package;
    - every serving engine under `inference/engines/` has the same module for each role;
    - the Slime and Tinker training backends have the same module for each role.

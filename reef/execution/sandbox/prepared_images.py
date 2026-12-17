@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Self
 
 from reef.core.values import strict_json_object
-from reef.protocol.evaluation.images import (
+from reef.core.work.images import (
     IMAGE_REFERENCE,
     PREPARED_IMAGE_FIELDS,
     PreparedImage,

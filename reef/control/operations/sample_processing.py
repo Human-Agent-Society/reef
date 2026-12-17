@@ -7,7 +7,7 @@ from __future__ import annotations
 import time
 
 from reef.control.dispatcher import Dispatcher
-from reef.protocol.samples.queues import (
+from reef.core.work.samples import (
     RECORD_SELECTION_KIND,
     RECORD_SELECTION_KIND_CONTRACT,
     SAMPLES_QUEUE,

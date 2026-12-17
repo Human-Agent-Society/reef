@@ -1,9 +1,4 @@
-"""Policy values, per-rollout scores and legacy fields shared by Control and Evaluation.
-
-The requests, collection, calls and scores modules define client inputs and results.
-The queue contracts live in ``reef.protocol.evaluation.queues``. Prepared
-image descriptors and harness trees can be read without a sandbox or agent.
-"""
+"""Policy inputs, evaluation requests, model calls and scores for evaluation authors."""
 
 from __future__ import annotations
 

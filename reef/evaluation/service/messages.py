@@ -1,6 +1,6 @@
-"""Compatibility imports for the definitions in reef.protocol.evaluation.queues."""
+"""Compatibility imports for the definitions in reef.core.work.evaluation."""
 
-from reef.protocol.evaluation.queues import (
+from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
     PREPARATION_PREFIX,

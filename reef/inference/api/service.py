@@ -73,6 +73,7 @@ from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.http.web import add_public_route, service_application
 from reef.core.messages import MessageError
 from reef.core.values import JsonValue
+from reef.core.work.inference import ACTIVE, CACHE_SECONDS, SERVE_KIND_CONTRACT, is_recovery
 from reef.inference.api.streaming import (
     chat_completion_chunk_identity,
     frame_for_codex,
@@ -107,7 +108,7 @@ from reef.protocol.headers import (
     parse_request_headers,
     with_request_tags,
 )
-from reef.protocol.inference import ACTIVE, CACHE_SECONDS, SERVE_KIND_CONTRACT, ServedArtifact, is_recovery
+from reef.protocol.inference import ServedArtifact
 from reef.protocol.records import ROLLOUT_HEADER, AgentRecord, RequestType
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.store import ScenarioStorage

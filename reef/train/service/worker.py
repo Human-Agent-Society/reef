@@ -13,7 +13,7 @@ What only the component can answer, control asks through the ``training_checks``
 ``TrainingCheckWorker`` answers in the training service. An item of that queue:
 
 - ``kind`` is ``training_check:<component name>``;
-- ``payload`` is a ``CheckPayload`` (``reef.protocol.training.jobs``): a ``JobCheckPayload`` for
+- ``payload`` is a ``CheckPayload`` (``reef.core.work.jobs``): a ``JobCheckPayload`` for
   ``TrainingComponent.check_job``, an ``ArtifactCheckPayload`` for ``TrainingComponent.check_remote_artifact``, or
   an ``ArchiveCheckPayload`` for ``TrainingComponent.archive_scenario`` of the item's scenario, which control adds
   when it deletes the scenario and whose answer nobody reads;
@@ -89,16 +89,7 @@ from reef.artifact.repository import RegistrationAwareRepositoryBackendFactory, 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError, ReefError
 from reef.core.weight_layout import ArtifactFormat
-from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
-from reef.observability.base import (
-    ExperimentLogger,
-    ExperimentTracker,
-    TrainFromExperimentEvent,
-    TrainingExperimentContext,
-    TrainingExperimentEvent,
-)
-from reef.protocol.training import JobDataKind, SourceCounts, source_fields, utc_time
-from reef.protocol.training.jobs import (
+from reef.core.work.jobs import (
     ArchiveCheckPayload,
     ArtifactCheckPayload,
     CheckPayload,
@@ -107,11 +98,17 @@ from reef.protocol.training.jobs import (
     JobPayload,
     JobRequestSummary,
     JobResult,
-    JobStatus,
-    SavedCheckpoint,
     StoredCheckpoint,
 )
-from reef.protocol.training.queues import (
+from reef.core.work.requests import (
+    REQUEST_CANCELLED_ERROR,
+    TRAINING_REQUESTS_QUEUE,
+    request_failure,
+    request_json,
+    request_of,
+    training_request_kind,
+)
+from reef.core.work.training import (
     ANSWER_READ_KEY,
     ASKED_AT_KEY,
     CHECK_KIND_CONTRACT,
@@ -130,14 +127,16 @@ from reef.protocol.training.queues import (
     check_kind,
     job_kind,
 )
-from reef.protocol.training.requests import (
-    REQUEST_CANCELLED_ERROR,
-    TRAINING_REQUESTS_QUEUE,
-    request_failure,
-    request_json,
-    request_of,
-    training_request_kind,
+from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
+from reef.observability.base import (
+    ExperimentLogger,
+    ExperimentTracker,
+    TrainFromExperimentEvent,
+    TrainingExperimentContext,
+    TrainingExperimentEvent,
 )
+from reef.protocol.training import JobDataKind, SourceCounts, source_fields, utc_time
+from reef.protocol.training.jobs import JobStatus, SavedCheckpoint
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 from reef.storage.data.store import DataStore
 from reef.train.component import (

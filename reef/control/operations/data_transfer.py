@@ -47,7 +47,7 @@ from reef.control.operations.data import (
     jsonl_trajectories,
 )
 from reef.core.http.public import TRANSFER_KINDS
-from reef.protocol.data import (
+from reef.core.work.data import (
     DATA_EXPORT_KIND_CONTRACT,
     DATA_IMPORT_KIND,
     DATA_IMPORT_KIND_CONTRACT,

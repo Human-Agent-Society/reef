@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from reef.protocol.data import DATA_SYNC_KIND, DATA_SYNC_QUEUE, DataSyncRequest
+from reef.core.work.data import DATA_SYNC_KIND, DATA_SYNC_QUEUE, DataSyncRequest
 from reef.storage.coordination.work_queue import WorkItem, WorkQueue
 
 

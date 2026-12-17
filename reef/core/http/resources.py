@@ -12,10 +12,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 
+from reef.core.http.commands import INTERNAL_COMMANDS_PATH
 from reef.core.http.routes import Route, check_routes
 from reef.core.work.catalog import CONTRACTS
-from reef.protocol.base import JsonValue, require_text
-from reef.protocol.data import (
+from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
+from reef.core.work.data import (
     ARTIFACT_COPY_KIND,
     DATA_EXPORT_KIND,
     DATA_IMPORT_KIND,
@@ -24,21 +25,21 @@ from reef.protocol.data import (
     DATA_SYNC_QUEUE,
     OWNER_SCOPED_KINDS,
 )
-from reef.protocol.evaluation.queues import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND
-from reef.protocol.harness import HARNESS_SYNC_KIND, HARNESS_SYNC_QUEUE
-from reef.protocol.inference import (
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND
+from reef.core.work.harness import HARNESS_SYNC_KIND, HARNESS_SYNC_QUEUE
+from reef.core.work.inference import (
     INFERENCE_OWNER_QUEUE,
     SERVE_ARTIFACT_KIND,
     SERVING_KIND,
     SERVING_QUEUE,
     STOP_SERVING_KIND,
 )
+from reef.core.work.requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
+from reef.core.work.samples import GENERATE_TASKS_KIND, MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND, SAMPLES_QUEUE
+from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE
+from reef.core.work.training import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
+from reef.protocol.base import JsonValue, require_text
 from reef.protocol.message import read_texts
-from reef.protocol.recipe.commands import INTERNAL_COMMANDS_PATH, RECIPE_COMMAND, RECIPE_COMMANDS
-from reef.protocol.samples.queues import GENERATE_TASKS_KIND, MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND, SAMPLES_QUEUE
-from reef.protocol.scenario import DELETE_KIND, DELETES_QUEUE
-from reef.protocol.training.queues import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
-from reef.protocol.training.requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
 
 
 @dataclass(frozen=True)

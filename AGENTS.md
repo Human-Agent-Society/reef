@@ -60,11 +60,13 @@ package, to find the owner of a change.
   `tests/contributing/test_codebase_structure.py` fails when the page, the
   diagram, the docstrings, or the imports disagree.
 - Services talk only through the work queues of the shared store. Define each
-  `QueueContract` in its domain under `reef.protocol`. Register the same
+  `QueueContract` in its domain under `reef.core.work`. Register the same
   object in `reef/core/work/catalog.py`. Data uses this catalog for dispatch
   and the services reference. Keep storage, execution and lease management
   in the services. Each payload, result and progress entry is a `Message`
-  (`reef.protocol.message`).
+  (`reef.protocol.message`). Reserve `reef.protocol` for values and interfaces
+  that extension authors or API callers use directly. Keep transport, service
+  coordination and persisted layouts in their owning packages.
   Build and read items only through the contract (`WorkKind.new_work`,
   `payload_of`, `result_of`, `progress_of`). Never read stored keys by hand.
   Document each message's `JSON keys:` in its docstring, and run

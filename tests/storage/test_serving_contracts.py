@@ -9,8 +9,10 @@ import pytest
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.messages import EmptyMessage, MessageError
 from reef.core.served_models import ScheduledStop, ServedArtifact, ServedBesideArtifact
+from reef.core.work import inference
 from reef.execution.workers import SERVICE_NAMES
-from reef.protocol import artifact, inference
+from reef.protocol import artifact
+from reef.protocol import inference as runtime
 from reef.storage.coordination.served_models import (
     INFERENCE_OWNER_CONTRACT,
     INFERENCE_OWNER_QUEUE,
@@ -153,7 +155,7 @@ def test_the_contracts_name_each_kind_and_real_services() -> None:
 def test_serving_and_owner_imports_share_the_protocol_objects() -> None:
     assert ArtifactSelection is artifact.ArtifactSelection
     assert ScheduledStop is inference.ScheduledStop
-    assert ServedArtifact is inference.ServedArtifact
+    assert ServedArtifact is runtime.ServedArtifact
     assert ServedBesideArtifact is inference.ServedBesideArtifact
     assert SERVING_CONTRACT is inference.SERVING_CONTRACT
     assert INFERENCE_OWNER_CONTRACT is inference.INFERENCE_OWNER_CONTRACT

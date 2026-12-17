@@ -462,7 +462,7 @@ def test_data_client_paths_match_every_server_action() -> None:
 
 def test_data_access_requires_public_command_admission_and_separates_sample_consumers() -> None:
     from reef.core.http.resources import data_access
-    from reef.protocol.samples.queues import MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND
+    from reef.core.work.samples import MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND
 
     assert not data_access("control", "recipe_commands", "submit", {})
     assert not data_access("control", "jobs", "unknown", {})

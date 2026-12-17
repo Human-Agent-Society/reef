@@ -36,6 +36,8 @@ from reef.core.messages import MessageError
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.values import JsonValue
+from reef.core.work import evaluation as evaluation_queues
+from reef.core.work.harnesses import TreeHarnessSpec
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service import calls as service_calls
 from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
@@ -96,8 +98,6 @@ from reef.execution.workers import ItemDeferredError, ItemFailedError, ServiceWo
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
-from reef.protocol.evaluation import queues as evaluation_queues
-from reef.protocol.evaluation.harnesses import TreeHarnessSpec
 from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError, WorkQueue
 from reef.storage.data.tasks import LocalTaskFileStore

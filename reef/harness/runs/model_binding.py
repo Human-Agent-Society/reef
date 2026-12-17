@@ -35,9 +35,9 @@ from reef_client.provider_protocol import fold_stream, provider_headers, stream_
 
 from reef.core.errors import ReefError
 from reef.core.model_metadata import ModelMetadata
+from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV, token_limits
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.inference.interfaces import InferenceRuntime
-from reef.protocol.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV, token_limits
 
 #: The API dialects a binding can speak. ``openai`` is Chat Completions,
 #: ``responses`` is OpenAI Responses, and ``anthropic`` is Messages.

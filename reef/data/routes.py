@@ -31,6 +31,8 @@ from reef.core.http.web import MAX_REQUEST_BYTES
 from reef.core.messages import read_int, read_text, read_texts
 from reef.core.values import JsonValue, canonical_json, require_text, strict_json_object
 from reef.core.work.catalog import CONTRACTS
+from reef.core.work.evaluation import EVALUATIONS_QUEUE
+from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.data.assignments import worker_operation
 from reef.data.client import RevisionConflictError
 from reef.data.records import record_operation
@@ -48,8 +50,6 @@ from reef.data.tasks import (
 )
 from reef.data.wire import claim_for
 from reef.execution.workers import SERVICE_NAMES
-from reef.protocol.evaluation.queues import EVALUATIONS_QUEUE
-from reef.protocol.samples.queues import RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
 from reef.storage.scenario.records import RecordConflictError

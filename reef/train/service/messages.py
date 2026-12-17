@@ -1,7 +1,7 @@
-"""Compatibility imports for the training messages now defined in reef.protocol.training.jobs."""
+"""Compatibility imports for the training messages now defined in reef.core.work.jobs."""
 
-from reef.protocol.training import jobs
-from reef.protocol.training.jobs import (
+from reef.core.work import jobs
+from reef.core.work.jobs import (
     ArchiveCheckPayload,
     ArtifactCheckPayload,
     CheckPayload,

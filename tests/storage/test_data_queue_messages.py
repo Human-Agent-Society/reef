@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from reef.core.messages import MessageError
-from reef.protocol import data
+from reef.core.work import data
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data import items, queue
 from reef.storage.data.items import ITEM_KINDS

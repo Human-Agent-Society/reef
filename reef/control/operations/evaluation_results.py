@@ -37,9 +37,7 @@ from reef.core.evaluation import (
     mean_score,
 )
 from reef.core.messages import MessageError
-from reef.evaluation.service.harnesses import rollout_harness
-from reef.evaluation.service.worker import SERVE_POLL_S, SERVE_WAIT_S
-from reef.protocol.evaluation.queues import (
+from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
@@ -57,7 +55,9 @@ from reef.protocol.evaluation.queues import (
     rollout_of,
     template_item_id,
 )
-from reef.protocol.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
+from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
+from reef.evaluation.service.harnesses import rollout_harness
+from reef.evaluation.service.worker import SERVE_POLL_S, SERVE_WAIT_S
 from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 

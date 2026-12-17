@@ -51,11 +51,12 @@ from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity
 from reef.core.trajectory.atif import has_image_content
 from reef.core.values import JsonValue, deep_merge
+from reef.core.work.commands import RECIPE_COMMAND
+from reef.core.work.jobs import JobRequestSummary
+from reef.core.work.requests import RequestCancel
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers, WorkerStoppedError
 from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.protocol.recipe.commands import RECIPE_COMMAND, CommandReply, RecipeCommandResult
-from reef.protocol.training.jobs import JobRequestSummary
-from reef.protocol.training.requests import RequestCancel
+from reef.protocol.recipe.commands import CommandReply, RecipeCommandResult
 from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError

@@ -26,10 +26,10 @@ from reef.core.served_models import ScenarioModel, ServedBesideArtifact
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity, RootSource
 from reef.core.values import JsonValue
+from reef.core.work.samples import ProducedSamples
 from reef.inference.interfaces import InferenceRuntime
 from reef.observability.commits import CommitExperimentObserver
 from reef.observability.operations import OperationMetrics
-from reef.protocol.samples.queues import ProducedSamples
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord

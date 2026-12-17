@@ -77,7 +77,7 @@ from reef.core.plugins import NoSettings, Plugin, PluginConfigError, import_plug
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
 from reef.core.values import JsonValue
-from reef.protocol.samples.queues import MadeSamples, MadeSet, SampleWork, SetToMake
+from reef.core.work.samples import MadeSamples, MadeSet, SampleWork, SetToMake
 from reef.samples import Samples
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service.making import SampleWorkers, made_set

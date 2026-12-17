@@ -21,8 +21,8 @@ from datetime import UTC, datetime
 from typing import Literal, cast
 
 from reef.core.http.resources import RESOURCES
+from reef.core.work.queue import WORK_STATES, WorkItem, WorkLogLine, WorkState
 from reef.protocol.base import JsonValue, canonical_json, require_text
-from reef.protocol.queue import WORK_STATES, WorkItem, WorkLogLine, WorkState
 
 UTC_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z")
 TIME_FIELDS = ("available_at", "created_at", "started_at", "ended_at", "lease_expires_at")

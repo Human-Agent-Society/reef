@@ -21,8 +21,8 @@ from reef.core.http.data import (
     utc_time,
     work_item,
 )
+from reef.core.work.queue import HELD_STATES, WorkItem
 from reef.protocol.base import JsonValue, canonical_json, require_text
-from reef.protocol.queue import HELD_STATES, WorkItem
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 
 

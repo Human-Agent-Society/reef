@@ -11,8 +11,9 @@ from collections.abc import Collection, Mapping
 
 from reef.core.http.resources import data_path
 from reef.core.values import JsonValue
+from reef.core.work.inference import INFERENCE_OWNER_QUEUE, ScenarioModel, ScheduledStop, ServePayload
 from reef.data.client import RemoteWorkQueue
-from reef.protocol.inference import INFERENCE_OWNER_QUEUE, ScenarioModel, ScheduledStop, ServedArtifact, ServePayload
+from reef.protocol.inference import ServedArtifact
 from reef.storage.coordination.served_models import ServedModelsWriter
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError
 

@@ -3,6 +3,7 @@
 A recipe is *how records and their feedback become a new version of the
 weights or the harness*. This package holds everything a method binds to:
 
+- ``history`` encodes the completed actions and replies that Control replays.
 - ``base`` — ``Recipe`` (the record-only recipe of a scenario that mounts none, and the base contract:
   its stages, its report type and ``trained_component``) and
   ``WeightTrainingRecipe``, with its default job parameters.

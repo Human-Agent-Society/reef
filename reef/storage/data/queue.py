@@ -1,7 +1,7 @@
-"""Compatibility imports for the data and data_sync queues in reef.protocol.data."""
+"""Compatibility imports for the data and data_sync queues in reef.core.work.data."""
 
-from reef.protocol import data
-from reef.protocol.data import (
+from reef.core.work import data
+from reef.core.work.data import (
     ARTIFACT_COPY_KIND,
     ARTIFACT_COPY_KIND_CONTRACT,
     DATA_CONTRACT,
