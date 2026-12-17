@@ -290,11 +290,18 @@ class AgentGateway:
             # document that the stream added up to.
             if exchange.error is not None:
                 text = exchange.error
-            elif exchange.body or exchange.response is None:
-                # A byte order mark is no part of the text: with it, a JSON body would not read as one.
-                text = exchange.body.decode("utf-8-sig", errors="replace")
+            elif exchange.body:
+                try:
+                    # A byte order mark is no part of the text: with it, a JSON body would not read as one.
+                    text = exchange.body.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    # A body in another encoding: the document that the relay read from it, when it read one.
+                    if exchange.response is None:
+                        text = exchange.body.decode("utf-8", errors="replace")
+                    else:
+                        text = json.dumps(exchange.response)
             else:
-                text = json.dumps(exchange.response)
+                text = "" if exchange.response is None else json.dumps(exchange.response)
             entry: dict[str, Any] = {
                 "source": "agent",
                 "model": self.binding.model,
