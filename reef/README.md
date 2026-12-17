@@ -95,8 +95,8 @@ Shared building blocks that the layers above use.
   - `tasks/`: data types of Harbor tasks.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
 - **`protocol/`**: contracts shared by Reef and installed programs. `message.py` defines the message base class and
-  field readers. `queue.py` defines work items, work kinds and queue contracts. Protocol modules import only
-  the standard library and each other.
+  field readers. `queue.py` defines work items, work kinds and queue contracts. `data.py` defines data transfers,
+  artifact copies and scenario syncs. Protocol modules import only the standard library and each other.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
   - `training/`: request validation and receipts, input selectors, job and check messages, checkpoint progress,

@@ -2066,7 +2066,7 @@
         "items"
       ],
       "additionalProperties": false,
-      "x-source": "reef/storage/data/queue.py#L65"
+      "x-source": "reef/protocol/data.py#L73"
     },
     "DataImportRequest": {
       "type": "object",
@@ -2104,7 +2104,7 @@
       ],
       "additionalProperties": false,
       "description": "The enclosing scenario holds owner for a transfer. URI scheme allowlists and accessible destinations are service policy, not implied by the current :// parser.",
-      "x-source": "reef/storage/data/queue.py#L92"
+      "x-source": "reef/protocol/data.py#L100"
     },
     "DataExportRequest": {
       "type": "object",
@@ -2189,7 +2189,7 @@
         }
       ],
       "description": "Non-null ids exclude kind and scenario even when those keys would be null. Otherwise query fields can be absent or null. Explicit null optional keys are preserved. Duplicate IDs are not forbidden by the source.",
-      "x-source": "reef/storage/data/queue.py#L154"
+      "x-source": "reef/protocol/data.py#L162"
     },
     "ExportResult": {
       "type": "object",
@@ -2208,7 +2208,7 @@
         "bytes"
       ],
       "additionalProperties": false,
-      "x-source": "reef/storage/data/queue.py#L258"
+      "x-source": "reef/protocol/data.py#L268"
     },
     "DataSyncRequest": {
       "type": "object",
@@ -2222,7 +2222,7 @@
         "owner"
       ],
       "additionalProperties": false,
-      "x-source": "reef/storage/data/queue.py#L286"
+      "x-source": "reef/protocol/data.py#L296"
     },
     "HarnessSyncRequest": {
       "type": "object",

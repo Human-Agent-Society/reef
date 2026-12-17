@@ -32,6 +32,14 @@ from reef.evaluation.service.messages import (
     template_item_id,
 )
 from reef.evaluation.service.worker import rollout_of
+from reef.protocol.data import (
+    ARTIFACT_COPY_KIND,
+    DATA_EXPORT_KIND,
+    OWNER_SCOPED_KINDS,
+    DataExportRequest,
+    DataImportRequest,
+    DataSyncRequest,
+)
 from reef.protocol.training.jobs import CheckPayload, JobCheckPayload, JobPayload
 from reef.protocol.training.queues import (
     CHECKS_QUEUE,
@@ -45,7 +53,6 @@ from reef.samples.service.worker import TRIGGERS, RecordSelection, selection_key
 from reef.storage.coordination.served_models import ServeArtifactRequest
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, WorkConflictError, WorkItem, WorkQueue
 from reef.storage.data.artifact_items import artifact_copy_key
-from reef.storage.data.queue import DataExportRequest, DataImportRequest, DataSyncRequest
 from reef.storage.data.sync import data_sync_key
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -77,7 +84,7 @@ def submit_task(
         else next(iter(resource.operations))
     )
     kind = resource.kind(operation)
-    scope = "owner" if kind in ("data_import", "data_export") else "scenario"
+    scope = "owner" if kind in OWNER_SCOPED_KINDS else "scenario"
     scenario = require_text(body.get(scope), scope)
     if max(len(kind), len(scenario)) > 1024:
         raise ValueError("scenario and kind must fit the identifier limit")
@@ -95,7 +102,7 @@ def submit_task(
         control_fields.add("backend")
     if len(resource.operations) > 1:
         control_fields.add("operation")
-    if kind in ("record_selection", "data_export") or name == "evaluations":
+    if kind in ("record_selection", DATA_EXPORT_KIND) or name == "evaluations":
         control_fields.remove("scenario")
     payload = {field: value for field, value in body.items() if field not in control_fields}
     parsed = contract.payload.from_json(payload)
@@ -145,7 +152,7 @@ def submit_task(
         shared_key = {
             "scenario_delete": f"scenario:{scenario}",
             "inference-owner": "inference-owner",
-            "artifact_copy": artifact_copy_key(scenario),
+            ARTIFACT_COPY_KIND: artifact_copy_key(scenario),
         }.get(kind)
         if isinstance(parsed, RecordSelection):
             shared_key = selection_key(scenario, parsed.component)

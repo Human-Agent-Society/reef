@@ -27,13 +27,13 @@ from reef.control.workers.scenario_deletes import SCENARIO_DELETES_CONTRACT
 from reef.core.values import require_text
 from reef.evaluation.service.worker import EVALUATIONS_CONTRACT
 from reef.execution.workers import SERVICE_NAMES
+from reef.protocol.data import DATA_CONTRACT, DATA_SYNC_CONTRACT
 from reef.protocol.queue import QueueContract
 from reef.protocol.recipe.commands import RECIPE_COMMAND_CONTRACT
 from reef.protocol.training.queues import CHECKS_CONTRACT, JOBS_CONTRACT
 from reef.protocol.training.requests import TRAINING_REQUESTS_CONTRACT
 from reef.samples.service.worker import SAMPLES_CONTRACT
 from reef.storage.coordination.served_models import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
-from reef.storage.data.queue import DATA_CONTRACT, DATA_SYNC_CONTRACT
 
 
 @dataclass(frozen=True)

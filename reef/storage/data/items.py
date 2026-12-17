@@ -10,17 +10,16 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Any
 
 from reef.core.errors import MissingResourceError, ReefError, ResourceConflictError
+from reef.protocol import data
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.tasks import SPLIT_NAMES
 
 
-ItemKind = Literal["trajectory", "task", "record", "artifact"]
-
-
-ITEM_KINDS: tuple[ItemKind, ...] = get_args(ItemKind)
+ItemKind = data.ItemKind
+ITEM_KINDS = data.ITEM_KINDS
 
 
 class ItemConflictError(ResourceConflictError):

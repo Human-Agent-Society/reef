@@ -7,8 +7,7 @@ readers parse stored items with ``WorkKind.payload_of``, ``result_of`` and ``pro
 object has one parser.
 
 The queue runs items with the same serial key in creation order. An item waits until its available time.
-Each queue's contract lives beside the code that runs its items. ``reef.data.contracts`` lists all of them, and the
-services reference of the documentation is generated from that list.
+``reef.data.contracts`` lists all queue contracts. The services reference is generated from that list.
 """
 
 from __future__ import annotations
