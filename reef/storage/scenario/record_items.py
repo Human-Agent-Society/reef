@@ -39,7 +39,8 @@ from typing import Any, cast
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
-from reef.core.trajectory.index import RecordLink, trajectory_calls
+from reef.core.trajectory.atif import TrajectoryBuilder
+from reef.core.trajectory.index import RecordLink, RequestValues, TrajectoryIndex, trajectory_calls
 from reef.core.values import JsonValue
 from reef.storage.data.item_kinds import (
     copied_record,
@@ -49,6 +50,7 @@ from reef.storage.data.item_kinds import (
     evaluation_trajectory_id,
     record_digest,
     run_call_id,
+    run_session_id_prefix,
 )
 from reef.storage.data.items import ItemConflictError, NewItem, ScenarioArchivedError, StoredItem
 from reef.storage.data.metadata import group_value, record_source
@@ -58,6 +60,9 @@ from reef.storage.scenario.records import AppendResult, RecordConflictError, Rec
 
 #: The most record items that one ``used_records`` call reads, and that a read by ID reads at once.
 RECORD_PAGE_SIZE = 256
+#: The calls of a run's session whose bodies ``run_session_trajectories`` holds at a time. Each body holds the whole
+#: conversation of its call.
+READ_RUN_CALLS = 16
 
 
 def record_content(record: AgentRecord) -> dict[str, Any]:
@@ -156,6 +161,93 @@ def run_call_summary(item: StoredItem) -> CallSummary:
     if item.kind != "record" or record_source(item.metadata) in ("inference", "evaluation"):
         raise ValueError(f"item {item.item_id!r} is no call of a run")
     return CallSummary(**item.metadata["origin"]["call"])
+
+
+def run_session_calls(
+    data: DataStore, owner: str, scenario: str, source: str, run_id: str, session: str
+) -> tuple[StoredItem, ...]:
+    """The items of the kept calls of session ``session`` of the run ``run_id`` of the kind ``source`` of ``scenario``,
+    which is no evaluation (``run_call_item``), without their content, in call order."""
+    prefix = f"{scenario}/{run_session_id_prefix(source, run_id, session)}"
+    found: list[StoredItem] = []
+    after = 0
+    while page := data.query(owner, kind="record", id_prefix=prefix, after=after, content=False):
+        found.extend(item for item in page if record_source(item.metadata) == source)
+        after = page[-1].sequence
+    return tuple(sorted(found, key=lambda item: run_call_summary(item).index))
+
+
+def run_session_trajectories(
+    data: DataStore,
+    owner: str,
+    scenario: str,
+    source: str,
+    run_id: str,
+    session: str,
+    *,
+    include_records: bool = True,
+) -> Iterator[dict[str, Any]]:
+    """Yield one ATIF trajectory for each conversation of a session of a run, in the order of the conversations'
+    first calls.
+
+    The session is ``session`` of the run ``run_id`` of the kind ``source`` of ``scenario`` (``run_session_calls``).
+    Only the calls with the status 200 take part. The calls of a session link as the calls of a scenario do
+    (``reef.core.trajectory.index``): a call continues the call whose request it extends, a retry replaces its
+    earlier call, and a call with another system prompt or other tools, such as a title call or a sub-agent, starts
+    a conversation of its own. So a session gives one trajectory for each of its conversations.
+
+    Each trajectory's ``extra.reef.run`` is ``{source, id, session, conversation, calls}``: the conversation's
+    number from 0 in the session, and the indexes of its calls. With ``include_records`` false, the trajectory has
+    no ``extra.reef.records``. The bodies of ``READ_RUN_CALLS`` calls are held at a time: each body holds its whole
+    conversation. A call that the store no longer keeps raises ``LookupError``.
+    """
+    answered = [
+        item
+        for item in run_session_calls(data, owner, scenario, source, run_id, session)
+        if run_call_summary(item).status == 200
+    ]
+    record_ids = [item.item_id.removeprefix(f"{scenario}/") for item in answered]
+    item_ids = {record_id: item.item_id for record_id, item in zip(record_ids, answered, strict=True)}
+    index_of = {record_id: run_call_summary(item).index for record_id, item in zip(record_ids, answered, strict=True)}
+
+    def records(wanted: Sequence[str]) -> Iterator[AgentRecord]:
+        for batch in batched(wanted, READ_RUN_CALLS):
+            read = {stored.item_id: stored for stored in data.read_many(owner, [item_ids[name] for name in batch])}
+            for record_id in batch:
+                stored = read.get(item_ids[record_id])
+                if stored is None or stored.content is None:
+                    raise LookupError(f"the data store no longer keeps call {item_ids[record_id]!r}")
+                content = stored.content
+                yield AgentRecord(
+                    record_id,
+                    scenario,
+                    RequestType.INFERENCE,
+                    content["payload"],
+                    content["created_at"],
+                    artifact_id=content["artifact_id"],
+                )
+
+    index = TrajectoryIndex()
+    # Each call resends the messages of the calls before it, so the session's calls share their request values.
+    request_values = RequestValues()
+    for record in records(record_ids):
+        index.add(record, request_values)
+    # The calls are linked: the messages need not stay while the conversations are read.
+    request_values.made.clear()
+    for conversation, linked in enumerate(index.iter_conversations(record_ids)):
+        builder = TrajectoryBuilder(include_records)
+        for record in records(linked):
+            builder.add(record)
+        trajectory = builder.sample().trajectory
+        run = {
+            "source": source,
+            "id": run_id,
+            "session": session,
+            "conversation": conversation,
+            "calls": [index_of[record_id] for record_id in linked],
+        }
+        extra = trajectory["extra"]
+        yield {**trajectory, "extra": {**extra, "reef": {**extra["reef"], "run": run}}}
 
 
 def evaluation_call_summary(item: StoredItem) -> EvaluationCallSummary:
@@ -559,6 +651,7 @@ class ItemRecordStore(RecordStore):
 
 
 __all__ = [
+    "READ_RUN_CALLS",
     "RECORD_PAGE_SIZE",
     "ItemRecordStore",
     "RunCallStore",
@@ -571,6 +664,8 @@ __all__ = [
     "record_item",
     "run_call_item",
     "run_call_summary",
+    "run_session_calls",
+    "run_session_trajectories",
     "stored_evaluation_call",
     "used_record",
     "used_records",

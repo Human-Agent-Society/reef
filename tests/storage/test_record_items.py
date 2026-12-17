@@ -11,6 +11,7 @@ from tests.support.conversations import conversation
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import AgentRecord, RequestType
+from reef.core.trajectory.atif import make_trajectory
 from reef.storage.data.item_kinds import copied_record
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.store import MemoryDataStore
@@ -21,6 +22,8 @@ from reef.storage.scenario.record_items import (
     evaluation_call_item,
     record_item,
     run_call_summary,
+    run_session_calls,
+    run_session_trajectories,
     used_record,
     used_records,
     used_records_named,
@@ -253,6 +256,48 @@ def test_the_calls_of_a_runs_session_are_record_items_that_the_scenario_never_re
         RunCallStore(data, "acme", "math", "generation", "r:1", "s1").append(
             CallSummary(0, "/v1/chat/completions", 200, 10.0, 0.5), {"response": None}
         )
+
+
+def test_a_session_of_a_run_reads_as_one_trajectory_for_each_conversation(item_records):
+    data = item_records.data
+    session = RunCallStore(data, "acme", "math", "generation", "r1", "s1")
+    other = RunCallStore(data, "acme", "math", "generation", "r1", "s10")
+
+    def call(store: RunCallStore, index: int, turns: int, status: int = 200, **changes) -> None:
+        payload = {**conversation("unused", turns).payload, **changes}
+        store.append(CallSummary(index, "/v1/chat/completions", status, 10.0 + index, 0.5), payload)
+
+    call(session, 0, 1)
+    # A title call has another system prompt, so it is a conversation of its own.
+    call(session, 1, 1, messages=[{"role": "system", "content": "You are a title generator."}])
+    call(session, 2, 2)
+    # A failed call takes no part, and the next call still continues the conversation.
+    call(session, 3, 3, status=502)
+    call(session, 4, 3)
+    call(other, 0, 2)
+
+    assert [item.item_id for item in run_session_calls(data, "acme", "math", "generation", "r1", "s1")] == [
+        session.item_id(index) for index in range(5)
+    ]
+    main, title = run_session_trajectories(data, "acme", "math", "generation", "r1", "s1")
+    assert main["extra"]["reef"]["run"] == {
+        "source": "generation",
+        "id": "r1",
+        "session": "s1",
+        "conversation": 0,
+        "calls": [0, 2, 4],
+    }
+    assert title["extra"]["reef"]["run"]["calls"] == [1] and title["extra"]["reef"]["run"]["conversation"] == 1
+    # The trajectory is that of the three linked calls, as a scenario's own calls give it.
+    linked = [
+        conversation(f"generation:r1:s1:{index}", turns, scenario="math") for index, turns in ((0, 1), (2, 2), (4, 3))
+    ]
+    assert main["steps"] == make_trajectory(linked).trajectory["steps"]
+    bare = list(run_session_trajectories(data, "acme", "math", "generation", "r1", "s1", include_records=False))
+    assert "records" not in bare[0]["extra"]["reef"] and "records" in main["extra"]["reef"]
+    [only] = run_session_trajectories(data, "acme", "math", "generation", "r1", "s10")
+    assert only["extra"]["reef"]["run"]["calls"] == [0]
+    assert list(run_session_trajectories(data, "acme", "math", "generation", "r1", "s2")) == []
 
 
 def test_a_copy_in_its_origin_has_the_item_id_and_the_item_references():
