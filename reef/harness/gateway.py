@@ -291,7 +291,8 @@ class AgentGateway:
             if exchange.error is not None:
                 text = exchange.error
             elif exchange.body or exchange.response is None:
-                text = exchange.body.decode("utf-8", errors="replace")
+                # A byte order mark is no part of the text: with it, a JSON body would not read as one.
+                text = exchange.body.decode("utf-8-sig", errors="replace")
             else:
                 text = json.dumps(exchange.response)
             entry: dict[str, Any] = {
