@@ -1549,12 +1549,14 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
                     entered.set()
                     evaluations.retry("s", evaluation_id)
 
-                retries.append(threading.Thread(target=run_retry))
-                retries[0].start()
+                retry = threading.Thread(target=run_retry)
+                retry.start()
                 assert entered.wait(timeout=5)
+                # The client treats a stopped thread as a completed retry. Publish it only after it starts.
+                retries.append(retry)
                 # The retry waits for the scenario's lock, which the settle holds from its read of the rollouts:
                 # it cannot finish while the end is stored. An end that is stored under no lock lets it finish.
-                retries[0].join(timeout=5)
+                retry.join(timeout=5)
             return store_end(current, evaluation_id, request, **ending)
 
         evaluations.results.end = end_while_a_retry_arrives
