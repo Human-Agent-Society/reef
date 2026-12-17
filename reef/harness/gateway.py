@@ -6,7 +6,9 @@ starts reach the gateway with no credential of their own. Behind it:
 
 - the model routes (``MODEL_CALL_ROUTES``) go to one model binding with its key;
   each call spends one call of a ``ModelCalls`` budget and lands in its
-  record, and the request's ``model`` is always the binding's;
+  record, and the request's ``model`` is always the binding's. The forwarding
+  is that of the capture proxy (``reef_client.serve.Relay``), so an observer
+  gets each call whole, as the capture proxy's observer does;
 - ``GET /tools`` lists the tools (``AgentTool``), each with its input
   schema, and ``POST /<tool>`` calls one with a JSON object of arguments;
 - everything else is 404.
@@ -20,11 +22,8 @@ import json
 import logging
 import secrets
 import threading
-import time
-import urllib.error
-import urllib.request
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
 
@@ -37,12 +36,12 @@ from reef_client.provider_protocol import (
     usage_of,
 )
 
+from reef_client.serve import CapturedTurn, Exchange, Relay
+
+from reef.harness.capture import CaptureObserver
 from reef.harness.runs.model_binding import ModelBinding
 
 logger = logging.getLogger(__name__)
-
-#: The most of one reply the gateway keeps to record; the client always gets all of it.
-MAX_RECORDED_BYTES = 2 * 1024 * 1024
 
 
 class ModelCalls(ABC):
@@ -92,7 +91,9 @@ class AgentGateway:
 
     Values: ``binding`` is the model every model route reaches; ``calls`` is
     the step's budget, call record and activity; ``tools`` are the tools
-    the gateway serves by name. ``address`` is the loopback address it
+    the gateway serves by name. ``observer``, when set, gets each model call
+    that the binding answered, with its whole request and answer
+    (``CaptureObserver``). ``address`` is the loopback address it
     listens on and ``token`` the random path segment every route needs.
     ``server`` is the running server, ``None`` before ``start`` and after
     ``stop``.
@@ -106,6 +107,7 @@ class AgentGateway:
         tools: Sequence[AgentTool] = (),
         *,
         host: str = "127.0.0.1",
+        observer: CaptureObserver | None = None,
     ) -> None:
         names = [tool.name for tool in tools]
         if len(set(names)) != len(names) or {"v1", "tools"} & set(names):
@@ -113,6 +115,7 @@ class AgentGateway:
         self.binding = binding
         self.calls = calls
         self.tools = {tool.name: tool for tool in tools}
+        self.observer = observer
         self.address = host
         self.token = secrets.token_urlsafe(24)
         self.server: ThreadingHTTPServer | None = None
@@ -145,9 +148,14 @@ class AgentGateway:
         prefix = f"/t/{self.token}"
 
         class Handler(BaseHTTPRequestHandler):
+            # A streamed answer is relayed in chunks, which HTTP/1.0 does not have.
+            protocol_version = "HTTP/1.1"
+
             def do_POST(self) -> None:
                 path = self.path.split("?", 1)[0]
                 if not secrets.compare_digest(path[: len(prefix)], prefix):
+                    # The body stays unread, so the connection cannot serve another request.
+                    self.close_connection = True
                     respond(self, 404, {"error": "not found"})
                     return
                 length = int(self.headers.get("Content-Length") or 0)
@@ -194,6 +202,60 @@ class AgentGateway:
         ]
         respond(client, 200, {"tools": listed})
 
+    def forward(
+        self,
+        client: BaseHTTPRequestHandler,
+        url: str,
+        headers: Mapping[str, str],
+        payload: Mapping[str, Any],
+        *,
+        timeout_s: float,
+        answered: Callable[[Exchange], None],
+        route: str | None = None,
+    ) -> None:
+        """Send ``payload`` to ``url`` with ``headers`` and relay the answer to ``client`` as it arrives.
+
+        ``answered`` gets the exchange once: the status and the whole answer, which is the JSON body or the answer
+        that a stream adds up to. The client gets the upstream's own status, also when it asked for a stream. An
+        upstream that does not answer gives the client a 502, and an exchange with ``error``.
+
+        ``answered`` runs before the client has the whole response: the body of a buffered answer, or the last chunk
+        of a stream. So what it records is there when the client acts on its answer. With ``route``, a model route,
+        the gateway's observer gets the call as a ``CapturedTurn`` at the same point, as the observer of a capture
+        proxy does. For an upstream that did not answer, ``answered`` runs after the 502, and the observer gets
+        nothing.
+        """
+        options = payload.get("stream_options")
+        client_stream = payload.get("stream") is True
+
+        def captured(exchange: Exchange) -> None:
+            if self.observer is not None and route is not None:
+                self.observer.call_captured(
+                    CapturedTurn(
+                        "",
+                        route,
+                        exchange.status,
+                        dict(payload),
+                        exchange.response,
+                        exchange.receipt,
+                        client_stream,
+                        exchange.duration_s,
+                    )
+                )
+            answered(exchange)
+
+        exchange = Relay(client, timeout_s=timeout_s, early_sse_head=False).forward(
+            "POST",
+            url,
+            json.dumps(payload).encode(),
+            headers,
+            client_stream=client_stream,
+            include_usage=isinstance(options, Mapping) and bool(options.get("include_usage")),
+            on_exchange=captured,
+        )
+        if exchange.error is not None:
+            answered(exchange)
+
     def call_tool(self, client: BaseHTTPRequestHandler, tool: AgentTool, arguments: Mapping[str, Any]) -> None:
         try:
             answer = tool.call(arguments)
@@ -221,36 +283,51 @@ class AgentGateway:
                 value = client.headers.get(name)
                 if value:
                     headers[name] = value
-        url = f"{self.binding.base_url.rstrip('/')}{route}"
-        started = time.monotonic()
-        status, body, _ = relay(client, url, headers, payload, timeout_s=self.binding.timeout_s)
-        text = body.decode("utf-8", errors="replace")
-        entry: dict[str, Any] = {
-            "source": "agent",
-            "model": self.binding.model,
-            "path": route,
-            "status": status,
-            "messages": len(payload.get("messages") or payload.get("input") or []),
-            "last_message": (payload.get("messages") or [None])[-1],
-            "reply": reply_text(text),
-            "seconds": round(time.monotonic() - started, 3),
-        }
-        usage = sse_usage(text)
-        if usage is not None:
-            entry["usage"] = usage
-        self.calls.record(entry)
-        # What the agent decided this turn, for the step page: each tool it called, else what it said.
-        if status >= 400:
-            self.calls.note(
-                "agent", f"{self.binding.model} answered {status}: {entry['reply'] or text[:200]}", failed=True
+
+        def record(exchange: Exchange) -> None:
+            status = exchange.status
+            # The answer as one JSON document: the body, or what the stream added up to.
+            text = exchange.error or (
+                exchange.body.decode("utf-8", errors="replace")
+                if exchange.response is None
+                else json.dumps(exchange.response)
             )
-            return
-        called = reply_tool_calls(text)
-        for name, arguments in called:
-            self.calls.note("agent", tool_summary(name, arguments))
-        said = entry["reply"].strip()
-        if said and not called:
-            self.calls.note("agent", said.splitlines()[0])
+            entry: dict[str, Any] = {
+                "source": "agent",
+                "model": self.binding.model,
+                "path": route,
+                "status": status,
+                "messages": len(payload.get("messages") or payload.get("input") or []),
+                "last_message": (payload.get("messages") or [None])[-1],
+                "reply": reply_text(text),
+                "seconds": round(exchange.duration_s, 3),
+            }
+            usage = sse_usage(text)
+            if usage is not None:
+                entry["usage"] = usage
+            self.calls.record(entry)
+            # What the agent decided this turn, for the step page: each tool it called, else what it said.
+            if status >= 400:
+                self.calls.note(
+                    "agent", f"{self.binding.model} answered {status}: {entry['reply'] or text[:200]}", failed=True
+                )
+                return
+            called = reply_tool_calls(text)
+            for name, arguments in called:
+                self.calls.note("agent", tool_summary(name, arguments))
+            said = entry["reply"].strip()
+            if said and not called:
+                self.calls.note("agent", said.splitlines()[0])
+
+        self.forward(
+            client,
+            f"{self.binding.base_url.rstrip('/')}{route}",
+            headers,
+            payload,
+            timeout_s=self.binding.timeout_s,
+            answered=record,
+            route=route,
+        )
 
 
 def respond(client: BaseHTTPRequestHandler, status: int, body: Mapping[str, Any]) -> None:
@@ -266,52 +343,6 @@ def respond(client: BaseHTTPRequestHandler, status: int, body: Mapping[str, Any]
 def refuse(client: BaseHTTPRequestHandler, status: int, message: str) -> None:
     """Refuse a model call as a provider would: ``{"error": {"message": ...}}``."""
     respond(client, status, {"error": {"message": message}})
-
-
-def relay(
-    client: BaseHTTPRequestHandler,
-    url: str,
-    headers: Mapping[str, str],
-    payload: Mapping[str, Any],
-    *,
-    timeout_s: float,
-) -> tuple[int, bytes, dict[str, str]]:
-    """Forward ``payload`` and stream the answer to ``client`` as it arrives: the status, what was kept of the
-    body for the record, and the upstream headers."""
-    request = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=dict(headers), method="POST")
-    try:
-        upstream = urllib.request.urlopen(request, timeout=timeout_s)
-    except urllib.error.HTTPError as error:
-        # A refusal is short and whole: relay it as the provider wrote it.
-        body = error.read()
-        upstream_headers = dict(error.headers.items())
-        client.send_response(error.code)
-        client.send_header("Content-Type", error.headers.get("Content-Type") or "application/json")
-        client.send_header("Content-Length", str(len(body)))
-        client.end_headers()
-        client.wfile.write(body)
-        return error.code, body[:MAX_RECORDED_BYTES], upstream_headers
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        refuse(client, 502, f"the upstream did not answer: {error}")
-        return 502, b"", {}
-    kept = bytearray()
-    with upstream:
-        upstream_headers = dict(upstream.headers.items())
-        client.send_response(upstream.status)
-        for name in ("Content-Type", "Content-Disposition"):
-            if upstream.headers.get(name):
-                client.send_header(name, upstream.headers[name])
-        client.end_headers()
-        while True:
-            # read1 returns what has arrived, so a streamed reply reaches the agent as it is written.
-            chunk = upstream.read1(65536)
-            if not chunk:
-                break
-            client.wfile.write(chunk)
-            client.wfile.flush()
-            if len(kept) < MAX_RECORDED_BYTES:
-                kept.extend(chunk)
-    return upstream.status, bytes(kept), upstream_headers
 
 
 def reply_text(text: str) -> str:
@@ -333,6 +364,15 @@ def reply_text(text: str) -> str:
             for block in event.get("content") or ()
             if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
         )
+        if event.get("object") == "response":
+            # A whole Responses answer: the text parts of its message items.
+            parts.extend(
+                part["text"]
+                for item in event.get("output") or ()
+                if isinstance(item, dict)
+                for part in item.get("content") or ()
+                if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str)
+            )
     return "".join(parts)[:20_000]
 
 
@@ -422,7 +462,6 @@ __all__ = [
     "AgentTool",
     "ModelCalls",
     "refuse",
-    "relay",
     "reply_text",
     "reply_tool_calls",
     "respond",
