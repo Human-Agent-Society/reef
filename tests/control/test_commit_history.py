@@ -39,7 +39,7 @@ from reef.control.workers import training as training_workers
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import ReefError
 from reef.core.trajectory.atif import source_record_id
-from reef.protocol import commits
+from reef.storage.scenario import commits
 from reef.storage.scenario.commit_history import CommitHistoryError, CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord, active_snapshot, encode_commit
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
@@ -1231,7 +1231,6 @@ def test_no_artifact_commit_appends_a_record_and_survives_a_restart(tmp_path) ->
 def test_durable_commit_and_registration_formats() -> None:
     from reef.core.snapshot import RootSource
 
-    assert CommitRecord is commits.CommitRecord
     assert CommitHistoryError is commits.CommitHistoryError
     encoded = (
         '{"algorithm_state":{"steps":1},"checkpoint":false,"commit_number":1,'

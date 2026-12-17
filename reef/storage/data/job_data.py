@@ -31,6 +31,7 @@ directories (``DataStore.write_job_directory``), and deletes a directory that no
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -43,28 +44,126 @@ from threading import Condition
 from typing import IO, Any, get_args
 
 from reef.protocol.training import JobDataKind
-from reef.protocol.training.job_data import (
-    JOB_DATA_FORMAT,
-    JOB_FILE,
-    SAMPLES_FILE,
-    JobData,
-    Sample,
-    TaskFiles,
-    TaskSample,
-    WrittenJobData,
-    decode_samples,
-    job_data_key,
-    job_data_kind,
-    job_file,
-    key_encoding,
-    parse_job_header,
-    sample_line,
-    sample_lines,
-    sample_text,
-    task_files_from_lines,
-)
+from reef.protocol.training.job_data import JobData, Sample, TaskFiles, TaskSample, sample_from_dict, sample_to_dict
 
-#: The format of the directories that ``write_job_data`` writes.
+JOB_DATA_FORMAT = 2
+JOB_FILE = "job.json"
+SAMPLES_FILE = "samples.jsonl"
+
+
+def job_data_kind(data: JobData) -> JobDataKind | None:
+    """The kind of the samples of ``data``, or None for data without samples; ``ValueError`` for mixed kinds."""
+    return data.sample_kind
+
+
+def sample_line(sample: Sample) -> dict[str, Any]:
+    """The line of ``samples.jsonl`` for ``sample``. A task's line names its directory in the task file store in
+    place of its local path. ``ValueError`` for a task whose directory the store does not keep."""
+    entry = sample_to_dict(sample)
+    if isinstance(sample, TaskSample):
+        if sample.files is None:
+            raise ValueError(f"the task file store does not keep the task directory {sample.task_path}")
+        entry = {key: value for key, value in entry.items() if key != "task_path"}
+        entry["files"] = {**entry["files"], "name": sample.task_path.name}
+    return entry
+
+
+def sample_lines(data: JobData) -> Iterator[dict[str, Any]]:
+    """The lines of ``samples.jsonl`` for ``data``, in job order (``sample_line``). It holds one line at a time: a
+    request can name tens of thousands of trajectories, whose content is gigabytes."""
+    for sample in data.samples:
+        yield sample_line(sample)
+
+
+def job_data_key(data: JobData) -> str:
+    """The SHA-256 of the lines of ``data`` (``sample_lines``): equal for two jobs of the same samples, whatever
+    their data IDs and requests. A task's digest stands for its files, so the key reads no task file."""
+    digest = hashlib.sha256()
+    for entry in sample_lines(data):
+        digest.update(key_encoding(entry))
+    return digest.hexdigest()
+
+
+def key_encoding(entry: Mapping[str, Any]) -> bytes:
+    """The bytes of the line ``entry`` that a job data key adds to its digest. One definition keeps the key of a
+    directory that ``write_job_data_rows`` writes equal to the ``job_data_key`` of the same samples."""
+    return json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()
+
+
+@dataclass(frozen=True)
+class WrittenJobData:
+    """What one written job data directory holds.
+
+    Values: ``key`` is its ``job_data_key``, 64 hexadecimal characters. ``sample_count`` is its number of samples,
+    a non-negative int. ``kind`` is the kind of those samples, or None when it has none.
+
+    Purpose: ``write_job_data_rows`` returns it, and ``DataStore.write_job_directory`` reads it to make the
+    ``JobDataRef`` of the directory.
+    """
+
+    key: str
+    sample_count: int
+    kind: JobDataKind | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, str) or len(self.key) != 64:
+            raise ValueError("WrittenJobData.key must be a SHA-256 digest of 64 characters")
+        if isinstance(self.sample_count, bool) or not isinstance(self.sample_count, int) or self.sample_count < 0:
+            raise ValueError("WrittenJobData.sample_count must be a non-negative int")
+        if self.kind is not None and self.kind not in get_args(JobDataKind):
+            raise ValueError("WrittenJobData.kind must be trajectory, task or None")
+
+
+def job_file(written: WrittenJobData) -> bytes:
+    """The bytes of ``job.json`` of the directory that ``written`` describes."""
+    header = {
+        "format": JOB_DATA_FORMAT,
+        "key": written.key,
+        "sample_count": written.sample_count,
+        "kind": written.kind,
+    }
+    return json.dumps(header).encode("utf-8")
+
+
+def parse_job_header(text: str, directory: Path) -> Mapping[str, Any]:
+    """Decode the job header and report an unsupported format at its source directory."""
+    header = json.loads(text)
+    if not isinstance(header, Mapping) or header.get("format") != JOB_DATA_FORMAT:
+        raise ValueError(f"{directory} is no job data directory of format {JOB_DATA_FORMAT}")
+    return header
+
+
+def sample_text(entry: Mapping[str, object], *, sort_keys: bool) -> str:
+    """Encode a row in insertion order for serial writes or digest order for batches."""
+    return json.dumps(entry, sort_keys=sort_keys, allow_nan=False, separators=(",", ":"))
+
+
+def task_files_from_lines(lines: Iterable[str]) -> tuple[TaskFiles, ...]:
+    """Read the file store references in the same order as the job's tasks."""
+    return tuple(
+        TaskFiles(entry["partition"], entry["digest"]) for entry in (json.loads(line)["files"] for line in lines)
+    )
+
+
+def decode_samples(lines: Iterable[str], task_paths: Sequence[Path], directory: Path) -> Iterator[Sample]:
+    """Restore a local path per task and stream the samples without reading any files."""
+    paths = iter(task_paths)
+    for line in lines:
+        entry = json.loads(line)
+        if entry.get("kind") == "task":
+            path = next(paths, None)
+            if path is None:
+                raise ValueError(f"{directory} holds more tasks than the {len(task_paths)} task paths")
+            files = {key: value for key, value in entry["files"].items() if key != "name"}
+            entry = {**entry, "files": files, "task_path": str(path)}
+        try:
+            yield sample_from_dict(entry)
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"malformed job data: {exc!r}") from exc
+    if next(paths, None) is not None:
+        raise ValueError(f"{directory} holds fewer tasks than the {len(task_paths)} task paths")
+
+
 #: The data store's segment store keeps the directory of the key ``k`` as ``job-data/<k>``.
 JOB_DATA_PREFIX = "job-data"
 

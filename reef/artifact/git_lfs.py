@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from reef.artifact.artifact import (
     ARTIFACT_ID_METADATA_KEY,
+    MANIFEST_FILE,
     Artifact,
     ArtifactConflictError,
     ArtifactMaterializationError,
@@ -49,7 +50,6 @@ from reef.artifact.repository import (
 )
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
-from reef.protocol.snapshot import MANIFEST_FILE, manifest_metadata, manifest_parent, manifest_text
 
 #: The directory of a content commit that holds the content's files, beside the backend's own LFS attributes.
 CONTENT_DIRECTORY = "content"
@@ -91,6 +91,28 @@ def token_config(repository: str, token: str) -> dict[str, str]:
         raise ValueError(f"a token authorizes an https:// repository, not {repository!r}")
     credential = base64.b64encode(f"reef:{token}".encode()).decode()
     return {f"http.https://{parts.netloc}/.extraHeader": f"Authorization: Basic {credential}"}
+
+
+def manifest_text(*, parent_revision: str | None, source: Mapping[str, object], metadata: Mapping[str, object]) -> str:
+    """Encode a snapshot manifest with the original key order, indentation and trailing newline."""
+    manifest = {"parent_revision": parent_revision, "source": dict(source), "metadata": dict(metadata)}
+    return json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+
+
+def manifest_metadata(manifest: object) -> Mapping[str, object]:
+    """Read metadata from a checkout or commit. Older manifests can omit it."""
+    metadata = manifest.get("metadata", {}) if isinstance(manifest, Mapping) else None
+    if not isinstance(metadata, Mapping):
+        raise ValueError("artifact metadata must be an object")
+    return metadata
+
+
+def manifest_parent(manifest: Mapping[str, object]) -> str | None:
+    """Read the parent revision. A root can omit it or store null."""
+    parent = manifest.get("parent_revision")
+    if parent is not None and not isinstance(parent, str):
+        raise TypeError("parent_revision must be a string or null")
+    return parent
 
 
 def materialized_metadata(checkout: Path) -> Mapping[str, object]:

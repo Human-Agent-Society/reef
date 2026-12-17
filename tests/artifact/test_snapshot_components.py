@@ -38,7 +38,6 @@ from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, Snapsh
 from reef.core.errors import ReefError
 from reef.evaluation.activation import activation_reference
 from reef.observability import NullExperimentTracker
-from reef.protocol import components, snapshot
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types import TrainingCommit
@@ -817,19 +816,16 @@ def test_two_readers_of_a_seedless_component_both_get_its_directory(tmp_path: Pa
 
 
 def test_stored_snapshot_contract() -> None:
-    from reef.artifact.git_lfs import ArtifactManifest
-    from reef.core.snapshot import SnapshotRef
+    from reef.artifact.git_lfs import ArtifactManifest, manifest_metadata, manifest_parent
+    from reef.core.snapshot import SnapshotRef, decode_snapshot_ref
 
-    assert SnapshotRef is snapshot.SnapshotRef
-    assert SnapshotComponents is components.SnapshotComponents
-    assert ComponentEntry is components.ComponentEntry
-    assert snapshot.decode_snapshot_ref({"kind": "snapshot", "revision": "abc"}) == SnapshotRef("abc", None)
-    assert snapshot.manifest_parent({}) is None
-    assert snapshot.manifest_metadata({"source": {}}) == {}
+    assert decode_snapshot_ref({"kind": "snapshot", "revision": "abc"}) == SnapshotRef("abc", None)
+    assert manifest_parent({}) is None
+    assert manifest_metadata({"source": {}}) == {}
     assert ArtifactManifest.text(parent_revision=None, source={}, metadata={"artifact_id": "old"}) == (
         '{\n  "metadata": {\n    "artifact_id": "old"\n  },\n  "parent_revision": null,\n  "source": {}\n}\n'
     )
     with pytest.raises(ValueError, match="metadata"):
-        snapshot.manifest_metadata({"metadata": None})
+        manifest_metadata({"metadata": None})
     with pytest.raises(TypeError, match="parent_revision"):
-        snapshot.manifest_parent({"parent_revision": 1})
+        manifest_parent({"parent_revision": 1})
