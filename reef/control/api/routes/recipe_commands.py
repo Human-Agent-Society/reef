@@ -14,9 +14,9 @@ from reef.core.errors import MissingResourceError, RequestStatusError, ResourceC
 from reef.core.http.commands import COMMAND_QUEUE_PATH, MAX_COMMAND_BYTES
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route
+from reef.core.recipe_commands import CommandStatus, CommandSubmission
 from reef.core.values import JsonValue, canonical_json, require_text
 from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
-from reef.protocol.recipe.commands import CommandStatus, CommandSubmission
 from reef.storage.coordination.work_queue import HELD_STATES, WorkConflictError
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 

@@ -762,8 +762,8 @@ examples above are copied from those validated fragments.
 .. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/requests.py#L34
 .. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L298
 .. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L112
-.. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L26
-.. _RecipeCommandResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L86
+.. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/recipe_commands.py#L102
+.. _RecipeCommandResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/recipe_commands.py#L162
 .. _ScenarioCleanupResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/scenario.py#L25
 .. _ScheduledStop: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L93
 .. _ServeArtifactRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L424

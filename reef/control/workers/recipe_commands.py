@@ -6,10 +6,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from threading import Event
 
+from reef.core.recipe_commands import RecipeCommandResult
 from reef.core.values import JsonValue
 from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
 from reef.execution.workers import QueueWorker, WorkerStoppedError
-from reef.protocol.recipe.commands import RecipeCommandResult
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkQueue
 

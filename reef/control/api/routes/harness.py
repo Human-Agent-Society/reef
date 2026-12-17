@@ -10,10 +10,10 @@ from reef.control.operations.harness_imports import HarnessImports
 from reef.core.http.auth import page_query
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route
+from reef.core.http.wire import scenario_header
 from reef.core.work.harness import HarnessSyncRequest
 from reef.harness.adapters import available_adapters, get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
-from reef.protocol.headers import scenario_header
 
 
 def register_harness_routes(

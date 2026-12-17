@@ -27,9 +27,9 @@ export_modules = {
     "RecordStore": "reef.storage.scenario.records",
     "ReefError": "reef.protocol.base",
     "Report": "reef.protocol.reports",
-    "ReportPayload": "reef.protocol.headers",
+    "ReportPayload": "reef.core.http.wire",
     "ReportValidationError": "reef.protocol.reports",
-    "RequestHeaders": "reef.protocol.headers",
+    "RequestHeaders": "reef.core.http.wire",
     "RequestType": "reef.protocol.records",
     "SCENARIO_METADATA_KEY": "reef.storage.scenario.commits",
     "Jobs": "reef.train",
@@ -41,7 +41,7 @@ export_modules = {
     "TrainingPipeline": "reef.control.trainers.pipeline",
     "UpdateCandidate": "reef.core.evaluation.selection",
     "build_default_dispatcher": "reef.control.dispatcher",
-    "parse_request_headers": "reef.protocol.headers",
+    "parse_request_headers": "reef.core.http.wire",
     "__version__": "reef.core.version",
 }
 

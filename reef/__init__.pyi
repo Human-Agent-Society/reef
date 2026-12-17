@@ -13,11 +13,11 @@ from reef.core.evaluation.selection import (
     SelectionDecision,
     UpdateCandidate,
 )
+from reef.core.http.wire import ReportPayload, RequestHeaders, parse_request_headers
 from reef.core.version import __version__
 from reef.evaluation import ActivationRule, MadeArtifact
 from reef.inference.interfaces import InferenceRuntime
 from reef.protocol.base import ReefError
-from reef.protocol.headers import ReportPayload, RequestHeaders, parse_request_headers
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report, ReportValidationError
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY

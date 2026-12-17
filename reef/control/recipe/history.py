@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Self, get_args
 
-from reef.protocol.recipe import Action, Await, JsonValue, RunRecipe, Step, StepKind, json_copy, object_copy
+from reef.protocol.base import json_copy, object_copy
+from reef.protocol.recipe import Action, Await, JsonValue, RunRecipe, Step, StepKind
 
 
 def action_json(action: Action) -> dict[str, JsonValue]:

@@ -22,7 +22,18 @@ from reef.control.recipe.context import Checkpoint, Invocation
 from reef.control.recipe.history import HistoryEntry, action_json
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_text
-from reef.protocol.recipe import Action, RunResult, Step, call, json_copy
+from reef.protocol.base import json_copy
+from reef.protocol.recipe import Action, Step, call
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """The JSON value returned by a completed recipe, including a return of None."""
+
+    value: JsonValue
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "value", json_copy(self.value))
 
 
 @dataclass(frozen=True)

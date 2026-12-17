@@ -18,8 +18,8 @@ reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tink
 ``reef.inference`` imports ``reef.integration.tinker``, but the split is here because training
 imports ``reef.integration.tinker`` and never ``reef.inference``.
 ``work/`` defines internal work items, queue contracts and service messages.
-``http/`` holds common HTTP utilities. Its ``wire`` module re-exports the header and report types from
-``reef.protocol.headers``. The shared report body lives in ``reports/``.
+``http/wire`` defines headers and report payloads. ``recipe_commands`` defines submissions, revisions and receipts
+shared by API clients, Control and Data.
 Importing core does not construct a service or load the web server.
 ``trajectory/`` builds, links and renders the ATIF trajectories that the samples
 classes, the stores and the training components all read.
@@ -32,9 +32,9 @@ so storage locators can be shared without pulling in backend implementations, an
 """
 
 from reef.core.errors import ReefError, ScenarioNotFoundError
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report, ReportValidationError
 from reef.core.snapshot import SnapshotRef
+from reef.protocol.records import AgentRecord, RequestType
 
 __all__ = [
     "AgentRecord",

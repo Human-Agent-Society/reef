@@ -35,7 +35,7 @@ from reef.control.recipe.interface import (
     StartEvaluation,
     TimePassed,
 )
-from reef.control.recipe.program import Program, advance
+from reef.control.recipe.program import Program, RunResult, advance
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.recipe.triggers import RunTrigger
@@ -43,7 +43,8 @@ from reef.core.job_data import JobOutcome, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_integer, require_text
 from reef.core.work.requests import REQUEST_CANCELLED_ERROR
-from reef.protocol.recipe import Await, Entry, RunRecipe, RunResult, Step, StepKind, json_copy, object_copy
+from reef.protocol.base import json_copy, object_copy
+from reef.protocol.recipe import Await, Entry, RunRecipe, Step, StepKind
 
 RUNS_KEY = "recipe_runs"
 STATE_KEY = "procedure"

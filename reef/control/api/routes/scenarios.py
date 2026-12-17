@@ -25,7 +25,7 @@ from reef.core.http.scenarios import (
     update_component,
 )
 from reef.core.http.web import add_public_route
-from reef.protocol.recipe.commands import DirectCommand
+from reef.core.recipe_commands import DirectCommand
 from reef.protocol.records import RequestType
 from reef.train.service.worker import cancel_scenario_job
 

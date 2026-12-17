@@ -24,6 +24,7 @@ from reef.core.http.data import (
 )
 from reef.core.http.resources import RESOURCES
 from reef.core.messages import read_bool, read_int, read_number, read_optional_text, read_text, read_texts
+from reef.core.recipe_commands import RecipeCommandResult
 from reef.core.values import JsonValue, canonical_json
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.commands import RECIPE_COMMAND
@@ -54,7 +55,6 @@ from reef.core.work.training import (
     ExperimentRun,
 )
 from reef.data.wire import verify_claim, verify_log_claim
-from reef.protocol.recipe.commands import RecipeCommandResult
 from reef.storage.coordination.contracts import QueueContract
 from reef.storage.coordination.work_queue import (
     MAX_LOG_LINES,

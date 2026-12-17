@@ -45,6 +45,7 @@ from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
+from reef.core.recipe_commands import CommandReply, RecipeCommandResult
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.served_models import CACHE_SECONDS
 from reef.core.serving_config import ServingConfig
@@ -56,7 +57,6 @@ from reef.core.work.jobs import JobRequestSummary
 from reef.core.work.requests import RequestCancel
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers, WorkerStoppedError
 from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.protocol.recipe.commands import CommandReply, RecipeCommandResult
 from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError

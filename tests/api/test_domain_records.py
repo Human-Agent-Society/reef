@@ -320,22 +320,23 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
 
 
 def test_shared_record_headers_and_receipts_keep_their_legacy_imports() -> None:
+    import reef
     from reef.core import AgentRecord, RequestType
     from reef.core.http import wire
     from reef.core.http.records import record_from_json as decode
     from reef.data.record_client import record_from_json
-    from reef.protocol import headers, records
+    from reef.protocol import records
 
     assert record_from_json is decode
     assert records.AgentRecord is AgentRecord
     assert records.RequestType is RequestType
-    assert wire.ReportPayload is headers.ReportPayload
-    assert wire.RequestHeaders is headers.RequestHeaders
-    parsed = headers.parse_request_headers(
+    assert wire.ReportPayload is reef.ReportPayload
+    assert wire.RequestHeaders is reef.RequestHeaders
+    parsed = reef.parse_request_headers(
         {"X-Reef-Scenario": " example ", "X-Reef-Parent": "parent"}, RequestType.INFERENCE
     )
     assert parsed.scenario == "example"
-    assert headers.with_request_tags({}, parsed) == {"metadata": {"parent": "parent"}}
+    assert wire.with_request_tags({}, parsed) == {"metadata": {"parent": "parent"}}
     record = AgentRecord.create(
         scenario="example", request_type=RequestType.REPORT, payload={"references": ["parent"]}
     )

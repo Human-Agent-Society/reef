@@ -14,12 +14,12 @@ import yaml
 from reef.control.dispatcher import Dispatcher
 from reef.core.http.auth import QUEUE_ROUTES
 from reef.core.http.web import service_application
+from reef.core.recipe_commands import RecipeCommand, RecipeCommandResult
 from reef.core.work import catalog
 from reef.data.contracts import QUEUES, SERVICES
 from reef.data.resources import RESOURCES
 from reef.data.routes import register_internal_routes
 from reef.execution.workers import SERVICE_NAMES
-from reef.protocol.recipe import RecipeCommand, RecipeCommandResult
 from reef.protocol.training.requests import TrainingRequest
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
