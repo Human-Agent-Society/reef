@@ -97,7 +97,8 @@ Shared building blocks that the layers above use.
 - **`protocol/`**: contracts shared by Reef and installed programs. `message.py` defines the message base class and
   field readers. `queue.py` defines work items, work kinds and queue contracts. Protocol modules import only
   the standard library and each other.
-  - `recipe/`: the catalog entry, awaitable calls and JSON results shared by recipe programs and Control.
+  - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
+    command queue and public command receipts shared by clients, Data and Control.
   - `training/`: training input selectors shared by recipe calls and request admission.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: storage and record access contracts for one scenario.

@@ -59,12 +59,12 @@ package, to find the owner of a change.
   draw the layer diagram again.
   `tests/contributing/test_codebase_structure.py` fails when the page, the
   diagram, the docstrings, or the imports disagree.
-- Services talk only through the work queues of the shared store. Define each
-  queue's `QueueContract` (`reef.protocol.queue`) beside the code that runs its
-  items. Each payload, result and progress entry is a `Message`
-  (`reef.protocol.message`). Build and read items only through the contract
-  (`WorkKind.new_work`, `payload_of`,
-  `result_of`, `progress_of`); never read the keys of a stored item by hand. A
+- Services talk only through the work queues of the shared store. The recipe
+  command queue lives in `reef.protocol.recipe.commands`. Other queues still
+  define their `QueueContract` beside the code that runs their items. Each
+  payload, result and progress entry is a `Message` (`reef.protocol.message`).
+  Build and read items only through the contract (`WorkKind.new_work`,
+  `payload_of`, `result_of`, `progress_of`). Never read stored keys by hand. A
   new queue is registered in `reef/data/contracts.py`. Document each message's
   `JSON keys:` in its docstring, and run
   `.venv/bin/python .github/scripts/check_service_reference.py --write` to

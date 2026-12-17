@@ -39,6 +39,7 @@ from reef.data.tasks import (
 )
 from reef.data.wire import claim_for, log_line, task_incarnation, task_response, utc_time, work_item
 from reef.execution.workers import SERVICE_NAMES
+from reef.protocol.recipe.commands import RECIPE_COMMANDS
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
 from reef.storage.scenario.records import RecordConflictError
@@ -73,7 +74,7 @@ def authorize(role: str, name: str, action: str, body: dict[str, JsonValue]) -> 
         raise PermissionError
     if action == "requeue-expired":
         return
-    if name == "recipe_commands" and action == "submit":
+    if name == RECIPE_COMMANDS and action == "submit":
         # Only the public scenario route may admit a command. It checks the snapshot and assigns the ordering key.
         raise PermissionError
     if action == "retention":

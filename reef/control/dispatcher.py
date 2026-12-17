@@ -53,9 +53,9 @@ from reef.core.trajectory.atif import has_image_content
 from reef.core.values import JsonValue, deep_merge
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers, WorkerStoppedError
 from reef.observability import ExperimentTracker, NullExperimentTracker
+from reef.protocol.recipe.commands import RECIPE_COMMAND, CommandReply, RecipeCommandResult
 from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
-from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RecipeCommandResult
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.coordination.work_queue import WorkItem
@@ -495,7 +495,7 @@ class Dispatcher(
                     self.registry.reload(scenario)
                 raise
             self.recipe_command_applied(current)
-            return {"scenario": scenario, "status": dict(status)}
+            return CommandReply(scenario, dict(status)).to_json()
 
     def recipe_command_applied(self, current: Scenario) -> None:
         """Wake the trainers and let a selection collect procedure call results even without new records."""

@@ -44,10 +44,12 @@ from reef.core.values import JsonValue, canonical_json, require_integer, require
 from reef.protocol.recipe import (
     Await,
     Entry,
+    HistoryEntry,
     RunRecipe,
     RunResult,
     Step,
     StepKind,
+    action_from_json,
     action_json,
     json_copy,
     object_copy,
@@ -260,7 +262,7 @@ class RecipeRun:
         """Record the result of this invocation's outstanding action exactly once."""
         if self.pending is None:
             raise ValueError("a recipe result requires a pending action")
-        self.history.append({"action": self.pending, "result": result})
+        self.history.append(HistoryEntry(action_from_json(self.pending), result).to_json())
         self.pending = None
         self.status = "running"
 
@@ -782,7 +784,7 @@ class StepRunner(RecipeAlgorithm):
         if current.compact:
             current.pending = None
         else:
-            current.accept(object_copy(result))
+            current.accept(dict(result))
         try:
             return self.drive(tree, run.following_number, completed=step, result=result, completed_number=run.number)
         except StepRejectedError as rejected:

@@ -4,6 +4,10 @@ A run starts with a JSON object. Each suspension yields one Step, RunRecipe or c
 Control saves the request before dispatch, then resumes the program with a JSON
 reply. A normal return finishes the run with a JSON value. No scheduler, service
 client or backend is needed to construct or inspect a call.
+
+``call`` encodes suspended actions and completed history entries.
+``commands`` defines direct and queued commands, submissions and status replies.
+``snapshot`` defines the revision Control commits and the snapshot Data serves.
 """
 
 from __future__ import annotations
@@ -13,8 +17,27 @@ from dataclasses import dataclass, field
 from typing import Self
 
 from reef.protocol.base import JsonValue, require_text
-from reef.protocol.recipe.call import Action, Await, RunRecipe, Step, StepKind, action_json, call
+from reef.protocol.recipe.call import (
+    Action,
+    Await,
+    HistoryEntry,
+    RunRecipe,
+    Step,
+    StepKind,
+    action_from_json,
+    action_json,
+    call,
+)
+from reef.protocol.recipe.commands import (
+    CommandReply,
+    CommandStatus,
+    CommandSubmission,
+    DirectCommand,
+    RecipeCommand,
+    RecipeCommandResult,
+)
 from reef.protocol.recipe.result import RunResult, json_copy, object_copy
+from reef.protocol.recipe.snapshot import RecipeRevision, RecipeSnapshot
 
 VERSION = "reef.recipe/v1"
 
@@ -48,6 +71,13 @@ class Entry:
             raise ValueError("a recipe takes protocol, entrypoint and optional config")
         return cls(require_text(value.get("entrypoint"), "entrypoint"), value.get("config", {}))
 
+    def to_json(self) -> dict[str, JsonValue]:
+        """Encode the versioned catalog entry, omitting an empty constructor config."""
+        entry: dict[str, JsonValue] = {"protocol": VERSION, "entrypoint": self.entrypoint}
+        if self.config:
+            entry["config"] = object_copy(self.config)
+        return entry
+
     @property
     def binding(self) -> str | None:
         """The class to configure, or None for a module function."""
@@ -60,12 +90,22 @@ __all__ = [
     "VERSION",
     "Action",
     "Await",
+    "CommandReply",
+    "CommandStatus",
+    "CommandSubmission",
+    "DirectCommand",
     "Entry",
+    "HistoryEntry",
     "JsonValue",
+    "RecipeCommand",
+    "RecipeCommandResult",
+    "RecipeRevision",
+    "RecipeSnapshot",
     "RunRecipe",
     "RunResult",
     "Step",
     "StepKind",
+    "action_from_json",
     "action_json",
     "call",
     "json_copy",

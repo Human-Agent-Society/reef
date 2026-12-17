@@ -33,11 +33,11 @@ from reef.core.trajectory.index import RecordLink
 from reef.core.values import JsonValue
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
+from reef.protocol.recipe.commands import RECIPE_COMMAND, RecipeCommandResult
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.service.records import TrainerRecords
 from reef.samples.staleness import ServedArtifacts
-from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RecipeCommandResult
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.tasks import TaskReads, TaskStorage

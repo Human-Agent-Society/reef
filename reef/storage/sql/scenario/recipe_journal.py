@@ -19,8 +19,9 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from reef.core.values import JsonValue
+from reef.protocol.recipe.commands import RECIPE_COMMANDS, RecipeCommandResult
+from reef.protocol.recipe.snapshot import RecipeRevision
 from reef.storage.coordination.control_lease import ControlLease
-from reef.storage.coordination.recipe_commands import RECIPE_COMMANDS, RecipeCommandResult
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError
 from reef.storage.data.tasks import TaskStorage
@@ -153,32 +154,27 @@ class RecipeJournal:
         """Commit all state, the public projection, the pending call and the command reply together."""
         table = self.store.tables.state_documents
         with self.transaction() as (connection, coordination):
-            previous = read_document(self.store, connection, "snapshot")
-            version = 0 if previous is None else previous["version"]
+            document = read_document(self.store, connection, "snapshot")
+            previous = None if document is None else RecipeRevision.from_json(document)
+            version = 0 if previous is None else previous.version
             if version != expected_version:
                 raise RuntimeError("recipe state changed before commit")
             changed = (
                 previous is None
-                or previous["state"] != state
-                or previous["recipe_sha256"] != self.digest
+                or previous.state != state
+                or previous.recipe_sha256 != self.digest
                 or item is not None
             )
             if changed:
                 version += 1
-            snapshot = {
-                "version": version,
-                "updated_at": time.time() if changed or previous is None else previous["updated_at"],
-                "state": state,
-                "recipe_sha256": self.digest,
-                "epoch": self.epoch,
-            }
+            updated_at = time.time() if changed or previous is None else previous.updated_at
+            revision = RecipeRevision(version, updated_at, state, self.digest)
+            snapshot: dict[str, JsonValue] = {**revision.to_json(), "epoch": self.epoch}
             entries: dict[str, JsonValue] = {"snapshot": snapshot, "outbox": outbox}
             if item is not None:
                 for expired in self.obsolete_receipts(connection, coordination):
                     entries[expired] = None
-                entries[item.id] = RecipeCommandResult(
-                    version, result={"scenario": item.scenario, "status": {"procedure": state}}
-                ).to_json()
+                entries[item.id] = RecipeCommandResult.applied(version, item.scenario, state).to_json()
             for name, documents in ((self.store.name, changes), (journal_name(self.store), entries)):
                 if not documents:
                     continue
