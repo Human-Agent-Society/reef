@@ -78,28 +78,44 @@ SourceMembers = tuple[tuple[TrainingSource, tuple[int, ...]], ...]
 
 def read_members(value: object, size: int) -> SourceMembers:
     """Read a stored selection. Each source is non-empty and their union covers every sample."""
+    members = decode_members(value)
+    validate_members(members, size)
+    return members
+
+
+def decode_members(value: object) -> SourceMembers:
+    """Convert the stored selectors and position arrays to the request's tuple representation."""
     if not isinstance(value, list) or not value:
         raise MessageError("sources must be a non-empty list")
-    members: dict[TrainingSource, tuple[int, ...]] = {}
-    covered: set[int] = set()
+    members: list[tuple[TrainingSource, tuple[int, ...]]] = []
     for entry in value:
         if not isinstance(entry, dict):
             raise MessageError("a source must be an object")
-        source = TrainingSource.from_json(entry)
         positions = entry.get("positions")
+        if not isinstance(positions, list):
+            raise MessageError("invalid source positions")
+        members.append((TrainingSource.from_json(entry), tuple(positions)))
+    return tuple(members)
+
+
+def validate_members(members: SourceMembers, size: int) -> None:
+    """Every source contributes distinct positions and together they cover the selection."""
+    seen: set[TrainingSource] = set()
+    covered: set[int] = set()
+    for source, positions in members:
         if (
-            source in members
-            or not isinstance(positions, list)
+            not isinstance(source, TrainingSource)
+            or source in seen
+            or not isinstance(positions, tuple)
             or not positions
             or any(type(index) is not int or not 0 <= index < size for index in positions)
             or len(set(positions)) != len(positions)
         ):
             raise MessageError("invalid source positions")
-        members[source] = tuple(positions)
+        seen.add(source)
         covered.update(positions)
     if len(covered) != size:
         raise MessageError("sources must cover all samples")
-    return tuple(members.items())
 
 
 @dataclass(frozen=True)
@@ -152,6 +168,49 @@ class TrainingRequest(Message):
     isolated: bool = False
     sources: SourceMembers = ()
 
+    def __post_init__(self) -> None:
+        for key, text in (
+            ("text", self.text),
+            ("session", self.session),
+            ("artifact_id", self.artifact_id),
+            ("id", self.id),
+        ):
+            if not isinstance(text, str):
+                raise MessageError(f"{key} must be a string")
+        if not self.text.strip():
+            raise MessageError("text must be a non-empty string")
+        if len(self.text) > 4000:
+            raise MessageError("text must not exceed 4000 characters")
+        try:
+            requires = parse_requires(self.requires)
+        except ValueError as exc:
+            raise MessageError(str(exc)) from exc
+        object.__setattr__(self, "requires", tuple(requires))
+        object.__setattr__(self, "client", parse_client(self.client))
+        if not isinstance(self.parameters, Mapping) or not all(isinstance(key, str) for key in self.parameters):
+            raise MessageError("parameters must be a JSON object")
+        try:
+            encoded = json.dumps(self.parameters, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise MessageError(f"parameters must be JSON: {exc}") from exc
+        if len(encoded.encode()) > MAX_PARAMETERS_BYTES:
+            raise MessageError(f"parameters must not exceed {MAX_PARAMETERS_BYTES} bytes of JSON")
+        object.__setattr__(self, "parameters", json.loads(encoded))
+        if (
+            not isinstance(self.samples, tuple)
+            or any(not isinstance(sample_id, str) or not sample_id for sample_id in self.samples)
+            or len(set(self.samples)) != len(self.samples)
+        ):
+            raise MessageError("samples must be a non-empty list of distinct non-empty sample IDs")
+        if self.train_from is not None and (not isinstance(self.train_from, str) or not self.train_from):
+            raise MessageError("train_from must be a non-empty artifact ID")
+        if not isinstance(self.isolated, bool):
+            raise MessageError("isolated must be a boolean")
+        if self.isolated and self.train_from is None:
+            raise MessageError("isolated training requires train_from")
+        if self.sources:
+            validate_members(self.sources, len(self.samples))
+
     @property
     def source_counts(self) -> SourceCounts:
         return tuple((source, len(positions)) for source, positions in self.sources)
@@ -170,57 +229,23 @@ class TrainingRequest(Message):
         missing ``requires`` give none, and a ``client`` report keeps only the entries that fit its shape. Every
         other bad field raises ``MessageError`` naming it.
         """
-        fields: dict[str, str] = {}
-        for key in ("text", "session", "artifact_id"):
-            text = value.get(key)
-            if not isinstance(text, str):
-                raise MessageError(f"{key} must be a string")
-            fields[key] = text
-        if not fields["text"].strip():
-            raise MessageError("text must be a non-empty string")
-        if len(fields["text"]) > 4000:
-            raise MessageError("text must not exceed 4000 characters")
-        try:
-            requires = parse_requires(value.get("requires"))
-        except ValueError as exc:
-            raise MessageError(str(exc)) from exc
-        parameters = value.get("parameters", {})
-        if not isinstance(parameters, Mapping) or not all(isinstance(key, str) for key in parameters):
-            raise MessageError("parameters must be a JSON object")
-        try:
-            encoded = json.dumps(parameters, allow_nan=False, separators=(",", ":"))
-        except (TypeError, ValueError) as exc:
-            raise MessageError(f"parameters must be JSON: {exc}") from exc
-        if len(encoded.encode()) > MAX_PARAMETERS_BYTES:
-            raise MessageError(f"parameters must not exceed {MAX_PARAMETERS_BYTES} bytes of JSON")
         samples = value.get("samples", ())
-        if "samples" in value and (
-            not isinstance(samples, list)
-            or not samples
-            or any(not isinstance(sample_id, str) or not sample_id for sample_id in samples)
-            or len(set(samples)) != len(samples)
-        ):
+        if "samples" in value and (not isinstance(samples, list) or not samples):
             raise MessageError("samples must be a non-empty list of distinct non-empty sample IDs")
-        train_from = value.get("train_from")
-        if "train_from" in value and (not isinstance(train_from, str) or not train_from):
+        if "train_from" in value and value["train_from"] is None:
             raise MessageError("train_from must be a non-empty artifact ID")
-        isolated = value.get("isolated", False)
-        if not isinstance(isolated, bool):
-            raise MessageError("isolated must be a boolean")
-        if isolated and train_from is None:
-            raise MessageError("isolated training requires train_from")
         return cls(
-            text=fields["text"],
-            session=fields["session"],
-            artifact_id=fields["artifact_id"],
+            text=value.get("text", None),
+            session=value.get("session", None),
+            artifact_id=value.get("artifact_id", None),
             id=request_id,
-            requires=tuple(requires),
-            client=parse_client(value.get("client")),
-            parameters=json.loads(encoded),
+            requires=value.get("requires", ()),
+            client=value.get("client", {}),
+            parameters=value.get("parameters", {}),
             samples=tuple(samples),
-            train_from=train_from,
-            isolated=isolated,
-            sources=read_members(value["sources"], len(samples)) if "sources" in value else (),
+            train_from=value.get("train_from"),
+            isolated=value.get("isolated", False),
+            sources=decode_members(value["sources"]) if "sources" in value else (),
         )
 
     def to_json(self) -> dict[str, JsonValue]:

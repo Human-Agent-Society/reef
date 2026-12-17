@@ -759,7 +759,7 @@ examples above are copied from those validated fragments.
 .. _MadeSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/making.py#L239
 .. _ProducedSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/worker.py#L262
 .. _RecordSelection: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/worker.py#L91
-.. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/requests.py#L265
+.. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/requests.py#L290
 .. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/evaluation/service/messages.py#L227
 .. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/making.py#L123
 .. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L38
@@ -774,4 +774,4 @@ examples above are copied from those validated fragments.
 .. _StoredCheckpoint: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/jobs.py#L339
 .. _TaskTemplateResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/evaluation/service/messages.py#L304
 .. _TaskWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/generating.py#L76
-.. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/requests.py#L106
+.. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/requests.py#L122

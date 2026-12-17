@@ -1358,7 +1358,7 @@
         ]
       },
       "description": "Queued TrainingRequest.to_json, without id or input-only sets. Nonempty parameters must encode to at most 16384 UTF-8 bytes under the source compact JSON encoding. Optional empty fields are omitted. isolated is emitted only when true.",
-      "x-source": "reef/protocol/training/requests.py#L106"
+      "x-source": "reef/protocol/training/requests.py#L122"
     },
     "RequestConsumed": {
       "type": "object",
@@ -1371,7 +1371,7 @@
         "consumed"
       ],
       "additionalProperties": false,
-      "x-source": "reef/protocol/training/requests.py#L265"
+      "x-source": "reef/protocol/training/requests.py#L290"
     },
     "JobRequestSummary": {
       "type": "object",
