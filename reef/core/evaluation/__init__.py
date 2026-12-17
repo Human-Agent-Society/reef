@@ -5,9 +5,9 @@ recipe's ``evaluation``: it reads the scores of a new version (``VersionScores``
 the version. A publication policy of a harness recipe and an activation rule of a weight recipe are both
 evaluations; training on tasks assembles the same rollouts into samples.
 
-- ``scores`` holds the score of one rollout, the scores of an evaluation's rollouts, and their means.
+- ``scores`` groups and averages the rollout scores defined in ``reef.protocol.evaluation``.
 - ``collection`` holds the collection that an evaluation runs on.
-- ``policy`` holds the harness and the model of a rollout, the request for one rollout, and the runner of rollouts.
+- ``policy`` uses the shared harness and model values to define rollout requests and runners.
 - ``requests`` holds a client's request to evaluate one artifact, and the settings of such an evaluation.
 - ``selection`` holds the base class of a recipe's ``evaluation``, and the contracts that select a candidate.
 - ``calls`` holds the model calls of an evaluation rollout.

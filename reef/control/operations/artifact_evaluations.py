@@ -70,19 +70,22 @@ from reef.core.evaluation import (
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.evaluation.service.harnesses import TreeHarness, harbor_agent
-from reef.evaluation.service.messages import (
-    EvaluationRollout,
-    candidate_work,
-    item_position,
-    preparation_id,
-    rollout_item_id,
-)
-from reef.evaluation.service.worker import EVALUATIONS_QUEUE, RETRY_STOP_METADATA, RETRY_WAIT_METADATA, rollout_of
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.tree import HarnessTree, validate_tree
+from reef.protocol.evaluation.queues import (
+    EVALUATIONS_QUEUE,
+    RETRY_STOP_METADATA,
+    RETRY_WAIT_METADATA,
+    EvaluationRollout,
+    candidate_work,
+    item_position,
+    preparation_id,
+    rollout_item_id,
+    rollout_of,
+)
 from reef.protocol.inference import SERVING_QUEUE
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, NewWork, WorkItem
 from reef.storage.data.task_collections import CollectionNotFoundError

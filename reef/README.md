@@ -67,7 +67,7 @@ The features: samples, training, evaluation, serving and agents.
   - `harness_backend/`: evolves a harness, with the built-in methods that make each new tree (GEPA, ACE and others).
   - `types/`: data types for the result and the commit of a job.
 - **`evaluation/`**: scores candidate versions and decides which version serves.
-  - `service/`: the evaluation service.
+  - `service/`: runs rollouts, renders harness trees and builds sandbox templates.
   - `harness/`: scores harness candidates and keeps their scores.
 - **`inference/`**: serves model requests with the published weights.
   - `api/`: Entry layer for model routes, routed inference, streaming responses and receipts.
@@ -94,11 +94,12 @@ Shared building blocks that the layers above use.
   - `tasks/`: data types of Harbor tasks.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
 - **`protocol/`**: contracts shared by Reef and installed programs. `message.py` defines the message base class and
-  field readers. `queue.py` defines work items, work kinds and queue contracts. `data.py` defines data transfers,
+  field readers. `catalog.py` lists the queues defined with the types in `queue.py`. `data.py` defines data transfers,
   artifact copies and scenario syncs. `harness.py` defines file sync requests and results. `scenario.py`
   defines deletion requests and cleanup results. `artifact.py` defines component selections. `inference.py`
   defines serving requests, routes and inference ownership. Protocol modules import only the standard library
   and each other.
+  - `evaluation/`: rollout and template messages, policy values, scores, image descriptors and harness inputs.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
   - `samples/`: trajectory and task values, record selection, sample creation and task generation messages.
@@ -136,7 +137,7 @@ subpackage, or change what a package does:
 3. Run `pytest tests/contributing/test_codebase_structure.py`. It fails if a package or a subpackage is missing from
    this page, if a module imports from a higher layer, or if the diagram is out of date. It also checks that parts
    of the same kind keep one layout:
-   - queue declarations live under `protocol/`, except for `evaluation/service/worker.py`;
+   - each work queue is defined under `protocol/` and registered in `protocol/catalog.py`;
    - `storage/sql/` has one subpackage for each storage package;
    - every serving engine under `inference/engines/` has the same module for each role;
    - the Slime and Tinker training backends have the same module for each role.

@@ -6,8 +6,7 @@ shared queues. Split services can send queue operations to Data over HTTP instea
 With ``data.url``, the recipe code that control runs reads a scenario's task stores through the data
 service's routes, so those reads load the data service, not control. ``SERVICES`` says
 what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
-holds the contract of every queue (``reef.protocol.queue.QueueContract``): its items, who adds them
-and who runs them.
+comes from ``reef.protocol.catalog``. It lists what each queue carries, who adds items and who runs them.
 
 ``reef serve`` also starts processes that are not services (``reef.deploy``): a local inference engine, the
 processes of a training backend, and the generator. The generator uses no store and no queue; the recipe's task
@@ -23,17 +22,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from reef.core.values import require_text
-from reef.evaluation.service.worker import EVALUATIONS_CONTRACT
 from reef.execution.workers import SERVICE_NAMES
-from reef.protocol.data import DATA_CONTRACT, DATA_SYNC_CONTRACT
-from reef.protocol.harness import HARNESS_SYNC_CONTRACT
-from reef.protocol.inference import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
+from reef.protocol.catalog import QUEUES
 from reef.protocol.queue import QueueContract
-from reef.protocol.recipe.commands import RECIPE_COMMAND_CONTRACT
-from reef.protocol.samples.queues import SAMPLES_CONTRACT
-from reef.protocol.scenario import SCENARIO_DELETES_CONTRACT
-from reef.protocol.training.queues import CHECKS_CONTRACT, JOBS_CONTRACT
-from reef.protocol.training.requests import TRAINING_REQUESTS_CONTRACT
 
 
 @dataclass(frozen=True)
@@ -234,23 +225,6 @@ SERVICES: tuple[ServiceContract, ...] = (
         lease="No control lease. An import waits up to 30 seconds for control to commit it.",
         scaling="Any number of replicas.",
     ),
-)
-
-#: The contract of every work queue, in the order that work flows: serving, samples, training, evaluation, then the
-#: queues of the data and harness services and of scenario deletes. Each queue's module defines its contract.
-QUEUES: tuple[QueueContract, ...] = (
-    SERVING_CONTRACT,
-    INFERENCE_OWNER_CONTRACT,
-    SAMPLES_CONTRACT,
-    TRAINING_REQUESTS_CONTRACT,
-    JOBS_CONTRACT,
-    CHECKS_CONTRACT,
-    EVALUATIONS_CONTRACT,
-    DATA_CONTRACT,
-    DATA_SYNC_CONTRACT,
-    RECIPE_COMMAND_CONTRACT,
-    HARNESS_SYNC_CONTRACT,
-    SCENARIO_DELETES_CONTRACT,
 )
 
 __all__ = ["QUEUES", "SERVICES", "ServiceContract"]

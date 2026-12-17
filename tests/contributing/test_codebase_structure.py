@@ -194,12 +194,12 @@ def test_a_page_with_a_missing_layer_or_a_malformed_line_is_refused(structure: M
         structure.read_structure(PAGE.replace("- **`api/`**:", "- `api/`:"))
 
 
-#: The module that declares each service's queues during the migration to reef.protocol (RFC #2211).
+#: Protocol modules that declare all queues consumed by the corresponding service.
 QUEUE_CONTRACT_MODULES = {
     "inference": "reef/protocol/inference.py",
     "samples": "reef/protocol/samples/queues.py",
     "training": "reef/protocol/training/queues.py",
-    "evaluation": "reef/evaluation/service/worker.py",
+    "evaluation": "reef/protocol/evaluation/queues.py",
 }
 #: The module of each role that every serving engine under ``reef/inference/engines/`` has.
 ENGINE_ROLES = {"backend", "chat", "config", "control", "engine", "launch", "process", "service", "worker"}

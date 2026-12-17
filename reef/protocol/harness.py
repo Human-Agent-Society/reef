@@ -257,3 +257,25 @@ HARNESS_SYNC_CONTRACT = QueueContract(
     ("control",),
     (HARNESS_SYNC_KIND_CONTRACT,),
 )
+
+
+#: The variables of a run's environment that set the binding's token limits for the harness: ``REEF_CONTEXT_WINDOW``
+#: the context window and ``REEF_MAX_OUTPUT_TOKENS`` the reply budget, each a positive number of tokens.
+CONTEXT_WINDOW_ENV = "REEF_CONTEXT_WINDOW"
+MAX_OUTPUT_TOKENS_ENV = "REEF_MAX_OUTPUT_TOKENS"
+
+
+def token_limits(env: Mapping[str, str]) -> tuple[int | None, int | None]:
+    """The ``(context window, reply budget)`` in tokens that ``env`` sets with ``CONTEXT_WINDOW_ENV`` and
+    ``MAX_OUTPUT_TOKENS_ENV``, None for a variable it does not set. ``ValueError`` for a value that is not a positive
+    integer."""
+    limits: list[int | None] = []
+    for name in (CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV):
+        value = env.get(name)
+        if value is None:
+            limits.append(None)
+            continue
+        if not value.strip().isdecimal() or int(value) <= 0:
+            raise ValueError(f"{name} must be a positive number of tokens, not {value!r}")
+        limits.append(int(value))
+    return limits[0], limits[1]

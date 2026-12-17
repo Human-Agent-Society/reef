@@ -15,7 +15,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.recipe_snapshot import read_command_receipt
 from reef.core.messages import read_bool, read_int, read_number, read_optional_text, read_text, read_texts
 from reef.core.values import JsonValue, canonical_json
-from reef.data.contracts import QUEUES
 from reef.data.resources import RESOURCES
 from reef.data.wire import (
     closed_fields,
@@ -28,7 +27,14 @@ from reef.data.wire import (
     verify_claim,
     verify_log_claim,
 )
-from reef.protocol.inference import SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
+from reef.protocol.catalog import CONTRACTS
+from reef.protocol.evaluation.queues import (
+    AGENT_CALLS_METADATA,
+    RETRY_STOP_METADATA,
+    RETRY_WAIT_METADATA,
+    SANDBOX_REQUEUE_COUNT_METADATA,
+)
+from reef.protocol.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
 from reef.protocol.recipe.commands import RECIPE_COMMAND, RecipeCommandResult
 from reef.protocol.samples.queues import (
     BACKGROUND_POLL_METADATA_KEY,
@@ -67,17 +73,17 @@ def checked_metadata(contract: QueueContract, item: WorkItem, value: object) -> 
     updates = object_value(value, "metadata")
     for key, entry in updates.items():
         dynamic_trigger = contract.name == SAMPLES_QUEUE and key in TRIGGER_METADATA_KEYS
-        if key in {RUN_SCOPE, "recovery", "agent_calls", TRIGGER_METADATA_PATTERN} or (
+        if key in {RUN_SCOPE, RECOVERY, AGENT_CALLS_METADATA, TRIGGER_METADATA_PATTERN} or (
             key not in contract.metadata and not dynamic_trigger
         ):
             raise ValueError(f"metadata key {key!r} is not a worker annotation of {contract.name}")
         if dynamic_trigger or key in {ASKED_AT_KEY, BACKGROUND_POLL_METADATA_KEY}:
             read_number({key: entry}, key)
-        elif key in {"automatic_retries", "sandbox_requeue_count"}:
+        elif key in {AUTOMATIC_RETRIES, SANDBOX_REQUEUE_COUNT_METADATA}:
             read_int({key: entry}, key)
-        elif key in {ANSWER_READ_KEY, "waits_for_retry"}:
+        elif key in {ANSWER_READ_KEY, RETRY_WAIT_METADATA}:
             read_bool({key: entry}, key)
-        elif key == "retry_stopped":
+        elif key == RETRY_STOP_METADATA:
             if entry is not False:
                 read_int({key: entry}, key)
         elif key == REQUEST_FAILURE_KEY:
@@ -156,7 +162,7 @@ def worker_operation(
     also update serving state. No error mutates durable state when the enclosing
     transaction rolls back.
     """
-    contract = next((contract for contract in QUEUES if contract.name == name), None)
+    contract = CONTRACTS.get(name)
     if contract is None:
         raise ValueError(f"unknown queue {name!r}")
     body = object_value(body, "request")

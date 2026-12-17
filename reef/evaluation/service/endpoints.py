@@ -17,8 +17,8 @@ from pathlib import Path
 
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, CandidateArtifacts, ProviderCooldowns
-from reef.evaluation.service.messages import EvaluationRollout
 from reef.execution.workers import ItemDeferredError
+from reef.protocol.evaluation.queues import EvaluationRollout
 from reef.protocol.inference import ServedArtifact
 
 

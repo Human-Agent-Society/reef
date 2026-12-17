@@ -19,19 +19,9 @@ from reef.core.messages import (
 from reef.core.values import JsonValue, require_text
 from reef.data.assignments import checked_metadata
 from reef.data.client import RevisionConflictError, check_path_identifier
-from reef.data.contracts import QUEUES
 from reef.data.resources import RESOURCES
 from reef.data.wire import closed_fields, optional_time, parse_time, task_incarnation, task_response
-from reef.evaluation.service.messages import (
-    EVALUATION_ROLLOUT_KIND,
-    PREPARATION_PREFIX,
-    TASK_TEMPLATE_KIND,
-    EvaluationRollout,
-    candidate_work,
-    rollout_item_id,
-    template_item_id,
-)
-from reef.evaluation.service.worker import rollout_of
+from reef.protocol.catalog import CONTRACTS
 from reef.protocol.data import (
     ARTIFACT_COPY_KIND,
     DATA_EXPORT_KIND,
@@ -40,8 +30,21 @@ from reef.protocol.data import (
     DataImportRequest,
     DataSyncRequest,
 )
+from reef.protocol.evaluation.queues import (
+    AGENT_CALLS_METADATA,
+    EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_QUEUE,
+    PREPARATION_PREFIX,
+    TASK_TEMPLATE_KIND,
+    EvaluationRollout,
+    candidate_work,
+    rollout_item_id,
+    rollout_of,
+    template_item_id,
+)
 from reef.protocol.inference import (
     INFERENCE_OWNER_QUEUE,
+    RECOVERY,
     SERVE_ARTIFACT_KIND,
     SERVING_QUEUE,
     STOP_SERVING_KIND,
@@ -69,7 +72,6 @@ from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.sync import data_sync_key
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
-CONTRACTS = {contract.name: contract for contract in QUEUES}
 READS = ("read-batch", "changes", "search", "counts", "prefix-state-counts", "page")
 
 
@@ -115,7 +117,7 @@ def submit_task(
         control_fields.add("backend")
     if len(resource.operations) > 1:
         control_fields.add("operation")
-    if kind in (RECORD_SELECTION_KIND, DATA_EXPORT_KIND) or name == "evaluations":
+    if kind in (RECORD_SELECTION_KIND, DATA_EXPORT_KIND) or name == EVALUATIONS_QUEUE:
         control_fields.remove("scenario")
     payload = {field: value for field, value in body.items() if field not in control_fields}
     parsed = contract.payload.from_json(payload)
@@ -231,7 +233,7 @@ def evaluation_results(queue: SQLWorkQueue, evaluation_id: str, query: Mapping[s
     # A longer evaluation ID may contain this ID and a colon. Verify each decoded rollout.
     while True:
         page = queue.items(
-            "evaluations",
+            EVALUATIONS_QUEUE,
             scenario=scenario,
             kind=EVALUATION_ROLLOUT_KIND,
             id_prefix=prefix,
@@ -353,24 +355,24 @@ def producer_operation(
             raise ValueError("provide one annotation per request")
         key, value = next(iter(updates.items()))
         allowed = set(CONTRACTS[name].metadata) - {
-            "recovery",
-            "agent_calls",
+            RECOVERY,
+            AGENT_CALLS_METADATA,
             STORED_CONTENT_KEY,
             FAILED_METRICS_KEY,
             "progress",
         }
         if name == SAMPLES_QUEUE:
             allowed.update(TRIGGER_METADATA_KEYS)
-        if name == "evaluations":
+        if name == EVALUATIONS_QUEUE:
             if role == "evaluation":
-                allowed = {"agent_calls"}
+                allowed = {AGENT_CALLS_METADATA}
             else:
                 allowed.add(DEFERRED_ATTEMPTS)
         if key not in allowed:
             raise ValueError("unrecognized producer annotation")
         if key == DEFERRED_ATTEMPTS:
             read_int(updates, key)
-        elif key == "agent_calls":
+        elif key == AGENT_CALLS_METADATA:
             counts = read_object(updates, key)
             for attempt in counts:
                 if not attempt.isdecimal() or not 1 <= int(attempt) <= item.attempt_count:

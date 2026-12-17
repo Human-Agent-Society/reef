@@ -7,7 +7,7 @@ readers parse stored items with ``WorkKind.payload_of``, ``result_of`` and ``pro
 object has one parser.
 
 The queue runs items with the same serial key in creation order. An item waits until its available time.
-``reef.data.contracts`` lists all queue contracts. The services reference is generated from that list.
+``reef.protocol.catalog`` lists all queue contracts. The services reference is generated from that list.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from itertools import combinations
 from typing import Any, Generic, Literal, TypeVar
 
 from reef.protocol.base import JsonValue, require_text
@@ -347,6 +348,10 @@ class QueueContract:
         names = [kind.kind for kind in self.kinds]
         if len(set(names)) != len(names):
             raise ValueError(f"queue {self.name} names a kind twice")
+        for first, second in combinations(self.kinds, 2):
+            # A family matches a nonempty suffix, including a narrower family's placeholder.
+            if first.matches(second.kind) or second.matches(first.kind):
+                raise ValueError(f"queue {self.name} has overlapping kinds {first.kind!r} and {second.kind!r}")
 
     def work_kind(self, kind: str) -> AnyWorkKind:
         """The ``WorkKind`` that ``kind`` belongs to.

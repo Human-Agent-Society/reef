@@ -28,7 +28,7 @@ Queue ownership
 ---------------
 
 Producers and consumers below are exactly those in
-`reef/data/contracts.py <https://github.com/Human-Agent-Society/reef/blob/main/reef/data/contracts.py>`__.
+`reef/protocol/catalog.py <https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/catalog.py>`__.
 A queue's service list is the union across its kinds, not permission for every
 listed service to submit or consume every kind.
 
@@ -748,7 +748,7 @@ examples above are copied from those validated fragments.
 .. _DataImportRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/data.py#L100
 .. _DataSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/data.py#L296
 .. _EmptyMessage: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/message.py#L72
-.. _EvaluationRollout: https://github.com/Human-Agent-Society/reef/blob/main/reef/evaluation/service/messages.py#L47
+.. _EvaluationRollout: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/evaluation/queues.py#L57
 .. _ExportResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/data.py#L268
 .. _GeneratedTasks: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/samples/queues.py#L365
 .. _HarnessSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/harness.py#L111
@@ -760,7 +760,7 @@ examples above are copied from those validated fragments.
 .. _ProducedSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/samples/queues.py#L538
 .. _RecordSelection: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/samples/queues.py#L434
 .. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/requests.py#L290
-.. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/evaluation/service/messages.py#L227
+.. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/evaluation/queues.py#L299
 .. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/samples/queues.py#L113
 .. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L38
 .. _RecipeCommandResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L98
@@ -772,6 +772,6 @@ examples above are copied from those validated fragments.
 .. _ServeResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/inference.py#L384
 .. _StartupReport: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/inference.py#L417
 .. _StoredCheckpoint: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/jobs.py#L339
-.. _TaskTemplateResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/evaluation/service/messages.py#L304
+.. _TaskTemplateResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/evaluation/queues.py#L376
 .. _TaskWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/samples/queues.py#L282
 .. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/requests.py#L122

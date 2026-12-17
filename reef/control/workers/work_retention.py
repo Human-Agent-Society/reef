@@ -11,14 +11,14 @@ from reef.artifact.repository import RepositoryBackendFactory
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup
 from reef.core.errors import ScenarioNotFoundError
-from reef.evaluation.service.messages import (
+from reef.execution.workers import ServiceWorker
+from reef.protocol.evaluation.queues import (
     EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_QUEUE,
     PREPARATION_PREFIX,
     TASK_TEMPLATE_KIND,
     item_position,
 )
-from reef.evaluation.service.worker import EVALUATIONS_QUEUE
-from reef.execution.workers import ServiceWorker
 from reef.protocol.inference import SERVING_QUEUE
 from reef.protocol.training.queues import JOBS_QUEUE
 from reef.storage.coordination.work_queue import WorkQueue

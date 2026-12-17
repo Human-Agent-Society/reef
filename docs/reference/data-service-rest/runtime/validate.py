@@ -21,11 +21,12 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from reef.core.values import JsonValue
-from reef.data.contracts import QUEUES
 from reef.data.record_client import record_from_json
 from reef.data.resources import RESOURCES
 from reef.data.tasks import read_tasks, submit_task
 from reef.data.wire import work_item
+from reef.protocol.catalog import CONTRACTS
+from reef.protocol.inference import SERVING_QUEUE
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -43,7 +44,6 @@ def schema_validator(path: Path, name: str, registry: Registry) -> Draft202012Va
 
 def validate_runtime(documents: dict[Path, dict[str, JsonValue]], registry: Registry) -> tuple[int, int]:
     """Check collection coverage, actual admission, response decoding and important limits."""
-    contracts = {contract.name: contract for contract in QUEUES}
     resources = {resource.path: (name, resource) for name, resource in RESOURCES.items()}
     covered: set[str] = set()
     example_count = 0
@@ -67,8 +67,8 @@ def validate_runtime(documents: dict[Path, dict[str, JsonValue]], registry: Regi
         batch_response = schema_validator(path, "BatchResponse", registry)
         for example in schemas["Submit"]["examples"]:
             submit.validate(example)
-            role = contracts[name].producers[0]
-            if name == "serving":
+            role = CONTRACTS[name].producers[0]
+            if name == SERVING_QUEUE:
                 role = "evaluation" if example["operation"] == "candidate" else "inference"
             with closing(SQLiteCoordinationDatabase(None)) as database:
                 queue = SQLWorkQueue(database)
@@ -85,7 +85,7 @@ def validate_runtime(documents: dict[Path, dict[str, JsonValue]], registry: Regi
                 probe_count += 1
         for example in schemas["Resource"]["examples"]:
             parsed = work_item(example)
-            contract = contracts[name].work_kind(parsed.kind)
+            contract = CONTRACTS[name].work_kind(parsed.kind)
             if contract.payload_of(parsed).to_json() != parsed.payload:
                 raise ValueError(f"{path.name}: resource has a noncanonical typed input")
             example_count += 1

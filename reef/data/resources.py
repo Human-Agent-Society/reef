@@ -21,6 +21,7 @@ from reef.protocol.data import (
     DATA_SYNC_QUEUE,
     OWNER_SCOPED_KINDS,
 )
+from reef.protocol.evaluation.queues import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND
 from reef.protocol.harness import HARNESS_SYNC_KIND, HARNESS_SYNC_QUEUE
 from reef.protocol.inference import (
     INFERENCE_OWNER_QUEUE,
@@ -119,11 +120,11 @@ RESOURCES = {
     TRAINING_REQUESTS_QUEUE: Resource(
         "/training/requests", "request_id", "request", {}, REQUEST_KIND_PREFIX, "scenario"
     ),
-    "evaluations": Resource(
+    EVALUATIONS_QUEUE: Resource(
         "/evaluations",
         "rollout_id",
         "rollout",
-        {"rollout": "evaluation_rollout", "template": "evaluation_task_template"},
+        {"rollout": EVALUATION_ROLLOUT_KIND, "template": TASK_TEMPLATE_KIND},
     ),
     SAMPLES_QUEUE: Resource(
         "/samples/generations",

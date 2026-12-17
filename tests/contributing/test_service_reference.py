@@ -1,5 +1,6 @@
 """The services reference is the output of its generator, and the contracts cover every service and every queue."""
 
+import ast
 import importlib
 import re
 from contextlib import closing
@@ -17,12 +18,11 @@ from reef.data.contracts import QUEUES, SERVICES
 from reef.data.resources import RESOURCES
 from reef.data.routes import register_internal_routes
 from reef.execution.workers import SERVICE_NAMES
+from reef.protocol import catalog
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-#: A module-level queue contract: ``NAME = QueueContract(``.
-CONTRACT_DEFINITION = re.compile(r"^(?P<name>[A-Z][A-Z0-9_]*) = QueueContract\(", re.MULTILINE)
 
 
 @pytest.fixture
@@ -48,14 +48,45 @@ def test_there_is_one_contract_for_each_service_in_the_order_of_the_service_name
 
 @pytest.mark.unit
 def test_every_queue_contract_in_the_code_is_registered() -> None:
-    registered = {id(queue) for queue in QUEUES}
-    unregistered = []
+    assert QUEUES is catalog.QUEUES
+    assert tuple(catalog.CONTRACTS) == tuple(queue.name for queue in QUEUES)
+    assert all(catalog.CONTRACTS[queue.name] is queue for queue in QUEUES)
+    declared = []
     for path in sorted((REPO_ROOT / "reef").rglob("*.py")):
-        for match in CONTRACT_DEFINITION.finditer(path.read_text(encoding="utf-8")):
+        source = path.read_text(encoding="utf-8")
+        if "QueueContract" not in source:
+            continue
+        for node in ast.parse(source).body:
+            if not isinstance(node, ast.Assign | ast.AnnAssign) or not isinstance(node.value, ast.Call):
+                continue
+            constructor = node.value.func
+            if not (
+                (isinstance(constructor, ast.Name) and constructor.id == "QueueContract")
+                or (isinstance(constructor, ast.Attribute) and constructor.attr == "QueueContract")
+            ):
+                continue
+            assert path.is_relative_to(REPO_ROOT / "reef/protocol"), path
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            assert isinstance(target, ast.Name), path
             module = ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
-            if id(getattr(importlib.import_module(module), match["name"])) not in registered:
-                unregistered.append(f"{module}.{match['name']}")
-    assert unregistered == [], "add these to reef.data.contracts.QUEUES"
+            queue = vars(importlib.import_module(module))[target.id]
+            assert catalog.CONTRACTS.get(queue.name) is queue, f"{module}.{target.id}"
+            declared.append(queue.name)
+    assert sorted(declared) == sorted(catalog.CONTRACTS)
+
+
+@pytest.mark.unit
+def test_data_operations_cover_exactly_the_registered_kinds() -> None:
+    for queue in QUEUES:
+        for kind in queue.kinds:
+            for message in (kind.payload, kind.result, kind.progress):
+                assert message.__module__.startswith("reef.protocol."), (queue.name, kind.kind, message)
+        resource = RESOURCES[queue.name]
+        if resource.prefix:
+            assert not resource.operations
+            assert [kind.prefix for kind in queue.kinds] == [resource.prefix]
+        else:
+            assert sorted(resource.operations.values()) == sorted(kind.kind for kind in queue.kinds)
 
 
 @pytest.mark.unit
