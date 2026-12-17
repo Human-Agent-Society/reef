@@ -232,3 +232,21 @@ def test_the_deployment_sets_how_many_batches_the_data_store_reads_at_once(tmp_p
     for value, message in ((0, "at least 1"), (2.0, "an integer"), (True, "an integer")):
         with pytest.raises(ValueError, match=f"storage.job_data_writers must be {message}"):
             ServiceSettings(job_data_writers=value)
+
+
+def test_format_two_task_directory_keeps_the_original_digest(tmp_path):
+    from reef.protocol.training import job_data
+
+    assert JobData is job_data.JobData
+    sample = TaskSample(tmp_path / "task", files=TaskFiles("store", "digest"))
+    data = JobData("data", (sample,))
+    directory = tmp_path / "rows"
+    write_job_data(data, directory)
+    key = "0d8454976b016927a948b6284433181648697fca2baebb43ee4239f8d3d27748"
+    assert (directory / "job.json").read_bytes() == (
+        '{"format": 2, "key": "' + key + '", "sample_count": 1, "kind": "task"}'
+    ).encode()
+    line = '{"kind":"task","source_agent_record_ids":[],"metadata":{},"files":{"partition":"store","digest":"digest","name":"task"}}\n'
+    assert (directory / "samples.jsonl").read_text() == line
+    assert job_data.job_data_key(data) == key
+    assert list(job_data.decode_samples([line], [sample.task_path], directory)) == [sample]

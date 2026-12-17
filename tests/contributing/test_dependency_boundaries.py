@@ -313,6 +313,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         "reef.storage.data.job_data": (
             "reef.core",
             "reef.protocol.training.JobDataKind",
+            "reef.protocol.training.job_data",
             "reef.storage.data.segments",
         ),
         "reef.storage.data.training_job": (
@@ -702,6 +703,7 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "from reef.protocol.catalog import QUEUES, CONTRACTS; "
             "from reef.protocol.http import data, generator, headers, public, records, remote, scenarios; "
             "from reef.protocol.evaluation import calls, requests; "
+            "from reef.protocol.training import job_data; "
             "from reef.protocol import snapshot, components, commits, weights; "
             "assert all(m.startswith('reef.protocol') for m in set(sys.modules) - before if m.startswith('reef.')); "
             "assert tuple(CONTRACTS.values()) == QUEUES; "
@@ -745,6 +747,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.protocol.training.JobDataKind",
             "reef.protocol.training.SourceCounts",
             "reef.protocol.training.jobs",
+            "reef.protocol.training.job_data",
             "reef.storage",
         ),
         "execution/sandbox": (
