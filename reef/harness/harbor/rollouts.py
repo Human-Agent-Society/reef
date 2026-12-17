@@ -623,6 +623,18 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         return (str(answer.get("agent_record_id", "")),)
 
 
+def rollout_line(rollout: TaskRollout) -> dict[str, object]:
+    """The JSON line the command prints for this task."""
+    return {
+        "task": rollout.name,
+        "reward": rollout.reward,
+        "receipts": len(rollout.receipts),
+        "failed_calls": rollout.failed_calls,
+        "reports": list(rollout.report_agent_record_ids),
+        "error": rollout.error,
+    }
+
+
 def parsed_labels(pairs: Sequence[str]) -> dict[str, str]:
     labels = {}
     for pair in pairs:
@@ -704,7 +716,7 @@ def main(argv: Sequence[str] | None = None, *, lab: TaskLab | None = None) -> in
     is_complete = True
     for task_path in task_paths:
         try:
-            line = runner.run(task_path).as_line()
+            line = rollout_line(runner.run(task_path))
         except TaskRolloutError as exc:
             line = {"task": task_path.name, "error": str(exc)}
         print(json.dumps(line), flush=True)

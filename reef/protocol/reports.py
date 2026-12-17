@@ -35,7 +35,6 @@ from reef.protocol.base import ReefError
 __all__ = [
     "Report",
     "ReportValidationError",
-    "validate_report_payload",
 ]
 
 _MISSING = object()

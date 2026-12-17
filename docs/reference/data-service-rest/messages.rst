@@ -774,4 +774,4 @@ examples above are copied from those validated fragments.
 .. _StoredCheckpoint: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L251
 .. _TaskTemplateResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L375
 .. _TaskWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L281
-.. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/training_request.py#L131
+.. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/training_request.py#L132

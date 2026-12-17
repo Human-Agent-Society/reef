@@ -24,7 +24,10 @@ Use the same types in a local test and in the code that Reef runs.
   such as ``minimal``, subclass ``WeightTrainingRecipe`` from ``reef.control.recipe``.
 - Define feedback with ``reef.protocol.reports.Report``. For an agent that sends feedback over HTTP,
   use the standalone ``reef_client`` package described in `Connect an agent <../user-guide/connect-an-agent.rst>`__.
-- Return samples from ``reef.protocol.samples`` and job inputs from ``reef.protocol.training.job_data``.
+- Read an ``AgentRecord`` from ``reef.protocol.records`` and return a ``SampleResult`` from
+  ``reef.protocol.samples``. Task generators use ``reef.protocol.samples.generator``.
+- Import ``JobData``, ``TrainingRequest`` and ``JobOutcome`` from ``reef.protocol.training``.
+  A method reads the requested change from ``data.request`` when present and the examples from ``data.samples``.
 - Write an acceptance rule with ``reef.protocol.evaluation.Evaluation``.
 
 For training backend and inference runtime integrations, see

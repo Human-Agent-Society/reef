@@ -319,7 +319,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         "reef.storage.data.training_job": (
             "reef.core.job_data",
             "reef.protocol.training.JobDataKind",
-            "reef.protocol.training.SourceCounts",
+            "reef.core.training_request.SourceCounts",
             "reef.core.work.jobs",
             "reef.storage.data.job_data",
         ),
@@ -698,6 +698,16 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-c",
             "import importlib, pkgutil, reef.protocol, sys; "
             "from reef import AgentRecord, ReefError, Report, ReportValidationError, RequestType; "
+            "from reef.protocol.recipe import Entry, call; "
+            "from reef.protocol.records import AgentRecord as Record; "
+            "from reef.protocol.reports import Report as Feedback; "
+            "from reef.protocol.samples import SampleResult, TaskSample, TrajectorySample; "
+            "from reef.protocol.samples.generator import TaskGenerationRequest; "
+            "from reef.protocol.training import JobData, JobOutcome, TrainingRequest, trajectories; "
+            "from reef.protocol.evaluation import Evaluation, VersionScores; "
+            "assert Record is AgentRecord and Feedback is Report; "
+            "job = JobData('demo', request=TrainingRequest('fit', '', '')); "
+            "assert JobData.from_dict(job.to_dict()) == job; "
             "modules = pkgutil.walk_packages(reef.protocol.__path__, 'reef.protocol.'); "
             "[importlib.import_module(m.name) for m in modules]; "
             "loaded = {m for m in sys.modules if m.startswith('reef.')}; "
@@ -745,7 +755,6 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.core",
             "reef.protocol.base",
             "reef.protocol.training.JobDataKind",
-            "reef.protocol.training.SourceCounts",
             "reef.protocol.training.job_data",
             "reef.storage",
         ),

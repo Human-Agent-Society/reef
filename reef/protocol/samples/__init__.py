@@ -8,9 +8,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, Literal, get_args
 
-from reef.protocol.training import JobDataKind as SampleKind
+SampleKind = Literal["trajectory", "task"]
 
 #: The lowercase hex SHA-256 that the task file store uses to identify a directory.
 FILES_DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
@@ -255,3 +255,6 @@ def sample_from_dict(value: Mapping[str, Any]) -> Sample:
             None if value["files"] is None else TaskFiles(**value["files"]),
         )
     raise ValueError(f"unknown job data sample kind {value['kind']!r}")
+
+
+__all__ = ["Sample", "SampleKind", "SampleResult", "SampleStatus", "TaskFiles", "TaskSample", "TrajectorySample"]

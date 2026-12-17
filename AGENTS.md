@@ -64,14 +64,17 @@ package, to find the owner of a change.
   object in `reef/core/work/catalog.py`. Data uses this catalog for dispatch
   and the services reference. Keep storage, execution and lease management
   in the services. Each payload, result and progress entry is a `Message`
-  (`reef.core.messages`). Reserve `reef.protocol` for values and interfaces
-  that extension authors or API callers use directly. Keep transport, service
-  coordination and persisted layouts in their owning packages.
+  (`reef.core.messages`).
   Build and read items only through the contract (`WorkKind.new_work`,
   `payload_of`, `result_of`, `progress_of`). Never read stored keys by hand.
   Document each message's `JSON keys:` in its docstring, and run
   `.venv/bin/python .github/scripts/check_service_reference.py --write` to
   regenerate `docs/reference/services.rst`.
+- Reserve `reef.protocol` for values and interfaces that recipe and algorithm
+  authors construct, read or implement directly. For each new public type,
+  show the author task in an example or contract test. Keep this package
+  importable with the standard library alone. HTTP, storage, work queues
+  and runtime implementations belong in their owning packages.
 - A package imports only from its own layer and from the layers below, at any
   scope. Fix an import that goes up by moving the shared code down, not by
   moving the import into a function.

@@ -94,3 +94,6 @@ class AgentRecord:
             references=parse_references(payload) if references is None else references,
             artifact_id=artifact_id,
         )
+
+
+__all__ = ["AgentRecord", "RequestType"]

@@ -23,7 +23,7 @@ from reef.core.errors import InternalError, ReefError
 from reef.core.prompts import untrusted_text
 from reef.core.tasks.harbor import HarborTaskError, checked_files
 from reef.protocol.samples import generator as inputs
-from reef.protocol.samples.generator import DesignerRequest, record_document
+from reef.protocol.samples.generator import DesignerRequest
 
 DIFFICULTIES = inputs.DIFFICULTIES
 SKILL_PATTERN = inputs.SKILL_PATTERN
@@ -85,7 +85,7 @@ def designer_prompt(request: DesignerRequest) -> str:
         parts.append(request.experience_text.strip())
     if request.inputs.source_records or request.inputs.asset_files:
         sources = {
-            "source_records": [record_document(record) for record in request.inputs.source_records],
+            "source_records": [record.to_json() for record in request.inputs.source_records],
             "asset_files": dict(request.inputs.asset_files),
         }
         parts.append(

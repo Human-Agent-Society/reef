@@ -10,11 +10,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, Self
+from typing import Any, Self
 
 from reef.protocol.base import JsonValue, MessageError
-
-JobDataKind = Literal["trajectory", "task"]
+from reef.protocol.samples import SampleKind as JobDataKind
+from reef.protocol.training.job_data import JobData, JobOutcome, trajectories, trajectory_groups
+from reef.protocol.training.requests import TrainingRequest
 
 
 @dataclass(frozen=True)
@@ -24,8 +25,7 @@ class TrainingSource:
     Values: a trajectory set has a name and an optional scenario filter. A benchmark has a name.
     Both refer to the scenario owner's store. A benchmark selects its training uses in the active scenario.
 
-    Purpose: admission records which selected IDs each source contributed. Job listings repeat the
-    selectors with counts, without exposing IDs or depending on current membership.
+    Pass the result of ``selector()`` in the ``sets`` list of a train call.
     """
 
     kind: str
@@ -93,13 +93,12 @@ def request_sets(value: object) -> tuple[TrainingSource, ...]:
     return tuple(sets)
 
 
-SourceCounts = tuple[tuple[TrainingSource, int], ...]
-
-
 __all__ = [
+    "JobData",
     "JobDataKind",
-    "SourceCounts",
+    "JobOutcome",
+    "TrainingRequest",
     "TrainingSource",
-    "command_sets",
-    "request_sets",
+    "trajectories",
+    "trajectory_groups",
 ]

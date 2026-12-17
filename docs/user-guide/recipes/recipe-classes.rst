@@ -204,6 +204,8 @@ Jobs
   subclass only ``PluginSettings`` refuse ``recipe.jobs.job-samples`` as an unknown field.
 - ``recipe.jobs.job-samples`` sets how many samples start a job.
 
+Import ``JobData`` and ``TrainingRequest`` from ``reef.protocol.training``.
+
 ``JobData`` (`job_data.py <../../../reef/protocol/training/job_data.py>`__): ``data_id``, the job's ID, and ``samples``, the samples
 that the job trains.
 
