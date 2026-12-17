@@ -54,8 +54,7 @@ The features: samples, training, evaluation, serving and agents.
 
 - **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
   writes, and the stage that Reef runs around it.
-  - `service/`: the samples queue: control's record selections, and the samples service, which makes the samples of
-    the record sets that control sends it.
+  - `service/`: runs record selections, makes samples and generates tasks using `protocol/samples/queues.py`.
   - `generated_tasks/`: the samples class of a recipe that trains on generated tasks, with its task generator contract and
     training pool.
   - `generator/`: the generator, a process that `reef serve` starts beside the services. It writes Harbor tasks, checks them and runs them.
@@ -102,6 +101,7 @@ Shared building blocks that the layers above use.
   and each other.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
+  - `samples/`: trajectory and task values, record selection, sample creation and task generation messages.
   - `training/`: request validation and receipts, input selectors, job and check messages, checkpoint progress,
     queue contracts and worker metadata shared by Control, Data and Training.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
@@ -136,7 +136,7 @@ subpackage, or change what a package does:
 3. Run `pytest tests/contributing/test_codebase_structure.py`. It fails if a package or a subpackage is missing from
    this page, if a module imports from a higher layer, or if the diagram is out of date. It also checks that parts
    of the same kind keep one layout:
-   - the samples, training and evaluation services define their queues in `<package>/service/worker.py`;
+   - queue declarations live under `protocol/`, except for `evaluation/service/worker.py`;
    - `storage/sql/` has one subpackage for each storage package;
    - every serving engine under `inference/engines/` has the same module for each role;
    - the Slime and Tinker training backends have the same module for each role.

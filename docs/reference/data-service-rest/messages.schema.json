@@ -584,7 +584,7 @@
       ],
       "additionalProperties": false,
       "description": "The payload scenario is retained, but readers use the enclosing task scenario.",
-      "x-source": "reef/samples/service/worker.py#L91"
+      "x-source": "reef/protocol/samples/queues.py#L434"
     },
     "SelectionProgress": {
       "type": "object",
@@ -716,7 +716,7 @@
         }
       ],
       "description": "Final counts for this attempt. If record_sequences is nonnull its first value must not exceed its last.",
-      "x-source": "reef/samples/service/worker.py#L262"
+      "x-source": "reef/protocol/samples/queues.py#L538"
     },
     "SetToMake": {
       "type": "object",
@@ -848,7 +848,7 @@
       ],
       "additionalProperties": false,
       "description": "trainer is empty or equals component. Set IDs are distinct. source is omitted when unset; it names uploaded recipe source. samples and report_type name package.module:ClassName. The producer pages sets in groups of 32; the message class imposes no maximum.",
-      "x-source": "reef/samples/service/making.py#L123"
+      "x-source": "reef/protocol/samples/queues.py#L113"
     },
     "TaskFiles": {
       "type": "object",
@@ -1044,7 +1044,7 @@
       ],
       "additionalProperties": false,
       "description": "One MadeSet per requested set, in request order. Compare against the original SampleWork at completion.",
-      "x-source": "reef/samples/service/making.py#L239"
+      "x-source": "reef/protocol/samples/queues.py#L240"
     },
     "TaskWork": {
       "type": "object",
@@ -1134,7 +1134,7 @@
         }
       ],
       "description": "trainer is empty or equals component. A null generation sends outstanding results only. GenerationSettings is a recipe-owned JSON object.",
-      "x-source": "reef/samples/service/generating.py#L76"
+      "x-source": "reef/protocol/samples/queues.py#L282"
     },
     "GeneratedTasks": {
       "type": "object",
@@ -1198,7 +1198,7 @@
         }
       ],
       "description": "Completed tasks are in the task store, not this result. error can be nonempty even when is_complete is true. Before completion, the server must compare generation with the stored TaskWork.generation and reject any mismatch with 422 generation_mismatch without changing state or storing the result. Values must match exactly, including null for a delivery-only task; this cross-message check is not enforceable by this standalone schema.",
-      "x-source": "reef/samples/service/generating.py#L147"
+      "x-source": "reef/protocol/samples/queues.py#L365"
     },
     "Requirement": {
       "type": "object",

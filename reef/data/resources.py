@@ -30,6 +30,7 @@ from reef.protocol.inference import (
     STOP_SERVING_KIND,
 )
 from reef.protocol.recipe.commands import INTERNAL_COMMANDS_PATH, RECIPE_COMMAND, RECIPE_COMMANDS
+from reef.protocol.samples.queues import GENERATE_TASKS_KIND, MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.protocol.scenario import DELETE_KIND, DELETES_QUEUE
 from reef.protocol.training.queues import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
 from reef.protocol.training.requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
@@ -124,11 +125,11 @@ RESOURCES = {
         "rollout",
         {"rollout": "evaluation_rollout", "template": "evaluation_task_template"},
     ),
-    "samples": Resource(
+    SAMPLES_QUEUE: Resource(
         "/samples/generations",
         "generation_id",
         "generation",
-        {"record_selection": "record_selection", "make_samples": "make_samples", "generate_tasks": "generate_tasks"},
+        {kind: kind for kind in (RECORD_SELECTION_KIND, MAKE_SAMPLES_KIND, GENERATE_TASKS_KIND)},
     ),
     SERVING_QUEUE: Resource(
         "/serving/requests",

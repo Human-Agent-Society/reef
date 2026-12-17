@@ -688,12 +688,12 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-E",
             "-S",
             "-c",
-            "import reef.protocol.artifact, reef.protocol.inference; "
+            "import reef.protocol.artifact, reef.protocol.inference, reef.protocol.samples.queues; "
             "import reef.protocol.data, reef.protocol.harness, reef.protocol.scenario; "
             "import sys; import reef.protocol.message, reef.protocol.queue, reef.protocol.recipe, reef.protocol.training; "
             "import reef.protocol.training.jobs, reef.protocol.training.queues, reef.protocol.training.requests; "
             "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', 'reef.control', "
-            "'reef.inference', 'reef.train', 'reef.observability', 'torch', 'ray', 'sqlalchemy'})",
+            "'reef.inference', 'reef.samples', 'reef.train', 'reef.observability', 'torch', 'ray', 'sqlalchemy'})",
         ],
         cwd=REPO_ROOT,
         check=True,
@@ -708,6 +708,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.protocol.inference",
             "reef.protocol.base",
             "reef.protocol.message",
+            "reef.protocol.samples",
             "reef.protocol.training",
         ),
         "storage": (

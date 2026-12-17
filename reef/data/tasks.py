@@ -47,6 +47,13 @@ from reef.protocol.inference import (
     STOP_SERVING_KIND,
     ServeArtifactRequest,
 )
+from reef.protocol.samples.queues import (
+    RECORD_SELECTION_KIND,
+    SAMPLES_QUEUE,
+    TRIGGER_METADATA_KEYS,
+    RecordSelection,
+    selection_key,
+)
 from reef.protocol.scenario import DELETE_KIND, cleanup_key
 from reef.protocol.training.jobs import CheckPayload, JobCheckPayload, JobPayload
 from reef.protocol.training.queues import (
@@ -57,7 +64,6 @@ from reef.protocol.training.queues import (
     JobMetadata,
     check_kind,
 )
-from reef.samples.service.worker import TRIGGERS, RecordSelection, selection_key
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, WorkConflictError, WorkItem, WorkQueue
 from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.sync import data_sync_key
@@ -101,7 +107,7 @@ def submit_task(
         ("control", SERVE_ARTIFACT_KIND),
     }:
         raise PermissionError("serving requests require their publication operation")
-    if name == "samples" and role == "samples" and kind != "record_selection":
+    if name == SAMPLES_QUEUE and role == "samples" and kind != RECORD_SELECTION_KIND:
         raise PermissionError("the samples service may only request a record selection")
     contract = CONTRACTS[name].work_kind(kind)
     control_fields = {resource.id_field, "scenario", "available_at", "max_attempts", "ordering_key"}
@@ -109,7 +115,7 @@ def submit_task(
         control_fields.add("backend")
     if len(resource.operations) > 1:
         control_fields.add("operation")
-    if kind in ("record_selection", DATA_EXPORT_KIND) or name == "evaluations":
+    if kind in (RECORD_SELECTION_KIND, DATA_EXPORT_KIND) or name == "evaluations":
         control_fields.remove("scenario")
     payload = {field: value for field, value in body.items() if field not in control_fields}
     parsed = contract.payload.from_json(payload)
@@ -329,7 +335,7 @@ def producer_operation(
         item.kind != SERVE_ARTIFACT_KIND or (role == "control") != item.id.startswith(PREPARATION_PREFIX)
     ):
         raise PermissionError("only the producer of a candidate can cancel or retry it")
-    if role == "samples" and item.kind != "record_selection":
+    if role == "samples" and item.kind != RECORD_SELECTION_KIND:
         raise PermissionError("samples can request only record selection")
     if read_text(body, "incarnation") != task_incarnation(item):
         raise WorkConflictError("task incarnation changed")
@@ -353,8 +359,8 @@ def producer_operation(
             FAILED_METRICS_KEY,
             "progress",
         }
-        if name == "samples":
-            allowed.update(f"trigger:{trigger}" for trigger in TRIGGERS)
+        if name == SAMPLES_QUEUE:
+            allowed.update(TRIGGER_METADATA_KEYS)
         if name == "evaluations":
             if role == "evaluation":
                 allowed = {"agent_calls"}

@@ -20,30 +20,28 @@ from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
-from typing import Self
 
-from reef.core.job_data import Sample, sample_from_dict, sample_to_dict
-from reef.core.messages import (
-    EmptyMessage,
-    Message,
-    MessageError,
-    read_object,
-    read_optional_text,
-    read_string,
-    read_text,
-    read_texts,
-    stored_object,
-)
 from reef.core.plugins import PluginConfigError, import_plugin_class
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
+from reef.protocol.samples.queues import (
+    MAKE_SAMPLES_KIND,
+    MAKE_SAMPLES_KIND_CONTRACT,
+    SAMPLES_QUEUE,
+    SET_KINDS,
+    SET_STATUSES,
+    SETS_PER_ITEM,
+    MadeSamples,
+    MadeSet,
+    SampleWork,
+    SetToMake,
+)
 from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportCandidate, ReportContext, report_score
 from reef.samples.service.records import TrainerRecords
 from reef.samples.sets import RecordSet, SingleRecordSet
 from reef.samples.trajectories import TrajectorySet
-from reef.storage.coordination.contracts import WorkKind
 from reef.storage.coordination.work_queue import JsonValue, WorkQueue
 from reef.storage.data.tasks import ComponentTaskStorage, TaskStorage
 from reef.storage.scenario.records import RecordStore
@@ -51,223 +49,6 @@ from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStorage
 
 logger = logging.getLogger(__name__)
-
-#: The queue of sample work.
-SAMPLES_QUEUE = "samples"
-#: The kind of the item that makes the samples of record sets that control formed.
-MAKE_SAMPLES_KIND = "make_samples"
-#: The kinds of record set that a ``make_samples`` item names, each built as its stage builds it.
-SET_KINDS = ("record", "report", "trajectory")
-#: What the samples service made of one record set.
-SET_STATUSES = ("ready", "skipped", "missing")
-#: The most record sets that one ``make_samples`` item holds; a step that forms more sets queues more items.
-SETS_PER_ITEM = 32
-
-
-@dataclass(frozen=True)
-class SetToMake(Message):
-    """One record set of a ``make_samples`` item: its ID, its kind, its records, and the call after a run.
-
-    JSON keys:
-
-    - ``set_id`` (string): the non-empty ID of the set in its stage.
-    - ``kind`` (string): one of ``SET_KINDS``. ``record`` is a ``SingleRecordSet``: one record, whose ID is
-      ``set_id``. ``trajectory`` is a ``TrajectorySet``: the calls of one run, oldest first, the last named
-      ``set_id``. ``report`` is a ``ReportCandidate``: the calls of the report's trajectories in reference order, then
-      the report, which is named ``set_id``.
-    - ``record_ids`` (list of string): the non-empty, distinct IDs of the set's records, in the order of the set.
-    - ``next_record_id`` (string or null): for a ``trajectory`` set, the ID of the call after the run that the class
-      reads (``TrajectorySet.next_call``), which is not one of ``record_ids``; null when the class reads none, and
-      for another kind. An item without the key has none.
-
-    Purpose: control writes it in a ``SampleWork``; ``SampleMaker`` reads it and builds the set.
-    """
-
-    set_id: str
-    kind: str
-    record_ids: tuple[str, ...]
-    next_record_id: str | None = None
-
-    def __post_init__(self) -> None:
-        if not self.set_id:
-            raise MessageError("a set to make names its set_id")
-        if self.kind not in SET_KINDS:
-            raise MessageError(f"a set kind is one of {SET_KINDS}, not {self.kind!r}")
-        if not self.record_ids or len(set(self.record_ids)) != len(self.record_ids):
-            raise MessageError("a set to make holds one or more distinct record IDs")
-        if self.kind == "record" and len(self.record_ids) != 1:
-            raise MessageError("a record set of kind record holds one record")
-        if self.record_ids[-1] != self.set_id:
-            raise MessageError("a set to make is named after its last record")
-        if self.next_record_id is not None and (self.kind != "trajectory" or self.next_record_id in self.record_ids):
-            raise MessageError("only a trajectory set names a next record, and it is not one of the set's records")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "set_id": self.set_id,
-            "kind": self.kind,
-            "record_ids": list(self.record_ids),
-            "next_record_id": self.next_record_id,
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(
-            read_text(value, "set_id"),
-            read_text(value, "kind"),
-            read_texts(value, "record_ids"),
-            read_optional_text(value, "next_record_id"),
-        )
-
-
-@dataclass(frozen=True)
-class SampleWork(Message):
-    """The payload of a ``make_samples`` item: the record sets of one trainer, and the samples class that makes their
-    samples.
-
-    JSON keys:
-
-    - ``component`` (string): the non-empty name of the trainer's component.
-    - ``trainer`` (string): the trainer's key in its scenario: empty for a scenario with one trainer, else
-      ``component``. The samples class reads the task stores and the samples of that trainer.
-    - ``samples`` (string): the samples class, as ``package.module:ClassName``.
-    - ``samples_config`` (object): the config that the class parses in ``Samples.from_config``.
-    - ``report_type`` (string or null): the recipe's report type, as ``package.module:ClassName``; null for a recipe
-      without one.
-    - ``sets`` (list of object): one or more ``SetToMake`` with distinct set IDs.
-    - ``source`` (string or null, optional): the digest of the recipe source that ``samples`` is a class of
-      (``reef.control.recipe.sources``); null or absent for an installed class. Only a sample worker builds such a
-      class (``SampleMaker``).
-
-    Purpose: control writes it for a page of the record sets that a trainer's stage formed; the samples service's
-    ``SampleMaker`` reads it.
-    """
-
-    component: str
-    trainer: str
-    samples: str
-    samples_config: Mapping[str, JsonValue]
-    report_type: str | None
-    sets: tuple[SetToMake, ...]
-    source: str | None = None
-
-    def __post_init__(self) -> None:
-        if not self.component or not self.samples:
-            raise MessageError("sample work names its component and its samples class")
-        if self.trainer not in ("", self.component):
-            raise MessageError("the trainer of sample work is empty or its component")
-        if not self.sets:
-            raise MessageError("sample work holds one or more sets")
-        set_ids = [record_set.set_id for record_set in self.sets]
-        if len(set(set_ids)) != len(set_ids):
-            raise MessageError("the sets of sample work have distinct IDs")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "component": self.component,
-            "trainer": self.trainer,
-            "samples": self.samples,
-            "samples_config": dict(self.samples_config),
-            "report_type": self.report_type,
-            "sets": [record_set.to_json() for record_set in self.sets],
-            **({} if self.source is None else {"source": self.source}),
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        sets = value.get("sets")
-        if not isinstance(sets, list):
-            raise MessageError("sets must be a list")
-        return cls(
-            read_text(value, "component"),
-            read_string(value, "trainer"),
-            read_text(value, "samples"),
-            read_object(value, "samples_config"),
-            read_optional_text(value, "report_type"),
-            tuple(SetToMake.from_json(stored_object(record_set, "a set")) for record_set in sets),
-            read_optional_text(value, "source"),
-        )
-
-
-@dataclass(frozen=True)
-class MadeSet(Message):
-    """What the samples service made of one record set.
-
-    JSON keys:
-
-    - ``set_id`` (string): the non-empty ID of the set, as the ``SetToMake`` named it.
-    - ``status`` (string): one of ``SET_STATUSES``. ``ready``: the samples class made one or more samples.
-      ``skipped``: the class made none, so the set cannot train. ``missing``: the scenario no longer holds a record of
-      the set, so the class was not asked.
-    - ``samples`` (list of object): the samples of a ``ready`` set, each as ``sample_to_dict`` writes it; empty for
-      another status.
-
-    Purpose: ``SampleMaker`` makes it; control holds a ready set and ends another.
-    """
-
-    set_id: str
-    status: str
-    samples: tuple[Sample, ...] = ()
-
-    def __post_init__(self) -> None:
-        if not self.set_id:
-            raise MessageError("a made set names its set_id")
-        if self.status not in SET_STATUSES:
-            raise MessageError(f"a made set's status is one of {SET_STATUSES}, not {self.status!r}")
-        if (self.status == "ready") != bool(self.samples):
-            raise MessageError("a ready set holds one or more samples, and a set of another status holds none")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "set_id": self.set_id,
-            "status": self.status,
-            "samples": [sample_to_dict(sample) for sample in self.samples],
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        samples = value.get("samples")
-        if not isinstance(samples, list):
-            raise MessageError("samples must be a list")
-        try:
-            made = tuple(sample_from_dict(stored_object(sample, "a sample")) for sample in samples)
-        except (KeyError, TypeError, ValueError) as exc:
-            raise MessageError(f"a made sample does not read back: {exc}") from exc
-        return cls(read_text(value, "set_id"), read_text(value, "status"), made)
-
-
-@dataclass(frozen=True)
-class MadeSamples(Message):
-    """The result of a ``make_samples`` item: what the samples service made of each of its sets.
-
-    JSON keys:
-
-    - ``sets`` (list of object): one ``MadeSet`` for each set of the item's ``SampleWork``, in the same order.
-
-    Purpose: ``SampleMaker`` makes it, the samples service stores it, and control reads it.
-    """
-
-    sets: tuple[MadeSet, ...]
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"sets": [made.to_json() for made in self.sets]}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        sets = value.get("sets")
-        if not isinstance(sets, list):
-            raise MessageError("sets must be a list")
-        return cls(tuple(MadeSet.from_json(stored_object(made, "a made set")) for made in sets))
-
-
-#: The kind of the samples queue that makes the samples of record sets.
-MAKE_SAMPLES_KIND_CONTRACT = WorkKind(
-    MAKE_SAMPLES_KIND,
-    "Make the samples of record sets that control formed, with the samples class that the item names.",
-    SampleWork,
-    MadeSamples,
-    EmptyMessage,
-)
 
 
 @dataclass(frozen=True)

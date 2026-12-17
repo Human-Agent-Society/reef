@@ -29,7 +29,8 @@ from reef.core.values import JsonValue
 from reef.inference.interfaces import InferenceRuntime
 from reef.observability.commits import CommitExperimentObserver
 from reef.observability.operations import OperationMetrics
-from reef.samples.service import ProducedSamples, Selection
+from reef.protocol.samples.queues import ProducedSamples
+from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord
 from reef.storage.scenario.records import RecordStore

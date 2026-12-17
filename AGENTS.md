@@ -65,8 +65,9 @@ package, to find the owner of a change.
   live in `reef.protocol.training.requests`. The `data` and `data_sync` queues live
   in `reef.protocol.data`. Harness imports and scenario deletions live in
   `reef.protocol.harness` and `reef.protocol.scenario`. The serving and
-  inference-owner queues live in `reef.protocol.inference`. Other queues still define their
-  `QueueContract` beside the code that runs their items. Each
+  inference-owner queues live in `reef.protocol.inference`. The samples queue
+  lives in `reef.protocol.samples.queues`. Evaluation still defines its
+  `QueueContract` in `reef.evaluation.service.worker`. Each
   payload, result and progress entry is a `Message` (`reef.protocol.message`).
   Build and read items only through the contract (`WorkKind.new_work`,
   `payload_of`, `result_of`, `progress_of`). Never read stored keys by hand. A

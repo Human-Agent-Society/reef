@@ -77,9 +77,10 @@ from reef.core.plugins import NoSettings, Plugin, PluginConfigError, import_plug
 from reef.core.records_types import AgentRecord
 from reef.core.reports import Report
 from reef.core.values import JsonValue
+from reef.protocol.samples.queues import MadeSamples, MadeSet, SampleWork, SetToMake
 from reef.samples import Samples
 from reef.samples.context import PipelineContext, RecordReader
-from reef.samples.service.making import MadeSamples, MadeSet, SampleWork, SampleWorkers, SetToMake, made_set
+from reef.samples.service.making import SampleWorkers, made_set
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.tasks import ComponentTaskReads, TaskReads, TaskStoreError
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads
