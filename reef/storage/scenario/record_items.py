@@ -40,7 +40,7 @@ from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, Evaluati
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
 from reef.core.trajectory.atif import TrajectoryBuilder
-from reef.core.trajectory.index import RecordLink, RequestValues, TrajectoryIndex, trajectory_calls
+from reef.core.trajectory.index import RecordLink, RequestValues, TrajectoryIndex, declared_parent, trajectory_calls
 from reef.core.values import JsonValue
 from reef.storage.data.item_kinds import (
     copied_record,
@@ -169,10 +169,14 @@ def run_session_calls(
     """The items of the kept calls of session ``session`` of the run ``run_id`` of the kind ``source`` of ``scenario``,
     which is no evaluation (``run_call_item``), without their content, in call order."""
     prefix = f"{scenario}/{run_session_id_prefix(source, run_id, session)}"
+    run = {"id": run_id, "session": session}
     found: list[StoredItem] = []
     after = 0
     while page := data.query(owner, kind="record", id_prefix=prefix, after=after, content=False):
-        found.extend(item for item in page if record_source(item.metadata) == source)
+        # A session name can hold ``:``, so the IDs of the session ``s1:child`` also start with those of ``s1``.
+        found.extend(
+            item for item in page if record_source(item.metadata) == source and item.metadata["origin"]["run"] == run
+        )
         after = page[-1].sequence
     return tuple(sorted(found, key=lambda item: run_call_summary(item).index))
 
@@ -231,7 +235,8 @@ def run_session_trajectories(
     # Each call resends the messages of the calls before it, so the session's calls share their request values.
     request_values = RequestValues()
     for record in records(record_ids):
-        index.add(record, request_values)
+        # A call that names the call it follows links to it, as it does in the store.
+        index.add(record, request_values, named_parent=declared_parent(record.payload))
     # The calls are linked: the messages need not stay while the conversations are read.
     request_values.made.clear()
     for conversation, linked in enumerate(index.iter_conversations(record_ids)):

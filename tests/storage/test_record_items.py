@@ -295,6 +295,24 @@ def test_a_session_of_a_run_reads_as_one_trajectory_for_each_conversation(item_r
     assert main["steps"] == make_trajectory(linked).trajectory["steps"]
     bare = list(run_session_trajectories(data, "acme", "math", "generation", "r1", "s1", include_records=False))
     assert "records" not in bare[0]["extra"]["reef"] and "records" in main["extra"]["reef"]
+    # The session ``s1:child`` is another session, though its IDs start with those of ``s1``.
+    call(RunCallStore(data, "acme", "math", "generation", "r1", "s1:child"), 0, 4)
+    assert len(run_session_calls(data, "acme", "math", "generation", "r1", "s1")) == 5
+    assert [
+        found["extra"]["reef"]["run"]["calls"]
+        for found in run_session_trajectories(data, "acme", "math", "generation", "r1", "s1:child")
+    ] == [[0]]
+
+    # Two calls with one request, and a third that names the first as the call it follows.
+    branched = RunCallStore(data, "acme", "math", "generation", "r1", "s3")
+    call(branched, 0, 1)
+    call(branched, 1, 1)
+    call(branched, 2, 2, metadata={"parent": "generation:r1:s3:0"})
+    runs = [
+        found["extra"]["reef"]["run"]["calls"]
+        for found in run_session_trajectories(data, "acme", "math", "generation", "r1", "s3")
+    ]
+    assert [0, 2] in runs
     [only] = run_session_trajectories(data, "acme", "math", "generation", "r1", "s10")
     assert only["extra"]["reef"]["run"]["calls"] == [0]
     assert list(run_session_trajectories(data, "acme", "math", "generation", "r1", "s2")) == []
