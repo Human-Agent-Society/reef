@@ -445,7 +445,8 @@ SERVING_CONTRACT = QueueContract(
     "the serial key serving:<scenario>, so that the work of one scenario runs in order. The inference owner adds a "
     "stop_serving item for each due stop, with the scenario 'serving' and the serial key 'serving', so that the "
     "stops run one at a time. When it takes over, it adds a copy of each finished serve item. An evaluation rollout "
-    "adds serve_artifact items, with the serial key serve_artifact:<scenario>:<artifact_id>.",
+    "adds serve_artifact items. The serial key is serve_evaluation:<scenario>:<evaluation_id> when "
+    "dedicated_evaluation is true in the serving config. Shared starts use serve_artifact:<scenario>:<artifact_id>.",
     ("control", "inference", "evaluation"),
     ("inference",),
     (SERVE_KIND_CONTRACT, STOP_SERVING_KIND_CONTRACT, SERVE_ARTIFACT_KIND_CONTRACT),

@@ -716,6 +716,34 @@ def test_the_rollouts_of_one_candidate_ask_inference_to_serve_it_one_at_a_time()
 
 
 @pytest.mark.unit
+def test_dedicated_evaluations_do_not_block_each_other_or_shared_serving():
+    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None))
+    worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
+    dedicated = {"dedicated_evaluation": True}
+    requests = [
+        replace(rollout(), serving_config=dedicated),
+        replace(rollout(1), serving_config=dedicated),
+        replace(rollout(), evaluation_id="e2", serving_config=dedicated),
+        replace(rollout(), evaluation_id="e3"),
+        replace(rollout(), evaluation_id="e4", serving_config={}),
+    ]
+    lease_lost = threading.Event()
+    with ThreadPoolExecutor(len(requests)) as pool:
+        try:
+            for count, request in enumerate(requests, 1):
+                pool.submit(worker.served_candidate, request, lease_lost, 1)
+                wait_until(lambda count=count: len(queue.items(SERVING_QUEUE)) == count)
+            # Keep the first start of each server in flight. The two duplicates must wait.
+            pending = queue.items(SERVING_QUEUE)
+            for index in (0, 2, 3):
+                item = queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND])
+                assert item is not None and item.id == pending[index].id
+            assert queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND]) is None
+        finally:
+            lease_lost.set()
+
+
+@pytest.mark.unit
 def test_a_rollout_that_stops_waiting_for_its_candidate_cancels_its_serve_item():
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None))
     worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")

@@ -584,8 +584,8 @@ class ServingWorker(QueueWorker):
         self, scenario: str, candidate: ServeArtifactRequest, runtime: InferenceRuntime
     ) -> ServeArtifactResult:
         """Serve the artifact that ``candidate`` names for ``scenario``, with no route, and give its ``ServedArtifact``,
-        or None for a runtime with no address that another process can call. This worker is the only one that starts
-        engines, one item at a time, so a second item for a served artifact starts nothing."""
+        or None for a runtime with no address that another process can call. Starts for one server run in order.
+        Independent servers can start in different serving slots."""
         components = scenario_components(self.live)
         artifact = components.component_artifact(
             self.repository(scenario).select(candidate.selection), candidate.component

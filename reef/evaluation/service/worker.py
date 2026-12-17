@@ -564,7 +564,7 @@ class EvaluationRolloutWorker(QueueWorker):
         reaches it: None for a runtime with no address. Raise ``ReefError`` when inference fails or takes too long, so
         that the rollout fails and does not score 0.
 
-        The serve items of one candidate run one at a time, in order: the rollouts of an evaluation wait for one start
+        The serve items for one server run in order. The rollouts of an evaluation wait for one start
         and do not fill each serving slot of inference with the same start. A rollout that stops waiting cancels its
         item, so that inference does not start the candidate for a rollout that is gone."""
         item_id = candidate_item_id(rollout.item_id(), attempt)
@@ -574,7 +574,10 @@ class EvaluationRolloutWorker(QueueWorker):
             rollout.serving_config,
             rollout.evaluation_id,
         )
-        serial_key = f"{SERVE_ARTIFACT_KIND}:{rollout.scenario}:{rollout.artifact_id}"
+        if rollout.serving_config and rollout.serving_config.get("dedicated_evaluation") is True:
+            serial_key = f"serve_evaluation:{rollout.scenario}:{rollout.evaluation_id}"
+        else:
+            serial_key = f"{SERVE_ARTIFACT_KIND}:{rollout.scenario}:{rollout.artifact_id}"
         self.queue.append(
             SERVE_ARTIFACT_KIND_CONTRACT.new_work(
                 SERVING_QUEUE, item_id, rollout.scenario, SERVE_ARTIFACT_KIND, candidate, serial_key=serial_key
