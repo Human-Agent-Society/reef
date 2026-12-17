@@ -34,14 +34,14 @@ from types import MappingProxyType
 from typing import Any
 
 from reef.core.job_data import TrajectorySample
-from reef.core.requirements import parse_requires
 from reef.core.tasks import task_instruction
-from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import prompt_of, reply_of, source_record_id
 from reef.evaluation.harness import History, RunRecord
 from reef.evaluation.harness.tasks import client_of
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.tree import HarnessTree
+from reef.protocol.training.requests import TrainingRequest
+from reef.protocol.training.requirements import parse_requires
 
 HARNESS_DIR = "harness"
 MATERIAL_DIR = "material"

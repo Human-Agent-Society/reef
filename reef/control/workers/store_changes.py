@@ -20,10 +20,10 @@ from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.execution.workers import ServiceWorker
 from reef.protocol.training.queues import JOBS_QUEUE
+from reef.protocol.training.requests import TRAINING_REQUESTS_QUEUE
 from reef.samples.service import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE
 from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, SERVING_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.train.training_requests import TRAINING_REQUESTS_QUEUE
 
 logger = logging.getLogger(__name__)
 

@@ -169,6 +169,7 @@ tests/api/test_scenario_api.py
 tests/api/test_step_record_history.py
 tests/api/test_train_admission.py
 tests/api/test_training_backends.py
+tests/api/test_training_request_payload.py
 tests/api/test_training_server.py
 tests/control/test_activate_snapshot.py
 tests/control/test_commit_history.py

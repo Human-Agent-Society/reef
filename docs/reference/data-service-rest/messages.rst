@@ -224,10 +224,16 @@ Training requests, checks and jobs
 ----------------------------------
 
 A ``training_request:{scenario}`` payload records a request to change behavior.
-Its task ID is the request ID; ``id`` is not a payload field. ``text``,
-``session``, ``artifact_id`` and ``requires`` are always emitted. The optional
-``client``, ``parameters``, ``samples``, ``train_from`` and ``isolated`` retain
-their current omission rules. ``isolated`` is emitted only as ``true`` and
+The task ID supplies the request ID. The payload omits ``id``.
+In ``reef.protocol.training.requests``,
+``TrainingRequest.from_command`` reads selectors before Control resolves them.
+``request_work`` sets the scenario as the ordering key. Use ``request_of(item)``
+to recover the ID and the stored selection. The public listing shows counts
+and omits sample IDs and source positions.
+
+The payload always includes ``text``, ``session``, ``artifact_id`` and ``requires``.
+The optional fields ``client``, ``parameters``, ``samples``, ``sources``, ``train_from``
+and ``isolated`` retain their current omission rules. ``isolated`` is emitted only as ``true`` and
 requires ``train_from``. Its checkpoints cannot activate automatically.
 ``RequestConsumed`` means a commit consumed this request, not merely that a
 worker returned.
@@ -753,7 +759,7 @@ examples above are copied from those validated fragments.
 .. _MadeSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/making.py#L239
 .. _ProducedSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/worker.py#L262
 .. _RecordSelection: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/worker.py#L91
-.. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/train/training_requests.py#L46
+.. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/requests.py#L265
 .. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/evaluation/service/messages.py#L227
 .. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/making.py#L123
 .. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L38
@@ -768,4 +774,4 @@ examples above are copied from those validated fragments.
 .. _StoredCheckpoint: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/jobs.py#L339
 .. _TaskTemplateResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/evaluation/service/messages.py#L304
 .. _TaskWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/generating.py#L76
-.. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/training_request.py#L108
+.. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/requests.py#L106

@@ -48,7 +48,7 @@ from typing import Any
 from reef.artifact.artifact import Artifact
 from reef.core.evaluation import EvaluationResult, SelectionDecision, UpdateCandidate
 from reef.core.job_data import TaskSample, TrajectorySample
-from reef.core.requirements import MAX_REQUIRES, merge_requires
+from reef.core.requirements import merge_requires
 from reef.evaluation.harness import (
     EVALUATION_SIDES,
     DecisionRecord,
@@ -63,6 +63,7 @@ from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_text, clip_record_value, directive_shaped, secret_shaped
+from reef.protocol.training.requirements import MAX_REQUIRES
 from reef.train.backend import ArtifactTextFiles, PreparedHarnessJob
 from reef.train.harness_backend.calls import JobCalls, call_tokens
 from reef.train.harness_backend.contract import AgentExecution, HarnessAlgorithm, HarnessJob

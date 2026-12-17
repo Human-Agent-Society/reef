@@ -1,7 +1,9 @@
 """Training contracts shared by Control, Data and training workers.
 
 Requests select trajectory sets or benchmarks. Control resolves the selectors
-before it queues work. The jobs module defines the messages and checkpoints.
+before it queues work. The requests module owns the request and its receipt.
+The requirements module checks the requirements attached to a request.
+The jobs module defines the job messages and checkpoints.
 The queues module defines work kinds, contracts and item metadata.
 """
 
@@ -9,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal, Self
 
 from reef.protocol.base import JsonValue
@@ -103,4 +106,17 @@ def source_fields(counts: SourceCounts) -> dict[str, JsonValue]:
     return {"sources": [{**source.to_json(), "count": count} for source, count in counts]}
 
 
-__all__ = ["JobDataKind", "SourceCounts", "TrainingSource", "command_sets", "request_sets", "source_fields"]
+def utc_time(seconds: float) -> str:
+    """Format Unix seconds as an ISO 8601 UTC timestamp for job and request listings."""
+    return datetime.fromtimestamp(seconds, UTC).isoformat()
+
+
+__all__ = [
+    "JobDataKind",
+    "SourceCounts",
+    "TrainingSource",
+    "command_sets",
+    "request_sets",
+    "source_fields",
+    "utc_time",
+]

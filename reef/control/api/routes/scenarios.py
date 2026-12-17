@@ -326,9 +326,7 @@ def register_scenario_writes(
         cancelled = await asyncio.to_thread(request_handling.dispatcher.cancel_request, scenario, request_id)
         if cancelled is None:
             raise web.HTTPNotFound(text=f"scenario {scenario!r} has no training request {request_id!r}")
-        return web.json_response(
-            {"scenario": scenario, "request_id": request_id, "queued": cancelled.queued, "job": cancelled.job}
-        )
+        return web.json_response(cancelled.to_json(scenario, request_id))
 
     async def train_from_artifact(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]

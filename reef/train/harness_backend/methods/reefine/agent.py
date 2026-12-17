@@ -39,7 +39,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
 from reef.core.prompts import untrusted_text
-from reef.core.training_request import TrainingRequest
 from reef.execution.sandbox.environment import download_directory
 from reef.execution.sandbox.process import ProcessOutcome, ProgramExecutor, ProgramLaunchError, ProgramTimeoutError
 from reef.harness.adapters import get_adapter
@@ -50,6 +49,7 @@ from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import headless_argv, launch_agent, read_session
 from reef.harness.runs.trajectory import final_assistant_text
 from reef.harness.tree import HarnessTree, TreePatch, render_tree
+from reef.protocol.training.requests import TrainingRequest
 from reef.train.harness_backend import AgentExecution, Services, Workspace
 from reef.train.harness_backend.agent.run import agent_env
 from reef.train.harness_backend.methods.reefine.agent_gateway import ReefineGateway

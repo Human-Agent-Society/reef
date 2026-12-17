@@ -16,8 +16,8 @@ from reef.core.activation import MadeArtifact
 from reef.core.evaluation import PolicyEvaluation
 from reef.core.job_data import JobOutcome
 from reef.core.records_types import AgentRecord
-from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
+from reef.protocol.training.requests import TrainingRequest
 from reef.samples.service.making import MadeSet, SetToMake
 from reef.samples.staleness import ServedArtifacts
 

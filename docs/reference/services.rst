@@ -427,7 +427,7 @@ Train once on what the person asked for; the item ID is the request ID, and the 
    ``artifact_id`` : string
        the artifact that the person used when they asked; can be empty.
    ``requires`` : list of object
-       what the change needs from the person's machine: at most ``MAX_REQUIRES`` ``{name, kind, check?, prompt?}`` items (``reef.core.requirements.parse_requires``); can be empty. Missing or null reads as none.
+       what the change needs from the person's machine: at most ``MAX_REQUIRES`` ``{name, kind, check?, prompt?}`` items (``reef.protocol.training.requirements.parse_requires``). A missing or null list reads as an empty list.
    ``client`` : object
        the requesting client's report of its machine (``parse_client``): ``platform``, ``arch`` and ``release`` (strings) and ``commands`` (an object of booleans). Left out when empty. A reader keeps only the entries that fit this shape.
    ``parameters`` : object

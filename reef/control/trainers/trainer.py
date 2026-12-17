@@ -28,12 +28,12 @@ from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report
-from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.values import JsonValue
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.protocol.recipe.commands import RECIPE_COMMAND, RecipeCommandResult
+from reef.protocol.training.requests import TrainingRequest
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.service.records import TrainerRecords

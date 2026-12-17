@@ -1,4 +1,4 @@
-"""Training requests in the training request queue, not in the record store (RFC #1054).
+"""File, cancel and settle the requests defined in reef.protocol.training.requests (RFC #1054).
 
 A training request (``POST /reef/train``) is control's work, not an observed record. Each request is one item
 of the ``training_requests`` work queue (``reef.storage.coordination.work_queue``):
@@ -17,107 +17,27 @@ control deletes after the work retention.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
-from typing import Self
+from collections.abc import Iterable
+from dataclasses import dataclass
 
-from reef.core.messages import EmptyMessage, Message, MessageError
-from reef.core.training_request import TrainingRequest
-from reef.core.values import JsonValue
-from reef.storage.coordination.contracts import QueueContract, WorkKind
+from reef.protocol.training.requests import (
+    REQUEST_CANCELLED_ERROR,
+    REQUEST_FAILURE_KEY,
+    TRAINING_REQUEST_KIND_CONTRACT,
+    TRAINING_REQUESTS_CONTRACT,
+    TRAINING_REQUESTS_QUEUE,
+    RequestCancel,
+    RequestConsumed,
+    TrainingRequest,
+    request_failure,
+    request_of,
+    request_work,
+    training_request_kind,
+)
 from reef.storage.coordination.work_queue import WorkConflictError, WorkItem, WorkQueue
 from reef.storage.scenario.records import RecordConflictError
 
 logger = logging.getLogger(__name__)
-
-#: The queue of training requests.
-TRAINING_REQUESTS_QUEUE = "training_requests"
-#: The ``WorkItem.metadata`` key that holds what the failed step of a request said.
-REQUEST_FAILURE_KEY = "failure"
-#: The failure of a request that a client cancelled (``ScenarioTrainingRequests.cancel``).
-REQUEST_CANCELLED_ERROR = "cancelled by request"
-
-
-def training_request_kind(scenario: str) -> str:
-    """The work-item kind of the requests of ``scenario``."""
-    return f"training_request:{scenario}"
-
-
-@dataclass(frozen=True)
-class RequestConsumed(Message):
-    """The result of a ``training_requests`` item whose request a training commit consumed.
-
-    JSON keys:
-
-    - ``consumed`` (boolean): always true. No code reads it; the item's state ``finished`` says the same.
-
-    Purpose: control's ``ScenarioTrainingRequests.settle`` stores it when it finishes the item of a consumed request;
-    no code reads it.
-    """
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"consumed": True}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        if value.get("consumed") is not True:
-            raise MessageError("consumed must be true")
-        return cls()
-
-
-#: The one kind of item of the training request queue: a request of one scenario.
-TRAINING_REQUEST_KIND_CONTRACT = WorkKind(
-    "training_request:{scenario}",
-    "Train once on what the person asked for; the item ID is the request ID, and the item waits until a training "
-    "commit consumes the request.",
-    TrainingRequest,
-    RequestConsumed,
-    EmptyMessage,
-)
-
-#: The training request queue: control files each ``POST /reef/train`` request and gives it to the trainers.
-TRAINING_REQUESTS_CONTRACT = QueueContract(
-    TRAINING_REQUESTS_QUEUE,
-    "The training requests that wait for a commit, in the order they came, one serial key per scenario.",
-    producers=("control",),
-    consumers=("control",),
-    kinds=(TRAINING_REQUEST_KIND_CONTRACT,),
-    metadata={
-        REQUEST_FAILURE_KEY: "A string: what the failed step of the request said, or REQUEST_CANCELLED_ERROR when a "
-        "client cancelled it. Control writes it; the trainers then consume the request with a skip row and no job, "
-        "and a job of the request that control submits later is cancelled.",
-    },
-)
-
-
-def request_of(item: WorkItem) -> TrainingRequest:
-    """The training request of the queue item ``item``, with the item ID as its ID.
-
-    Raises:
-        MessageError: ``item`` is not a training request item, or its payload is not a valid request.
-    """
-    return replace(TRAINING_REQUEST_KIND_CONTRACT.payload_of(item), id=item.id)
-
-
-def request_failure(item: WorkItem) -> str | None:
-    """What the failed step of the request ``item`` said (``metadata["failure"]``), or None while no step failed."""
-    if REQUEST_FAILURE_KEY not in item.metadata:
-        return None
-    return str(item.metadata[REQUEST_FAILURE_KEY])
-
-
-@dataclass(frozen=True)
-class RequestCancel:
-    """The result of one cancel of a training request.
-
-    Values: ``queued`` is whether no commit had consumed the request, so the cancel made it fail and it trains no
-    job. ``job`` is the newest training job of the request after the cancel, as ``job_json`` gives it, or None for a
-    request with no job.
-    Purpose: ``Dispatcher.cancel_request`` makes it, and the cancel route answers with it.
-    """
-
-    queued: bool
-    job: dict[str, JsonValue] | None
 
 
 @dataclass(frozen=True)
@@ -157,14 +77,7 @@ class ScenarioTrainingRequests:
         The same ID with the same request returns the item that exists; with another request it raises
         ``RecordConflictError``, as a record with the same ID and other content does.
         """
-        work = TRAINING_REQUEST_KIND_CONTRACT.new_work(
-            TRAINING_REQUESTS_QUEUE,
-            request.id,
-            self.scenario,
-            training_request_kind(self.scenario),
-            request,
-            serial_key=self.scenario,
-        )
+        work = request_work(self.scenario, request)
         try:
             return self.queue.append(work)
         except WorkConflictError as exc:

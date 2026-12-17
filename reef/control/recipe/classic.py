@@ -61,9 +61,9 @@ from reef.control.recipe.stages import NamedStage, PipelineSettings
 from reef.core.activation import ActivationRule
 from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
 from reef.core.plugins import PluginConfigError
-from reef.core.training_request import TrainingRequest
 from reef.core.values import JsonValue
 from reef.execution.jobs import Failed
+from reef.protocol.training.requests import TrainingRequest
 from reef.samples import Samples
 from reef.samples.base import LaterSampleRequests, SampleResult, SetResult
 from reef.samples.context import PipelineContext

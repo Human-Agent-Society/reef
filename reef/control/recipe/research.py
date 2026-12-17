@@ -17,9 +17,9 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import Invocation
 from reef.core.evaluation import ArtifactEvaluationSettings, RolloutScores, mean_score
 from reef.core.plugins import PluginConfigError
-from reef.core.training_request import TrainingSource, request_sets
 from reef.core.values import JsonValue, require_text
 from reef.protocol.recipe import call, object_copy
+from reef.protocol.training import TrainingSource, request_sets
 
 
 def distinct_names(value: object, field: str) -> tuple[str, ...]:

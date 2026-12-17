@@ -684,7 +684,7 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-S",
             "-c",
             "import sys; import reef.protocol.message, reef.protocol.queue, reef.protocol.recipe, reef.protocol.training; "
-            "import reef.protocol.training.jobs, reef.protocol.training.queues; "
+            "import reef.protocol.training.jobs, reef.protocol.training.queues, reef.protocol.training.requests; "
             "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', 'reef.control', "
             "'reef.train', 'reef.observability', 'torch', 'ray', 'sqlalchemy'})",
         ],
