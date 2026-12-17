@@ -62,7 +62,10 @@ These variables change the run:
 ### How the driver trains
 
 The driver collects the responses of a complete job before it sends any training report. It checks that every
-response came from one snapshot. Then it waits for exactly one committed update.
+response came from one snapshot. Then it waits for one new snapshot. A training job consumes the receipts,
+reports and derived samples on submission and publishes the new weights at its checkpoint. The driver checks
+that both commits belong to the same job and saves them as `consumed` and `activated` in `commit-<step>.json`.
+When one commit does both, the file contains that commit under both keys.
 
 ### Resume an interrupted run
 
