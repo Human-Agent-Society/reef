@@ -1,0 +1,81 @@
+"""The recorder of a run's model calls keeps each captured call as a record item of its session (RFC #2246)."""
+
+from __future__ import annotations
+
+from reef_client.serve import CapturedTurn
+
+from reef.core.trajectory.index import RecordLink
+from reef.harness.run_calls import RunCalls
+from reef.storage.data.store import MemoryDataStore
+from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.scenario.record_items import RunCallStore
+
+
+def turn(messages: list[dict[str, str]], reply: str, *, status: int = 200) -> CapturedTurn:
+    """A captured chat completion with ``messages`` that ended at second 10 after half a second."""
+    response = {"choices": [{"message": {"role": "assistant", "content": reply}}], "training": {"token_ids": [1]}}
+    request = {"model": "m", "messages": messages, "metadata": {"tags": {"client": "pi"}}}
+    return CapturedTurn("", "/v1/chat/completions", status, request, response, None, False, 0.5, at=10.0)
+
+
+def test_each_captured_call_becomes_a_record_item_of_its_session(tmp_path):
+    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    first = [{"role": "user", "content": "hi"}]
+    second = [*first, {"role": "assistant", "content": "hello"}, {"role": "user", "content": "go on"}]
+    calls = RunCalls(
+        RunCallStore(store, "acme", "coding", "generation", "r1", "s1", artifact_id="a1"), tags={"stage": "mine"}
+    )
+    other = RunCalls(RunCallStore(store, "acme", "coding", "generation", "r1", "s2"))
+    calls.call_captured(turn(first, "hello"))
+    calls.call_captured(turn(second, "done"))
+    other.call_captured(turn(second, "done"))
+    # A body that is no JSON object is kept as an empty request and a null response.
+    other.call_captured(CapturedTurn("", "/v1/chat/completions", 502, None, None, None, False, 0.1, at=11.0))
+    calls.close()
+    other.close()
+    calls.call_captured(turn(first, "late"))  # A call after the session's end is not kept.
+
+    ids = ["coding/generation:r1:s1:0", "coding/generation:r1:s1:1", "coding/generation:r1:s2:0"]
+    failed = "coding/generation:r1:s2:1"
+    kept = {item.item_id: item for item in store.query("acme", kind="record")}
+    assert sorted(kept) == [*ids, failed]
+    links = store.record_links("acme", ids)
+    assert links[ids[1]].parent == ids[0]
+    assert links[ids[0]].parent is None and links[ids[2]] == RecordLink(None, links[ids[1]].entry_count)
+
+    item = kept[ids[1]]
+    assert item.scenarios == {}
+    assert item.metadata["origin"] == {
+        "scenario": "coding",
+        "artifact_id": "a1",
+        "source": "generation",
+        "run": {"id": "r1", "session": "s1"},
+    }
+    assert item.content["created_at"] == 9.5
+    payload = item.content["payload"]
+    assert payload["messages"] == second
+    assert payload["response"] == {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+    assert payload["metadata"] == {"tags": {"client": "pi", "stage": "mine"}}
+    assert kept[failed].content["payload"] == {"response": None}
+    assert kept[ids[2]].content["payload"]["metadata"] == {"tags": {"client": "pi"}}
+
+
+def test_a_call_that_the_store_refuses_does_not_stop_the_session(tmp_path, caplog):
+    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    calls = RunCalls(RunCallStore(store, "acme", "coding", "generation", "r:1", "s1"))
+    calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
+    calls.close()
+    assert store.query("acme", kind="record") == ()
+    assert "could not keep call coding/generation:r:1:s1:0" in caplog.text
+
+
+def test_a_call_after_the_end_of_a_generation_goes_to_the_current_one(tmp_path):
+    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    session = RunCallStore(store, "acme", "coding", "generation", "r1", "s1")
+    calls = RunCalls(session)
+    ended = session.generation
+    store.delete_scenario("acme", "coding")
+    calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
+    calls.close()
+    assert session.generation != ended
+    assert [item.item_id for item in store.query("acme", kind="record")] == ["coding/generation:r1:s1:0"]

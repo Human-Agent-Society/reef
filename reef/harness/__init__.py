@@ -28,6 +28,9 @@ The map, one subpackage per job:
     ``native`` (the loop, its graph and the resident ``serve`` form).
 ``capture``
     the capture proxy between a harness and Reef: tags and receipts.
+``run_calls``
+    the recorder that gives each call that a capture proxy captures to the
+    store of a run's calls (``reef.storage.scenario.record_items.RunCallStore``).
 ``gateway``
     the loopback gateway an agent process reaches its model and its tools
     through, which meters each call.
