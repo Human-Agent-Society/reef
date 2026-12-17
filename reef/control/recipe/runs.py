@@ -41,7 +41,17 @@ from reef.control.recipe.triggers import RunTrigger
 from reef.core.job_data import JobOutcome, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_integer, require_text
-from reef.protocol import Await, Entry, RunRecipe, RunResult, Step, StepKind, action_json, json_copy, object_copy
+from reef.protocol.recipe import (
+    Await,
+    Entry,
+    RunRecipe,
+    RunResult,
+    Step,
+    StepKind,
+    action_json,
+    json_copy,
+    object_copy,
+)
 from reef.train.training_requests import REQUEST_CANCELLED_ERROR
 
 RUNS_KEY = "recipe_runs"

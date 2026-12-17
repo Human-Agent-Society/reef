@@ -1,6 +1,6 @@
 """Compare two SFT updates from a shared checkpoint. Supply all resources at invocation."""
 
-from reef.protocol import call
+from reef.protocol.recipe import call
 
 
 async def run(inputs):

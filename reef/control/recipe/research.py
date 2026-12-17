@@ -19,7 +19,7 @@ from reef.core.evaluation import ArtifactEvaluationSettings, RolloutScores, mean
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingSource, request_sets
 from reef.core.values import JsonValue, require_text
-from reef.protocol import call, object_copy
+from reef.protocol.recipe import call, object_copy
 
 
 def distinct_names(value: object, field: str) -> tuple[str, ...]:

@@ -37,7 +37,7 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import Checkpoint, Finish, Invocation, StepRejectedError
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
-from reef.protocol import Step, call
+from reef.protocol.recipe import Step, call
 
 DataPolicy = Literal["all_rounds", "this_round"]
 RolloutArtifact = Literal["best", "newest"]

@@ -493,7 +493,7 @@ It calls a named trainer twice. The second job starts from the first job's artif
 
 .. code:: python
 
-   from reef.protocol import call
+   from reef.protocol.recipe import call
 
 
    async def run(inputs):

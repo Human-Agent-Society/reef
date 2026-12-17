@@ -13,7 +13,7 @@ from reef.control.recipe.runs import RunSettings, StepRunner
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
-from reef.protocol import RunRecipe, Step, action_json
+from reef.protocol.recipe import RunRecipe, Step, action_json
 
 pytestmark = pytest.mark.unit
 

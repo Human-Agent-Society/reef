@@ -26,7 +26,7 @@ from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.reports import Report
 from reef.core.values import JsonValue
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
-from reef.protocol import Await, Step
+from reef.protocol.recipe import Await, Step
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import DistillJobData, Jobs, NoJobData
 from reef.train.objectives import AlgorithmDeclaration, declared_classes, declared_max_artifact_lag, job_objective

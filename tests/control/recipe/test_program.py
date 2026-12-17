@@ -7,12 +7,20 @@ from typing import Any, Self
 
 import pytest
 
+import reef.protocol
+
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import Invocation
 from reef.control.recipe.program import Program, Sequence, advance
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
-from reef.protocol import Action, RunRecipe, RunResult, Step, action_json, call
+from reef.protocol.recipe import Action, RunRecipe, RunResult, Step, action_json, call
+
+
+@pytest.mark.unit
+def test_recipe_calls_belong_to_the_recipe_namespace() -> None:
+    assert call("evaluate", artifact_id="base") == Step("evaluate", {"artifact_id": "base"})
+    assert not hasattr(reef.protocol, "call")
 
 
 class Compare(Recipe):

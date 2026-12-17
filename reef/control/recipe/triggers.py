@@ -15,7 +15,7 @@ from typing import Any, Self
 from reef.control.recipe.interface import ControlQueries
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_integer, require_text
-from reef.protocol import json_copy, object_copy
+from reef.protocol.recipe import json_copy, object_copy
 
 SAMPLE_PAGE = 1_000
 MAX_PENDING_SAMPLES = 10_000

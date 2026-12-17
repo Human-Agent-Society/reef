@@ -1,6 +1,6 @@
 """Train from one existing trajectory set or collect a new one, then wait for a decision."""
 
-from reef.protocol import call
+from reef.protocol.recipe import call
 
 
 async def run(inputs):

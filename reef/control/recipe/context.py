@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from reef.core.errors import ReefError
 from reef.core.job_data import SampleKind
 from reef.core.values import JsonValue
-from reef.protocol import Await, RunRecipe, Step, object_copy
+from reef.protocol.recipe import Await, RunRecipe, Step, object_copy
 
 
 @dataclass(frozen=True)

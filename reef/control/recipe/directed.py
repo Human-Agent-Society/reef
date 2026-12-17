@@ -32,7 +32,7 @@ from reef.core.evaluation import request_settings
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
 from reef.core.values import JsonValue
-from reef.protocol import Await, Step, StepKind, call
+from reef.protocol.recipe import Await, Step, StepKind, call
 
 STEP, FINISH = "step", "finish"
 #: The most characters of a step's note and of the reason of a finish.

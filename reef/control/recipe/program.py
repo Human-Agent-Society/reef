@@ -21,7 +21,7 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import Checkpoint, Invocation
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_text
-from reef.protocol import Action, RunResult, Step, action_json, call, json_copy
+from reef.protocol.recipe import Action, RunResult, Step, action_json, call, json_copy
 
 
 @dataclass(frozen=True)

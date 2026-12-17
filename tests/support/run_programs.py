@@ -7,7 +7,7 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import Checkpoint, Finish, Invocation
 from reef.control.recipe.directed import Directed
 from reef.core.values import JsonValue
-from reef.protocol import Await, Step, call
+from reef.protocol.recipe import Await, Step, call
 
 
 async def run(inputs):
