@@ -60,6 +60,19 @@ def evaluation_call_id(
     return f"{attempt_id}:{index}" if caller == "agent" else f"{attempt_id}:{caller}:{index}"
 
 
+def run_session_id_prefix(source: str, run_id: str, session: str) -> str:
+    """``<source>:<run_id>:<session>:``, the start of the record ID of each call of one session of a run that is no
+    evaluation (RFC #2246), and of no other session's: a ``run_id`` has no ``:``."""
+    return f"{source}:{run_id}:{session}:"
+
+
+def run_call_id(source: str, run_id: str, session: str, index: int) -> str:
+    """The record ID of a model call of a run that is no evaluation: ``<source>:<run_id>:<session>:<index>``, with the
+    source, the run and the session of the item's origin, and ``index``, an integer from 0 that no other call of the
+    session has."""
+    return f"{run_session_id_prefix(source, run_id, session)}{index}"
+
+
 def evaluation_trajectory_id(evaluation_id: str, task_index: int, repeat: int, attempt: int, index: int) -> str:
     """The ID, after ``<scenario>/``, of a trajectory that the verifier of an evaluation rollout wrote:
     ``<evaluation_id>:<task_index>:<repeat>:<attempt>:verifier:trajectory:<index>``."""
@@ -197,7 +210,8 @@ class TrajectoryRules(JsonItemRules):
 
 class RecordRules(JsonItemRules):
     """A record's content and ID are what ``copied_record`` reads, for the scenario of its ``origin``. The record ID of
-    an evaluation call is the ``evaluation_call_id`` of its ``origin.evaluation``.
+    an evaluation call is the ``evaluation_call_id`` of its ``origin.evaluation``. The record ID of a call of another
+    run is a ``run_call_id`` of its ``origin.source`` and ``origin.run``.
 
     Its digest is ``json_digest`` of the content without ``created_at``, as the record store's retry fingerprint,
     so a client's retry with a new time matches.
@@ -229,6 +243,17 @@ class RecordRules(JsonItemRules):
                 f"an evaluation call has the ID {origin}/<evaluation_id>:<task_index>:<repeat>:<attempt>:<index>,"
                 " with verifier: before the index of a verifier call"
             )
+        run = metadata["origin"].get("run")
+        if run is not None:
+            prefix = f"{origin}/" + run_session_id_prefix(metadata["origin"]["source"], run["id"], run["session"])
+            if (
+                record.request_type is not RequestType.INFERENCE
+                or not record.agent_record_id.startswith(prefix)
+                or not record.agent_record_id.removeprefix(prefix).isdecimal()
+            ):
+                raise ValueError(
+                    f"a call of a run is an inference with the ID {origin}/<source>:<run id>:<session>:<index>"
+                )
 
 
 def record_digest(content: Mapping[str, Any]) -> str:
@@ -296,5 +321,7 @@ __all__ = [
     "evaluation_call_id",
     "evaluation_trajectory_id",
     "json_digest",
+    "run_call_id",
+    "run_session_id_prefix",
     "task_partition",
 ]

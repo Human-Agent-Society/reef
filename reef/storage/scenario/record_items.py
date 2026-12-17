@@ -23,6 +23,10 @@ empty, and no record store, trainer or record route of ``s`` reads it. It links 
 evaluation attempt and caller (``reef.storage.data.metadata.record_link_scope``), and ``prune_records`` keeps it. A trajectory
 that the verifier of a rollout wrote is a trajectory item of ``o`` with empty ``scenarios``
 (``evaluation_trajectory_item``, RFC #1293).
+
+Another run of ``s`` that calls a model keeps each call the same way, as a record item of ``o`` whose origin source is
+the kind of the run (``run_call_item``, RFC #2246). It is the data of no scenario either, it links only to the calls
+of the same session of the run, and ``prune_records`` keeps it.
 """
 
 from __future__ import annotations
@@ -112,6 +116,31 @@ def evaluation_call_item(scenario: str, artifact_id: str, evaluation_id: str, ca
                 "artifact_id": artifact_id,
                 "source": "evaluation",
                 "evaluation": {"evaluation_id": evaluation_id, **asdict(summary)},
+            },
+        },
+    )
+
+
+def run_call_item(record: AgentRecord, source: str, run_id: str, session: str) -> NewItem:
+    """The record item of ``record``, a model call of session ``session`` of the run ``run_id`` of the kind ``source``,
+    which is no evaluation (RFC #2246).
+
+    ``record`` is an inference of the scenario that the run belongs to: its ID is a ``run_call_id`` of ``source``,
+    ``run_id`` and ``session``, and its payload the request body with ``response``, the response body or null. The
+    item's ID is ``<scenario>/<record ID>``. Its metadata is ``kind: record``, empty ``scenarios``, and the origin
+    ``{scenario, artifact_id, source, run: {id, session}}``. ``DataStore.create`` checks these values.
+    """
+    return NewItem(
+        f"{record.scenario}/{record.agent_record_id}",
+        record_content(record),
+        {
+            "kind": "record",
+            "scenarios": {},
+            "origin": {
+                "scenario": record.scenario,
+                "artifact_id": record.artifact_id,
+                "source": source,
+                "run": {"id": run_id, "session": session},
             },
         },
     )
@@ -467,6 +496,7 @@ __all__ = [
     "evaluation_trajectory_items",
     "record_content",
     "record_item",
+    "run_call_item",
     "stored_evaluation_call",
     "used_record",
     "used_records",
