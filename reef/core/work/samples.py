@@ -11,9 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Self
 
-from reef.core.work.queue import HELD_STATES, EmptyMessage, QueueContract, WorkItem, WorkKind
-from reef.protocol.base import JsonValue
-from reef.protocol.message import (
+from reef.core.messages import (
     Message,
     MessageError,
     read_bool,
@@ -29,6 +27,8 @@ from reef.protocol.message import (
     read_texts,
     stored_object,
 )
+from reef.core.work.queue import HELD_STATES, EmptyMessage, QueueContract, WorkItem, WorkKind
+from reef.protocol.base import JsonValue
 from reef.protocol.samples import Sample, sample_from_dict, sample_to_dict
 
 #: The queue of sample work.

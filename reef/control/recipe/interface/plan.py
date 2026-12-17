@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.core.job_data import JobData, Sample, TrajectorySample
-from reef.protocol.training.requests import TrainingRequest
+from reef.core.training_request import TrainingRequest
 
 
 @dataclass(frozen=True)

@@ -20,6 +20,7 @@ from reef.artifact.artifact import ArtifactConflictError, ArtifactError, Artifac
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import
 from reef.core.errors import InternalError, ReefError, ScenarioNotFoundError
+from reef.core.messages import MessageError
 from reef.core.work import harness
 from reef.core.work.harness import (
     HARNESS_SYNC_CONTRACT,
@@ -32,7 +33,6 @@ from reef.core.work.harness import (
     ImportRefusal,
 )
 from reef.execution.workers import QueueWorker
-from reef.protocol.message import MessageError
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
 
 RefusalKind = harness.RefusalKind

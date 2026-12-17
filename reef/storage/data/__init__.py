@@ -1,4 +1,6 @@
-"""The data store of a deployment: the data items of every owner, and the files and queues beside them (RFC #1028).
+"""Training job directories and batch summaries live in ``job_data``.
+
+The data store of a deployment: the data items of every owner, and the files and queues beside them (RFC #1028).
 
 - ``store`` defines the data store (``DataStore``) and the store in process memory.
 - ``items`` and ``sets`` hold the values of the store: items, stored sets and holds, with their errors.

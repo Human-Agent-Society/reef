@@ -11,11 +11,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Self
 
+from reef.core.messages import Message, MessageError
+from reef.core.training_request import TrainingRequest, source_fields, utc_time
 from reef.core.work.queue import EmptyMessage, NewWork, QueueContract, WorkItem, WorkKind
 from reef.protocol.base import JsonValue
-from reef.protocol.message import Message, MessageError
-from reef.protocol.training import source_fields, utc_time
-from reef.protocol.training.requests import TrainingRequest
 
 TRAINING_REQUESTS_QUEUE = "training_requests"
 REQUEST_KIND_PREFIX = "training_request:"

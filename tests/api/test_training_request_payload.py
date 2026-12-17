@@ -4,11 +4,14 @@ from dataclasses import replace
 
 import pytest
 
-from reef.core.messages import MessageError
+from reef.core import training_request as requests
+from reef.core.messages import Message, MessageError
 from reef.core.training_request import TrainingRequest
 from reef.core.work import requests as work_requests
 from reef.core.work.queue import WorkItem
-from reef.protocol.training import TrainingSource, requests
+from reef.protocol.training import TrainingSource
+from reef.protocol.training import requests as learning
+from reef.protocol.training.job_data import JobData
 
 
 def test_request_normalization_preserves_text_and_cleans_optional_fields() -> None:
@@ -196,3 +199,42 @@ def test_direct_construction_and_replacement_keep_requests_readable() -> None:
     assert selected == TrainingRequest.from_json(selected.to_json())
     with pytest.raises(MessageError, match="sources must cover all samples"):
         replace(selected, samples=("a", "b"))
+
+
+def test_client_context_cannot_silently_become_job_parameters() -> None:
+    # Older service callers could pass the client report immediately after requires.
+    with pytest.raises(TypeError):
+        TrainingRequest("fit", "s", "a", "r", (), {"platform": "linux"})
+    request = TrainingRequest("fit", "s", "a", "r", (), client={"platform": "linux"})
+    assert request.parameters == {}
+    assert request.client == {"platform": "linux"}
+
+
+def test_a_learning_request_has_no_queue_or_selection_fields() -> None:
+    body = {"text": "more tests", "session": "s", "artifact_id": "a", "parameters": {"epochs": 2}}
+    request = learning.TrainingRequest.from_json(body, request_id="one")
+    assert not isinstance(request, Message)
+    assert set(request.to_json()) == {*body, "requires"}
+    data = JobData("example", request=request)
+    assert JobData.from_dict(data.to_dict()) == data
+
+    resolved = TrainingRequest.from_json(
+        {**body, "samples": ["a", "b"], "client": {"platform": "linux"}}, request_id="one"
+    )
+    assert isinstance(resolved, learning.TrainingRequest)
+    assert isinstance(resolved, Message)
+    assert resolved.samples == ("a", "b")
+    assert resolved.client == {"platform": "linux"}
+    assert resolved.to_json() == {**request.to_json(), "samples": ["a", "b"], "client": {"platform": "linux"}}
+    assert (
+        work_requests.request_of(
+            WorkItem(
+                work_requests.TRAINING_REQUESTS_QUEUE,
+                "one",
+                "s",
+                work_requests.training_request_kind("s"),
+                resolved.to_json(),
+            )
+        )
+        == resolved
+    )

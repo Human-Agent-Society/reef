@@ -23,10 +23,7 @@ from dataclasses import dataclass, replace
 from typing import Self
 
 from reef.core.artifact_selection import ArtifactSelection, validate_component_name
-from reef.core.serving import PHASES, ServedArtifact, StartupPhase
-from reef.core.work.queue import EmptyMessage, QueueContract, WorkItem, WorkKind
-from reef.protocol.base import JsonValue, ReefError, require_text
-from reef.protocol.message import (
+from reef.core.messages import (
     Message,
     MessageError,
     read_int,
@@ -39,6 +36,9 @@ from reef.protocol.message import (
     read_texts,
     stored_object,
 )
+from reef.core.serving import PHASES, ServedArtifact, StartupPhase
+from reef.core.work.queue import EmptyMessage, QueueContract, WorkItem, WorkKind
+from reef.protocol.base import JsonValue, ReefError, require_text
 
 #: The name of a scenario's active artifact in ``ScenarioModel``.
 ACTIVE = "active"

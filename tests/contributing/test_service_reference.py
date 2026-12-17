@@ -14,13 +14,14 @@ import yaml
 from reef.control.dispatcher import Dispatcher
 from reef.core.http.auth import QUEUE_ROUTES
 from reef.core.http.web import service_application
+from reef.core.messages import EmptyMessage, Message
 from reef.core.recipe_commands import RecipeCommand, RecipeCommandResult
+from reef.core.training_request import TrainingRequest
 from reef.core.work import catalog
 from reef.data.contracts import QUEUES, SERVICES
 from reef.data.resources import RESOURCES
 from reef.data.routes import register_internal_routes
 from reef.execution.workers import SERVICE_NAMES
-from reef.protocol.training.requests import TrainingRequest
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -83,8 +84,8 @@ def test_data_operations_cover_exactly_the_registered_kinds() -> None:
     for queue in QUEUES:
         for kind in queue.kinds:
             for message in (kind.payload, kind.result, kind.progress):
-                # These public values are consumed directly, without a second set of DTOs.
-                if message not in (RecipeCommand, RecipeCommandResult, TrainingRequest):
+                assert issubclass(message, Message)
+                if message not in (EmptyMessage, RecipeCommand, RecipeCommandResult, TrainingRequest):
                     assert message.__module__.startswith("reef.core.work."), (queue.name, kind.kind, message)
         resource = RESOURCES[queue.name]
         if resource.prefix:

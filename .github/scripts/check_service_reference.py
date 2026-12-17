@@ -20,10 +20,10 @@ import sys
 from pathlib import Path
 
 from reef.core.http.public import ROUTES
+from reef.core.messages import Message
 from reef.core.work.catalog import QUEUES
 from reef.core.work.queue import AnyWorkKind, EmptyMessage, QueueContract
 from reef.data.contracts import SERVICES, ServiceContract
-from reef.protocol.message import Message
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "reference" / "services.rst"
@@ -140,7 +140,7 @@ def render() -> str:
         "This page is generated from ``reef/data/contracts.py`` and ``reef/core/work/catalog.py`` (``"
         + COMMAND
         + "``). Each queue's messages are "
-        "typed in the code (``reef.protocol.message``), so a producer and a reader of a queue use the same fields.",
+        "typed in the code (``reef.core.messages``), so a producer and a reader of a queue use the same fields.",
         "",
         ".. list-table::",
         "   :header-rows: 1",

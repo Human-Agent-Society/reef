@@ -59,11 +59,11 @@ from reef.control.recipe.interface import (
 )
 from reef.control.recipe.stages import NamedStage, PipelineSettings
 from reef.core.activation import ActivationRule
-from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
+from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample
 from reef.core.plugins import PluginConfigError
+from reef.core.training_request import TrainingRequest
 from reef.core.values import JsonValue
 from reef.execution.jobs import Failed
-from reef.protocol.training.requests import TrainingRequest
 from reef.samples import Samples
 from reef.samples.base import LaterSampleRequests, SampleResult, SetResult
 from reef.samples.context import PipelineContext
@@ -71,6 +71,7 @@ from reef.samples.generated_tasks.generation import job_to_json, outcome_from_js
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
 from reef.samples.service.making import set_to_make
 from reef.samples.staleness import ServedArtifacts, lags_behind
+from reef.storage.data.job_data import StoredJobData, WrittenSamples
 from reef.train.jobs import Jobs
 
 logger = logging.getLogger(__name__)
@@ -396,7 +397,7 @@ class ClassicRecipe(RecipeAlgorithm):
             left_out.extend(batch_job.plan.left_out)
         kinds = {entry.kind for entry in entries}
         written = WrittenSamples(None, 0) if not plan_entries else WrittenSamples(kinds.pop(), len(plan_entries))
-        data = JobData(data_id, (), request=request, written_samples=written)
+        data = StoredJobData(data_id, (), request=request, written_samples=written)
         plan = JobPlan(tuple(plan_entries), tuple(left_out))
         return StartJob(plan, self.job_parameters(data, control), request.id)
 

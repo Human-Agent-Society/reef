@@ -7,12 +7,12 @@ from typing import Self
 import pytest
 
 from reef.core import errors, job_data, messages, training_request, values
+from reef.core.messages import Message, MessageError, read_text
 from reef.core.work import catalog, queue
 from reef.core.work import samples as sample_queues
 from reef.core.work.queue import EmptyMessage, QueueContract, WorkItem, WorkKind
-from reef.protocol import base, message, samples, training
+from reef.protocol import base, samples, training
 from reef.protocol.base import JsonValue
-from reef.protocol.message import Message, MessageError, read_text
 from reef.samples import service
 from reef.storage.coordination import contracts, work_queue
 
@@ -47,9 +47,8 @@ def test_old_imports_share_the_protocol_types_and_readers() -> None:
     assert training_request.TrainingSource is training.TrainingSource
     assert training_request.command_sets is training.command_sets
     assert training_request.request_sets is training.request_sets
-    for name in messages.__all__:
-        owner = queue if name == "EmptyMessage" else message
-        assert vars(messages)[name] is vars(owner)[name]
+    assert messages.EmptyMessage is queue.EmptyMessage
+    assert messages.MessageError is base.MessageError
     assert contracts.QueueContract is queue.QueueContract
     assert contracts.WorkKind is queue.WorkKind
     assert contracts.AnyWorkKind is queue.AnyWorkKind

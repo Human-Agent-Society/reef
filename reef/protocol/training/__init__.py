@@ -10,11 +10,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any, Literal, Self
 
-from reef.protocol.base import JsonValue
-from reef.protocol.message import MessageError
+from reef.protocol.base import JsonValue, MessageError
 
 JobDataKind = Literal["trajectory", "task"]
 
@@ -98,24 +96,10 @@ def request_sets(value: object) -> tuple[TrainingSource, ...]:
 SourceCounts = tuple[tuple[TrainingSource, int], ...]
 
 
-def source_fields(counts: SourceCounts) -> dict[str, JsonValue]:
-    """Omit sources for an older request with no saved selection."""
-    if not counts:
-        return {}
-    return {"sources": [{**source.to_json(), "count": count} for source, count in counts]}
-
-
-def utc_time(seconds: float) -> str:
-    """Format Unix seconds as an ISO 8601 UTC timestamp for job and request listings."""
-    return datetime.fromtimestamp(seconds, UTC).isoformat()
-
-
 __all__ = [
     "JobDataKind",
     "SourceCounts",
     "TrainingSource",
     "command_sets",
     "request_sets",
-    "source_fields",
-    "utc_time",
 ]

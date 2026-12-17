@@ -53,6 +53,7 @@ from reef.core.evaluation import (
     UpdateCandidate,
 )
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
+from reef.core.training_request import request_from_parameters
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
 from reef.evaluation.harness import (
@@ -79,7 +80,6 @@ from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.vendor_install import AdapterProgram
 from reef.harness.tree import HarnessTree
-from reef.protocol.training.requests import request_from_parameters
 from reef.storage.data.job_data import JobDataKind
 from reef.storage.durable_files import read_json, write_json
 from reef.train.backend import ArtifactTextFiles
