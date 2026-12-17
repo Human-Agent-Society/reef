@@ -194,7 +194,9 @@ def test_the_scenario_candidates_hold_a_task_directory_in_the_deployments_task_f
 class ServedWorker(EvaluationRolloutWorker):
     """A worker whose candidate needs no start."""
 
-    def served_candidate(self, rollout: EvaluationRollout, lease_lost: threading.Event) -> ServedArtifact | None:
+    def served_candidate(
+        self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
+    ) -> ServedArtifact | None:
         return None
 
 
@@ -701,7 +703,7 @@ def test_the_rollouts_of_one_candidate_ask_inference_to_serve_it_one_at_a_time()
     served = ServedArtifact("artifact-1", "http://engine", "sampler:artifact-1")
     lease_lost = threading.Event()
     with ThreadPoolExecutor(2) as pool:
-        waits = [pool.submit(worker.served_candidate, rollout(repeat), lease_lost) for repeat in (0, 1)]
+        waits = [pool.submit(worker.served_candidate, rollout(repeat), lease_lost, 1) for repeat in (0, 1)]
         wait_until(lambda: len(queue.items(SERVING_QUEUE)) == 2)
         first = queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND])
         # The second item waits for the first, so inference has a free slot for other work.
@@ -714,17 +716,46 @@ def test_the_rollouts_of_one_candidate_ask_inference_to_serve_it_one_at_a_time()
 
 
 @pytest.mark.unit
+def test_dedicated_evaluations_do_not_block_each_other_or_shared_serving():
+    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None))
+    worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
+    dedicated = {"dedicated_evaluation": True}
+    requests = [
+        replace(rollout(), serving_config=dedicated),
+        replace(rollout(1), serving_config=dedicated),
+        replace(rollout(), evaluation_id="e2", serving_config=dedicated),
+        replace(rollout(), evaluation_id="e3"),
+        replace(rollout(), evaluation_id="e4", serving_config={}),
+    ]
+    lease_lost = threading.Event()
+    with ThreadPoolExecutor(len(requests)) as pool:
+        try:
+            for count, request in enumerate(requests, 1):
+                pool.submit(worker.served_candidate, request, lease_lost, 1)
+                wait_until(lambda count=count: len(queue.items(SERVING_QUEUE)) == count)
+            # Keep the first start of each server in flight. The two duplicates must wait.
+            pending = queue.items(SERVING_QUEUE)
+            for index in (0, 2, 3):
+                item = queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND])
+                assert item is not None and item.id == pending[index].id
+            assert queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND]) is None
+        finally:
+            lease_lost.set()
+
+
+@pytest.mark.unit
 def test_a_rollout_that_stops_waiting_for_its_candidate_cancels_its_serve_item():
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None))
     worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
     lease_lost = threading.Event()
     with ThreadPoolExecutor(1) as pool:
-        wait = pool.submit(worker.served_candidate, rollout(), lease_lost)
+        wait = pool.submit(worker.served_candidate, rollout(), lease_lost, 2)
         wait_until(lambda: len(queue.items(SERVING_QUEUE)) == 1)
         lease_lost.set()
         with pytest.raises(WorkLeaseLostError):
             wait.result(5)
     (item,) = queue.items(SERVING_QUEUE)
+    assert item.id == f"serve_artifact:{rollout().item_id()}:2"
     assert item.state == "failed" and "stopped waiting" in item.error
     assert queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND]) is None
 
@@ -732,7 +763,9 @@ def test_a_rollout_that_stops_waiting_for_its_candidate_cancels_its_serve_item()
 class ServingRefusedWorker(EvaluationRolloutWorker):
     """A worker that fails the test when it asks to serve a candidate."""
 
-    def served_candidate(self, rollout: EvaluationRollout, lease_lost: threading.Event) -> ServedArtifact | None:
+    def served_candidate(
+        self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
+    ) -> ServedArtifact | None:
         raise AssertionError("a rollout that cannot run serves no candidate")
 
 
@@ -763,11 +796,11 @@ def test_cleanup_after_a_failed_candidate_read(tmp_path, monkeypatch, cancel_err
         monkeypatch.setattr(queue, "cancel", Mock(side_effect=cancel_error))
     if isinstance(cancel_error, ValueError):
         with pytest.raises(ValueError, match="bad cancel") as caught:
-            worker.served_candidate(rollout(), threading.Event())
+            worker.served_candidate(rollout(), threading.Event(), 1)
         assert isinstance(caught.value.__context__, OSError)
     else:
         with pytest.raises(OSError, match="temporary queue read failure"):
-            worker.served_candidate(rollout(), threading.Event())
+            worker.served_candidate(rollout(), threading.Event(), 1)
     if cancel_error is None:
         assert queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND]) is None
 

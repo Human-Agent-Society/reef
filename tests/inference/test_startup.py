@@ -37,6 +37,12 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ScenarioDeletedError
 from reef.core.messages import MessageError
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
+from reef.evaluation.service.messages import (
+    EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_QUEUE,
+    candidate_item_id,
+    rollout_item_id,
+)
 from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime, GroupBinding, engine_group_name
@@ -1087,6 +1093,97 @@ def test_lease_loss_stops_the_start_of_a_candidate(tmp_path, monkeypatch, lost_q
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("cancel_at", ["queued", "starting", "resumed"])
+def test_only_the_current_rollout_attempt_can_start_a_candidate(stoppable, monkeypatch, cancel_at):
+    control, worker, runtime = stoppable
+    runtime.release.set()
+    control.create_scenario("math")
+    assert worker.run_once()
+    queue = worker.queue
+    selection = control.coordination.served_models.current_request("math").payload["selection"]
+    payload = {"selection": selection, "component": "weights", "evaluation_id": "eval"}
+    rollout = rollout_item_id("eval", 0, 0)
+    queue.append(NewWork(EVALUATIONS_QUEUE, rollout, "math", EVALUATION_ROLLOUT_KIND, {}))
+    starts = []
+
+    def take_rollout():
+        claim = queue.take(EVALUATIONS_QUEUE, "evaluation", [EVALUATION_ROLLOUT_KIND])
+        queue.start(EVALUATIONS_QUEUE, claim.id, "evaluation")
+        return claim.attempt_count
+
+    def serve_artifact(artifact, scenario, serving_config):
+        # The first attempt can lose its rollout while it waits for the runtime's server lock.
+        if cancel_at == "starting" and queue.read(EVALUATIONS_QUEUE, rollout).attempt_count == 1:
+            queue.cancel(EVALUATIONS_QUEUE, rollout, "cancelled")
+        if stopping():
+            raise StartupStoppedError
+        starts.append(scenario)
+
+    monkeypatch.setattr(runtime, "serve_artifact", serve_artifact)
+    first = candidate_item_id(rollout, take_rollout())
+    queue.append(NewWork(SERVING_QUEUE, first, "math", SERVE_ARTIFACT_KIND, payload))
+    if cancel_at != "starting":
+        queue.cancel(EVALUATIONS_QUEUE, rollout, "cancelled")
+    if cancel_at == "resumed":
+        queue.retry(EVALUATIONS_QUEUE, rollout)
+        assert take_rollout() == 2
+    assert worker.run_once()
+    assert starts == []
+    assert queue.read(SERVING_QUEUE, first).state == "failed"
+
+    if cancel_at != "resumed":
+        queue.retry(EVALUATIONS_QUEUE, rollout)
+        assert take_rollout() == 2
+    queue.append(NewWork(SERVING_QUEUE, candidate_item_id(rollout, 2), "math", SERVE_ARTIFACT_KIND, payload))
+    assert worker.run_once()
+    assert starts == ["math"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reason", ["expired", "missing", "other-scenario", "unavailable"])
+def test_candidate_requires_a_live_rollout_lease(stoppable, monkeypatch, reason):
+    control, worker, runtime = stoppable
+    runtime.release.set()
+    control.create_scenario("math")
+    assert worker.run_once()
+    queue = worker.queue
+    selection = control.coordination.served_models.current_request("math").payload["selection"]
+    payload = {"selection": selection, "component": "weights", "evaluation_id": "eval"}
+    rollout = rollout_item_id("eval", 0, 0)
+    scenario = "code" if reason == "other-scenario" else "math"
+    if reason != "missing":
+        now = 1 if reason == "expired" else time.time()
+        queue.append(NewWork(EVALUATIONS_QUEUE, rollout, scenario, EVALUATION_ROLLOUT_KIND, {}), now=now)
+        queue.take(EVALUATIONS_QUEUE, "evaluation", [EVALUATION_ROLLOUT_KIND], now=now)
+        queue.start(EVALUATIONS_QUEUE, rollout, "evaluation", now=now)
+
+    read_items = queue.read_items
+    reads = 0
+
+    def unavailable(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            raise OSError("queue unavailable")
+        return read_items(*args, **kwargs)
+
+    if reason == "unavailable":
+        monkeypatch.setattr(queue, "read_items", unavailable)
+    starts = []
+    monkeypatch.setattr(runtime, "serve_artifact", lambda *args, **kwargs: starts.append("started"))
+    candidate = candidate_item_id(rollout, 1)
+    queue.append(NewWork(SERVING_QUEUE, candidate, "math", SERVE_ARTIFACT_KIND, payload))
+    assert worker.run_once()
+    assert starts == []
+    if reason == "unavailable":
+        assert queue.read(SERVING_QUEUE, candidate).state == "queued"
+        assert worker.run_once()
+        assert starts == ["started"]
+    else:
+        assert queue.read(SERVING_QUEUE, candidate).state == "failed"
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("stoppable", [2], indirect=True)
 def test_one_candidate_start_serves_the_items_made_before_it(stoppable, monkeypatch):
     control, worker, runtime = stoppable
@@ -1107,9 +1204,17 @@ def test_one_candidate_start_serves_the_items_made_before_it(stoppable, monkeypa
         worker.item_threads[-1].join(5)
         return worker.queue.read(SERVING_QUEUE, item_id)
 
-    for item_id in ("first", "second"):
+    def request(repeat):
+        rollout = rollout_item_id("eval", 0, repeat)
+        worker.queue.append(NewWork(EVALUATIONS_QUEUE, rollout, "math", EVALUATION_ROLLOUT_KIND, {}))
+        claim = worker.queue.take(EVALUATIONS_QUEUE, "evaluation", [EVALUATION_ROLLOUT_KIND])
+        worker.queue.start(EVALUATIONS_QUEUE, claim.id, "evaluation")
+        item_id = candidate_item_id(rollout, claim.attempt_count)
         worker.queue.append(NewWork(SERVING_QUEUE, item_id, "math", SERVE_ARTIFACT_KIND, payload))
-    first, second = serve("first"), serve("second")
+        return item_id
+
+    first_id, second_id = request(0), request(1)
+    first, second = serve(first_id), serve(second_id)
     # The second rollout asked before the first start began, so that start serves it.
     assert first.result == second.result == {"served": served.to_json()}
     assert starts == ["math"]

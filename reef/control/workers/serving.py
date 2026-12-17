@@ -19,16 +19,19 @@ from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.live_objects import LiveObjects, scenario_components
 from reef.core.messages import EmptyMessage
 from reef.core.served_models import ACTIVE, CACHE_SECONDS, ServedArtifact
+from reef.evaluation.service.messages import EVALUATIONS_QUEUE, candidate_rollout
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.inference.interfaces import InferenceOwnerLostError, InferenceRuntime
 from reef.inference.startup import (
     STARTUP_FAILED_PREFIX,
+    RequestingAttempt,
     StartupFailedError,
     StartupReporter,
     StartupStoppedError,
     redeploying,
     reporting_startup,
     serving_work,
+    stopping,
 )
 from reef.storage.coordination.served_models import (
     INFERENCE_OWNER_QUEUE,
@@ -357,6 +360,12 @@ class ServingWorker(QueueWorker):
         owner = self.owner
         if owner is None or owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost runtime ownership")
+        requester = None
+        if item.kind == SERVE_ARTIFACT_KIND and (rollout := candidate_rollout(item.id)) is not None:
+            rollout_id, attempt = rollout
+            requester = RequestingAttempt(self.queue, EVALUATIONS_QUEUE, rollout_id, item.scenario, attempt)
+            if requester.stopped():
+                raise ItemFailedError("the requesting rollout attempt ended")
         with self.open_lock:
             if not self.opened:
                 self.open_runtime(runtime)
@@ -391,17 +400,21 @@ class ServingWorker(QueueWorker):
             if start is not None and item.created_at < start[0]:
                 return start[1].to_json()
             began = time.time()
-            # Both leases belong to this start. The runtime polls them before each expensive startup step.
             try:
                 with serving_work(
                     lease_lost,
                     owner.lease_lost,
                     redeploy=False,
+                    requester=requester,
                     evaluation=(item.scenario, candidate.evaluation_id) if candidate.evaluation_id else None,
                 ):
                     result = self.serve_artifact(item.scenario, candidate, runtime)
             except StartupStoppedError as error:
-                raise WorkLeaseLostError("the serve item ended while inference started its artifact") from error
+                if isinstance(error.__cause__, self.queue.unavailable_errors):
+                    raise
+                if requester is None or lease_lost.is_set() or owner.lease_lost.is_set():
+                    raise WorkLeaseLostError("the serve item ended while inference started its artifact") from error
+                raise ItemFailedError("the requesting rollout attempt ended") from error
             if lease_lost.is_set() or owner.lease_lost.is_set():
                 raise WorkLeaseLostError("the serving worker lost its lease")
             # Distinct evaluation IDs cannot share a start report. Limit how many past starts this worker keeps.
@@ -571,12 +584,14 @@ class ServingWorker(QueueWorker):
         self, scenario: str, candidate: ServeArtifactRequest, runtime: InferenceRuntime
     ) -> ServeArtifactResult:
         """Serve the artifact that ``candidate`` names for ``scenario``, with no route, and give its ``ServedArtifact``,
-        or None for a runtime with no address that another process can call. This worker is the only one that starts
-        engines, one item at a time, so a second item for a served artifact starts nothing."""
+        or None for a runtime with no address that another process can call. Starts for one server run in order.
+        Independent servers can start in different serving slots."""
         components = scenario_components(self.live)
         artifact = components.component_artifact(
             self.repository(scenario).select(candidate.selection), candidate.component
         )
+        if stopping():
+            raise StartupStoppedError
         if candidate.serving_config is not None:
             return ServeArtifactResult(
                 runtime.serve_artifact(artifact, scenario=scenario, serving_config=candidate.serving_config)
