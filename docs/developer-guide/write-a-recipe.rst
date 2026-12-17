@@ -25,11 +25,10 @@ Use the same types in a local test and in the code that Reef runs.
 - Define feedback with ``reef.protocol.reports.Report``. For an agent that sends feedback over HTTP,
   use the standalone ``reef_client`` package described in `Connect an agent <../user-guide/connect-an-agent.rst>`__.
 - Return samples from ``reef.protocol.samples`` and job inputs from ``reef.protocol.training.job_data``.
-  A backend that runs these jobs implements ``reef.train.component.TrainingComponent`` and reports
-  ``JobStatus`` and ``SavedCheckpoint`` from ``reef.protocol.training.jobs``.
 - Write an acceptance rule with ``reef.protocol.evaluation.selection.Evaluation``.
-  An engine integration implements ``reef.protocol.inference.InferenceBackend`` and loads
-  ``WeightFiles`` from ``reef.protocol.weights``.
+
+For training backend and inference runtime integrations, see
+`Production interfaces <production-interfaces.rst>`__.
 
 How Reef runs a recipe
 ----------------------

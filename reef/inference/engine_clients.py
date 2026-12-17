@@ -8,9 +8,9 @@ provider proxy with the deployment's provider key.
 
 from __future__ import annotations
 
+from reef.core.serving import ServedArtifact
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.interfaces import EngineClients, InferenceHandler, InferenceRuntime
-from reef.protocol.inference import ServedArtifact
 
 
 class DeploymentEngineClients(EngineClients):

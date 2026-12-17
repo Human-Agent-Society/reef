@@ -29,15 +29,16 @@ def test_core_package_exports_protocol_and_record_types() -> None:
 
 @pytest.mark.unit
 def test_extension_types_are_identical_at_runtime_and_in_author_imports() -> None:
-    from reef.core import evaluation, reports, weight_layout
+    from reef.core import evaluation, reports
+    from reef.core import training_jobs as jobs
+    from reef.core import weight_layout
     from reef.core.evaluation import selection
     from reef.core.reports import base
     from reef.inference import interfaces
-    from reef.protocol import artifact, inference
     from reef.protocol import reports as report_types
-    from reef.protocol import samples, weights
+    from reef.protocol import samples
     from reef.protocol.evaluation import selection as rules
-    from reef.protocol.training import job_data, jobs
+    from reef.protocol.training import job_data
     from reef.samples import base as stage
     from reef.train import component
 
@@ -48,9 +49,8 @@ def test_extension_types_are_identical_at_runtime_and_in_author_imports() -> Non
     assert reef.CandidateSelector is rules.CandidateSelector
     assert stage.SampleResult is samples.SampleResult
     assert stage.SampleStatus is samples.SampleStatus
-    assert interfaces.InferenceBackend is inference.InferenceBackend
-    assert interfaces.WeightFiles is weight_layout.WeightFiles is weights.WeightFiles
-    assert weight_layout.WEIGHT_LAYOUTS is artifact.WEIGHT_LAYOUTS
+    assert interfaces.InferenceBackend.__module__ == "reef.inference.interfaces"
+    assert interfaces.WeightFiles is weight_layout.WeightFiles
     assert component.JobStatus is jobs.JobStatus
     assert component.SavedCheckpoint is jobs.SavedCheckpoint
     assert stage.JobOutcome is job_data.JobOutcome

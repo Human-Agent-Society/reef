@@ -1,6 +1,6 @@
 """Inference: its contracts, the serving of saved weights, and the concrete backends.
 
-``interfaces`` uses the backend contract from ``reef.protocol.inference``.
+``interfaces`` defines engine, backend and runtime contracts for inference integrations.
 ``api`` is the HTTP entry layer. It serves model requests, selects external
 targets for routed requests and streams responses. Importing the model
 contracts and engines does not load those handlers.

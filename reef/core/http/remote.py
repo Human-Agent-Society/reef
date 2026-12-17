@@ -16,7 +16,7 @@ from typing import Any, Self, cast
 from urllib.parse import quote
 
 from reef.core.http.routes import Route, check_routes
-from reef.protocol.artifact import WEIGHT_LAYOUTS, WeightLayout
+from reef.core.weight_layout import WEIGHT_LAYOUTS, WeightLayout
 from reef.protocol.base import ReefError
 
 #: A component's own control routes, and each engine group's, are under this path. Any other path under an engine

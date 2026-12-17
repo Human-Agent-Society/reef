@@ -1518,7 +1518,7 @@
       ],
       "additionalProperties": false,
       "description": "Training job. start remains the existing backend-native or SnapshotStart.to_text string. Job/previous-job/request/artifact IDs remain distinct.",
-      "x-source": "reef/core/work/jobs.py#L125"
+      "x-source": "reef/core/work/jobs.py#L124"
     },
     "StoredCheckpoint": {
       "type": "object",
@@ -1556,7 +1556,7 @@
       ],
       "additionalProperties": false,
       "description": "Files have been stored before this checkpoint is appended. content is the shared artifact-store content name; path is training-component local. changed_parts is sorted. No artifact_path substitute is accepted.",
-      "x-source": "reef/core/work/jobs.py#L251"
+      "x-source": "reef/core/work/jobs.py#L250"
     },
     "JobResult": {
       "type": "object",
@@ -1573,7 +1573,7 @@
         "metrics"
       ],
       "additionalProperties": false,
-      "x-source": "reef/core/work/jobs.py#L301"
+      "x-source": "reef/core/work/jobs.py#L300"
     },
     "JobCheckPayload": {
       "type": "object",
@@ -1637,7 +1637,7 @@
           "$ref": "#/$defs/ArchiveCheckPayload"
         }
       ],
-      "x-source": "reef/core/work/jobs.py#L436"
+      "x-source": "reef/core/work/jobs.py#L435"
     },
     "CheckResult": {
       "type": "object",
@@ -1658,7 +1658,7 @@
       ],
       "additionalProperties": false,
       "description": "A nonnull refusal is a successful check with a negative domain answer; it is not a retryable transport failure. Archive answers null.",
-      "x-source": "reef/core/work/jobs.py#L475"
+      "x-source": "reef/core/work/jobs.py#L474"
     },
     "PolicyModel": {
       "type": "object",

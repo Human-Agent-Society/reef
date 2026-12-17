@@ -742,8 +742,8 @@ round-trip through the actual ``Message`` classes. That check establishes wire
 shape, not the existence of the example's artifacts, backends or tasks. The
 examples above are copied from those validated fragments.
 
-.. _CheckPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L436
-.. _CheckResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L475
+.. _CheckPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L435
+.. _CheckResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L474
 .. _DataExportRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L162
 .. _DataImportRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L100
 .. _DataSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L296
@@ -754,8 +754,8 @@ examples above are copied from those validated fragments.
 .. _HarnessSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/harness.py#L110
 .. _HarnessSyncResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/harness.py#L209
 .. _ItemCount: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L73
-.. _JobPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L125
-.. _JobResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L301
+.. _JobPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L124
+.. _JobResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L300
 .. _MadeSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L239
 .. _ProducedSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L537
 .. _RecordSelection: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L433
@@ -771,7 +771,7 @@ examples above are copied from those validated fragments.
 .. _ServePayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L276
 .. _ServeResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L330
 .. _StartupReport: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L363
-.. _StoredCheckpoint: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L251
+.. _StoredCheckpoint: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L250
 .. _TaskTemplateResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L375
 .. _TaskWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L281
 .. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/requests.py#L116

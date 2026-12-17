@@ -18,6 +18,7 @@ from reef.artifact.repository import Repository, RepositoryBackendFactory
 from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.live_objects import LiveObjects, scenario_components
 from reef.core.messages import EmptyMessage
+from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, PREPARATION_PREFIX, candidate_rollout
 from reef.core.work.inference import (
     ACTIVE,
@@ -50,7 +51,6 @@ from reef.inference.startup import (
     serving_work,
     stopping,
 )
-from reef.protocol.inference import ServedArtifact
 from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkItem, WorkLeaseLostError, WorkQueue
 

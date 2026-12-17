@@ -21,7 +21,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from reef.protocol.artifact import validate_component_name
+from reef.core.artifact_selection import validate_component_name
 
 COMPONENTS_METADATA_KEY = "components"
 

@@ -4,7 +4,6 @@ Requests select trajectory sets or benchmarks. Control resolves the selectors
 before it queues work. The requests module defines a training request.
 The requirements module checks the requirements attached to a request.
 The job_data module defines job inputs and outcomes.
-The jobs module defines job status and checkpoints.
 """
 
 from __future__ import annotations

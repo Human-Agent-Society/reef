@@ -12,6 +12,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Mapping
 
+from reef.core.serving import PHASES, ServedArtifact, StartupPhase
 from reef.core.work.inference import (
     AUTOMATIC_RETRIES,
     INFERENCE_OWNER_CONTRACT,
@@ -45,7 +46,6 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue, ReefError
-from reef.protocol.inference import PHASES, ServedArtifact, StartupPhase
 
 
 class ControlLeaseConflictError(ReefError):
