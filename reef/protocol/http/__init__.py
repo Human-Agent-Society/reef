@@ -1,6 +1,7 @@
 """HTTP methods and paths shared by Reef services and their clients.
 
 ``resources`` defines Data collections and their operations. ``data`` encodes responses.
+``headers`` reads request headers and reports. ``records`` reads complete receipts.
 The catalog checks
 them against the work queues. Services authenticate requests and enforce access.
 """

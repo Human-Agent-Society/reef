@@ -9,8 +9,8 @@ from reef.control.api.pages.artifact import harness_artifact_page
 from reef.control.api.pages.request import harness_request_page
 from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.harness import harness_request_progress, harness_step_records
-from reef.core.http.wire import scenario_header
-from reef.core.records_types import SCENARIO_HEADER
+from reef.protocol.http.headers import scenario_header
+from reef.protocol.records import SCENARIO_HEADER
 
 
 def page_headers(headers: Mapping[str, str], query: Mapping[str, str]) -> dict[str, str]:

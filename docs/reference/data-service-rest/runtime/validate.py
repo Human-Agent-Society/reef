@@ -21,10 +21,10 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from reef.core.values import JsonValue
-from reef.data.record_client import record_from_json
 from reef.data.tasks import read_tasks, submit_task
 from reef.protocol.catalog import CONTRACTS, DATA_ROUTES
 from reef.protocol.http.data import response_schemas, work_item
+from reef.protocol.http.records import record_from_json
 from reef.protocol.http.resources import RESOURCES
 from reef.protocol.inference import SERVING_QUEUE
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase

@@ -65,7 +65,6 @@ from reef.core.evaluation import (
     harness_item_config,
     harness_item_env,
     refuse_legacy_sandbox_key,
-    request_settings,
 )
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
@@ -86,6 +85,7 @@ from reef.protocol.evaluation.queues import (
     rollout_item_id,
     rollout_of,
 )
+from reef.protocol.evaluation.requests import request_settings
 from reef.protocol.inference import SERVING_QUEUE
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, NewWork, WorkItem
 from reef.storage.data.task_collections import CollectionNotFoundError

@@ -97,10 +97,10 @@ Shared building blocks that the layers above use.
   field readers. `catalog.py` lists the queues defined with the types in `queue.py`. `data.py` defines data transfers,
   artifact copies and scenario syncs. `harness.py` defines file sync requests and results. `scenario.py`
   defines deletion requests and cleanup results. `artifact.py` defines component selections. `inference.py`
-  defines serving requests, routes and inference ownership. Protocol modules import only the standard library
+  defines serving requests, routes and inference ownership. `records.py` defines records and their receipts. Protocol modules import only the standard library
   and each other.
-  - `evaluation/`: rollout and template messages, policy values, scores, image descriptors and harness inputs.
-  - `http/`: HTTP routes, Data collections, queue operations and their response formats.
+  - `evaluation/`: evaluation requests, collections, calls, rollout and template messages, scores, images and harness inputs.
+  - `http/`: HTTP routes, headers, reports, record receipts and Data request and response formats.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
   - `samples/`: trajectory and task values, record selection, sample creation and task generation messages.

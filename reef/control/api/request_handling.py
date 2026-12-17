@@ -16,14 +16,6 @@ from typing import Any, TypeVar
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import ModelStart
 from reef.core.errors import ScenarioNotFoundError
-from reef.core.http.wire import (
-    ReportPayload,
-    RequestHeaders,
-    parse_request_headers,
-    scenario_header,
-    with_request_tags,
-)
-from reef.core.records_types import AgentRecord, RequestType
 from reef.inference.api.routed_inference import (
     InferenceRetryPolicy,
     InferenceRetryTimeoutError,
@@ -32,6 +24,14 @@ from reef.inference.api.routed_inference import (
     RoutedScenario,
 )
 from reef.inference.interfaces import ProviderConnections
+from reef.protocol.http.headers import (
+    ReportPayload,
+    RequestHeaders,
+    parse_request_headers,
+    scenario_header,
+    with_request_tags,
+)
+from reef.protocol.records import AgentRecord, RequestType
 from reef.routing.lifecycle import PendingWrites
 from reef.routing.manifest import RoutingAdapter
 from reef.routing.selection import TargetSelector

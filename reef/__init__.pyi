@@ -6,7 +6,6 @@ from reef.control.scenario import Scenario
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, ReefError, Report, ReportValidationError, RequestType
-from reef.core.http.wire import ReportPayload, RequestHeaders, parse_request_headers
 from reef.core.version import __version__
 from reef.evaluation import (
     ActivationRule,
@@ -19,6 +18,7 @@ from reef.evaluation import (
     UpdateCandidate,
 )
 from reef.inference.interfaces import InferenceRuntime
+from reef.protocol.http.headers import ReportPayload, RequestHeaders, parse_request_headers
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY
 from reef.storage.scenario.records import RecordStore
 from reef.train import Jobs

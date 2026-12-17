@@ -4623,3 +4623,14 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
             assert (await finished(client, evaluation_id))["state"] == "finished"
 
     asyncio.run(run())
+
+
+def test_client_evaluation_types_have_one_definition() -> None:
+    from reef.core import evaluation
+    from reef.protocol.evaluation import calls, collection, requests, scores
+
+    assert evaluation.request_settings is requests.request_settings
+    assert evaluation.ArtifactEvaluationRequest is requests.ArtifactEvaluationRequest
+    assert evaluation.EvaluationCollection is collection.EvaluationCollection
+    assert evaluation.EvaluationCall is calls.EvaluationCall
+    assert evaluation.RolloutScores is scores.RolloutScores

@@ -8,8 +8,8 @@ from aiohttp import web
 
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.evaluation_reads import EvaluationReads
-from reef.core.evaluation import CALLERS, Caller
 from reef.core.http.payload import read_object
+from reef.protocol.evaluation.calls import CALLERS, Caller
 
 
 def caller_query(request: web.Request) -> Caller:
