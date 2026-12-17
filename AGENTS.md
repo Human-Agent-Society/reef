@@ -60,8 +60,9 @@ package, to find the owner of a change.
   `tests/contributing/test_codebase_structure.py` fails when the page, the
   diagram, the docstrings, or the imports disagree.
 - Services talk only through the work queues of the shared store. The recipe
-  command queue lives in `reef.protocol.recipe.commands`. Other queues still
-  define their `QueueContract` beside the code that runs their items. Each
+  command queue lives in `reef.protocol.recipe.commands`. Training jobs and
+  checks live in `reef.protocol.training.queues`. Other queues still define
+  their `QueueContract` beside the code that runs their items. Each
   payload, result and progress entry is a `Message` (`reef.protocol.message`).
   Build and read items only through the contract (`WorkKind.new_work`,
   `payload_of`, `result_of`, `progress_of`). Never read stored keys by hand. A

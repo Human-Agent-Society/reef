@@ -2,7 +2,7 @@ Work message catalog (proposed)
 ===============================
 
 This page defines the work messages that the proposed Data Service REST API
-carries. It preserves the current 11 queue names, 18 kind families and typed
+carries. It preserves the current 12 queue names, 19 kind families and typed
 payloads. It does not add REST endpoints to the running server.
 
 Use the `task protocol <openapi.yaml>`__ for submission, claims, leases,
@@ -104,6 +104,12 @@ of ``training_job:{component}``. The source calls this suffix ``component``;
 ``JobPayload.backend`` names the training backend, while its nullable
 ``component`` field names the scenario component. Do not replace one with the
 other. The API preserves these existing names.
+
+Use ``reef.protocol.training.queues.job_kind(backend)`` and ``check_kind(backend)``
+to select the two families. The message readers in ``reef.protocol.training.jobs``
+can inspect a job and its stored checkpoints without opening a data directory.
+A worker calls ``payload.training_job(job_id, scenario, data_store)`` when it
+needs the input files. This records the directory use in the store.
 
 The linked types own their serialization and business validation. ``EmptyMessage``
 means exactly ``{}``. An empty progress type does not require a worker to append
@@ -730,8 +736,8 @@ round-trip through the actual ``Message`` classes. That check establishes wire
 shape, not the existence of the example's artifacts, backends or tasks. The
 examples above are copied from those validated fragments.
 
-.. _CheckPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/train/service/messages.py#L391
-.. _CheckResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/train/service/messages.py#L430
+.. _CheckPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/jobs.py#L524
+.. _CheckResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/jobs.py#L563
 .. _DataExportRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/data/queue.py#L154
 .. _DataImportRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/data/queue.py#L92
 .. _DataSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/data/queue.py#L286
@@ -742,8 +748,8 @@ examples above are copied from those validated fragments.
 .. _HarnessSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/control/operations/harness_imports.py#L45
 .. _HarnessSyncResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/control/operations/harness_imports.py#L132
 .. _ItemCount: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/data/queue.py#L65
-.. _JobPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/train/service/messages.py#L70
-.. _JobResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/train/service/messages.py#L256
+.. _JobPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/jobs.py#L213
+.. _JobResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/jobs.py#L389
 .. _MadeSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/making.py#L239
 .. _ProducedSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/worker.py#L262
 .. _RecordSelection: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/worker.py#L91
@@ -759,7 +765,7 @@ examples above are copied from those validated fragments.
 .. _ServePayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/served_models.py#L190
 .. _ServeResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/served_models.py#L244
 .. _StartupReport: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/served_models.py#L277
-.. _StoredCheckpoint: https://github.com/Human-Agent-Society/reef/blob/main/reef/train/service/messages.py#L206
+.. _StoredCheckpoint: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/jobs.py#L339
 .. _TaskTemplateResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/evaluation/service/messages.py#L304
 .. _TaskWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/generating.py#L76
 .. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/training_request.py#L108

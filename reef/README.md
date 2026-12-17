@@ -60,7 +60,7 @@ The features: samples, training, evaluation, serving and agents.
     training pool.
   - `generator/`: the generator, a process that `reef serve` starts beside the services. It writes Harbor tasks, checks them and runs them.
 - **`train/`**: runs training. It sends the data of each job to a backend.
-  - `service/`: the training service.
+  - `service/`: runs training jobs and checks with the messages in `protocol/training/`.
   - `jobs/`: puts samples together into the data of one training job: the jobs class that a recipe writes.
   - `slime_backend/`: trains weights with Slime.
   - `tinker_backend/`: trains LoRA weights on Tinker.
@@ -99,7 +99,8 @@ Shared building blocks that the layers above use.
   the standard library and each other.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
-  - `training/`: training input selectors shared by recipe calls and request admission.
+  - `training/`: training input selectors, job and check messages, checkpoint progress, queue contracts
+    and worker metadata shared by Control, Data and Training.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: storage and record access contracts for one scenario.
   - `data/`: storage for the data items of each user.

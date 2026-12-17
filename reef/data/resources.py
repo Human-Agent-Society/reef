@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 
 from reef.core.values import JsonValue, require_text
 from reef.protocol.recipe.commands import INTERNAL_COMMANDS_PATH, RECIPE_COMMAND, RECIPE_COMMANDS
+from reef.protocol.training.queues import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
 
 
 @dataclass(frozen=True)
@@ -93,8 +94,8 @@ class Resource:
 
 
 RESOURCES = {
-    "jobs": Resource("/training/jobs", "job_id", "job", {}, "training_job:", "backend"),
-    "training_checks": Resource("/training/checks", "check_id", "check", {}, "training_check:", "backend"),
+    JOBS_QUEUE: Resource("/training/jobs", "job_id", "job", {}, JOB_PREFIX, "backend"),
+    CHECKS_QUEUE: Resource("/training/checks", "check_id", "check", {}, CHECK_PREFIX, "backend"),
     "training_requests": Resource("/training/requests", "request_id", "request", {}, "training_request:", "scenario"),
     "evaluations": Resource(
         "/evaluations",

@@ -24,6 +24,7 @@ from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.errors import ReefError
 from reef.core.messages import EmptyMessage, Message, MessageError, read_bool, read_texts
 from reef.execution.workers import ServiceWorker
+from reef.protocol.training.queues import CHECKS_QUEUE
 from reef.samples.service import (
     GENERATE_TASKS_KIND,
     RECORD_SELECTION_KIND,
@@ -34,7 +35,7 @@ from reef.samples.service import (
 from reef.storage.coordination.contracts import QueueContract, WorkKind
 from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
-from reef.train.service.worker import CHECKS_QUEUE, SCENARIO_DELETED_ERROR, archive_item_id, cancel_scenario_jobs
+from reef.train.service.worker import SCENARIO_DELETED_ERROR, archive_item_id, cancel_scenario_jobs
 
 logger = logging.getLogger(__name__)
 

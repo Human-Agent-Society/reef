@@ -1,6 +1,5 @@
-"""The training service: it runs training jobs through the ``jobs`` and ``training_checks`` work queues.
+"""The training service runs the jobs and checks declared in reef.protocol.training.queues.
 
-``worker`` holds the queue protocol (``JOBS_CONTRACT``, ``CHECKS_CONTRACT``), the ``JobQueueComponent`` that
-control's trainers submit jobs to, and the workers of the training service that run the jobs and answer the checks.
-``messages`` holds the payloads, results and progress entries of the two queues.
+``worker`` holds the component that Control submits jobs to and the workers that execute jobs and checks.
+``messages`` re-exports the message types from ``reef.protocol.training.jobs`` for existing callers.
 """

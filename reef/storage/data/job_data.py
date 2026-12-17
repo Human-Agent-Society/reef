@@ -41,9 +41,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Condition
-from typing import IO, Any, Literal, get_args
+from typing import IO, Any, get_args
 
 from reef.core.job_data import JobData, Sample, TaskFiles, TaskSample, sample_from_dict, sample_to_dict
+from reef.protocol.training import JobDataKind
 
 #: The format of the directories that ``write_job_data`` writes.
 JOB_DATA_FORMAT = 2
@@ -51,7 +52,6 @@ JOB_FILE = "job.json"
 SAMPLES_FILE = "samples.jsonl"
 #: The data store's segment store keeps the directory of the key ``k`` as ``job-data/<k>``.
 JOB_DATA_PREFIX = "job-data"
-JobDataKind = Literal["trajectory", "task"]
 
 
 def job_data_kind(data: JobData) -> JobDataKind | None:

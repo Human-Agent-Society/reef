@@ -28,8 +28,15 @@ from reef.data.wire import (
     verify_claim,
     verify_log_claim,
 )
-from reef.observability.base import ExperimentRun
 from reef.protocol.recipe.commands import RECIPE_COMMAND, RecipeCommandResult
+from reef.protocol.training.queues import (
+    ANSWER_READ_KEY,
+    ASKED_AT_KEY,
+    EXPERIMENT_METADATA_KEY,
+    JOBS_QUEUE,
+    STORED_CONTENT_KEY,
+    ExperimentRun,
+)
 from reef.samples.service.generating import GeneratedTasks, TaskWork
 from reef.samples.service.worker import TRIGGERS, SelectionProgress
 from reef.storage.coordination.contracts import QueueContract
@@ -55,24 +62,24 @@ def checked_metadata(contract: QueueContract, item: WorkItem, value: object) -> 
             key not in contract.metadata and not dynamic_trigger
         ):
             raise ValueError(f"metadata key {key!r} is not a worker annotation of {contract.name}")
-        if dynamic_trigger or key in {"asked_at", "background_poll_seconds"}:
+        if dynamic_trigger or key in {ASKED_AT_KEY, "background_poll_seconds"}:
             read_number({key: entry}, key)
         elif key in {"automatic_retries", "sandbox_requeue_count"}:
             read_int({key: entry}, key)
-        elif key in {"answer_read", "waits_for_retry"}:
+        elif key in {ANSWER_READ_KEY, "waits_for_retry"}:
             read_bool({key: entry}, key)
         elif key == "retry_stopped":
             if entry is not False:
                 read_int({key: entry}, key)
         elif key == "failure":
             read_text({key: entry}, key)
-        elif key == "stored_content":
+        elif key == STORED_CONTENT_KEY:
             read_texts({key: entry}, key)
         elif key == "progress" and contract.name == "samples":
             progress = SelectionProgress.from_json(object_value(entry, key))
             if progress.attempt != item.attempt_count:
                 raise WorkLeaseLostError("selection progress belongs to another attempt")
-        elif key == "experiment" and contract.name == "jobs" and entry is not None:
+        elif key == EXPERIMENT_METADATA_KEY and contract.name == JOBS_QUEUE and entry is not None:
             ExperimentRun.from_dict(object_value(entry, key))
         elif entry is not None:
             object_value(entry, key)

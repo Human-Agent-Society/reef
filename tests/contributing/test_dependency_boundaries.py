@@ -310,7 +310,18 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.tasks",
         ),
         "reef.storage.data.item_kinds": ("reef.core", "reef.storage.data.tasks"),
-        "reef.storage.data.job_data": ("reef.core", "reef.storage.data.segments"),
+        "reef.storage.data.job_data": (
+            "reef.core",
+            "reef.protocol.training.JobDataKind",
+            "reef.storage.data.segments",
+        ),
+        "reef.storage.data.training_job": (
+            "reef.core.job_data",
+            "reef.protocol.training.JobDataKind",
+            "reef.protocol.training.SourceCounts",
+            "reef.protocol.training.jobs",
+            "reef.storage.data.job_data",
+        ),
         "reef.storage.data.items": ("reef.core", "reef.storage.data.item_kinds", "reef.storage.data.tasks"),
         "reef.storage.data.sets": ("reef.core", "reef.storage.data.items", "reef.storage.data.tasks"),
         "reef.storage.data.metadata": (
@@ -328,6 +339,8 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         ),
         "reef.storage.data.store": (
             "reef.core",
+            "reef.protocol.training.jobs",
+            "reef.storage.data.training_job",
             "reef.storage.data.item_kinds",
             "reef.storage.data.items",
             "reef.storage.data.job_data",
@@ -671,7 +684,9 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-S",
             "-c",
             "import sys; import reef.protocol.message, reef.protocol.queue, reef.protocol.recipe, reef.protocol.training; "
-            "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', 'reef.control'})",
+            "import reef.protocol.training.jobs, reef.protocol.training.queues; "
+            "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', 'reef.control', "
+            "'reef.train', 'reef.observability', 'torch', 'ray', 'sqlalchemy'})",
         ],
         cwd=REPO_ROOT,
         check=True,
@@ -686,6 +701,9 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.protocol.queue",
             "reef.protocol.recipe.commands",
             "reef.protocol.recipe.snapshot",
+            "reef.protocol.training.JobDataKind",
+            "reef.protocol.training.SourceCounts",
+            "reef.protocol.training.jobs",
             "reef.storage",
         ),
         "execution/sandbox": (

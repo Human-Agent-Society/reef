@@ -32,6 +32,15 @@ from reef.evaluation.service.messages import (
     template_item_id,
 )
 from reef.evaluation.service.worker import rollout_of
+from reef.protocol.training.jobs import CheckPayload, JobCheckPayload, JobPayload
+from reef.protocol.training.queues import (
+    CHECKS_QUEUE,
+    FAILED_METRICS_KEY,
+    JOBS_QUEUE,
+    STORED_CONTENT_KEY,
+    JobMetadata,
+    check_kind,
+)
 from reef.samples.service.worker import TRIGGERS, RecordSelection, selection_key
 from reef.storage.coordination.served_models import ServeArtifactRequest
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, WorkConflictError, WorkItem, WorkQueue
@@ -39,8 +48,6 @@ from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.queue import DataExportRequest, DataImportRequest, DataSyncRequest
 from reef.storage.data.sync import data_sync_key
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
-from reef.train.service.messages import CheckPayload, JobCheckPayload, JobPayload
-from reef.train.service.worker import JobMetadata
 
 CONTRACTS = {contract.name: contract for contract in QUEUES}
 READS = ("read-batch", "changes", "search", "counts", "prefix-state-counts", "page")
@@ -84,7 +91,7 @@ def submit_task(
         raise PermissionError("the samples service may only request a record selection")
     contract = CONTRACTS[name].work_kind(kind)
     control_fields = {resource.id_field, "scenario", "available_at", "max_attempts", "ordering_key"}
-    if name == "training_checks":
+    if name == CHECKS_QUEUE:
         control_fields.add("backend")
     if len(resource.operations) > 1:
         control_fields.add("operation")
@@ -95,14 +102,14 @@ def submit_task(
     canonical = parsed.to_json()
     if isinstance(parsed, JobPayload):
         # These nullable fields have explicit defaults in the training job contract.
-        for field in ("component", "request", "previous_job_id", "train_from_artifact_id", "model"):
+        for field in JobPayload.nullable_fields:
             payload.setdefault(field, None)
     if canonical != payload:
         raise ValueError(f"unexpected or noncanonical fields for {resource.path}")
     if (
         isinstance(parsed, CheckPayload)
         and isinstance(parsed.check, JobCheckPayload)
-        and kind != f"training_check:{parsed.check.job.backend}"
+        and kind != check_kind(parsed.check.job.backend)
     ):
         raise ValueError("training backend does not match the check kind")
     if isinstance(parsed, DataImportRequest | DataExportRequest) and parsed.owner != scenario:
@@ -328,8 +335,8 @@ def producer_operation(
         allowed = set(CONTRACTS[name].metadata) - {
             "recovery",
             "agent_calls",
-            "stored_content",
-            "failed_metrics",
+            STORED_CONTENT_KEY,
+            FAILED_METRICS_KEY,
             "progress",
         }
         if name == "samples":
@@ -349,7 +356,7 @@ def producer_operation(
                 if not attempt.isdecimal() or not 1 <= int(attempt) <= item.attempt_count:
                     raise ValueError("agent call counts must refer to an existing attempt")
                 read_int(counts, attempt)
-        elif name == "jobs":
+        elif name == JOBS_QUEUE:
             JobMetadata.of(replace(item, metadata=updates))
         else:
             checked_metadata(CONTRACTS[name], item, updates)

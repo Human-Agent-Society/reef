@@ -1,17 +1,20 @@
-"""Training input selectors shared by recipe calls and training request admission.
+"""Training contracts shared by Control, Data and training workers.
 
-A request selects trajectory sets or benchmarks. Control resolves the selectors
-to sample IDs before it queues a training request.
+Requests select trajectory sets or benchmarks. Control resolves the selectors
+before it queues work. The jobs module defines the messages and checkpoints.
+The queues module defines work kinds, contracts and item metadata.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from reef.protocol.base import JsonValue
 from reef.protocol.message import MessageError
+
+JobDataKind = Literal["trajectory", "task"]
 
 
 @dataclass(frozen=True)
@@ -90,4 +93,14 @@ def request_sets(value: object) -> tuple[TrainingSource, ...]:
     return tuple(sets)
 
 
-__all__ = ["TrainingSource", "command_sets", "request_sets"]
+SourceCounts = tuple[tuple[TrainingSource, int], ...]
+
+
+def source_fields(counts: SourceCounts) -> dict[str, JsonValue]:
+    """Omit sources for an older request with no saved selection."""
+    if not counts:
+        return {}
+    return {"sources": [{**source.to_json(), "count": count} for source, count in counts]}
+
+
+__all__ = ["JobDataKind", "SourceCounts", "TrainingSource", "command_sets", "request_sets", "source_fields"]
