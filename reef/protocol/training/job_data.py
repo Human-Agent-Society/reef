@@ -28,34 +28,6 @@ from reef.protocol.training.requests import TrainingRequest
 
 
 @dataclass(frozen=True)
-class WrittenSamples:
-    """The samples of one job that its ``JobData`` does not hold, because they are already in its data directory.
-
-    Values: ``kind`` is the one kind of every sample, or None when the job has no sample. ``count`` is their
-    number, a non-negative int, and it is 0 exactly when ``kind`` is None.
-
-    Purpose: the training pipeline sets ``JobData.written_samples`` when it writes a job's samples in batches, so
-    that it holds one batch and not the job (``reef.control.trainers.pipeline``). ``Jobs.job_parameters`` reads the kind
-    from it, since it cannot read the samples.
-    """
-
-    kind: SampleKind | None
-    count: int
-
-    def __post_init__(self) -> None:
-        if self.kind is not None and self.kind not in SAMPLE_KINDS:
-            raise ValueError(f"WrittenSamples.kind must be one of {SAMPLE_KINDS} or None")
-        if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 0:
-            raise ValueError("WrittenSamples.count must be a non-negative int")
-        if (self.count == 0) != (self.kind is None):
-            raise ValueError("WrittenSamples.count is 0 exactly when its kind is None")
-
-    def to_dict(self) -> dict[str, Any]:
-        """``{kind, count}``: the value as JSON values, which ``JobData.to_dict`` holds under ``written_samples``."""
-        return {"kind": self.kind, "count": self.count}
-
-
-@dataclass(frozen=True)
 class JobData:
     """The data of one training job: an ID, the samples in order, and the training request, if any.
 
@@ -66,9 +38,6 @@ class JobData:
     the order of the jobs class; it can be empty, for a harness step
     that runs a request with no held samples. ``request`` is the training request that
     the data carries, or None. The constructor refuses other sample types.
-    ``written_samples`` is None for data that holds its samples. Otherwise the samples are in the job's data
-    directory already, ``samples`` is empty, and it describes them (``WrittenSamples``): only the training
-    pipeline writes a job's samples in batches, and only for a stage that builds job data in batches.
     Purpose: ``Jobs.make_job_data`` makes it, and the training component
     (``TrainingJob.data``) or the harness backend reads it. The consuming
     algorithm decides which sample kinds it supports and refuses the others
@@ -82,7 +51,6 @@ class JobData:
     data_id: str
     samples: tuple[Sample, ...] = ()
     request: TrainingRequest | None = field(default=None, kw_only=True)
-    written_samples: WrittenSamples | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.data_id, str) or not self.data_id:
@@ -94,22 +62,15 @@ class JobData:
         for index, sample in enumerate(self.samples):
             if not isinstance(sample, (TrajectorySample, TaskSample)):
                 raise TypeError(f"JobData.samples[{index}] must be a TrajectorySample or TaskSample")
-        if self.written_samples is not None:
-            if not isinstance(self.written_samples, WrittenSamples):
-                raise TypeError("JobData.written_samples must be a WrittenSamples or None")
-            if self.samples:
-                raise ValueError("JobData holds its samples or names the written ones, not both")
 
     @property
     def sample_count(self) -> int:
-        """The number of samples of the job, whether the data holds them or names the written ones."""
-        return self.written_samples.count if self.written_samples is not None else len(self.samples)
+        """The number of samples of the job, in the order chosen by the recipe."""
+        return len(self.samples)
 
     @property
     def sample_kind(self) -> SampleKind | None:
         """The one kind of the job's samples, or None when it has none; ``ValueError`` for data that holds both."""
-        if self.written_samples is not None:
-            return self.written_samples.kind
         kinds: set[SampleKind] = {
             "task" if isinstance(sample, TaskSample) else "trajectory" for sample in self.samples
         }
@@ -127,8 +88,6 @@ class JobData:
         """
         samples = [sample_to_dict(sample) for sample in self.samples]
         value: dict[str, Any] = {"data_id": self.data_id, "samples": samples, "request": self.request_to_dict()}
-        if self.written_samples is not None:
-            value["written_samples"] = self.written_samples.to_dict()
         return value
 
     def request_to_dict(self) -> dict[str, Any] | None:
@@ -157,12 +116,12 @@ class JobData:
                 if request_value is None
                 else TrainingRequest.from_json(request_value, request_id=request_value["id"])
             )
-            written = value.get("written_samples")
+            if value.get("written_samples") is not None:
+                raise ValueError("read a written batch summary with StoredJobData.from_dict")
             return cls(
                 value["data_id"],
                 tuple(samples),
                 request=request,
-                written_samples=None if written is None else WrittenSamples(written["kind"], written["count"]),
             )
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"malformed job data: {exc!r}") from exc
@@ -268,7 +227,6 @@ __all__ = [
     "TaskFiles",
     "TaskSample",
     "TrajectorySample",
-    "WrittenSamples",
     "check_record_ids",
     "sample_from_dict",
     "sample_to_dict",

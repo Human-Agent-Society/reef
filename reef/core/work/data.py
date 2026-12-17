@@ -16,9 +16,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, Self, get_args
 
+from reef.core.messages import Message, MessageError, read_int, read_text
 from reef.core.work.queue import EmptyMessage, QueueContract, WorkKind
 from reef.protocol.base import JsonValue
-from reef.protocol.message import Message, MessageError, read_int, read_text
 
 ItemKind = Literal["trajectory", "task", "record", "artifact"]
 ITEM_KINDS: tuple[ItemKind, ...] = get_args(ItemKind)

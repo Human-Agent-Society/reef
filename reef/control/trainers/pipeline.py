@@ -85,14 +85,14 @@ from reef.control.recipe.runs import RUNS_KEY, STATE_KEY, StepRunner, with_runs
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
 from reef.control.trainers.procedure import CALLS, ProcedureTransitions
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
-from reef.core.job_data import JobOutcome, SampleKind, WrittenSamples
+from reef.core.job_data import JobOutcome, SampleKind
 from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
+from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.values import JsonValue
 from reef.execution.jobs import Failed
 from reef.observability import ExperimentLogger
-from reef.protocol.training.requests import TrainingRequest
 from reef.samples import NoSamples, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
@@ -107,7 +107,7 @@ from reef.samples.generated_tasks.training import TASK_STORE_NAME, readable_task
 from reef.samples.service import QueuedSampleSets, Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data.job_data import JobDataRef, SampleBatches
+from reef.storage.data.job_data import JobDataRef, SampleBatches, StoredJobData, WrittenSamples
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.data_service import DataServiceReads
@@ -1234,7 +1234,7 @@ class TrainingPipeline:
             self.reserved_sample_ids = written.reserved_sample_ids
             self.pending_parameters = written.parameters
             self.pending_directory = written.directory
-            return JobData(data_id, (), request=request, written_samples=written.samples)
+            return StoredJobData(data_id, (), request=request, written_samples=written.samples)
         start = self.start_job(TrainingRequested(request))
         if start is None:
             raise ValueError(f"the recipe planned no job for training request {request.id!r}")
@@ -1254,7 +1254,7 @@ class TrainingPipeline:
         self.written_request = WrittenRequestJobData(
             request.id, identity, directory, self.reserved_sample_ids, written_samples, start.parameters
         )
-        return JobData(data_id, (), request=request, written_samples=written_samples)
+        return StoredJobData(data_id, (), request=request, written_samples=written_samples)
 
     def acknowledge(self, data_id: str) -> frozenset[str]:
         """The commit that submits the job data's job consumed it: return the consumed IDs, ``sample:<id>`` for each

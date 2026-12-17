@@ -5,7 +5,7 @@ from typing import Any
 
 from reef.core.http.data import closed_fields, number_value, object_value, text_value
 from reef.core.http.wire import ReportPayload, parse_request_headers, with_request_tags
-from reef.protocol.message import read_optional_text, read_text, read_texts
+from reef.core.messages import read_optional_text, read_text, read_texts
 from reef.protocol.records import AgentRecord, RequestType
 
 

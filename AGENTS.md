@@ -64,7 +64,7 @@ package, to find the owner of a change.
   object in `reef/core/work/catalog.py`. Data uses this catalog for dispatch
   and the services reference. Keep storage, execution and lease management
   in the services. Each payload, result and progress entry is a `Message`
-  (`reef.protocol.message`). Reserve `reef.protocol` for values and interfaces
+  (`reef.core.messages`). Reserve `reef.protocol` for values and interfaces
   that extension authors or API callers use directly. Keep transport, service
   coordination and persisted layouts in their owning packages.
   Build and read items only through the contract (`WorkKind.new_work`,

@@ -11,11 +11,12 @@ from tests.support.trainers import give_requests
 from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
+from reef.core import training_request as requests
 from reef.core.messages import MessageError
 from reef.core.requirements import parse_requires
 from reef.core.training_request import TrainingRequest
 from reef.core.work import requests as work_requests
-from reef.protocol.training import requests, requirements
+from reef.protocol.training import requirements
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.records import RecordConflictError

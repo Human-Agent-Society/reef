@@ -8,8 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Self, cast, get_args
 
-from reef.protocol.base import JsonValue, object_copy, require_text
-from reef.protocol.message import (
+from reef.core.messages import (
     Message,
     MessageError,
     read_bool,
@@ -19,6 +18,7 @@ from reef.protocol.message import (
     read_optional_text,
     read_text,
 )
+from reef.protocol.base import JsonValue, object_copy, require_text
 
 
 def check_digest(value: str, key: str) -> None:

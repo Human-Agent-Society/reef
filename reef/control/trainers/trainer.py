@@ -29,19 +29,19 @@ from reef.core.plugins import PluginConfigError
 from reef.core.recipe_commands import RecipeCommandResult
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report
+from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.values import JsonValue
 from reef.core.work.commands import RECIPE_COMMAND
 from reef.core.work.samples import ProducedSamples
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
-from reef.protocol.training.requests import TrainingRequest
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service import Selection
 from reef.samples.service.records import TrainerRecords
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data.job_data import JobDataRef
+from reef.storage.data.job_data import JobDataRef, StoredJobData
 from reef.storage.data.tasks import TaskReads, TaskStorage
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import used_record, used_records
@@ -565,7 +565,7 @@ class Trainer:
         """The job data directory that the pipeline wrote for the reserved data, or None when that data holds its
         own samples. The job loop submits the job with it and writes no directory again."""
         data = self.pending_job_data
-        if data is None or data.written_samples is None:
+        if not isinstance(data, StoredJobData):
             return None
         return self._pipeline.pending_directory
 
@@ -911,7 +911,7 @@ class Trainer:
             failure = None if data.request is None else self._pipeline.request_failure(data.request.id)
             if data.request is not None and failure is not None:
                 # Committed without a job: the failed request is consumed alone and the catalog row names why.
-                result = self.skip_failed_request(data, data.request, failure)
+                result = self.skip_failed_request(data, data.request.id, failure)
             else:
                 try:
                     result = (
@@ -960,14 +960,14 @@ class Trainer:
         data = self.reserve_job()
         return None if data is None else self.submit_job(data, train_from_artifact_id=train_from_artifact_id)
 
-    def skip_failed_request(self, data: JobData, request: TrainingRequest, error: str) -> TrainingCommit:
+    def skip_failed_request(self, data: JobData, request_id: str, error: str) -> TrainingCommit:
         """Consume the request alone; the samples of its job data stay untrained."""
         with self._lock:
             pending = self.pending_commit
             if not isinstance(pending, JobDataReservation) or pending.data_id != data.data_id:
                 raise RuntimeError("trainer reservation changed while its request was being skipped")
             self._pipeline.release_job_data(data.data_id)
-            self.pending_commit = replace(pending, consumed_ids=self._pipeline.discard_request(request.id))
+            self.pending_commit = replace(pending, consumed_ids=self._pipeline.discard_request(request_id))
         return TrainingCommit(dict(self._state), {"skipped": "request failed", "error": error})
 
     def reserve_job_data(self, automatic_jobs: bool = True) -> JobData | None:

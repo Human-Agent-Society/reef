@@ -23,7 +23,7 @@ from reef.artifact import SnapshotRef
 from reef.control.trainers.pipeline import REQUEST_BATCH_SAMPLES, PipelineStores, TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
-from reef.core.job_data import JobOutcome, WrittenSamples
+from reef.core.job_data import JobOutcome
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
@@ -45,7 +45,7 @@ from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.items import NewItem
-from reef.storage.data.job_data import job_data_key
+from reef.storage.data.job_data import StoredJobData, WrittenSamples, job_data_key
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
@@ -1005,6 +1005,8 @@ def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
     assert max(held) <= REQUEST_BATCH_SAMPLES, "every read holds one small batch of samples at a time"
     assert sum(held) == 2 * len(names), "the recipe's plan and the written rows each read the samples once"
     assert data.samples == (), "the rows are written, so the data holds none of them"
+    assert isinstance(data, StoredJobData)
+    assert StoredJobData.from_dict(data.to_dict()) == data
     assert data.written_samples == WrittenSamples("trajectory", len(names))
     assert (data.sample_count, data.sample_kind) == (len(names), "trajectory")
     # The job's parameters come from the kind of the written samples, which the data no longer holds.

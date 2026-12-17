@@ -2,7 +2,7 @@
 
 A ``QueueContract`` is the whole protocol of one queue of the shared store. It names the queue, the services that add
 items to it and the services that take them, and, for each kind of item, the message types of the payload, the
-result and the progress entries (``reef.protocol.message``). Producers build items with ``WorkKind.new_work``, and
+result and the progress entries (``reef.core.messages``). Producers build items with ``WorkKind.new_work``, and
 readers parse stored items with ``WorkKind.payload_of``, ``result_of`` and ``progress_of``, so that each stored
 object has one parser.
 
@@ -16,27 +16,10 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import combinations
-from typing import Any, Generic, Literal, Self, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
+from reef.core.messages import EmptyMessage, Message, MessageError
 from reef.protocol.base import JsonValue, require_text
-from reef.protocol.message import Message, MessageError
-
-
-@dataclass(frozen=True)
-class EmptyMessage(Message):
-    """The message of a payload or result that holds nothing: the JSON object ``{}``.
-
-    Purpose: queues whose item says everything by its scenario, kind and ID, such as a scenario delete. ``from_json``
-    accepts any object and ignores its keys, so that an item that once held keys still parses.
-    """
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls()
-
 
 #: The state of a work item. ``finished`` and ``failed`` are final.
 WorkState = Literal["queued", "assigned", "running", "finished", "failed"]

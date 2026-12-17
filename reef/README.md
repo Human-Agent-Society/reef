@@ -93,6 +93,7 @@ Shared building blocks that the layers above use.
   - `evaluation/`: rollout execution, evaluation requests, collection results, captured calls and candidate selection.
   - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
     It also provides web server setup, authentication, CORS and error responses.
+  `messages.py` validates service messages. `training_request.py` adds resolved sample IDs and client context.
   - `work/`: internal messages and queue declarations, grouped by domain. `queue.py` defines work items,
     kinds and contracts. Data and the service reference share the index in `catalog.py`.
   - `reports/`: shared report subclasses and loading of configured reports.
@@ -107,7 +108,7 @@ Shared building blocks that the layers above use.
   - `training/`: input selectors, requests, job data and outcomes.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: commit records, recovery and record access for one scenario.
-  - `data/`: user data items and the files of each training job.
+  - `data/`: user data items and training job directories and their batch summaries.
   - `coordination/`: the shared work queues, served models and the control lease.
   - `sql/`: the SQLite and PostgreSQL code, in one subpackage for each of the three stores.
 - **`artifact/`**: stores each published version of the weights or the harness.

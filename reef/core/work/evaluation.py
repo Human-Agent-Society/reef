@@ -15,17 +15,7 @@ from typing import Self, cast
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation import LEGACY_SANDBOX_KEY, PolicyModel, RolloutScore
-from reef.core.work.harnesses import TreeHarnessSpec
-from reef.core.work.images import PreparedImage, prepared_images_from_json
-from reef.core.work.inference import (
-    SERVE_ARTIFACT_KIND,
-    SERVE_ARTIFACT_KIND_CONTRACT,
-    SERVING_QUEUE,
-    ServeArtifactRequest,
-)
-from reef.core.work.queue import EmptyMessage, NewWork, QueueContract, WorkItem, WorkKind
-from reef.protocol.base import JsonValue, require_text
-from reef.protocol.message import (
+from reef.core.messages import (
     Message,
     MessageError,
     read_bool,
@@ -38,6 +28,16 @@ from reef.protocol.message import (
     read_string,
     read_text,
 )
+from reef.core.work.harnesses import TreeHarnessSpec
+from reef.core.work.images import PreparedImage, prepared_images_from_json
+from reef.core.work.inference import (
+    SERVE_ARTIFACT_KIND,
+    SERVE_ARTIFACT_KIND_CONTRACT,
+    SERVING_QUEUE,
+    ServeArtifactRequest,
+)
+from reef.core.work.queue import EmptyMessage, NewWork, QueueContract, WorkItem, WorkKind
+from reef.protocol.base import JsonValue, require_text
 from reef.protocol.samples import FILES_DIGEST_PATTERN
 
 #: The queue of evaluations and their rollouts.

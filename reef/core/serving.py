@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from typing import Literal, get_args
 from urllib.parse import urlparse
 
+from reef.core.messages import MessageError
 from reef.protocol.base import require_text
-from reef.protocol.message import MessageError
 
 #: The phases of an artifact's startup, in their order (RFC #1283): ``prepare`` (the serving work waits, deploys the
 #: engine, and converts or quantizes the weights), ``start`` (a machine and the weights) and ``load`` (GPU memory,

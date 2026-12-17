@@ -12,6 +12,19 @@ class ReefError(Exception):
     """Base class for all Reef-raised exceptions."""
 
 
+class MessageError(ReefError, ValueError):
+    """A stored JSON object is not a valid message: a key is missing, or its value has the wrong type or range.
+
+    Values: ``key`` is the JSON key that the error names, or None for an error that names no one key, such as a
+    value that is not a JSON object. The text of the error explains the fault to a person. The text may change
+    without notice: code and tests depend on the class and on ``key`` (RFC #2188).
+    """
+
+    def __init__(self, message: str, *, key: str | None = None) -> None:
+        super().__init__(message)
+        self.key = key
+
+
 def require_text(value: object, name: str) -> str:
     """``value`` when it is a non-empty string without surrounding spaces; else ``ValueError`` naming ``name``."""
     if not isinstance(value, str) or not value or value != value.strip():

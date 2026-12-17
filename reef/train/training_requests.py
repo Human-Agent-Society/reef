@@ -1,4 +1,4 @@
-"""File, cancel and settle the requests defined in reef.protocol.training.requests (RFC #1054).
+"""File, cancel and settle the requests defined in reef.core.training_request (RFC #1054).
 
 A training request (``POST /reef/train``) is control's work, not an observed record. Each request is one item
 of the ``training_requests`` work queue (``reef.storage.coordination.work_queue``):
@@ -20,6 +20,7 @@ import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from reef.core.training_request import TrainingRequest
 from reef.core.work.requests import (
     REQUEST_CANCELLED_ERROR,
     REQUEST_FAILURE_KEY,
@@ -33,7 +34,6 @@ from reef.core.work.requests import (
     request_work,
     training_request_kind,
 )
-from reef.protocol.training.requests import TrainingRequest
 from reef.storage.coordination.work_queue import WorkConflictError, WorkItem, WorkQueue
 from reef.storage.scenario.records import RecordConflictError
 

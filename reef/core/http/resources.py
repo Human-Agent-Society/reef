@@ -14,6 +14,7 @@ from types import MappingProxyType
 
 from reef.core.http.commands import INTERNAL_COMMANDS_PATH
 from reef.core.http.routes import Route, check_routes
+from reef.core.messages import read_texts
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
 from reef.core.work.data import (
@@ -39,7 +40,6 @@ from reef.core.work.samples import GENERATE_TASKS_KIND, MAKE_SAMPLES_KIND, RECOR
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE
 from reef.core.work.training import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
 from reef.protocol.base import JsonValue, require_text
-from reef.protocol.message import read_texts
 
 
 @dataclass(frozen=True)
