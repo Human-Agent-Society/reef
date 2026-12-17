@@ -32,6 +32,7 @@ from typing import Any, ClassVar, Literal
 
 from reef_client.client import ReefClient, ReefClientError
 from reef_client.provider_protocol import ANTHROPIC_CLIENT_HEADERS
+from reef_client.serve import Exchange
 
 from recipes.beta.autoenvscaling.sources import SESSION_BUDGET_CHARS, SessionSource, render_session
 from reef.core.prompts import untrusted_text
@@ -544,15 +545,19 @@ class RecordingGateway(AgentGateway):
             value = client.headers.get(name)
             if value:
                 headers[name] = value
-        exchange = self.forward(
+
+        def record(exchange: Exchange) -> None:
+            # The receipt is the header of a buffered answer, or the ``reef`` object of a stream's terminal event.
+            self.calls.record({"status": exchange.status, "receipt": exchange.receipt})
+
+        self.forward(
             client,
             f"{self.binding.base_url.rstrip('/')}{route}",
             headers,
             {**payload, "model": self.binding.model},
             timeout_s=self.binding.timeout_s,
+            answered=record,
         )
-        # The receipt is the header of a buffered answer, or the ``reef`` object of a stream's terminal event.
-        self.calls.record({"status": exchange.status, "receipt": exchange.receipt})
 
 
 class AgentTools(AgentTool):

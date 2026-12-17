@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -204,3 +205,24 @@ def test_a_binding_that_does_not_answer_is_a_502_and_no_captured_call():
     assert entry["status"] == 502
     assert calls.notes[0][2] is True and "answered 502" in calls.notes[0][1]
     assert turns.turns == []
+
+
+class SlowCalls(Calls):
+    """Calls whose record takes a moment, as a record that goes to a store does."""
+
+    def record(self, entry: Mapping[str, Any]) -> None:
+        time.sleep(0.2)
+        super().record(entry)
+
+
+def test_a_call_is_recorded_when_the_agent_has_its_answer(provider):
+    calls, turns = SlowCalls(cap=4), Turns()
+    gateway = AgentGateway(ModelBinding(provider, "bound", "provider-key", api="openai"), calls, observer=turns)
+    gateway.start()
+    try:
+        # A step reads the record when its agent's request returns: the call must be there, buffered or streamed.
+        for count, stream in enumerate([False, True], start=1):
+            assert post(f"{gateway.base_url}/v1/chat/completions", {"messages": [], "stream": stream})[0] == 200
+            assert (len(calls.entries), len(turns.turns)) == (count, count)
+    finally:
+        gateway.stop()
