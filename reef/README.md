@@ -100,7 +100,7 @@ Shared building blocks that the layers above use.
   defines serving requests, routes and inference ownership. Protocol modules import only the standard library
   and each other.
   - `evaluation/`: rollout and template messages, policy values, scores, image descriptors and harness inputs.
-  - `http/`: HTTP routes, Data collections and operation names for the queue contracts.
+  - `http/`: HTTP routes, Data collections, queue operations and their response formats.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
   - `samples/`: trajectory and task values, record selection, sample creation and task generation messages.

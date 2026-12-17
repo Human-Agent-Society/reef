@@ -440,3 +440,36 @@ def test_data_routes_and_legacy_resources_share_one_definition() -> None:
         check_resources({**HTTP_RESOURCES, "jobs": replace(HTTP_RESOURCES["jobs"], prefix="other:")})
     with pytest.raises(ValueError, match="wrong operations"):
         check_resources({**HTTP_RESOURCES, "evaluations": replace(HTTP_RESOURCES["evaluations"], operations={})})
+
+
+def test_data_client_paths_match_every_server_action() -> None:
+    from reef.protocol.http import data
+    from reef.protocol.http.resources import DATA_ROUTES, ROOT, data_path
+
+    assert task_response is data.task_response
+    assert work_item is data.work_item
+    for endpoint, name, action in DATA_ROUTES:
+        if "{" in endpoint.path:
+            identifier = endpoint.path.split("{")[1].split("}")[0]
+            assert ROOT + data_path(name, action, "a%2Fb") == endpoint.path.format(**{identifier: "a%2Fb"})
+            with pytest.raises(ValueError, match="escaped identifier"):
+                data_path(name, action, "a/b")
+        else:
+            assert ROOT + data_path(name, action) == endpoint.path
+    assert data.response_schemas()["Claim"]["required"] == ["incarnation", "attempt", "worker_id", "token"]
+
+
+def test_data_access_requires_public_command_admission_and_separates_sample_consumers() -> None:
+    from reef.protocol.catalog import data_access
+    from reef.protocol.samples.queues import MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND
+
+    assert not data_access("control", "recipe_commands", "submit", {})
+    assert not data_access("control", "jobs", "unknown", {})
+    assert not data_access("training", "records", "list", {})
+    assert data_access("control", "records", "list", {})
+    for role, allowed, refused in (
+        ("control", RECORD_SELECTION_KIND, MAKE_SAMPLES_KIND),
+        ("samples", MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND),
+    ):
+        assert data_access(role, "samples", "claims", {"operations": [allowed]})
+        assert not data_access(role, "samples", "claims", {"operations": [allowed, refused]})

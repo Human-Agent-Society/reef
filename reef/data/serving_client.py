@@ -11,6 +11,7 @@ from collections.abc import Collection, Mapping
 
 from reef.core.values import JsonValue
 from reef.data.client import RemoteWorkQueue
+from reef.protocol.http.resources import data_path
 from reef.protocol.inference import INFERENCE_OWNER_QUEUE, ScenarioModel, ScheduledStop, ServedArtifact, ServePayload
 from reef.storage.coordination.served_models import ServedModelsWriter
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError
@@ -35,7 +36,7 @@ class RemoteServedModels(ServedModelsWriter):
         return {"owner_id": owner.id, "claim": credential}
 
     def current_request(self, scenario: str) -> WorkItem | None:
-        response = self.queue.request_json("POST", "/serving/current-request", {"scenario": scenario})
+        response = self.queue.request_json("POST", data_path("serving", "current-request"), {"scenario": scenario})
         if response is None or "current" not in response:
             raise ValueError("serving response must contain current")
         current = response["current"]
@@ -54,7 +55,7 @@ class RemoteServedModels(ServedModelsWriter):
     ) -> WorkItem:
         response = self.queue.request_json(
             "POST",
-            "/serving/request",
+            data_path("serving", "request"),
             {
                 "scenario": scenario,
                 "configuration": payload.to_json(),
@@ -80,7 +81,7 @@ class RemoteServedModels(ServedModelsWriter):
         _item, credential = self.queue.held_claim(item.queue, item.id, worker_id, item)
         response = self.queue.request_json(
             "POST",
-            "/serving/publish",
+            data_path("serving", "publish"),
             {
                 "serving_request_id": item.id,
                 "claim": credential,
@@ -104,7 +105,7 @@ class RemoteServedModels(ServedModelsWriter):
         _item, credential = self.queue.held_claim(item.queue, item.id, worker_id, item)
         response = self.queue.request_json(
             "POST",
-            "/serving/complete-stop",
+            data_path("serving", "complete-stop"),
             {
                 "serving_request_id": item.id,
                 "claim": credential,
@@ -125,7 +126,7 @@ class RemoteServedModels(ServedModelsWriter):
     ) -> None:
         self.queue.request_json(
             "POST",
-            "/serving/recover",
+            data_path("serving", "recover"),
             {
                 "owner": self.owner_claim(owner, worker_id),
                 "retained_routes": [model.to_json() for model in kept],

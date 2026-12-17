@@ -15,7 +15,15 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.recipe_snapshot import read_command_receipt
 from reef.core.messages import read_bool, read_int, read_number, read_optional_text, read_text, read_texts
 from reef.core.values import JsonValue, canonical_json
-from reef.data.wire import (
+from reef.data.wire import verify_claim, verify_log_claim
+from reef.protocol.catalog import CONTRACTS
+from reef.protocol.evaluation.queues import (
+    AGENT_CALLS_METADATA,
+    RETRY_STOP_METADATA,
+    RETRY_WAIT_METADATA,
+    SANDBOX_REQUEUE_COUNT_METADATA,
+)
+from reef.protocol.http.data import (
     closed_fields,
     object_value,
     optional_time,
@@ -23,15 +31,6 @@ from reef.data.wire import (
     task_incarnation,
     task_response,
     utc_time,
-    verify_claim,
-    verify_log_claim,
-)
-from reef.protocol.catalog import CONTRACTS
-from reef.protocol.evaluation.queues import (
-    AGENT_CALLS_METADATA,
-    RETRY_STOP_METADATA,
-    RETRY_WAIT_METADATA,
-    SANDBOX_REQUEUE_COUNT_METADATA,
 )
 from reef.protocol.http.resources import RESOURCES
 from reef.protocol.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND

@@ -22,8 +22,8 @@ import httpx
 
 from reef.core.errors import ReefError
 from reef.core.values import JsonValue, require_integer, require_text, strict_json_object
-from reef.data.wire import log_line, parse_log_line, task_incarnation, utc_time, work_item
-from reef.protocol.http.resources import RESOURCES, ROOT, Resource
+from reef.protocol.http.data import CLAIM_FIELDS, log_line, parse_log_line, task_incarnation, utc_time, work_item
+from reef.protocol.http.resources import RESOURCES, ROOT, Resource, data_path
 from reef.protocol.training.queues import JOBS_QUEUE
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import (
@@ -214,17 +214,23 @@ class RemoteWorkQueue(WorkQueue):
             raise ValueError("the queue has no registered domain resource")
         return resource
 
-    def item_path(self, queue: str, item_id: str) -> str:
+    def collection_path(self, queue: str, action: str) -> str:
+        """Resolve an action only after validating the registered queue name."""
+        self.resource(queue)
+        return data_path(queue, action)
+
+    def item_path(self, queue: str, item_id: str, action: str = "read") -> str:
         """The escaped path of one item."""
         check_path_identifier(item_id, "item_id")
-        return f"{self.resource(queue).path}/{quote(item_id, safe='')}"
+        self.resource(queue)
+        return data_path(queue, action, quote(item_id, safe=""))
 
     def response_item(self, value: object) -> WorkItem:
         """Decode a lossless item response and retain any private assignment credential."""
         item = work_item(value)
         if isinstance(value, dict) and isinstance(value.get("lease"), dict):
             lease = value["lease"]
-            credential = {name: lease[name] for name in ("token", "incarnation", "attempt", "worker_id")}
+            credential = {name: lease[name] for name in CLAIM_FIELDS}
             worker = credential["worker_id"]
             if not isinstance(worker, str) or worker != item.worker_id or credential["attempt"] != item.attempt_count:
                 raise ValueError("a queue response has an inconsistent lease")
@@ -312,7 +318,7 @@ class RemoteWorkQueue(WorkQueue):
     def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
         value = self.request_json(
             "POST",
-            "/maintenance/retention",
+            data_path("maintenance", "retention"),
             {
                 "finished_before": utc_time(finished_before),
                 "keep": {self.resource(queue).path: list(ids) for queue, ids in (keep or {}).items()},
@@ -335,11 +341,10 @@ class RemoteWorkQueue(WorkQueue):
         now: float | None = None,
         run_scope: str | None = None,
     ) -> WorkItem | None:
-        path = self.resource(queue).path
         resource = self.resource(queue)
         value = self.request_json(
             "POST",
-            path + "/claim",
+            self.collection_path(queue, "claims"),
             {
                 "worker_id": worker_id,
                 resource.filter_field: [resource.operation(kind) for kind in kinds],
@@ -365,7 +370,7 @@ class RemoteWorkQueue(WorkQueue):
         return self.response_item(
             self.request_json(
                 "POST",
-                self.item_path(queue, item_id) + "/heartbeat",
+                self.item_path(queue, item_id, "heartbeat"),
                 {
                     "claim": credential,
                     "lease_seconds": self.lease_seconds,
@@ -384,7 +389,7 @@ class RemoteWorkQueue(WorkQueue):
     ) -> WorkItem:
         _, credential = self.held_claim(queue, item_id, worker_id, claim)
         return self.response_item(
-            self.request_json("POST", self.item_path(queue, item_id) + "/start", {"claim": credential})
+            self.request_json("POST", self.item_path(queue, item_id, "start"), {"claim": credential})
         )
 
     def append_progress(
@@ -403,7 +408,7 @@ class RemoteWorkQueue(WorkQueue):
         return self.response_item(
             self.request_json(
                 "POST",
-                self.item_path(queue, item_id) + "/progress",
+                self.item_path(queue, item_id, "progress"),
                 {
                     "claim": credential,
                     "number": number,
@@ -427,7 +432,7 @@ class RemoteWorkQueue(WorkQueue):
         return self.response_item(
             self.request_json(
                 "POST",
-                self.item_path(queue, item_id) + "/complete",
+                self.item_path(queue, item_id, "complete"),
                 {
                     "claim": credential,
                     "result": dict(result),
@@ -455,7 +460,7 @@ class RemoteWorkQueue(WorkQueue):
         }
         if metadata:
             body["metadata"] = dict(metadata)
-        return self.response_item(self.request_json("POST", self.item_path(queue, item_id) + "/fail", body))
+        return self.response_item(self.request_json("POST", self.item_path(queue, item_id, "fail"), body))
 
     def give_back(
         self,
@@ -483,7 +488,7 @@ class RemoteWorkQueue(WorkQueue):
         }
         if available_at is not None:
             body["available_at"] = utc_time(available_at)
-        return self.response_item(self.request_json("POST", self.item_path(queue, item_id) + "/release", body))
+        return self.response_item(self.request_json("POST", self.item_path(queue, item_id, "release"), body))
 
     def cancel(self, queue: str, item_id: str, error: str) -> WorkItem | None:
         item = self.read(queue, item_id)
@@ -491,7 +496,7 @@ class RemoteWorkQueue(WorkQueue):
             return None
         value = self.request_json(
             "POST",
-            self.item_path(queue, item_id) + "/cancel",
+            self.item_path(queue, item_id, "cancel"),
             {
                 **self.producer_body(item),
                 "reason": error,
@@ -506,7 +511,7 @@ class RemoteWorkQueue(WorkQueue):
         return self.response_count(
             self.request_json(
                 "POST",
-                self.resource(queue).path + "/cancel-batch",
+                self.collection_path(queue, "cancel-batch"),
                 {
                     "ids": list(item_ids),
                     "reason": error,
@@ -526,7 +531,7 @@ class RemoteWorkQueue(WorkQueue):
             return None
         value = self.request_json(
             "POST",
-            self.item_path(queue, item_id) + "/failure-annotation",
+            self.item_path(queue, item_id, "failure-annotation"),
             {
                 **self.producer_body(item),
                 "error": error,
@@ -550,7 +555,7 @@ class RemoteWorkQueue(WorkQueue):
             return None
         value = self.request_json(
             "POST",
-            self.item_path(queue, item_id) + "/retry",
+            self.item_path(queue, item_id, "retry"),
             {
                 **self.producer_body(item),
                 "keep_deferrals": keep_deferrals,
@@ -588,7 +593,7 @@ class RemoteWorkQueue(WorkQueue):
             body["expected_revision"] = item.changed_sequence
         # A worker can claim, start and finish a check while Control refreshes asked_at.
         # Rebase only the single untouched field, never an assignment or a replacement resource.
-        path = self.item_path(queue, item_id) + "/metadata"
+        path = self.item_path(queue, item_id, "metadata")
         for retry in range(4):
             try:
                 answer = self.request_json("POST", path, body, missing_ok=lease is None)
@@ -633,7 +638,7 @@ class RemoteWorkQueue(WorkQueue):
         for start in range(0, len(lines), 500):
             self.request_json(
                 "POST",
-                self.item_path(queue, item_id) + "/logs",
+                self.item_path(queue, item_id, "logs"),
                 {
                     "claim": matches[0],
                     "lines": [log_line(line) for line in lines[start : start + 500]],
@@ -657,7 +662,7 @@ class RemoteWorkQueue(WorkQueue):
             return ()
         value = self.request_json(
             "GET",
-            self.item_path(queue, item_id) + "/logs",
+            self.item_path(queue, item_id, "read-logs"),
             params={
                 "incarnation": task_incarnation(item),
                 "attempt": attempt,
@@ -676,7 +681,7 @@ class RemoteWorkQueue(WorkQueue):
     def requeue_expired(self, *, now: float | None = None) -> tuple[WorkItem, ...]:
         recovered: list[WorkItem] = []
         while True:
-            page = self.request_json("POST", "/maintenance/requeue-expired", {})
+            page = self.request_json("POST", data_path("maintenance", "requeue-expired"), {})
             recovered.extend(self.response_items(page))
             if page is None or page.get("has_more") is not True:
                 return tuple(recovered)
@@ -693,7 +698,7 @@ class RemoteWorkQueue(WorkQueue):
             yield item
 
     def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
-        path = self.resource(queue).path + "/read-batch"
+        path = self.collection_path(queue, "read-batch")
         for item_id in item_ids:
             check_path_identifier(item_id, "item_id")
         pending = deque(
@@ -735,7 +740,7 @@ class RemoteWorkQueue(WorkQueue):
             try:
                 value = self.request_json(
                     "POST",
-                    self.resource(queue).path + f"/{action}",
+                    self.collection_path(queue, action),
                     {**filters, "after_sequence": after_sequence, "limit": page_limit},
                 )
             except RemoteQueueSizeError:
@@ -806,7 +811,7 @@ class RemoteWorkQueue(WorkQueue):
         check_prefix_state_counts(queue, scenario, kind, id_prefix, marker)
         value = self.request_json(
             "POST",
-            self.resource(queue).path + "/prefix-state-counts",
+            self.collection_path(queue, "prefix-state-counts"),
             {
                 "scenario": scenario,
                 "operation": self.resource(queue).operation(kind),
@@ -845,7 +850,7 @@ class RemoteWorkQueue(WorkQueue):
         return self.response_items(
             self.request_json(
                 "POST",
-                self.resource(queue).path + "/page",
+                self.collection_path(queue, "page"),
                 {
                     "scenario": scenario,
                     "state": state,
@@ -859,7 +864,7 @@ class RemoteWorkQueue(WorkQueue):
     def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:
         value = self.request_json(
             "POST",
-            self.resource(queue).path + "/counts",
+            self.collection_path(queue, "counts"),
             {"scenario": scenario, "operation": None if kind is None else self.resource(queue).operation(kind)},
         )
         entries = None if value is None else value.get("counts")

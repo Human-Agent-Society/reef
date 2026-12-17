@@ -23,8 +23,8 @@ from referencing.jsonschema import DRAFT202012
 from reef.core.values import JsonValue
 from reef.data.record_client import record_from_json
 from reef.data.tasks import read_tasks, submit_task
-from reef.data.wire import work_item
 from reef.protocol.catalog import CONTRACTS, DATA_ROUTES
+from reef.protocol.http.data import response_schemas, work_item
 from reef.protocol.http.resources import RESOURCES
 from reef.protocol.inference import SERVING_QUEUE
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
@@ -44,6 +44,11 @@ def schema_validator(path: Path, name: str, registry: Registry) -> Draft202012Va
 
 def validate_runtime(documents: dict[Path, dict[str, JsonValue]], registry: Registry) -> tuple[int, int]:
     """Check collection coverage, actual admission, response decoding and important limits."""
+    schemas = cast(dict, documents[DIRECTORY / "common.yaml"]["components"])["schemas"]
+    for name, expected in response_schemas().items():
+        actual = {key: value for key, value in schemas[name].items() if key != "description"}
+        if actual != expected:
+            raise ValueError(f"Common OpenAPI schema differs from Data: {name}")
     documented = {
         (method.upper(), path)
         for source, document in documents.items()

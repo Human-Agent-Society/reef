@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import MappingProxyType
 
 from reef.protocol.base import JsonValue, require_text
 from reef.protocol.data import (
@@ -23,7 +24,7 @@ from reef.protocol.data import (
 )
 from reef.protocol.evaluation.queues import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND
 from reef.protocol.harness import HARNESS_SYNC_KIND, HARNESS_SYNC_QUEUE
-from reef.protocol.http import Route
+from reef.protocol.http import Route, check_routes
 from reef.protocol.inference import (
     INFERENCE_OWNER_QUEUE,
     SERVE_ARTIFACT_KIND,
@@ -31,6 +32,8 @@ from reef.protocol.inference import (
     SERVING_QUEUE,
     STOP_SERVING_KIND,
 )
+from reef.protocol.message import read_texts
+from reef.protocol.queue import QueueContract
 from reef.protocol.recipe.commands import INTERNAL_COMMANDS_PATH, RECIPE_COMMAND, RECIPE_COMMANDS
 from reef.protocol.samples.queues import GENERATE_TASKS_KIND, MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.protocol.scenario import DELETE_KIND, DELETES_QUEUE
@@ -186,3 +189,70 @@ def operations() -> Iterator[tuple[Route, str, str]]:
     yield Route("POST", ROOT + "/records/batch"), "records", "append-batch"
     yield Route("GET", ROOT + "/records"), "records", "list"
     yield Route("GET", ROOT + "/records/{record_id}"), "records", "read"
+
+
+DATA_ROUTES = tuple(operations())
+check_routes(route for route, _, _ in DATA_ROUTES)
+
+DATA_PATHS = MappingProxyType({(name, action): route.path.removeprefix(ROOT) for route, name, action in DATA_ROUTES})
+if len(DATA_PATHS) != len(DATA_ROUTES):
+    raise ValueError("duplicate Data resource action")
+
+
+def data_path(name: str, action: str, encoded_id: str | None = None) -> str:
+    """Return the client path below the Data API root. Item actions require one escaped identifier."""
+    path = DATA_PATHS.get((name, action))
+    if path is None:
+        raise ValueError(f"unknown Data operation {name}/{action}")
+    if "{" not in path:
+        if encoded_id is not None:
+            raise ValueError("collection operations have no item identifier")
+        return path
+    if not encoded_id or "/" in encoded_id or encoded_id in (".", ".."):
+        raise ValueError("an item operation needs an escaped identifier")
+    start = path.index("{")
+    return path[:start] + encoded_id + path[path.index("}") + 1 :]
+
+
+def permitted(
+    contracts: Mapping[str, QueueContract], role: str, name: str, action: str, body: Mapping[str, JsonValue]
+) -> bool:
+    """Whether the authenticated service role may request this Data operation.
+
+    Data validates the deployment and credentials. Writes can also depend on
+    the stored item, current attempt, lease and revision inside the transaction.
+    """
+    if (name, action) not in DATA_PATHS:
+        return False
+    if name == "records":
+        return role == "control"
+    if name == "maintenance":
+        return action == "requeue-expired" or role == "control"
+    if action in SERVING_ACTIONS:
+        return (
+            action == "current-request"
+            or (action == "request" and role == "control")
+            or (action in ("publish", "complete-stop", "recover") and role == "inference")
+        )
+    if name == RECIPE_COMMANDS and action == "submit":
+        # Only the public scenario route checks the snapshot and assigns the ordering key.
+        return False
+    contract = contracts[name]
+    if action in (*READS, *RESOURCE_READS):
+        return role in ("control", *contract.producers, *contract.consumers) or name == DELETES_QUEUE
+    if action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
+        if role not in contract.consumers:
+            return False
+        if name == SAMPLES_QUEUE and action == "claims":
+            return all(
+                (kind == RECORD_SELECTION_KIND) == (role == "control") for kind in read_texts(body, "operations")
+            )
+        return True
+    return (
+        (action == "submit" and role in contract.producers)
+        or (action == "metadata" and role == "evaluation" and name == EVALUATIONS_QUEUE)
+        or (action == "cancel" and role == "evaluation" and name == SERVING_QUEUE)
+        or (action in ("cancel", "retry") and role == "control" and name == SERVING_QUEUE)
+        or (role == "control" and role in contract.producers and name != SERVING_QUEUE)
+        or (role == "samples" and action == "metadata" and name == SAMPLES_QUEUE)
+    )
