@@ -13,8 +13,9 @@ and no sandbox slot of a worker. A rollout of an evaluation that requires prepar
 task's template item failed, and its trial builds no template. A builder can also give the task's verified images;
 then a trial starts each environment from its image when its template is missing, and builds nothing for it.
 
-A worker asks inference to serve the candidate before each trial (a ``serve_artifact`` item of the ``serving`` queue),
-and waits until the engine is ready. It answers the agent's model calls from that engine on a loopback endpoint
+A dedicated evaluation prepares its server before control queues any rollouts. Workers use the result of that
+one ``serve_artifact`` item. For shared servers and older evaluations, a worker asks inference to serve the candidate
+before each trial. It answers the agent's model calls from that engine on a loopback endpoint
 (``CandidateEndpoints``). The item writes no route, so no client reaches the candidate through ``served_models``, and
 no call is a record, so an evaluation never trains the scenario. The worker keeps each call of the rollout, failed
 calls too, as a record item of the scenario's owner in the data store as the call ends (``RolloutCalls``), so a client can read the calls
@@ -46,7 +47,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
-from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError
 from reef.core.evaluation import TRIAL_EXCEPTION_CAUSES, RolloutRequest
 from reef.core.messages import EmptyMessage
@@ -60,7 +60,8 @@ from reef.evaluation.service.messages import (
     EvaluationRollout,
     RolloutResult,
     TaskTemplateResult,
-    candidate_item_id,
+    candidate_work,
+    preparation_id,
     template_item_id,
 )
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
@@ -80,12 +81,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import task_agent_tools, trial_directory
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.storage.coordination.contracts import QueueContract, WorkKind
-from reef.storage.coordination.served_models import (
-    SERVE_ARTIFACT_KIND,
-    SERVE_ARTIFACT_KIND_CONTRACT,
-    SERVING_QUEUE,
-    ServeArtifactRequest,
-)
+from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
@@ -560,29 +556,26 @@ class EvaluationRolloutWorker(QueueWorker):
     def served_candidate(
         self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
     ) -> ServedArtifact | None:
-        """Ask inference to serve the candidate of ``rollout``, wait until it is ready, and return the value that
+        """Use the dedicated server that control prepared or ask inference to serve the candidate. Return the value that
         reaches it: None for a runtime with no address. Raise ``ReefError`` when inference fails or takes too long, so
         that the rollout fails and does not score 0.
 
         The serve items for one server run in order. The rollouts of an evaluation wait for one start
         and do not fill each serving slot of inference with the same start. A rollout that stops waiting cancels its
         item, so that inference does not start the candidate for a rollout that is gone."""
-        item_id = candidate_item_id(rollout.item_id(), attempt)
-        candidate = ServeArtifactRequest(
-            ArtifactSelection.from_dict(rollout.selection),
-            rollout.component,
-            rollout.serving_config,
-            rollout.evaluation_id,
-        )
-        if rollout.serving_config and rollout.serving_config.get("dedicated_evaluation") is True:
-            serial_key = f"serve_evaluation:{rollout.scenario}:{rollout.evaluation_id}"
-        else:
-            serial_key = f"{SERVE_ARTIFACT_KIND}:{rollout.scenario}:{rollout.artifact_id}"
-        self.queue.append(
-            SERVE_ARTIFACT_KIND_CONTRACT.new_work(
-                SERVING_QUEUE, item_id, rollout.scenario, SERVE_ARTIFACT_KIND, candidate, serial_key=serial_key
-            )
-        )
+        if rollout.dedicated:
+            # Control admits these rollouts only after the evaluation's serving item has finished.
+            # Evaluations accepted before this protocol have no such item.
+            found = self.queue.read_items(SERVING_QUEUE, [preparation_id(rollout.evaluation_id)], payload=False)
+            if found:
+                prepared = found[0]
+                if prepared.scenario != rollout.scenario or prepared.state != "finished":
+                    raise ReefError("the evaluation server is not ready")
+                result = SERVE_ARTIFACT_KIND_CONTRACT.result_of(prepared)
+                if result is None:
+                    raise ReefError("inference returned no result for the evaluation server")
+                return result.served
+        item_id = self.queue.append(candidate_work(rollout, attempt)).id
         item = None
         deadline = time.monotonic() + SERVE_WAIT_S
         try:

@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Self, cast
 
+from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation import LEGACY_SANDBOX_KEY, PolicyHarness, PolicyModel, RolloutScore
 from reef.core.job_data import FILES_DIGEST_PATTERN
 from reef.core.messages import (
@@ -32,8 +33,13 @@ from reef.core.messages import (
 from reef.core.values import require_text
 from reef.evaluation.service.harnesses import TreeHarness, agent_harness
 from reef.execution.sandbox.prepared_images import PreparedImage, prepared_images_from_json
-from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND
-from reef.storage.coordination.work_queue import JsonValue
+from reef.storage.coordination.served_models import (
+    SERVE_ARTIFACT_KIND,
+    SERVE_ARTIFACT_KIND_CONTRACT,
+    SERVING_QUEUE,
+    ServeArtifactRequest,
+)
+from reef.storage.coordination.work_queue import JsonValue, NewWork
 
 #: The queue of evaluations and their rollouts.
 EVALUATIONS_QUEUE = "evaluations"
@@ -141,6 +147,11 @@ class EvaluationRollout(Message):
         ):
             raise ValueError("task_digest must be a files digest")
 
+    @property
+    def dedicated(self) -> bool:
+        """Whether this evaluation owns the server that its rollouts use."""
+        return self.serving_config is not None and self.serving_config.get("dedicated_evaluation") is True
+
     def item_id(self) -> str:
         return rollout_item_id(self.evaluation_id, self.task_index, self.repeat)
 
@@ -211,6 +222,38 @@ class EvaluationRollout(Message):
 def rollout_item_id(evaluation_id: str, task_index: int, repeat: int) -> str:
     """The ID of the item of rollout ``repeat`` of task ``task_index`` of an evaluation."""
     return f"{EVALUATION_ROLLOUT_KIND}:{evaluation_id}:{task_index:05d}:{repeat:05d}"
+
+
+PREPARATION_PREFIX = "serve_evaluation:"
+
+
+def preparation_id(evaluation_id: str) -> str:
+    """The serving item that control waits for before admitting this evaluation's rollouts."""
+    return PREPARATION_PREFIX + evaluation_id
+
+
+def candidate_work(rollout: EvaluationRollout, attempt: int | None = None) -> NewWork:
+    """Prepare a dedicated evaluation once, or serve one rollout attempt for shared and legacy evaluations."""
+    if attempt is None and not rollout.dedicated:
+        raise ValueError("only a dedicated evaluation can prepare its own server")
+    item_id = (
+        preparation_id(rollout.evaluation_id) if attempt is None else candidate_item_id(rollout.item_id(), attempt)
+    )
+    candidate = ServeArtifactRequest(
+        ArtifactSelection.from_dict(rollout.selection),
+        rollout.component,
+        rollout.serving_config,
+        rollout.evaluation_id,
+        rollout.to_json() if attempt is None else None,
+    )
+    serial_key = (
+        f"serve_evaluation:{rollout.scenario}:{rollout.evaluation_id}"
+        if rollout.dedicated
+        else f"{SERVE_ARTIFACT_KIND}:{rollout.scenario}:{rollout.artifact_id}"
+    )
+    return SERVE_ARTIFACT_KIND_CONTRACT.new_work(
+        SERVING_QUEUE, item_id, rollout.scenario, SERVE_ARTIFACT_KIND, candidate, serial_key=serial_key
+    )
 
 
 def candidate_item_id(rollout_id: str, attempt: int) -> str:

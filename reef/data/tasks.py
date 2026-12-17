@@ -24,13 +24,16 @@ from reef.data.resources import RESOURCES
 from reef.data.wire import closed_fields, optional_time, parse_time, task_incarnation, task_response
 from reef.evaluation.service.messages import (
     EVALUATION_ROLLOUT_KIND,
+    PREPARATION_PREFIX,
     TASK_TEMPLATE_KIND,
     EvaluationRollout,
+    candidate_work,
     rollout_item_id,
     template_item_id,
 )
 from reef.evaluation.service.worker import rollout_of
 from reef.samples.service.worker import TRIGGERS, RecordSelection, selection_key
+from reef.storage.coordination.served_models import ServeArtifactRequest
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, WorkConflictError, WorkItem, WorkQueue
 from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.queue import DataExportRequest, DataImportRequest, DataSyncRequest
@@ -71,7 +74,11 @@ def submit_task(
     scenario = require_text(body.get(scope), scope)
     if max(len(kind), len(scenario)) > 1024:
         raise ValueError("scenario and kind must fit the identifier limit")
-    if name == "serving" and (role, kind) not in {("inference", "stop_serving"), ("evaluation", "serve_artifact")}:
+    if name == "serving" and (role, kind) not in {
+        ("inference", "stop_serving"),
+        ("evaluation", "serve_artifact"),
+        ("control", "serve_artifact"),
+    }:
         raise PermissionError("serving requests require their publication operation")
     if name == "samples" and role == "samples" and kind != "record_selection":
         raise PermissionError("the samples service may only request a record selection")
@@ -112,6 +119,20 @@ def submit_task(
     item_id = read_text(body, resource.id_field) if resource.id_field in body else None
     if name == "inference-owner" and (scenario != "inference" or item_id is not None):
         raise ValueError("inference ownership is a single deployment-wide resource")
+    if isinstance(parsed, ServeArtifactRequest):
+        if role == "control":
+            if parsed.rollout_seed is None:
+                raise PermissionError("control can only prepare a dedicated evaluation")
+            expected = candidate_work(EvaluationRollout.from_json(parsed.rollout_seed))
+            if (item_id, scenario, serial, canonical) != (
+                expected.id,
+                expected.scenario,
+                expected.serial_key,
+                expected.payload,
+            ):
+                raise ValueError("the serving request does not match the evaluation")
+        elif parsed.rollout_seed is not None or (item_id and item_id.startswith(PREPARATION_PREFIX)):
+            raise PermissionError("only control can prepare a dedicated evaluation")
     if item_id is None:
         # A repeat of one of these requests wakes existing pending work, even with a new HTTP key.
         shared_key = {
@@ -283,8 +304,10 @@ def producer_operation(
     item = queue.read(name, item_id)
     if item is None:
         raise TaskNotFoundError
-    if role == "evaluation" and name == "serving" and item.kind != "serve_artifact":
-        raise PermissionError("evaluation can cancel only candidate startup")
+    if name == "serving" and (
+        item.kind != "serve_artifact" or (role == "control") != item.id.startswith(PREPARATION_PREFIX)
+    ):
+        raise PermissionError("only the producer of a candidate can cancel or retry it")
     if role == "samples" and item.kind != "record_selection":
         raise PermissionError("samples can request only record selection")
     if read_text(body, "incarnation") != task_incarnation(item):

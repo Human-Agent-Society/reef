@@ -4468,3 +4468,158 @@ def test_recipe_cancels_only_its_existing_evaluation(tmp_path: Path) -> None:
             assert [row["evaluation_id"] for row in listed["evaluations"]] == [evaluation_id]
 
     asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("keyed", [False, True])
+def test_dedicated_evaluation_admits_no_rollouts_until_its_one_server_is_ready(tmp_path, monkeypatch, keyed):
+    runtime = ArtifactRuntime()
+    monkeypatch.setattr(runtime, "serving_config", dict)
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime))
+    entered, ready = threading.Event(), threading.Event()
+    serve = runtime.serve_artifact
+
+    def start(*args, **kwargs):
+        entered.set()
+        assert ready.wait(15)
+        return serve(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "serve_artifact", start)
+
+    async def run():
+        server, _ = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            body = {
+                "artifact_id": artifact_id,
+                "harness": {"name": "terminus-2"},
+                "serving_config": {"dedicated_evaluation": True},
+                "rollouts_per_task": 4,
+                "max_concurrent_rollouts": 2,
+            }
+            route = "/reef/scenarios/s/evaluations"
+            if keyed:
+                body["start_id"] = "dedicated"
+            try:
+                response = await client.post(route, headers=AUTH, json=body)
+                assert response.status == 202, await response.text()
+                evaluation_id = (await response.json())["evaluation_id"]
+                assert await asyncio.to_thread(entered.wait, 8)
+                if keyed:
+                    replay = await client.post(route, headers=AUTH, json=body)
+                    assert (await replay.json())["evaluation_id"] == evaluation_id
+                assert not dispatcher.queue.items(EVALUATIONS_QUEUE, kind=EVALUATION_ROLLOUT_KIND)
+                pending = await (await client.get(f"{route}/{evaluation_id}", headers=AUTH)).json()
+                assert pending["progress"]["running"] == 0
+            finally:
+                ready.set()
+            answer = await finished(client, evaluation_id)
+            assert answer["state"] == "finished", answer
+            assert answer["mean_score"] == 1.0
+            assert runtime.served == [artifact_id]
+            assert runtime.handler.artifact_ids == [artifact_id] * 4
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sandbox", ["docker", "e2b"])
+def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cancellation(
+    tmp_path, monkeypatch, sandbox
+):
+    runtime = ArtifactRuntime()
+    monkeypatch.setattr(runtime, "serving_config", dict)
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime))
+    evaluations = ArtifactEvaluations(dispatcher)
+    queue = dispatcher.queue
+    entered = [threading.Event() for _ in range(3)]
+    ready = [threading.Event() for _ in entered]
+    serve = runtime.serve_artifact
+    attempts = iter(range(len(entered)))
+
+    def start(*args, **kwargs):
+        index = next(attempts)
+        entered[index].set()
+        assert ready[index].wait(15)
+        return serve(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "serve_artifact", start)
+
+    async def run():
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            body = {
+                "artifact_id": artifact_id,
+                "harness": {"name": "terminus-2"},
+                "sandbox": sandbox,
+                "serving_config": {"dedicated_evaluation": True},
+                "rollouts_per_task": 2,
+                "max_concurrent_rollouts": 1,
+                "start_id": "preparation",
+            }
+            try:
+                evaluation_id = evaluations.start("s", body).evaluation_id
+                assert await asyncio.to_thread(entered[0].wait, 8)
+                evaluations.cancel("s", evaluation_id)
+                assert evaluations.results.preparation(evaluation_id).cancelled
+                evaluations.resume("s", evaluation_id)
+                # The old attempt returns after resume. Its answer cannot release the new attempt.
+                ready[0].set()
+                assert await asyncio.to_thread(entered[1].wait, 8)
+                evaluations.results.close()
+                evaluations.results.due_settles.clear()
+                evaluations.results.open()
+                evaluations.results.settle("s", evaluation_id)
+                assert not queue.items(EVALUATIONS_QUEUE)
+                ready[1].set()
+                if sandbox == "e2b":
+                    template = await taken(queue, kind=TASK_TEMPLATE_KIND)
+                    assert not queue.items(EVALUATIONS_QUEUE, kind=EVALUATION_ROLLOUT_KIND)
+                    queue.finish(EVALUATIONS_QUEUE, template.id, "w", {})
+                first = await taken(queue)
+                assert len(queue.items(EVALUATIONS_QUEUE, kind=EVALUATION_ROLLOUT_KIND)) == 1
+                # The endpoint is still needed even after its own queue retention window.
+                monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: time.time() + 1000000))
+                dispatcher.sweeper.sweep()
+                assert evaluations.results.preparation(evaluation_id).state == "finished"
+                evaluations.cancel("s", evaluation_id)
+                evaluations.resume("s", evaluation_id)
+                assert await asyncio.to_thread(entered[2].wait, 8)
+                assert queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]) is None
+                ready[2].set()
+                resumed = await taken(queue)
+                assert resumed.id == first.id and resumed.attempt_count == first.attempt_count + 1
+            finally:
+                for event in ready:
+                    event.set()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout(tmp_path, monkeypatch):
+    runtime = ArtifactRuntime()
+    monkeypatch.setattr(runtime, "serving_config", dict)
+    runtime.serve_error = "server refused the weights"
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime))
+
+    async def run():
+        server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            body = {
+                "artifact_id": artifact_id,
+                "harness": {"name": "terminus-2"},
+                "serving_config": {"dedicated_evaluation": True},
+            }
+            evaluation_id = evaluations.start("s", body).evaluation_id
+            answer = await finished(client, evaluation_id)
+            assert answer["state"] == "failed" and "server refused the weights" in answer["error"]
+            assert answer["progress"]["failed"] == 0
+            assert not dispatcher.queue.items(EVALUATIONS_QUEUE)
+            runtime.serve_error = None
+            evaluations.resume("s", evaluation_id)
+            assert (await finished(client, evaluation_id))["state"] == "finished"
+
+    asyncio.run(run())

@@ -26,6 +26,7 @@ from reef.core.messages import (
     read_number,
     read_object,
     read_optional_number,
+    read_optional_object,
     read_string,
     read_text,
     read_texts,
@@ -349,7 +350,11 @@ class ServeArtifactRequest(Message):
       Older items omit it and use the current serving request.
     - ``evaluation_id`` (string): the non-empty ID of the evaluation. Older items omit it.
 
-    Purpose: the evaluation service adds it in ``EvaluationRolloutWorker.served_candidate``; inference's
+    - ``rollout_seed`` (object): the first planned ``EvaluationRollout``, only when control prepares a dedicated
+      evaluation. Control uses it to admit the first tasks once inference finishes this item.
+
+    Purpose: control prepares one dedicated server before admitting rollouts. Otherwise the evaluation service
+    adds a request in ``EvaluationRolloutWorker.served_candidate``. Inference's
     ``ServingWorker`` starts the artifact.
     """
 
@@ -357,8 +362,11 @@ class ServeArtifactRequest(Message):
     component: str
     serving_config: Mapping[str, JsonValue] | None = None
     evaluation_id: str | None = None
+    rollout_seed: Mapping[str, JsonValue] | None = None
 
     def __post_init__(self) -> None:
+        if self.rollout_seed is not None and (not self.evaluation_id or not isinstance(self.rollout_seed, Mapping)):
+            raise ValueError("rollout_seed needs an evaluation ID and an object")
         if self.serving_config is not None and not isinstance(self.serving_config, Mapping):
             raise TypeError("serving_config must be an object")
         if self.evaluation_id is not None and (not isinstance(self.evaluation_id, str) or not self.evaluation_id):
@@ -373,6 +381,7 @@ class ServeArtifactRequest(Message):
             "selection": dict(self.selection.components),
             "component": self.component,
             **({"serving_config": dict(self.serving_config)} if self.serving_config is not None else {}),
+            **({"rollout_seed": dict(self.rollout_seed)} if self.rollout_seed is not None else {}),
             **({"evaluation_id": self.evaluation_id} if self.evaluation_id is not None else {}),
         }
 
@@ -383,6 +392,7 @@ class ServeArtifactRequest(Message):
             read_text(value, "component"),
             read_object(value, "serving_config") if "serving_config" in value else None,
             read_text(value, "evaluation_id") if "evaluation_id" in value else None,
+            read_optional_object(value, "rollout_seed"),
         )
 
 
@@ -444,8 +454,9 @@ SERVING_CONTRACT = QueueContract(
     "The serving work of the inference owner. Control adds a serve item for each new selection of a scenario, with "
     "the serial key serving:<scenario>, so that the work of one scenario runs in order. The inference owner adds a "
     "stop_serving item for each due stop, with the scenario 'serving' and the serial key 'serving', so that the "
-    "stops run one at a time. When it takes over, it adds a copy of each finished serve item. An evaluation rollout "
-    "adds serve_artifact items. The serial key is serve_evaluation:<scenario>:<evaluation_id> when "
+    "stops run one at a time. When it takes over, it adds a copy of each finished serve item. Control adds one "
+    "serve_artifact item per dedicated evaluation before admitting rollouts. Other rollouts request their own "
+    "starts. The serial key is serve_evaluation:<scenario>:<evaluation_id> when "
     "dedicated_evaluation is true in the serving config. Shared starts use serve_artifact:<scenario>:<artifact_id>.",
     ("control", "inference", "evaluation"),
     ("inference",),

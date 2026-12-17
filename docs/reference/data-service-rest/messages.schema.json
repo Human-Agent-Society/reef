@@ -527,6 +527,16 @@
         "component": {
           "type": "string",
           "minLength": 1
+        },
+        "evaluation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "serving_config": {
+          "type": "object"
+        },
+        "rollout_seed": {
+          "$ref": "#/$defs/EvaluationRollout"
         }
       },
       "required": [
@@ -1786,6 +1796,9 @@
         },
         "requires_prepared_templates": {
           "type": "boolean"
+        },
+        "serving_config": {
+          "type": "object"
         },
         "task_digest": {
           "type": "string",

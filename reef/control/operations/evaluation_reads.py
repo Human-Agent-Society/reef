@@ -20,7 +20,6 @@ from typing import Any, cast
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_results import (
     EvaluationResults,
-    evaluation_progress,
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
@@ -642,7 +641,7 @@ class EvaluationReads:
         include_task_digests: bool = False,
     ) -> list[dict[str, object]]:
         """Each of ``evaluations`` as the status routes answer it: ``StoredEvaluation.to_json`` and its
-        ``progress`` (``evaluation_progress``), null when the queue holds none of its rollouts. It reads the rollouts
+        ``progress`` (``evaluation_progress``), null without rollouts or a dedicated server request. It reads the rollouts
         of these evaluations only, not those of the scenario's other evaluations, and not those of an ended
         evaluation whose progress, or lack of rollouts, ``ended_progress`` or the evaluation store keeps
         (``EvaluationStore.keep_ended_progress``). ``include_task_digests`` passes to ``StoredEvaluation.to_json``:
@@ -705,7 +704,7 @@ class EvaluationReads:
                 self.ended_progress.add(scenario, stored, (), progress)
             elif not kept:
                 items = self.results.rollouts(stored.evaluation_id, scenario, payload=False)
-                progress = evaluation_progress(stored, items, now) if items else None
+                progress = self.results.progress(stored, items, now)
                 self.ended_progress.add(scenario, stored, items, progress)
                 if stored.finished_at is not None and self.ended_progress.read(scenario, stored)[0]:
                     store.keep_ended_progress(stored.evaluation_id, stored.finished_at, progress)

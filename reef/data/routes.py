@@ -98,6 +98,7 @@ def authorize(role: str, name: str, action: str, body: dict[str, JsonValue]) -> 
         (action == "submit" and role in contract.producers)
         or (action == "metadata" and role == "evaluation" and name == "evaluations")
         or (action == "cancel" and role == "evaluation" and name == "serving")
+        or (action in ("cancel", "retry") and role == "control" and name == "serving")
         or (role == "control" and role in contract.producers and name != "serving")
         or (role == "samples" and action == "metadata" and name == "samples")
     ):
