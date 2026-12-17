@@ -20,8 +20,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, NoReturn, Self, Union, get_args, get_origin, get_type_hints
 
-import yaml
-
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 
 _CFG_VAR_RE = re.compile(r"\$\{([\w.-]+)\}")
@@ -100,6 +98,9 @@ class ConfigArgument:
 
     def parse(self, raw: str) -> Any:
         """Convert either source with the same rules; never echo credentials."""
+        # Importing Reef protocols loads Core, but only parsing settings needs YAML.
+        import yaml
+
         try:
             if self.kind == "str":
                 return raw

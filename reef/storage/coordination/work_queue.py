@@ -1,6 +1,7 @@
 """Work queues: the one protocol through which control gives work to the samples, training and evaluation services.
 
-A producer adds a ``WorkItem``. A worker takes the oldest item it can take, holds a lease on it while it works,
+A producer submits ``NewWork``. The queue stores a ``WorkItem`` (see ``reef.protocol.queue``).
+A worker takes the oldest item it can take, holds a lease on it while it works,
 extends the lease, adds progress, and finishes or fails it. An item whose lease expires goes back to the queue,
 so another worker continues it. A worker that stops gives its items back (``give_back``); such an attempt does not
 count toward the attempts that the queue allows, so restarts of a service do not fail a long item. Readers find changes by ``changed_sequence``. The item ID is a function of the
@@ -25,26 +26,27 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
-from typing import ClassVar, Literal
+from dataclasses import replace
+from typing import ClassVar
 
 from reef.core.errors import ReefError
 from reef.core.values import JsonValue, require_text
+from reef.protocol.queue import (
+    DEFERRED_ATTEMPTS,
+    FINAL_STATES,
+    HELD_STATES,
+    MAX_LOG_LINES,
+    MAX_LOG_MESSAGE,
+    RUN_SCOPE,
+    WORK_STATES,
+    NewWork,
+    WorkItem,
+    WorkLogLine,
+    WorkState,
+    is_finite_time,
+)
 
 logger = logging.getLogger(__name__)
-
-#: The state of a work item. ``finished`` and ``failed`` are final.
-WorkState = Literal["queued", "assigned", "running", "finished", "failed"]
-WORK_STATES: tuple[WorkState, ...] = ("queued", "assigned", "running", "finished", "failed")
-FINAL_STATES: frozenset[str] = frozenset({"finished", "failed"})
-HELD_STATES: frozenset[str] = frozenset({"assigned", "running"})
-#: The metadata key of a work item that a worker gave back because its work found no capacity of a service that it
-#: needs (``WorkQueue.give_back`` with ``deferred``): the number of such give-backs, a positive int. An item without
-#: the key, such as one that an earlier Reef gave back, has the count 0.
-DEFERRED_ATTEMPTS = "deferred_attempts"
-#: The metadata key of the run scope of the current attempt (``WorkQueue.take``, ``WorkItem.run_scope``): a JSON
-#: object ``{"attempt": the attempt count, "scope": a non-empty string}``. Only ``take`` writes it.
-RUN_SCOPE = "reef_worker_run_scope"
 
 
 class WorkConflictError(ReefError):
@@ -53,202 +55,6 @@ class WorkConflictError(ReefError):
 
 class WorkLeaseLostError(ReefError):
     """The worker no longer holds the lease of the item, so it must stop work on it."""
-
-
-@dataclass(frozen=True)
-class WorkItem:
-    """One item of work in a queue.
-
-    Values:
-
-    - ``queue`` and ``id`` are non-empty strings; ``id`` is unique in its queue and is a function of the inputs.
-    - ``scenario`` names the scenario the work belongs to. ``kind`` is a non-empty string that workers filter on.
-    - ``payload`` is a JSON object, the input of the work.
-    - ``serial_key`` is None or a non-empty string (see the module docstring).
-    - ``submission_mode`` records ``append`` or ``coalesce`` admission. Coalescing requires a ``serial_key``;
-      the mode stays unchanged across claims, release and retry.
-    - ``available_at`` and ``created_at`` are finite times in seconds.
-    - ``started_at`` is None or a finite time: when a worker first took the item. It is None while
-      ``attempt_count`` is 0, and also for an item that a store took before it recorded this time.
-    - ``cancelled`` marks a failure caused by an explicit cancellation. Retry clears it.
-    - ``ended_at`` is a finite time set exactly when ``state`` is final: when the item finished or failed.
-    - ``state`` is one of ``WORK_STATES``. ``worker_id`` and ``lease_expires_at`` are set exactly when ``state`` is
-      ``assigned`` or ``running``.
-    - ``attempt_count`` is the number of times a worker took the item, an integer from 0.
-    - ``stopped_attempt_count`` is the number of those attempts that the worker gave back (``WorkQueue.give_back``),
-      because it stopped or because the work found no capacity, an integer from 0 to ``attempt_count``.
-    - ``progress`` is a tuple of JSON objects in the order a worker added them.
-    - ``result`` is set exactly when ``state`` is ``finished``; ``error`` is a non-empty string set exactly when
-      ``state`` is ``failed``, or the last retryable error of a ``queued`` item.
-    - The item's metadata holds facts outside its input payload. Readers can add annotations with write_metadata,
-      such as the experiment run for a training job. The store records retry counts for serving requests,
-      deferrals for lack of capacity, and the optional run scope of the current attempt.
-    - ``created_sequence`` and ``changed_sequence`` are positive integers; ``changed_sequence`` increases at each
-      change except lease-only extensions (``WorkQueue.extend_lease``).
-
-    Purpose: a ``WorkQueue`` makes it; workers read the payload and progress, and readers read the result, the
-    times and the metadata.
-    """
-
-    queue: str
-    id: str
-    scenario: str
-    kind: str
-    payload: Mapping[str, JsonValue]
-    state: WorkState = "queued"
-    serial_key: str | None = None
-    available_at: float = 0.0
-    created_at: float = 0.0
-    started_at: float | None = None
-    ended_at: float | None = None
-    attempt_count: int = 0
-    stopped_attempt_count: int = 0
-    worker_id: str | None = None
-    lease_expires_at: float | None = None
-    progress: tuple[Mapping[str, JsonValue], ...] = ()
-    result: Mapping[str, JsonValue] | None = None
-    error: str | None = None
-    metadata: Mapping[str, JsonValue] = field(default_factory=dict)
-    created_sequence: int = 1
-    changed_sequence: int = 1
-    submission_mode: Literal["append", "coalesce"] = "append"
-    cancelled: bool = False
-
-    def __post_init__(self) -> None:
-        for value, name in ((self.queue, "queue"), (self.id, "id"), (self.scenario, "scenario"), (self.kind, "kind")):
-            require_text(value, name)
-        if not isinstance(self.payload, Mapping):
-            raise TypeError("a work item's payload is a JSON object")
-        if not isinstance(self.cancelled, bool) or (self.cancelled and self.state != "failed"):
-            raise ValueError("only a failed work item can be cancelled")
-        if self.state not in WORK_STATES:
-            raise ValueError(f"a work item's state is one of {WORK_STATES}, not {self.state!r}")
-        if self.serial_key is not None:
-            require_text(self.serial_key, "serial_key")
-        if self.submission_mode not in ("append", "coalesce"):
-            raise ValueError("submission_mode is append or coalesce")
-        if self.submission_mode == "coalesce" and self.serial_key is None:
-            raise ValueError("coalescing work requires a serial_key")
-        for time_value, name in ((self.available_at, "available_at"), (self.created_at, "created_at")):
-            if not is_finite_time(time_value):
-                raise ValueError(f"{name} is a finite time")
-        for optional_time, name in ((self.started_at, "started_at"), (self.ended_at, "ended_at")):
-            if optional_time is not None and not is_finite_time(optional_time):
-                raise ValueError(f"{name} is a finite time or None")
-        if isinstance(self.attempt_count, bool) or not isinstance(self.attempt_count, int) or self.attempt_count < 0:
-            raise ValueError("attempt_count is an integer from 0")
-        stopped = self.stopped_attempt_count
-        if isinstance(stopped, bool) or not isinstance(stopped, int) or not 0 <= stopped <= self.attempt_count:
-            raise ValueError("stopped_attempt_count is an integer from 0 to attempt_count")
-        if self.attempt_count == 0 and self.started_at is not None:
-            raise ValueError("a work item that no worker took has no started_at")
-        held = self.state in HELD_STATES
-        if (self.worker_id is not None) != held or (self.lease_expires_at is not None) != held:
-            raise ValueError("a work item has a worker and a lease exactly while it is assigned or running")
-        if (self.result is not None) != (self.state == "finished"):
-            raise ValueError("a work item has a result exactly when it finished")
-        if self.state == "failed" and not self.error:
-            raise ValueError("a failed work item has an error")
-        if self.state in ("finished", "assigned", "running") and self.error is not None:
-            raise ValueError("only a queued or failed work item carries an error")
-        if (self.ended_at is not None) != (self.state in FINAL_STATES):
-            raise ValueError("a work item has an ended_at exactly when it is final")
-        if not isinstance(self.metadata, Mapping):
-            raise TypeError("a work item's metadata is a JSON object")
-        if self.created_sequence < 1 or self.changed_sequence < self.created_sequence:
-            raise ValueError("sequences are positive and changed_sequence is not before created_sequence")
-
-    @property
-    def final(self) -> bool:
-        """Whether the item finished or failed. After that only its ``metadata`` changes, until its producer queues
-        it again (``WorkQueue.retry``)."""
-        return self.state in FINAL_STATES
-
-    @property
-    def run_scope(self) -> str | None:
-        """The local run scope recorded for this attempt, or None when its worker supplied none."""
-        recorded = self.metadata.get(RUN_SCOPE)
-        if isinstance(recorded, dict) and recorded.get("attempt") == self.attempt_count:
-            scope = recorded.get("scope")
-            if isinstance(scope, str) and scope:
-                return scope
-        return None
-
-    @property
-    def deferred_attempt_count(self) -> int:
-        """The number of the ``stopped_attempt_count`` attempts that a worker gave back because the work found no
-        capacity: ``metadata[DEFERRED_ATTEMPTS]``, or 0 without the key. The other give-backs are those of a worker
-        that stopped. Raise ``ValueError`` for a value that is no int from 0 to ``stopped_attempt_count``."""
-        count = self.metadata.get(DEFERRED_ATTEMPTS, 0)
-        if isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= self.stopped_attempt_count:
-            raise ValueError(f"work item {self.queue}/{self.id} has an invalid {DEFERRED_ATTEMPTS} {count!r}")
-        return count
-
-
-def is_finite_time(value: object) -> bool:
-    """Whether ``value`` is a finite int or float that is not a bool: a time in seconds."""
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
-
-
-#: The most log lines that one attempt of a work item keeps.
-MAX_LOG_LINES = 2000
-#: The most characters of one log line's message.
-MAX_LOG_MESSAGE = 4096
-
-
-@dataclass(frozen=True)
-class WorkLogLine:
-    """One log line of one attempt of a work item.
-
-    Values: ``number`` is the line's position in the attempt, an integer from 0, unique in the attempt. ``at`` is
-    the finite time in seconds when the line was logged. ``level`` is the name of a ``logging`` level, such as
-    ``INFO``. ``logger`` is the name of the logger. ``message`` is the text, at most ``MAX_LOG_MESSAGE`` characters.
-
-    Purpose: a worker writes the lines of the attempt that it runs (``WorkQueue.append_log``); readers read them
-    (``WorkQueue.read_log``).
-    """
-
-    number: int
-    at: float
-    level: str
-    logger: str
-    message: str
-
-    def __post_init__(self) -> None:
-        if isinstance(self.number, bool) or not isinstance(self.number, int) or self.number < 0:
-            raise ValueError("a log line's number is an integer from 0")
-        if not is_finite_time(self.at):
-            raise ValueError("a log line's time is a finite time")
-        if len(self.message) > MAX_LOG_MESSAGE:
-            raise ValueError(f"a log line's message has at most {MAX_LOG_MESSAGE} characters")
-
-
-@dataclass(frozen=True)
-class NewWork:
-    """The inputs of ``WorkQueue.append``: an item that is not in a queue yet.
-
-    Values: as the same fields of ``WorkItem``; ``available_at`` None means at once.
-
-    Purpose: producers make it; ``append`` turns it into a queued ``WorkItem``.
-    """
-
-    queue: str
-    id: str
-    scenario: str
-    kind: str
-    payload: Mapping[str, JsonValue] = field(default_factory=dict)
-    serial_key: str | None = None
-    available_at: float | None = None
-
-    def __post_init__(self) -> None:
-        for value, name in ((self.queue, "queue"), (self.id, "id"), (self.scenario, "scenario"), (self.kind, "kind")):
-            require_text(value, name)
-        if not isinstance(self.payload, Mapping):
-            raise TypeError("a work item's payload is a JSON object")
-        if self.serial_key is not None:
-            require_text(self.serial_key, "serial_key")
-        if self.available_at is not None and not is_finite_time(self.available_at):
-            raise ValueError("available_at is a finite time or None")
 
 
 class WorkQueue(ABC):

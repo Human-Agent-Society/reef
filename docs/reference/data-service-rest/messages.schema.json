@@ -313,7 +313,7 @@
       "properties": {},
       "required": [],
       "additionalProperties": false,
-      "x-source": "reef/core/messages.py#L63"
+      "x-source": "reef/protocol/message.py#L72"
     },
     "ArtifactSelection": {
       "type": "object",
@@ -1348,7 +1348,7 @@
         ]
       },
       "description": "Queued TrainingRequest.to_json, without id or input-only sets. Nonempty parameters must encode to at most 16384 UTF-8 bytes under the source compact JSON encoding. Optional empty fields are omitted. isolated is emitted only when true.",
-      "x-source": "reef/core/training_request.py#L115"
+      "x-source": "reef/core/training_request.py#L108"
     },
     "RequestConsumed": {
       "type": "object",

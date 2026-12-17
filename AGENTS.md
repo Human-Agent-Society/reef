@@ -59,10 +59,11 @@ package, to find the owner of a change.
   draw the layer diagram again.
   `tests/contributing/test_codebase_structure.py` fails when the page, the
   diagram, the docstrings, or the imports disagree.
-- Services talk only through the work queues of the shared store. Each queue has
-  a `QueueContract` beside the code that runs its items, and each payload,
-  result and progress entry is a `Message` (`reef/core/messages.py`). Build and
-  read items only through the contract (`WorkKind.new_work`, `payload_of`,
+- Services talk only through the work queues of the shared store. Define each
+  queue's `QueueContract` (`reef.protocol.queue`) beside the code that runs its
+  items. Each payload, result and progress entry is a `Message`
+  (`reef.protocol.message`). Build and read items only through the contract
+  (`WorkKind.new_work`, `payload_of`,
   `result_of`, `progress_of`); never read the keys of a stored item by hand. A
   new queue is registered in `reef/data/contracts.py`. Document each message's
   `JSON keys:` in its docstring, and run

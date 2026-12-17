@@ -1,4 +1,4 @@
-"""Shared value types, contracts, and root errors: the bottom of the dependency graph.
+"""Shared values and errors built on the primitives in ``reef.protocol``.
 
 ``config`` holds field declarations and value parsing shared by service,
 recipe and runtime components; it does not discover or import components.

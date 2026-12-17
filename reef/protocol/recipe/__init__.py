@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Self
 
-from reef.core.values import JsonValue, require_text
+from reef.protocol.base import JsonValue, require_text
 from reef.protocol.recipe.call import Action, Await, RunRecipe, Step, StepKind, action_json, call
 from reef.protocol.recipe.result import RunResult, json_copy, object_copy
 

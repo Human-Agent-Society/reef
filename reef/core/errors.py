@@ -17,9 +17,7 @@ import math
 from collections.abc import Mapping
 from enum import Enum
 
-
-class ReefError(Exception):
-    """Base class for all Reef-raised exceptions."""
+from reef.protocol.base import ReefError
 
 
 class MissingResourceError(ReefError):

@@ -8,7 +8,7 @@ Services share a SQL store. The service clients and REST protocol live in ``reef
 - ``served_models`` holds the serving requests and the routes that completed requests publish.
 - ``control_lease`` holds the control lease: which control instance is active.
 
-These modules import ``reef.core`` and each other. ``reef.storage.sql.coordination`` implements the tables.
+These modules use ``reef.core`` and ``reef.protocol``. ``reef.storage.sql.coordination`` implements the tables.
 
 Import each module directly; this package exports nothing.
 """
