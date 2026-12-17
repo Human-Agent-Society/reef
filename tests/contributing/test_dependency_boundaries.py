@@ -733,10 +733,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
     allowed = {
         "core": (
             "reef.core",
-            "reef.protocol.artifact",
-            "reef.protocol.weights",
             "reef.protocol.evaluation",
-            "reef.protocol.inference",
             "reef.protocol.headers",
             "reef.protocol.reports",
             "reef.protocol.recipe",
@@ -749,7 +746,6 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
         "storage": (
             "reef.core",
             "reef.protocol.base",
-            "reef.protocol.inference",
             "reef.protocol.recipe.commands",
             "reef.protocol.recipe.snapshot",
             "reef.protocol.training.JobDataKind",

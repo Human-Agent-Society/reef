@@ -49,6 +49,7 @@ from typing import TypeVar
 
 from reef.core.errors import ReefError
 from reef.core.evaluation import TRIAL_EXCEPTION_CAUSES, RolloutRequest
+from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
     CAPACITY_WAIT_ERROR,
@@ -94,7 +95,6 @@ from reef.execution.workers import (
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import task_agent_tools, trial_directory
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
-from reef.protocol.inference import ServedArtifact
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)

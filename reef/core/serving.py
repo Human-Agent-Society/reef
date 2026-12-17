@@ -1,16 +1,13 @@
-"""Inference backend operations, model routes and startup phases."""
+"""Model routes and startup phases shared by inference, coordination and storage."""
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, get_args
 from urllib.parse import urlparse
 
-from reef.protocol.base import ReefError, require_text
+from reef.protocol.base import require_text
 from reef.protocol.message import MessageError
-from reef.protocol.weights import WeightFiles
 
 #: The phases of an artifact's startup, in their order (RFC #1283): ``prepare`` (the serving work waits, deploys the
 #: engine, and converts or quantizes the weights), ``start`` (a machine and the weights) and ``load`` (GPU memory,
@@ -65,65 +62,3 @@ class ServedArtifact:
             return cls(value["artifact_id"], value["url"], value["model_name"])
         except ValueError as error:
             raise MessageError(f"a served artifact is not valid: {error}") from error
-
-
-class InferenceBackend(ABC):
-    """Receiver operations with acknowledged completion and no commit policy.
-
-    The serving runtimes of ``reef.inference.serving`` call these operations on
-    one engine group. The engines start paused, serving the base model, and
-    serve requests after ``resume``. Each operation returns once every engine
-    has done it, and raises when one has not.
-    """
-
-    def load_weight_files(self, files: WeightFiles, *, adapter_name: str | None, runtime_load_id: str | None) -> None:
-        """Load ``files`` into every engine and return once they serve them.
-
-        An ``"adapter"`` layout is loaded under ``adapter_name``, which is then
-        given; a ``"full"`` layout replaces the served weights, and
-        ``adapter_name`` is None. When ``runtime_load_id`` is given, every
-        engine reports it afterwards. A receiver that loads no files keeps the
-        default, which refuses.
-        A repeated runtime load ID does not skip loading: recovery can restore the files after a partial mutation
-        that left the old ID on the engine. Successful return acknowledges the load, not an inspection of weights.
-        """
-        raise ReefError(f"{type(self).__name__} does not load weight files")
-
-    @abstractmethod
-    def initialize_version(self, runtime_load_id: str) -> None:
-        """Make every engine report ``runtime_load_id`` for the weights it serves now; generation stays paused."""
-
-    @abstractmethod
-    def inference_url(self) -> str:
-        """The non-empty base URL that inference requests for these engines go to."""
-
-    @abstractmethod
-    def runtime_load_ids(self) -> Sequence[str]:
-        """The runtime load ID that each live engine reports, one per engine."""
-
-    @abstractmethod
-    def pause(self) -> None:
-        """Stop every engine from scheduling generation, so that a weight load can follow.
-
-        Repeated pauses are idempotent; one successful resume releases them.
-        """
-
-    @abstractmethod
-    def resume(self) -> None:
-        """Let every engine schedule generation again."""
-
-    @abstractmethod
-    def recover(self) -> int:
-        """Replace the engines that died, keep the live ones, and return the number of engine slots refilled.
-
-        A paused group stays paused. A replacement engine serves the base
-        model and holds no adapter.
-        """
-
-    @abstractmethod
-    def abort(self) -> None:
-        """Retire the owned engines, which ``recover`` then replaces, such as to restart them all; borrowed engines stay."""
-
-    @abstractmethod
-    def unload_adapter(self, name: str) -> None:
-        """Remove the adapter ``name`` from every engine; raise when an engine may still hold it."""

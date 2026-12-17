@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Generic, Self, TypeVar, get_args
 
+from reef.core.training_jobs import SavedCheckpoint
 from reef.protocol.base import JsonValue
 from reef.protocol.message import (
     Message,
@@ -30,8 +31,6 @@ from reef.protocol.message import (
     read_texts,
 )
 from reef.protocol.training import JobDataKind, SourceCounts, TrainingSource, source_fields
-
-from reef.protocol.training.jobs import SavedCheckpoint
 
 
 def job_id_for(backend: str, start: str, data_identity: object, parameters: Mapping[str, Any]) -> str:

@@ -10,7 +10,8 @@ shared identities and wire types defined here.
 The admission bar is concrete: a type belongs here only when at least two
 packages that do not depend on each other need it, and it carries no I/O.
 ``job_data`` and ``evaluation`` hold the values and candidate contracts shared
-by runtimes and training; ``weight_layout`` resolves weight files for serving. ``requirements`` reads requirements across a snapshot chain.
+by runtimes and training; ``weight_layout`` defines saved weights, ``training_jobs`` defines checkpoint progress,
+and ``serving`` defines model routes and startup phases. ``requirements`` reads requirements across a snapshot chain.
 ``training_request`` keeps the original imports for the request types and readers in ``reef.protocol.training``.
 ``reasoning`` splits a sampled reply into its
 reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tinker.sampling``;

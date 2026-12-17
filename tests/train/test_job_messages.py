@@ -5,12 +5,12 @@ from __future__ import annotations
 import pytest
 from tests.support.job_data import job_data_ref
 
+from reef.core import training_jobs as progress
 from reef.core.job_data import JobData
 from reef.core.messages import Message, MessageError
 from reef.core.work import jobs
 from reef.core.work import training as queues
 from reef.observability.base import ExperimentRun
-from reef.protocol.training import jobs as progress
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore

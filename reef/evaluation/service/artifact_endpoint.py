@@ -36,6 +36,7 @@ from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from reef.artifact.artifact import Artifact
 from reef.core.errors import InferenceUnavailableError, ReefError, UpstreamLimit, UpstreamStatusError
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
+from reef.core.serving import ServedArtifact
 from reef.inference.http import upstream_limit
 from reef.inference.interfaces import (
     REQUEST_SESSION_KEY,
@@ -45,7 +46,6 @@ from reef.inference.interfaces import (
     InferenceRuntime,
     InferenceStream,
 )
-from reef.protocol.inference import ServedArtifact
 
 logger = logging.getLogger(__name__)
 

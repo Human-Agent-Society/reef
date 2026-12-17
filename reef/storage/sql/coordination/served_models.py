@@ -12,6 +12,7 @@ from sqlalchemy import ColumnElement, and_, delete, exists, insert, not_, select
 from sqlalchemy.engine import Connection, RowMapping
 
 from reef.core.messages import EmptyMessage
+from reef.core.serving import ServedArtifact
 from reef.core.values import canonical_json, require_text
 from reef.core.work.inference import (
     AUTOMATIC_RETRIES,
@@ -28,7 +29,6 @@ from reef.core.work.inference import (
     ServeResult,
     serving_serial_key,
 )
-from reef.protocol.inference import ServedArtifact
 from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, clock
 from reef.storage.sql.coordination.control_lease import SQLControlLease

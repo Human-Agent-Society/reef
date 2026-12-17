@@ -88,6 +88,8 @@ The features: samples, training, evaluation, serving and agents.
 Shared building blocks that the layers above use.
 
 - **`core/`**: shared data types, snapshot locators and component manifests, config parsing and errors.
+  Shared component selection, weight formats, checkpoint progress and model routes live in
+  `artifact_selection.py`, `weight_layout.py`, `training_jobs.py` and `serving.py`.
   - `evaluation/`: rollout execution contracts and compatibility imports for evaluation authors.
   - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
     It also provides web server setup, authentication, CORS and error responses.
@@ -99,11 +101,10 @@ Shared building blocks that the layers above use.
 - **`protocol/`**: contracts for installed programs and API callers. These modules import only each other
   and the standard library. `records.py` and `headers.py` describe recorded requests. `reports.py` defines
   the `Report` base class, its validation rules and its schema.
-  `artifact.py`, `weights.py` and `inference.py` define component selection, saved weights and `InferenceBackend`.
   - `evaluation/`: policy inputs, collection results, model calls, scores and acceptance rules.
   - `recipe/`: entries, awaitable calls, results, commands and public snapshots.
   - `samples/`: trajectories, tasks, sample stage results and generator inputs and outputs.
-  - `training/`: input selectors, requests, job data, checkpoints and job status.
+  - `training/`: input selectors, requests, job data and outcomes.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: commit records, recovery and record access for one scenario.
   - `data/`: user data items and the files of each training job.

@@ -22,10 +22,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Self
 
+from reef.core.artifact_selection import ArtifactSelection, validate_component_name
+from reef.core.serving import PHASES, ServedArtifact, StartupPhase
 from reef.core.work.queue import EmptyMessage, QueueContract, WorkItem, WorkKind
-from reef.protocol.artifact import ArtifactSelection, validate_component_name
 from reef.protocol.base import JsonValue, ReefError, require_text
-from reef.protocol.inference import PHASES, ServedArtifact, StartupPhase
 from reef.protocol.message import (
     Message,
     MessageError,

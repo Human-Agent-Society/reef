@@ -30,6 +30,7 @@ from reef.core.config import config_option
 from reef.core.errors import UpstreamStatusError
 from reef.core.evaluation import ArtifactKind, PolicyModel
 from reef.core.reasoning import ClosingTagWarning
+from reef.core.serving import ServedArtifact
 from reef.core.values import JsonValue
 from reef.inference.interfaces import (
     InferenceArtifact,
@@ -42,7 +43,6 @@ from reef.inference.interfaces import (
 from reef.inference.registry import RuntimeFactory, config_secret
 from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
 from reef.integration.tinker.sampling import TinkerSamplers, TinkerSDKSamplers, sample_chat
-from reef.protocol.inference import ServedArtifact
 
 #: The hosted Tinker service, which ``service=None`` names.
 TINKER_URL = "https://tinker.thinkingmachines.ai"
