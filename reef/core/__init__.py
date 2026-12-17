@@ -18,7 +18,7 @@ reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tink
 ``reef.inference`` imports ``reef.integration.tinker``, but the split is here because training
 imports ``reef.integration.tinker`` and never ``reef.inference``.
 ``http/`` holds common HTTP utilities. Its ``wire`` module re-exports the header and report types from
-``reef.protocol.http.headers``. The shared report body lives in ``reports/``.
+``reef.protocol.headers``. The shared report body lives in ``reports/``.
 Importing core does not construct a service or load the web server.
 ``trajectory/`` builds, links and renders the ATIF trajectories that the samples
 classes, the stores and the training components all read.

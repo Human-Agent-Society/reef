@@ -36,7 +36,7 @@ from reef.inference.interfaces import (
 )
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
 from reef.inference.residency import ADAPTER_NAME_PREFIX
-from reef.protocol.http.headers import ARTIFACT_HEADER, SERVED_MODEL_HEADER
+from reef.protocol.headers import ARTIFACT_HEADER, SERVED_MODEL_HEADER
 from reef.protocol.inference import ServedArtifact
 
 #: Hop-by-hop headers that describe one connection and must not be forwarded.

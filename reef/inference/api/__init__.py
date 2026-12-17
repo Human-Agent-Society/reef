@@ -1,6 +1,6 @@
 """The REST routes and streaming responses of the inference service.
 
-The Reef route templates live in ``reef.protocol.http.public``.
+The Reef route templates live in ``reef.core.http.public``.
 
 - ``service`` answers model requests from the served artifacts and reports artifact startup (``InferenceReplica``,
   ``build_inference_app``).

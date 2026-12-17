@@ -13,16 +13,16 @@ from pathlib import Path
 import aiohttp
 
 from reef.core.errors import InternalError
-from reef.core.tasks import HarborTask
-from reef.harness.harbor.rollouts import TaskRollout
-from reef.protocol.http import generator
-from reef.protocol.http.generator import (
+from reef.core.http import generator
+from reef.core.http.generator import (
     WireError,
     checked_object,
     checked_string,
     oracle_from_document,
     rollout_from_document,
 )
+from reef.core.tasks import HarborTask
+from reef.harness.harbor.rollouts import TaskRollout
 from reef.samples.generator.designer import DesignerRequest
 from reef.samples.generator.harbor import OracleResult
 from reef.samples.generator.inputs import read_asset_files

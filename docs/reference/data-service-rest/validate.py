@@ -20,7 +20,7 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from reef.core.trajectory.rendering import trained_turns
-from reef.protocol.catalog import QUEUES
+from reef.core.work.catalog import QUEUES
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.samples.queues import MadeSamples
 
@@ -124,7 +124,7 @@ def validate_messages(document: dict[str, JsonValue], registry: Registry) -> int
         for queue in QUEUES
     ]
     if document.get("x-queue-contracts") != expected:
-        raise ValueError("x-queue-contracts differs from reef.protocol.catalog.QUEUES")
+        raise ValueError("x-queue-contracts differs from reef.core.work.catalog.QUEUES")
 
     definitions = cast(dict[str, dict[str, JsonValue]], document["$defs"])
     kinds = [kind for queue in QUEUES for kind in queue.kinds]

@@ -1,6 +1,6 @@
-"""Compatibility imports for the values defined in reef.protocol.http.headers."""
+"""Compatibility imports for the values defined in reef.protocol.headers."""
 
-from reef.protocol.http.headers import (
+from reef.protocol.headers import (
     PARENT_HEADER,
     SCENARIO_HEADER,
     TAG_HEADER_PREFIX,

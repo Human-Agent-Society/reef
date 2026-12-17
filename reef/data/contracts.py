@@ -6,7 +6,7 @@ shared queues. Split services can send queue operations to Data over HTTP instea
 With ``data.url``, the recipe code that control runs reads a scenario's task stores through the data
 service's routes, so those reads load the data service, not control. ``SERVICES`` says
 what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
-comes from ``reef.protocol.catalog``. It lists what each queue carries, who adds items and who runs them.
+comes from ``reef.core.work.catalog``. It lists what each queue carries, who adds items and who runs them.
 
 ``reef serve`` also starts processes that are not services (``reef.deploy``): a local inference engine, the
 processes of a training backend, and the generator. The generator uses no store and no queue; the recipe's task
@@ -22,8 +22,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from reef.core.values import require_text
+from reef.core.work.catalog import QUEUES
 from reef.execution.workers import SERVICE_NAMES
-from reef.protocol.catalog import QUEUES
 from reef.protocol.queue import QueueContract
 
 

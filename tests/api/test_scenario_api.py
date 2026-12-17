@@ -747,9 +747,9 @@ def test_a_control_instance_without_the_lease_fails_the_withdraw_step(tmp_path, 
 
 
 def test_public_request_decoders_preserve_receipts_and_item_names():
+    from reef.core.http import scenarios
+    from reef.core.http.records import request_identifier
     from reef.inference.api.service import TrafficWeights
-    from reef.protocol.http import scenarios
-    from reef.protocol.http.records import request_identifier
 
     assert scenarios.TrafficWeights is TrafficWeights
     assert scenarios.creation_fields({"name": " demo "}) == ("demo", None, None, None, True, None)

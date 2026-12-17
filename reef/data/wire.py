@@ -1,11 +1,10 @@
-"""Data signs and authenticates private claims. Resource codecs live in reef.protocol.http.data."""
+"""Data signs and authenticates private claims. Resource codecs live in reef.core.http.data."""
 
 import hashlib
 import hmac
 import re
 
-from reef.protocol.base import JsonValue, canonical_json, require_text
-from reef.protocol.http.data import (
+from reef.core.http.data import (
     CLAIM_FIELDS,
     closed_fields,
     integer_value,
@@ -22,6 +21,7 @@ from reef.protocol.http.data import (
     utc_time,
     work_item,
 )
+from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.protocol.queue import HELD_STATES, WorkItem
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 

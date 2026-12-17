@@ -14,8 +14,8 @@ from reef.control.api.routes.data import download_seconds
 from reef.control.operations.scenario_files import artifact_file, artifact_files
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import add_signed_download, signed_download_url
+from reef.core.http.public import ROUTES
 from reef.core.http.web import add_public_route
-from reef.protocol.http.public import ROUTES
 from reef.train.service.worker import scenario_jobs, scenario_requests
 
 

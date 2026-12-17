@@ -14,8 +14,7 @@ from reef.control.scenario.factory import ModelStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
 from reef.core.http.payload import read_object
-from reef.core.http.web import add_public_route
-from reef.protocol.http.scenarios import (
+from reef.core.http.scenarios import (
     ScenarioRequestError,
     TrafficWeights,
     artifact_selection,
@@ -25,6 +24,7 @@ from reef.protocol.http.scenarios import (
     scenario_response,
     update_component,
 )
+from reef.core.http.web import add_public_route
 from reef.protocol.recipe.commands import DirectCommand
 from reef.protocol.records import RequestType
 from reef.train.service.worker import cancel_scenario_job

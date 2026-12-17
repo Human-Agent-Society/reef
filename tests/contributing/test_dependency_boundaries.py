@@ -688,7 +688,6 @@ def test_protocol_depends_only_on_itself_and_the_standard_library() -> None:
             if target.partition(".")[0] in sys.stdlib_module_names:
                 continue
             assert target == "reef.protocol" or target.startswith("reef.protocol."), f"{path} imports {target}"
-            assert target.split(".")[:3] != ["reef", "protocol", "catalog"], f"{path} imports the queue catalog"
 
 
 def test_protocol_imports_without_site_packages_or_service_implementations() -> None:
@@ -700,12 +699,13 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-S",
             "-c",
             "import reef, sys; before = set(sys.modules); "
-            "from reef.protocol.catalog import QUEUES, CONTRACTS; "
-            "from reef.protocol.http import data, generator, headers, public, records, remote, scenarios; "
             "from reef.protocol.evaluation import calls, requests; "
             "from reef.protocol.training import job_data; "
-            "from reef.protocol import weights; "
+            "from reef.protocol import headers, weights; "
             "assert all(m.startswith('reef.protocol') for m in set(sys.modules) - before if m.startswith('reef.')); "
+            "from reef.core.work.catalog import QUEUES, CONTRACTS; "
+            "assert not any(m.startswith('reef.core.http') for m in sys.modules); "
+            "from reef.core.http import data, generator, public, records, remote, scenarios; "
             "assert tuple(CONTRACTS.values()) == QUEUES; "
             "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', "
             "'reef.control', 'reef.inference', 'reef.samples', 'reef.train', 'reef.evaluation', 'reef.harness', "
@@ -724,8 +724,12 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.protocol.weights",
             "reef.protocol.evaluation",
             "reef.protocol.inference",
-            "reef.protocol.http.headers",
-            "reef.protocol.http.public",
+            "reef.protocol.headers",
+            "reef.protocol.data",
+            "reef.protocol.harness",
+            "reef.protocol.recipe.commands",
+            "reef.protocol.queue",
+            "reef.protocol.scenario",
             "reef.protocol.records",
             "reef.protocol.base",
             "reef.protocol.message",

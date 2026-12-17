@@ -322,10 +322,9 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
 def test_shared_record_headers_and_receipts_keep_their_legacy_imports() -> None:
     from reef.core import AgentRecord, RequestType
     from reef.core.http import wire
+    from reef.core.http.records import record_from_json as decode
     from reef.data.record_client import record_from_json
-    from reef.protocol import records
-    from reef.protocol.http import headers
-    from reef.protocol.http.records import record_from_json as decode
+    from reef.protocol import headers, records
 
     assert record_from_json is decode
     assert records.AgentRecord is AgentRecord

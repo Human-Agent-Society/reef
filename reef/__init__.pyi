@@ -18,7 +18,7 @@ from reef.evaluation import (
     UpdateCandidate,
 )
 from reef.inference.interfaces import InferenceRuntime
-from reef.protocol.http.headers import ReportPayload, RequestHeaders, parse_request_headers
+from reef.protocol.headers import ReportPayload, RequestHeaders, parse_request_headers
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY
 from reef.storage.scenario.records import RecordStore
 from reef.train import Jobs

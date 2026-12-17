@@ -69,6 +69,7 @@ from reef_client.provider_protocol import MODEL_CALL_ROUTES, SSE_DONE, SSEFrameD
 from sqlalchemy.exc import SQLAlchemyError
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, ReefError, UpstreamStatusError, inference_aborted
+from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.http.web import add_public_route, service_application
 from reef.core.messages import MessageError
 from reef.core.values import JsonValue
@@ -94,7 +95,7 @@ from reef.inference.interfaces import (
     StartupSteps,
 )
 from reef.inference.startup import STARTUP_FAILED_PREFIX, reported_steps
-from reef.protocol.http.headers import (
+from reef.protocol.headers import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
     BINDING_HEADER,
@@ -106,7 +107,6 @@ from reef.protocol.http.headers import (
     parse_request_headers,
     with_request_tags,
 )
-from reef.protocol.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.protocol.inference import ACTIVE, CACHE_SECONDS, SERVE_KIND_CONTRACT, ServedArtifact, is_recovery
 from reef.protocol.records import ROLLOUT_HEADER, AgentRecord, RequestType
 from reef.storage.coordination.served_models import ServedModels

@@ -19,7 +19,7 @@ from reef.core.values import JsonValue
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceStream, ProviderConnections
 from reef.observability.operations import OperationMeasurement, OperationMetrics
-from reef.protocol.http.headers import RequestHeaders, parse_request_headers, with_request_tags
+from reef.protocol.headers import RequestHeaders, parse_request_headers, with_request_tags
 from reef.protocol.records import AgentRecord, RequestType
 from reef.routing.lifecycle import PendingWrites
 from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingScenario

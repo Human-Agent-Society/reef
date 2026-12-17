@@ -1,11 +1,4 @@
-"""HTTP methods and paths shared by Reef services and their clients.
-
-``resources`` defines Data collections and their operations. ``data`` encodes responses.
-``headers`` reads request headers and reports. ``records`` reads complete receipts.
-``scenarios`` reads scenario updates and artifact selections.
-``generator`` declares the generator routes and codecs.
-``remote`` describes remote engine control. ``public`` lists public methods and path templates. Services authenticate requests and enforce access.
-"""
+"""Method and path declarations checked when service routes are defined."""
 
 import re
 from collections.abc import Iterable

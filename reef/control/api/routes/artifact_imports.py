@@ -7,8 +7,8 @@ from aiohttp import web
 from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.core.http.payload import read_object
+from reef.core.http.scenarios import artifact_import
 from reef.core.http.web import add_public_route
-from reef.protocol.http.scenarios import artifact_import
 
 
 def register_artifact_import_routes(

@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
+from reef.core.http import remote
 from reef.core.weight_layout import WeightFiles
 from reef.inference.deployment import InferenceResources, InferenceService, inference_service_for
 from reef.inference.http import HOP_BY_HOP_HEADERS, SERVED_MODEL_HEADER
@@ -27,7 +28,6 @@ from reef.inference.remote.config import (
     require_no_external_kv_cache,
 )
 from reef.inference.remote.pins import RequestPins, generation_stopped
-from reef.protocol.http import remote
 
 logger = logging.getLogger(__name__)
 

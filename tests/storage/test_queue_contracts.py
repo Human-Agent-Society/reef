@@ -7,7 +7,8 @@ from typing import Self
 import pytest
 
 from reef.core import errors, job_data, messages, training_request, values
-from reef.protocol import base, catalog, message, queue, samples, training
+from reef.core.work import catalog
+from reef.protocol import base, message, queue, samples, training
 from reef.protocol.base import JsonValue
 from reef.protocol.message import EmptyMessage, Message, MessageError, read_text
 from reef.protocol.queue import QueueContract, WorkItem, WorkKind
