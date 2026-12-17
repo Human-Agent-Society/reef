@@ -16,7 +16,7 @@ from reef.core.http.auth import holds_service_token
 from reef.core.http.payload import read_object
 from reef.core.records_types import RequestType
 from reef.inference.api.service import TrafficWeights
-from reef.protocol.recipe.commands import COMMANDS_PATH, DirectCommand
+from reef.protocol.recipe.commands import RECIPE_COMMAND_ROUTE, DirectCommand
 from reef.storage.data.metadata import check_owner
 from reef.train.service.worker import cancel_scenario_job
 
@@ -377,7 +377,7 @@ def register_scenario_writes(
     app.router.add_post("/reef/scenarios/{scenario}/restore", restore_selection)
     app.router.add_post("/reef/scenarios/{scenario}/train-from", train_from_artifact)
     app.router.add_post("/reef/scenarios/{scenario}/redeploy", redeploy_scenario)
-    app.router.add_post("/reef/scenarios/{scenario}" + COMMANDS_PATH, give_recipe_command)
+    app.router.add_post(RECIPE_COMMAND_ROUTE, give_recipe_command)
     app.router.add_get("/reef/scenarios/{scenario}/recipe/runs", read_recipe_run)
     app.router.add_get("/reef/scenarios/{scenario}/recipe/runs/{run_id}", read_recipe_run)
     app.router.add_post("/reef/scenarios/{scenario}/jobs/{job_id}/cancel", cancel_job)

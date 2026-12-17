@@ -750,8 +750,8 @@ examples above are copied from those validated fragments.
 .. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/train/training_requests.py#L46
 .. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/evaluation/service/messages.py#L227
 .. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/making.py#L123
-.. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L34
-.. _RecipeCommandResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L94
+.. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L38
+.. _RecipeCommandResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L98
 .. _ScenarioCleanupResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/control/workers/scenario_deletes.py#L49
 .. _ScheduledStop: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/served_models.py#L127
 .. _ServeArtifactRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/served_models.py#L338

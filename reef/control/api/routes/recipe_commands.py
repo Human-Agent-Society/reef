@@ -18,7 +18,9 @@ from reef.protocol.recipe.commands import (
     MAX_COMMAND_BYTES,
     RECIPE_COMMAND,
     RECIPE_COMMANDS,
-    SNAPSHOT_PATH,
+    RECIPE_QUEUE_ROUTE,
+    RECIPE_SNAPSHOT_ROUTE,
+    RECIPE_STATUS_ROUTE,
     CommandStatus,
     CommandSubmission,
 )
@@ -138,7 +140,6 @@ def register_recipe_command_routes(app: web.Application, *, request_handling: Re
         )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
-    scenario_path = "/reef/scenarios/{scenario}"
-    app.router.add_get(scenario_path + SNAPSHOT_PATH, snapshot)
-    app.router.add_post(scenario_path + COMMAND_QUEUE_PATH, submit)
-    app.router.add_get(scenario_path + COMMAND_QUEUE_PATH + "/{command_id}", status)
+    app.router.add_get(RECIPE_SNAPSHOT_ROUTE, snapshot)
+    app.router.add_post(RECIPE_QUEUE_ROUTE, submit)
+    app.router.add_get(RECIPE_STATUS_ROUTE, status)

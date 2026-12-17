@@ -82,7 +82,21 @@ function documentedPaths(path) {
   if (choice) return choice[2].split("|").flatMap((value) => documentedPaths(path.replace(choice[0], value)));
   return [path.replace(/\{(\w+):(?:[^{}]|\{[^{}]*\})*\}/g, "{$1}")];
 }
+// Recipe routes use the same named paths as installed clients. Read their declarations without importing Reef.
+const recipePaths = new Map(
+  [...read("reef/protocol/recipe/commands.py").matchAll(/^(RECIPE_\w+_ROUTE) = "([^"]+)"/gm)].map(
+    ([, name, path]) => [name, path],
+  ),
+);
+const recipeRoutes = [...routeSource.matchAll(/app\.router\.add_(get|post|put|delete)\(\s*(RECIPE_\w+_ROUTE),/g)].map(
+  ([match, method, name]) => {
+    const path = recipePaths.get(name);
+    if (!path) throw new Error("Missing recipe route declaration for " + name);
+    return [match, method, path];
+  },
+);
 const routes = [
+  ...recipeRoutes,
   ...routeSource.matchAll(/app\.router\.add_(get|post|put|delete)\(\s*r?"([^"]+)"/g),
   ...[...routeSource.matchAll(/add_signed_download\(app, r?"([^"]+)"/g)].map(([match, path]) => [match, "get", path]),
 ].flatMap(([, method, path]) =>
