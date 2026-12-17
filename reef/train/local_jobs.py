@@ -22,47 +22,43 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from reef.protocol.training import local
+from reef.protocol.training.jobs import JobPayload
 from reef.storage.data.job_data import JobDataRef, LocalJobData
 from reef.storage.durable_files import fsync_dir, read_json, write_json
 from reef.train.component import JobFailedWithMetricsError, JobStatus, SavedCheckpoint, TrainingComponent, TrainingJob
 
 logger = logging.getLogger(__name__)
 
-#: The submitted job, which a restarted component resumes from.
-JOB_FILE = "job.json"
-#: The job's end: its state, metrics and error. A job without it has not ended.
-RESULT_FILE = "result.json"
-#: The checkpoints a job saved so far, in step order.
-CHECKPOINTS_FILE = "checkpoints.json"
+JOB_FILE = local.JOB_FILE
+RESULT_FILE = local.RESULT_FILE
+CHECKPOINTS_FILE = local.CHECKPOINTS_FILE
 
 
 def saved_checkpoints(directory: Path) -> tuple[SavedCheckpoint, ...]:
     """The checkpoints that the job in ``directory`` saved so far (``LocalJobComponent.save_checkpoint``); none for
     a directory that does not exist yet."""
     value = read_json(directory / CHECKPOINTS_FILE)
-    if value is None:
-        return ()
-    return tuple(
-        SavedCheckpoint(entry["step"], entry["path"], entry["artifact_path"], entry["metrics"])
-        for entry in value["checkpoints"]
-    )
+    return local.decode_checkpoints(value)
 
 
 def submitted_job(job_id: str, backend: str, submitted: Mapping[str, Any]) -> TrainingJob:
     """The ``TrainingJob`` that ``LocalJobComponent.submit`` wrote as ``JOB_FILE`` of the job ``job_id``."""
-    data = submitted["data"]
+    submission = local.Submission.from_dict(backend, submitted)
+    job = submission.payload
+    reader = LocalJobData(submission.path, submission.task_paths)
     return TrainingJob(
         job_id,
         backend,
-        submitted["start"],
-        JobDataRef.from_dict(data, LocalJobData(Path(data["path"]), tuple(Path(path) for path in data["task_paths"]))),
-        submitted["parameters"],
-        scenario=submitted["scenario"],
-        request_id=submitted.get("request_id"),
-        component=submitted.get("component"),
-        previous_job_id=submitted.get("previous_job_id"),
-        train_from_artifact_id=submitted.get("train_from_artifact_id"),
-        model=submitted.get("model"),
+        job.start,
+        JobDataRef.from_dict(job.data, reader),
+        job.parameters,
+        scenario=submission.scenario,
+        request_id=submission.request_id,
+        component=job.component,
+        previous_job_id=job.previous_job_id,
+        train_from_artifact_id=job.train_from_artifact_id,
+        model=job.model,
     )
 
 
@@ -170,16 +166,8 @@ class LocalJobComponent(TrainingComponent):
             if (directory / RESULT_FILE).exists():
                 logger.info("%s dropped checkpoint %d of an ended job", self.name, checkpoint.step)
                 return
-            entries = [
-                {
-                    "step": saved.step,
-                    "path": saved.path,
-                    "artifact_path": saved.artifact_path,
-                    "metrics": dict(saved.metrics),
-                }
-                for saved in (*self.saved(directory), checkpoint)
-            ]
-            write_json(directory / CHECKPOINTS_FILE, {"checkpoints": entries})
+            saved = (*self.saved(directory), checkpoint)
+            write_json(directory / CHECKPOINTS_FILE, local.encode_checkpoints(saved))
 
     def stopping(self, directory: Path) -> bool:
         """Whether the job in ``directory`` should stop at its next save: it was cancelled or the component closes."""
@@ -196,25 +184,10 @@ class LocalJobComponent(TrainingComponent):
             if (directory / JOB_FILE).exists():
                 return
             self.check_job(job)
-            write_json(
-                directory / JOB_FILE,
-                {
-                    "scenario": job.scenario,
-                    "start": job.start,
-                    # The job's process has no data store, so the file names the local copies.
-                    "data": {
-                        **job.data.to_dict(),
-                        "path": str(job.data_dir),
-                        "task_paths": [str(path) for path in job.data.task_paths],
-                    },
-                    "parameters": dict(job.parameters),
-                    "request_id": job.request_id,
-                    "component": job.component,
-                    "previous_job_id": job.previous_job_id,
-                    "train_from_artifact_id": job.train_from_artifact_id,
-                    "model": job.model,
-                },
+            submission = local.Submission(
+                JobPayload.of(job), job.scenario, job.request_id, job.data_dir, job.data.task_paths
             )
+            write_json(directory / JOB_FILE, submission.to_dict())
             self.queue.append(job.job_id)
             self.jobs_lock.notify_all()
 
@@ -227,7 +200,7 @@ class LocalJobComponent(TrainingComponent):
         checkpoints = self.saved(directory)
         if result is None:
             return JobStatus(job_id, "running", checkpoints)
-        return JobStatus(job_id, result["state"], checkpoints, metrics=result["metrics"], error=result.get("error"))
+        return local.decode_result(job_id, checkpoints, result)
 
     def cancel(self, job_id: str) -> None:
         """A queued job never starts; a running job ends at its next save; an unknown or ended job stays as it is."""
@@ -235,7 +208,7 @@ class LocalJobComponent(TrainingComponent):
         with self.jobs_lock:
             if not (directory / JOB_FILE).exists() or (directory / RESULT_FILE).exists():
                 return
-            write_json(directory / RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"})
+            write_json(directory / RESULT_FILE, local.encode_result({}, error="cancelled"))
             if job_id in self.queue:
                 self.queue.remove(job_id)
 
@@ -284,11 +257,11 @@ class LocalJobComponent(TrainingComponent):
                 if submitted is None:
                     raise RuntimeError(f"training job {job_id} has no job file")
                 job = submitted_job(job_id, self.name, submitted)
-                result = {"state": "finished", "metrics": dict(self.run(job, directory))}
+                result = local.encode_result(self.run(job, directory))
             except Exception as exc:
                 logger.exception("%s training job %s failed", self.name, job_id)
                 metrics = exc.metrics if isinstance(exc, JobFailedWithMetricsError) else {}
-                result = {"state": "failed", "metrics": metrics, "error": f"{type(exc).__name__}: {exc}"}
+                result = local.encode_result(metrics, error=f"{type(exc).__name__}: {exc}")
         with self.jobs_lock:
             # A job of a closed component did not end: a restart resumes it.
             if not self.closed and result is not None and not (directory / RESULT_FILE).exists():

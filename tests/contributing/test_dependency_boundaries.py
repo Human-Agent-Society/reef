@@ -703,6 +703,7 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "from reef.protocol.catalog import QUEUES, CONTRACTS; "
             "from reef.protocol.http import data, generator, headers, public, records, remote, scenarios; "
             "from reef.protocol.evaluation import calls, requests; "
+            "from reef.protocol.training import local; "
             "from reef.protocol.training import job_data; "
             "from reef.protocol import snapshot, components, commits, weights; "
             "assert all(m.startswith('reef.protocol') for m in set(sys.modules) - before if m.startswith('reef.')); "

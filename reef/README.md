@@ -107,7 +107,8 @@ Shared building blocks that the layers above use.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
   - `samples/`: trajectory and task values, record selection, sample creation, designer requests and generator results.
-  - `training/`: request validation and receipts, input selectors, job and check messages, job data files, checkpoint progress,
+  - `training/`: request validation and receipts, input selectors, job and check messages, job data files,
+    local submissions and results, checkpoint progress,
     queue contracts and worker metadata shared by Control, Data and Training.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: storage and record access contracts for one scenario.

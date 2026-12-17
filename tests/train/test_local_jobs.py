@@ -363,3 +363,30 @@ def test_close_mid_job_leaves_it_to_resume_and_refuses_new_jobs(tmp_path, make_c
     wait_ended(restarted, "a")
     assert restarted.resumed_from == {"a": 1}
     assert restarted.status("a").state == "finished"
+
+
+def test_restart_from_a_legacy_job_without_optional_fields(tmp_path: Path) -> None:
+    from reef.protocol.training.local import SnapshotStart, Submission
+    from reef.train import component
+
+    assert SnapshotStart is component.SnapshotStart
+    assert SnapshotStart("old").to_text() == 'snapshot:{"revision":"old","root":null}'
+    reference = {"uri": "file:///old", "key": "old", "data_id": "data", "sample_count": 0, "kind": None}
+    submitted = {
+        "scenario": "math",
+        "start": "base",
+        "parameters": {},
+        "data": {**reference, "path": str(tmp_path), "task_paths": []},
+    }
+    job = local_jobs.submitted_job("a", "backend", submitted)
+    assert job.data.to_dict() == reference
+    assert job.data_dir == tmp_path
+    assert job.model is None and job.request_id is None
+    assert Submission.from_dict("backend", submitted).to_dict() == {
+        **submitted,
+        "request_id": None,
+        "component": None,
+        "previous_job_id": None,
+        "train_from_artifact_id": None,
+        "model": None,
+    }

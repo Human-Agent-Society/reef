@@ -40,62 +40,20 @@ from reef.core.errors import InternalError, ReefError, RuntimeConfigError
 from reef.core.snapshot import RootSource
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
-from reef.protocol.training import JobDataKind, jobs
+from reef.protocol.training import JobDataKind, jobs, local
 from reef.protocol.training.jobs import JobStatus, SavedCheckpoint
 from reef.storage.data.training_job import TrainingJob
 
 # Keep the original component imports for training backends.
+SnapshotStart = local.SnapshotStart
+SNAPSHOT_START_PREFIX = local.SNAPSHOT_START_PREFIX
 JobState = jobs.JobState
 job_id_for = jobs.job_id_for
-
-#: The first characters of a start that names a snapshot (``SnapshotStart.to_text``). No component's own start
-#: begins with them.
-SNAPSHOT_START_PREFIX = "snapshot:"
 
 
 class JobCheckPendingError(ReefError):
     """``TrainingComponent.submit`` recorded nothing, because the training service has not answered the check of
     the job yet. A later ``submit`` of a job with the same ID reads the answer."""
-
-
-@dataclass(frozen=True)
-class SnapshotStart:
-    """A job's start that names a snapshot of the job's scenario, for the training service to resolve.
-
-    Values: ``revision`` is the non-empty revision of the snapshot. ``root`` is the ``RootSource`` of the job's
-    component when the snapshot is the scenario's root and the job is the first of a new trainer; else None, for a
-    snapshot that a ``train-from`` or a request's ``train_from`` names.
-
-    ``to_text()`` is ``SNAPSHOT_START_PREFIX`` and the value as JSON; ``from_text`` of it is an equal value.
-    ``from_text(text)`` is None for a text without the prefix, which is a component's own start, and raises
-    ``ValueError`` for a text with the prefix that ``to_text`` did not write.
-
-    Purpose: control's ``reef.train.service.worker.JobQueueComponent`` makes the text as the start of a job. The
-    training service reads it when it takes the job (``reef.train.service.worker.resolved_job``): it gives the job's
-    component of the snapshot to ``TrainingComponent.root_start`` (with ``root``) or ``import_start``.
-    """
-
-    revision: str
-    root: RootSource | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.revision, str) or not self.revision:
-            raise ValueError("SnapshotStart.revision must be a non-empty string")
-        if self.root is not None and not isinstance(self.root, RootSource):
-            raise TypeError("SnapshotStart.root must be a RootSource or None")
-
-    def to_text(self) -> str:
-        value = {"revision": self.revision, "root": None if self.root is None else self.root.to_dict()}
-        return SNAPSHOT_START_PREFIX + json.dumps(value, separators=(",", ":"), sort_keys=True)
-
-    @classmethod
-    def from_text(cls, text: str) -> SnapshotStart | None:
-        if not text.startswith(SNAPSHOT_START_PREFIX):
-            return None
-        value = json.loads(text.removeprefix(SNAPSHOT_START_PREFIX))
-        if not isinstance(value, dict) or set(value) != {"revision", "root"}:
-            raise ValueError(f"a snapshot start holds revision and root, not {text!r}")
-        return cls(value["revision"], None if value["root"] is None else RootSource.from_dict(value["root"]))
 
 
 class JobFailedWithMetricsError(InternalError):
