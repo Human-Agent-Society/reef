@@ -2089,6 +2089,13 @@ def test_a_call_of_a_run_links_only_within_its_session_and_is_no_scenarios_data(
         (
             lambda metadata: {
                 **metadata,
+                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "duration_s": None}},
+            },
+            "no call summary",
+        ),
+        (
+            lambda metadata: {
+                **metadata,
                 "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "index": 3}},
             },
             "call of a run is an inference with the ID",

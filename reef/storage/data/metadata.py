@@ -185,7 +185,10 @@ def check_record_origin(value: object) -> dict[str, Any]:
         names = tuple(entry.name for entry in fields(CallSummary))
         if not isinstance(call, Mapping) or set(call) != set(names):
             raise ValueError("metadata.origin.call must be {" + ", ".join(names) + "}")
-        CallSummary(**{name: call[name] for name in names})
+        try:
+            CallSummary(**{name: call[name] for name in names})
+        except TypeError as exc:
+            raise ValueError(f"metadata.origin.call is no call summary: {exc}") from exc
         origin["call"] = {name: call[name] for name in names}
     return origin
 
