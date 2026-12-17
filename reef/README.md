@@ -30,7 +30,7 @@ within Reef.
   - `routing/`: commands for a deployment that uses Semantic Router.
   - `server/`: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
 - **`data/`**: the Data Service. Start at `app.py` for the HTTP application and `routes.py`
-  for internal REST endpoints. `resources.py` names the business collections. `worker.py` executes transfers.
+  for internal REST endpoints. Data registers the collections in `protocol/http/resources.py`. `worker.py` executes transfers.
   Data also serves recipe snapshots and queues commands for Control.
 - **`testing/`**: runs a recipe's pipeline in memory for the recipe's tests, with no server or GPU.
 
@@ -100,6 +100,7 @@ Shared building blocks that the layers above use.
   defines serving requests, routes and inference ownership. Protocol modules import only the standard library
   and each other.
   - `evaluation/`: rollout and template messages, policy values, scores, image descriptors and harness inputs.
+  - `http/`: HTTP routes, Data collections and operation names for the queue contracts.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
   - `samples/`: trajectory and task values, record selection, sample creation and task generation messages.

@@ -19,7 +19,6 @@ from reef.core.messages import (
 from reef.core.values import JsonValue, require_text
 from reef.data.assignments import checked_metadata
 from reef.data.client import RevisionConflictError, check_path_identifier
-from reef.data.resources import RESOURCES
 from reef.data.wire import closed_fields, optional_time, parse_time, task_incarnation, task_response
 from reef.protocol.catalog import CONTRACTS
 from reef.protocol.data import (
@@ -42,6 +41,7 @@ from reef.protocol.evaluation.queues import (
     rollout_of,
     template_item_id,
 )
+from reef.protocol.http.resources import RESOURCES
 from reef.protocol.inference import (
     INFERENCE_OWNER_QUEUE,
     RECOVERY,
@@ -71,8 +71,6 @@ from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, WorkConflict
 from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.sync import data_sync_key
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
-
-READS = ("read-batch", "changes", "search", "counts", "prefix-state-counts", "page")
 
 
 class TaskNotFoundError(ReefError):

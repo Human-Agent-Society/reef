@@ -421,3 +421,22 @@ def test_log_logger_names_must_be_strings(logger: object) -> None:
         parse_log_line({**log_line(line), "logger": logger})
     with pytest.raises(ValueError, match="log logger must be a string"):
         log_line(replace(line, logger=logger))
+
+
+def test_data_routes_and_legacy_resources_share_one_definition() -> None:
+    from reef.protocol.catalog import DATA_ROUTES, check_resources
+    from reef.protocol.http import Route, check_routes
+    from reef.protocol.http.resources import RESOURCES as HTTP_RESOURCES
+
+    assert RESOURCES is HTTP_RESOURCES
+    assert (
+        Route("GET", "/internal/v1/evaluations/{evaluation_id}/results"),
+        "evaluations",
+        "read-results",
+    ) in DATA_ROUTES
+    with pytest.raises(ValueError, match="duplicate route"):
+        check_routes([Route("GET", "/jobs/{job_id}"), Route("GET", "/jobs/{id}")])
+    with pytest.raises(ValueError, match="operation family"):
+        check_resources({**HTTP_RESOURCES, "jobs": replace(HTTP_RESOURCES["jobs"], prefix="other:")})
+    with pytest.raises(ValueError, match="wrong operations"):
+        check_resources({**HTTP_RESOURCES, "evaluations": replace(HTTP_RESOURCES["evaluations"], operations={})})

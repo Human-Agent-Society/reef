@@ -3,6 +3,6 @@
 Import messages and field readers from ``reef.protocol.message``, work item
 values and contracts from ``reef.protocol.queue``, and operations from their
 domain, such as ``reef.protocol.inference`` for serving and inference ownership.
-Find the ordered queues and their name index in ``reef.protocol.catalog``.
+Find the ordered queues, their name index and internal HTTP routes in ``reef.protocol.catalog``.
 Protocol modules depend only on each other and the standard library. Storage owns queue operations and leases.
 """
