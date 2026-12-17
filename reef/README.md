@@ -21,8 +21,8 @@ checks this page, the diagram and the imports against the code. To see how the s
 
 Starts Reef and receives its requests. Two entry packages live next to the domains they serve.
 `control/api/` and `inference/api/` may import their domain implementations. The implementations
-cannot import either HTTP package. Reusable HTTP utilities live in `core/http/` and depend only on Core
-within Reef.
+cannot import either HTTP package. Reusable HTTP utilities live in `core/http/` and depend only on Core and the shared
+protocol definitions within Reef.
 
 - **`config/`**: the deployment configuration: its settings, and reading and resolving the file. It is fixed once `reef serve`
   starts.
@@ -57,7 +57,7 @@ The features: samples, training, evaluation, serving and agents.
   - `service/`: runs record selections, makes samples and generates tasks using `protocol/samples/queues.py`.
   - `generated_tasks/`: the samples class of a recipe that trains on generated tasks, with its task generator contract and
     training pool.
-  - `generator/`: the generator, a process that `reef serve` starts beside the services. It writes Harbor tasks, checks them and runs them.
+  - `generator/`: a process that `reef serve` starts beside the services. It uses `protocol/http/generator.py` to exchange tasks and rollouts.
 - **`train/`**: runs training. It sends the data of each job to a backend.
   - `service/`: runs training jobs and checks with the messages in `protocol/training/`.
   - `jobs/`: puts samples together into the data of one training job: the jobs class that a recipe writes.
@@ -103,7 +103,7 @@ Shared building blocks that the layers above use.
   - `http/`: public routes in `public.py`, headers, records, scenario and artifact requests and Data responses.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
-  - `samples/`: trajectory and task values, record selection, sample creation and task generation messages.
+  - `samples/`: trajectory and task values, record selection, sample creation, designer requests and generator results.
   - `training/`: request validation and receipts, input selectors, job and check messages, checkpoint progress,
     queue contracts and worker metadata shared by Control, Data and Training.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.

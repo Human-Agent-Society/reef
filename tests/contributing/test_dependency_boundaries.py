@@ -700,11 +700,13 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-c",
             "import reef, sys; before = set(sys.modules); "
             "from reef.protocol.catalog import QUEUES, CONTRACTS; "
+            "from reef.protocol.http import data, generator, headers, public, records, remote, scenarios; "
+            "from reef.protocol.evaluation import calls, requests; "
             "assert all(m.startswith('reef.protocol') for m in set(sys.modules) - before if m.startswith('reef.')); "
             "assert tuple(CONTRACTS.values()) == QUEUES; "
             "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', "
             "'reef.control', 'reef.inference', 'reef.samples', 'reef.train', 'reef.evaluation', 'reef.harness', "
-            "'reef.observability', 'torch', 'ray', 'sqlalchemy'})",
+            "'reef.observability', 'torch', 'ray', 'sqlalchemy', 'aiohttp', 'harbor'})",
         ],
         cwd=REPO_ROOT,
         check=True,
@@ -889,11 +891,11 @@ def test_the_tinker_pieces_that_training_shares_never_import_inference_or_traini
 
 
 def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
-    # The generator owns the request; the generated-task recipe owns the generator contract.
+    # The protocol owns generator inputs. The generated-task recipe owns the generator interface.
     for module_name, package, consumers in (
         (
-            "reef.samples.generator.inputs",
-            "reef.samples.generator",
+            "reef.protocol.samples.generator",
+            "reef.protocol.samples",
             ("reef.train", "reef.control.recipe", "recipes"),
         ),
         ("reef.samples.generated_tasks.generator", "reef.samples.generated_tasks", ("reef.train", "recipes")),

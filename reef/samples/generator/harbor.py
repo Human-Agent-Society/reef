@@ -32,6 +32,7 @@ from reef.core.tasks import HarborTask, primary_reward
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.task_environment import environment_config
+from reef.protocol.samples.generator import OracleResult
 from reef.samples.generator.designer import SKILL_PATTERN, HarborReply
 
 DEFAULT_VERIFIER_TIMEOUT_S = 300
@@ -121,16 +122,6 @@ class GeneratedHarborTask:
         """The task directory name: unique per generation and index, readable by skill when there is one."""
         name = f"harbor-{self.generation:05d}-{self.index:03d}"
         return name if self.skill is None else f"{name}-{self.skill}"
-
-
-@dataclass(frozen=True)
-class OracleResult:
-    """What Harbor made of a task: the oracle's reward, the nop agent's reward, and the verdict."""
-
-    is_solvable: bool
-    reason: str
-    oracle_reward: float | None = None
-    nop_reward: float | None = None
 
 
 class OracleUnavailableError(InternalError, RuntimeError):
