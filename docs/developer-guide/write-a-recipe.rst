@@ -14,6 +14,23 @@ passes your check. Each section below adds one class, in the same order: when Re
 what it returns, and the code. The full contract of each class is in
 `Recipe classes <../user-guide/recipes/recipe-classes.rst>`__.
 
+Where to import extension types
+-------------------------------
+
+``reef.protocol`` ships with ``reef-infra``. Its modules load with the Python standard library alone.
+Use the same types in a local test and in the code that Reef runs.
+
+- For an async recipe, import ``call`` from ``reef.protocol.recipe``. For a configured recipe class
+  such as ``minimal``, subclass ``WeightTrainingRecipe`` from ``reef.control.recipe``.
+- Define feedback with ``reef.protocol.reports.Report``. For an agent that sends feedback over HTTP,
+  use the standalone ``reef_client`` package described in `Connect an agent <../user-guide/connect-an-agent.rst>`__.
+- Return samples from ``reef.protocol.samples`` and job inputs from ``reef.protocol.training.job_data``.
+  A backend that runs these jobs implements ``reef.train.component.TrainingComponent`` and reports
+  ``JobStatus`` and ``SavedCheckpoint`` from ``reef.protocol.training.jobs``.
+- Write an acceptance rule with ``reef.protocol.evaluation.selection.Evaluation``.
+  An engine integration implements ``reef.protocol.inference.InferenceBackend`` and loads
+  ``WeightFiles`` from ``reef.protocol.weights``.
+
 How Reef runs a recipe
 ----------------------
 
@@ -128,7 +145,7 @@ default is required.
 
    from dataclasses import dataclass
 
-   from reef.core.reports import Report
+   from reef.protocol.reports import Report
 
 
    @dataclass(frozen=True)
@@ -174,8 +191,8 @@ trajectory, in which each reply of the model is a step that trains. So ``minimal
    from dataclasses import dataclass
 
    from reef.core.config import config_option
-   from reef.core.job_data import Sample
    from reef.core.plugins import PluginSettings
+   from reef.protocol.samples import Sample
    from reef.samples import ReportContext, ReportSamples, SkippedReport
 
 
@@ -315,7 +332,7 @@ The evaluation
 --------------
 
 Each job makes a new version of the model. The recipe's ``evaluation`` class decides whether the version serves,
-unless a rule replaces it (`Who decides`_). It subclasses ``Evaluation`` (``from reef.core.evaluation import Evaluation, VersionScores``) and has two members:
+unless a rule replaces it (`Who decides`_). It subclasses ``Evaluation`` (``from reef.protocol.evaluation.selection import Evaluation, VersionScores``) and has two members:
 
 - ``sides``: which scores the decision reads. ``()`` reads none, and ``("candidate",)``, the default, reads the
   scores of the new version.
@@ -506,7 +523,7 @@ every run would fail it. Your copy is ``tests/recipes/<name>/test_recipe.py`` (`
 
    import pytest
 
-   from reef.core.reports import ReportValidationError
+   from reef.protocol.reports import ReportValidationError
    from reef.testing import OfflinePipeline
 
    EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "minimal" / "examples" / "tinker"
@@ -566,8 +583,9 @@ gives it, and call ``accepts`` (`test_evaluation.py <../../tests/recipes/minimal
        no_run = [RolloutScore.failed()] * 4
        assert not PassingVersions().accepts(VersionScores(candidate=RolloutScores.by_task(tasks, no_run)))
 
-The test imports ``Evaluation``, ``RolloutScore``, ``RolloutScores`` and ``VersionScores`` from
-``reef.core.evaluation``. Run the tests from the root of the checkout:
+The test imports ``RolloutScore`` from ``reef.protocol.evaluation``, ``RolloutScores`` from
+``reef.protocol.evaluation.scores`` and both ``Evaluation`` and ``VersionScores`` from
+``reef.protocol.evaluation.selection``. Run the tests from the root of the checkout:
 
 .. code:: bash
 

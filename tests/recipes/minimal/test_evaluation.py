@@ -6,8 +6,10 @@ from dataclasses import dataclass
 import pytest
 
 from reef.control.recipe import RecipeConfigError, WeightTrainingRecipe
-from reef.core.evaluation import Evaluation, RolloutScore, RolloutScores, VersionScores
 from reef.evaluation.activation import EvaluatedActivation
+from reef.protocol.evaluation import RolloutScore
+from reef.protocol.evaluation.scores import RolloutScores
+from reef.protocol.evaluation.selection import Evaluation, VersionScores
 
 
 class PassingVersions(Evaluation):

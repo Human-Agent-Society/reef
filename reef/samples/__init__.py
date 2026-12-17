@@ -1,5 +1,6 @@
 """Samples: the classes that decide which records Reef trains on, and turn them into samples.
 
+The stage returns ``SampleResult`` from ``reef.protocol.samples``.
 Reef reuses records in a pipeline of two steps::
 
     record ─► samples ─► sample ─► jobs ─► job data

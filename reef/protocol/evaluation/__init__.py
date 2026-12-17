@@ -1,4 +1,7 @@
-"""Policy inputs, evaluation requests, model calls and scores for evaluation authors."""
+"""Policy inputs, evaluation requests, model calls and scores for evaluation authors.
+
+Define a recipe's acceptance rule with ``Evaluation`` and ``VersionScores`` in ``selection``.
+Use ``scores`` for per-task rollout scores and paired comparisons."""
 
 from __future__ import annotations
 
