@@ -528,8 +528,15 @@ protocol. Existing ``automatic_retries`` and ``recovery`` metadata remain needed
 
 ``stop_serving`` names the complete served address and finite ``stop_after``
 epoch time. ``serve_artifact`` names ``selection`` and ``component`` without
-publishing a scenario route. Its ``served`` result is either a complete
+publishing a scenario route. An evaluation can supply its ``evaluation_id`` and
+the ``serving_config`` that it accepted. The ``served`` result is either a complete
 ``ServedArtifact`` or null when the runtime has no cross-process address.
+
+For a dedicated evaluation, Control submits one candidate with the first
+planned ``EvaluationRollout`` in ``rollout_seed``. Only Control can submit,
+cancel or retry that request. It waits for the result before it queues
+any rollout. Workers read the same result for every trial. Shared and
+older evaluations still let the evaluation worker request its own candidate.
 
 ``artifact_copy`` and ``scenario_delete`` have empty payloads: the envelope
 scenario identifies their subject. ``data_import`` and ``data_export`` instead

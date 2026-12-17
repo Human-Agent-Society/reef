@@ -12,8 +12,10 @@ from aiohttp import ClientSession
 from tests.support.queue_transport import headers, queue_server, remote
 
 from reef.core.artifact_selection import ArtifactSelection
+from reef.core.evaluation import PolicyModel
 from reef.core.served_models import ScenarioModel, ServedArtifact
 from reef.data.serving_client import RemoteServedModels
+from reef.evaluation.service.messages import EvaluationRollout, candidate_work
 from reef.storage.coordination.served_models import WITHDRAWAL, ControlLeaseConflictError, ServePayload, ServeRequest
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
 from reef.storage.sql.coordination.control_lease import SQLControlLease
@@ -287,5 +289,58 @@ def test_candidate_completion_uses_canonical_result_without_a_message_wrapper(tm
                 assert response["serving_request_id"] == item.id
                 assert response["status"] == "finished"
                 assert response["result"] == {"served": None}
+
+    asyncio.run(run())
+
+
+def test_control_owns_the_dedicated_start_across_the_queue_transport(tmp_path: Path) -> None:
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, queue):
+            rollout = EvaluationRollout(
+                "demo",
+                "evaluation",
+                "model",
+                "weights",
+                0,
+                "add",
+                0,
+                PolicyModel("model"),
+                {"name": "terminus-2"},
+                "docker",
+                {"weights": "model"},
+                serving_config={"dedicated_evaluation": True},
+            )
+            work = candidate_work(rollout)
+            with closing(remote(server, "control")) as control, closing(remote(server, "evaluation")) as worker:
+                accepted = await asyncio.to_thread(control.append, work)
+                assert accepted.payload == work.payload
+                [pending] = await asyncio.to_thread(worker.read_items, work.queue, [work.id], payload=False)
+                assert not pending.payload and pending.state == "queued"
+                async with ClientSession() as client:
+                    route = server.make_url("/internal/v1/serving/requests")
+                    for role, request in [("evaluation", work), ("control", candidate_work(rollout, 1))]:
+                        response = await client.post(
+                            route,
+                            headers=headers(role, "wrong-owner"),
+                            json={
+                                "scenario": "demo",
+                                "operation": "candidate",
+                                "serving_request_id": request.id,
+                                "ordering_key": request.serial_key,
+                                **request.payload,
+                            },
+                        )
+                        assert response.status == 403, await response.text()
+                    denied = await client.post(
+                        server.make_url(f"/internal/v1/serving/requests/{work.id}/cancel"),
+                        headers=headers("evaluation", "wrong-cancel"),
+                        json={**worker.producer_body(accepted), "reason": "cancel"},
+                    )
+                    assert denied.status == 403
+                cancelled = await asyncio.to_thread(control.cancel, work.queue, work.id, "cancel")
+                assert cancelled.cancelled
+                resumed = await asyncio.to_thread(control.retry, work.queue, work.id)
+                assert resumed.state == "queued"
+                assert len(queue.items(work.queue)) == 1
 
     asyncio.run(run())

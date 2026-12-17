@@ -3,7 +3,8 @@
 A client asks Reef to evaluate one artifact: a component of one of the scenario's artifacts, with the other side
 of its policy configured (RFC #959). A scenario can also hold settings that Reef evaluates each new artifact with:
 when a commit publishes a checkpoint as a new artifact, Reef queues its evaluation. ``ArtifactEvaluations``
-checks each request against the scenario and stores it in the scenario's evaluation store. It adds one
+checks each request against the scenario and stores it in the scenario's evaluation store. For a dedicated
+evaluation, control first sends a single serving request. Once inference reports readiness, control adds one
 ``evaluation_rollout`` item for each rollout to the ``evaluations`` work queue, where the evaluation service's
 workers run them (``reef.evaluation.service.worker``). With ``max_concurrent_rollouts``, it keeps at most that many
 rollouts that are not final in the queue, and adds the next ones as rollouts end (RFC #1276). A retry runs the
@@ -69,13 +70,20 @@ from reef.core.evaluation import (
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.evaluation.service.harnesses import TreeHarness, harbor_agent
-from reef.evaluation.service.messages import EvaluationRollout, item_position, rollout_item_id
+from reef.evaluation.service.messages import (
+    EvaluationRollout,
+    candidate_work,
+    item_position,
+    preparation_id,
+    rollout_item_id,
+)
 from reef.evaluation.service.worker import EVALUATIONS_QUEUE, RETRY_STOP_METADATA, RETRY_WAIT_METADATA, rollout_of
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.tree import HarnessTree, validate_tree
+from reef.storage.coordination.served_models import SERVING_QUEUE
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, NewWork, WorkItem
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.scenario.commits import CommitRecord
@@ -343,6 +351,8 @@ class ArtifactEvaluations:
                 return stored
             # ``settle`` adds rollouts under this lock and adds none to a failed evaluation, so the listed rollouts
             # are all that it will ever have.
+            # Stop the dedicated start even when it has not admitted a single rollout yet.
+            self.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
             cancelled = current.store.evaluations.fail(
                 evaluation_id, error=CANCELLED_ERROR, finished_at=time.time(), stop_reason="cancelled"
             )
@@ -476,6 +486,7 @@ class ArtifactEvaluations:
                 self.results.templates(evaluation_id, scenario, payload=False) if request.sandbox == "e2b" else {}
             )
             ended = stored.state in ("finished", "failed")
+            preparation = self.results.preparation(evaluation_id)
             evaluations = current.store.evaluations
             start_store = evaluations if isinstance(evaluations, KeyedEvaluationStore) else None
             first_work_json = (
@@ -509,7 +520,7 @@ class ArtifactEvaluations:
                     and tasks <= set(range(start)) | set(templates)
                 )
             if ended and (
-                (not items and not templates and first_work_json is None)
+                (not items and not templates and first_work_json is None and preparation is None)
                 or not kept
                 or (stored.state == "finished" and len(items) < total)
             ):
@@ -628,6 +639,10 @@ class ArtifactEvaluations:
             if start_store is not None and first_work_json is not None:
                 self.queue.append(NewWork(**json.loads(first_work_json)))
                 start_store.complete_start(evaluation_id)
+            if ended and preparation is not None:
+                # Retry the same serving item under a fresh lease. Mark the selected rollouts as waiting
+                # until settlement sees the new endpoint, even if the old endpoint was already ready.
+                self.queue.retry(SERVING_QUEUE, preparation.id)
             # A rollout that requires prepared templates runs again only once its task's template item finished.
             # Each template item of these tasks that did not finish goes to the queue again, or back to it when the
             # queue no longer holds it, and the task's rollouts wait until it is final (``settle``).
@@ -647,6 +662,8 @@ class ArtifactEvaluations:
             runs = [item for item in again if item_position(item.id)[1] not in unprepared]
             limit = request.max_concurrent_rollouts
             free = len(runs) if limit is None else max(limit - sum(not item.final for item in items), 0)
+            if preparation is not None and (ended or not preparation.final):
+                free = 0
             # Under the scenario lock, a settle sees each of these rollouts either queued or marked to wait.
             for item in (*waits, *runs[free:]):
                 # A chosen rollout waits for capacity again from the first wait, as one that is queued at once does
@@ -922,25 +939,49 @@ class ArtifactEvaluations:
             for index, name in enumerate(names)
             for repeat in range(request.rollouts_per_task)
         )
-        if start is not None:
-            # Store the first work item before workers can take it. A replay or restart can publish it again.
+        dedicated = serving_config.get("dedicated_evaluation") is True
+        if start is not None or dedicated:
+            # Store the evaluation before exposing its dedicated server to inference. The first work
+            # holds the plan until control can safely admit the first task.
             first = next(planned_rollouts)
-            first_work = template_work(first) if request.sandbox == "e2b" else rollout_work(first)
+            if dedicated:
+                first_work = candidate_work(first)
+            else:
+                first_work = template_work(first) if request.sandbox == "e2b" else rollout_work(first)
             with self.dispatcher.locked_scenario(scenario) as current:
                 evaluations = current.store.evaluations
-                if not isinstance(evaluations, KeyedEvaluationStore):
-                    raise NotImplementedError("the scenario store does not support evaluation start IDs")
-                stored = evaluations.create(
-                    evaluation_id=evaluation_id,
-                    owner=QUEUE_OWNER,
-                    request=request,
-                    created_at=time.time(),
-                    state=state,
-                    recipe_call=recipe_call,
-                    start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
-                )
-                self.queue.append(first_work)
-                evaluations.complete_start(evaluation_id)
+                if start is None:
+                    stored = evaluations.create(
+                        evaluation_id=evaluation_id,
+                        owner=QUEUE_OWNER,
+                        request=request,
+                        created_at=time.time(),
+                        state=state,
+                        recipe_call=recipe_call,
+                    )
+                    try:
+                        self.queue.append(first_work)
+                    except Exception as exc:
+                        evaluations.fail(
+                            evaluation_id, error=f"could not queue evaluation: {exc}", finished_at=time.time()
+                        )
+                        raise
+                else:
+                    if not isinstance(evaluations, KeyedEvaluationStore):
+                        raise NotImplementedError("the scenario store does not support evaluation start IDs")
+                    stored = evaluations.create(
+                        evaluation_id=evaluation_id,
+                        owner=QUEUE_OWNER,
+                        request=request,
+                        created_at=time.time(),
+                        state=state,
+                        recipe_call=recipe_call,
+                        start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
+                    )
+                    self.queue.append(first_work)
+                    evaluations.complete_start(evaluation_id)
+                if dedicated:
+                    self.results.settle_after(scenario, evaluation_id, time.time())
             return stored
         # The rollouts go to the queue before the evaluation exists, so that no reader sees an evaluation whose
         # rollouts are missing. An evaluation runs on all of its tasks or on none: when a step fails, the added

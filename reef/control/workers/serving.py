@@ -19,7 +19,7 @@ from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.live_objects import LiveObjects, scenario_components
 from reef.core.messages import EmptyMessage
 from reef.core.served_models import ACTIVE, CACHE_SECONDS, ServedArtifact
-from reef.evaluation.service.messages import EVALUATIONS_QUEUE, candidate_rollout
+from reef.evaluation.service.messages import EVALUATIONS_QUEUE, PREPARATION_PREFIX, candidate_rollout
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.inference.interfaces import InferenceOwnerLostError, InferenceRuntime
 from reef.inference.startup import (
@@ -366,6 +366,11 @@ class ServingWorker(QueueWorker):
             requester = RequestingAttempt(self.queue, EVALUATIONS_QUEUE, rollout_id, item.scenario, attempt)
             if requester.stopped():
                 raise ItemFailedError("the requesting rollout attempt ended")
+        elif item.kind == SERVE_ARTIFACT_KIND and item.id.startswith(PREPARATION_PREFIX):
+            # A cancel and immediate resume can replace this very item's lease before its next heartbeat.
+            requester = RequestingAttempt(self.queue, SERVING_QUEUE, item.id, item.scenario, item.attempt_count)
+            if requester.stopped():
+                raise WorkLeaseLostError("the evaluation start ended")
         with self.open_lock:
             if not self.opened:
                 self.open_runtime(runtime)
@@ -393,10 +398,16 @@ class ServingWorker(QueueWorker):
             return EmptyMessage().to_json()
         if item.kind == SERVE_ARTIFACT_KIND:
             candidate = SERVE_ARTIFACT_KIND_CONTRACT.payload_of(item)
-            # Each rollout of an evaluation asks for its candidate, and the items of one candidate run one at a time.
+            # Shared and legacy rollouts ask for their candidate one at a time.
             # A start that began after an item was made serves that item too, so the item gets its result at once.
-            key = (item.scenario, json.dumps(candidate.to_json(), sort_keys=True))
-            start = self.candidate_starts.get(key)
+            # A resumed preparation keeps its original creation time. Revalidate it with the runtime
+            # instead of returning an earlier endpoint, and keep the harness tree out of the cache.
+            key = (
+                None
+                if candidate.rollout_seed is not None
+                else (item.scenario, json.dumps(candidate.to_json(), sort_keys=True))
+            )
+            start = self.candidate_starts.get(key) if key is not None else None
             if start is not None and item.created_at < start[0]:
                 return start[1].to_json()
             began = time.time()
@@ -417,6 +428,8 @@ class ServingWorker(QueueWorker):
                 raise ItemFailedError("the requesting rollout attempt ended") from error
             if lease_lost.is_set() or owner.lease_lost.is_set():
                 raise WorkLeaseLostError("the serving worker lost its lease")
+            if key is None:
+                return result.to_json()
             # Distinct evaluation IDs cannot share a start report. Limit how many past starts this worker keeps.
             if len(self.candidate_starts) >= 256:
                 self.candidate_starts.pop(next(iter(self.candidate_starts), key), None)

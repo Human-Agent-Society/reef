@@ -43,6 +43,7 @@ from reef.evaluation.service.messages import (
     EvaluationRollout,
     RolloutResult,
     item_position,
+    preparation_id,
     rollout_item_id,
     template_item_id,
 )
@@ -53,9 +54,12 @@ from reef.evaluation.service.worker import (
     FAILURE_CAUSE_METADATA,
     RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
+    SERVE_POLL_S,
+    SERVE_WAIT_S,
     TASK_TEMPLATE_KIND_CONTRACT,
     rollout_of,
 )
+from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
 from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 
@@ -460,15 +464,21 @@ class EvaluationResults:
             key = (scenario, evaluation_id)
             self.due_settles[key] = min(due_at, self.due_settles.get(key, due_at))
 
+    def progress(self, stored: StoredEvaluation, items: Sequence[WorkItem], now: float) -> dict[str, JsonValue] | None:
+        """A dedicated evaluation has a known plan and zero running rollouts while its server starts."""
+        if not items and self.preparation(stored.evaluation_id) is None:
+            return None
+        return evaluation_progress(stored, items, now)
+
     def keep_progress(self, scenario: str, store: EvaluationStore, ended: StoredEvaluation) -> None:
         """Keep in ``store`` the progress of ``ended``, an evaluation that just ended
         (``EvaluationStore.keep_ended_progress``): the ``evaluation_progress`` that its rollouts give now, or None
-        without rollouts. So no later process reads the rollouts of the evaluation for its progress, and the progress
-        outlives the queue's deletion of the rollouts. The caller holds the scenario's lock and ended the rollouts
+        without rollouts or a dedicated start. Later reads can use that progress even after the queue deletes the
+        items. The caller holds the scenario's lock and ended the rollouts
         before the call; it keeps nothing while a rollout has not ended."""
         items = self.rollouts(ended.evaluation_id, scenario, payload=False)
         if ended.finished_at is not None and all(rollout_ended(item) for item in items):
-            progress = evaluation_progress(ended, items, time.time()) if items else None
+            progress = self.progress(ended, items, time.time())
             store.keep_ended_progress(ended.evaluation_id, ended.finished_at, progress)
 
     def settle_changed(self, scenario: str, evaluation_id: str) -> bool:
@@ -483,6 +493,34 @@ class EvaluationResults:
         except Exception:
             logger.exception("could not end evaluation %s of %s", evaluation_id, scenario)
             return False
+        return True
+
+    def preparation(self, evaluation_id: str) -> WorkItem | None:
+        """Read the status and result of a dedicated start without loading the harness tree."""
+        items = self.queue.read_items(SERVING_QUEUE, [preparation_id(evaluation_id)], payload=False)
+        return items[0] if items else None
+
+    def waiting_for_server(self, scenario: str, store: EvaluationStore, evaluation_id: str) -> bool:
+        """Check one serving lease before either admission path. No worker waits for the server."""
+        item = self.preparation(evaluation_id)
+        if item is None or item.state == "finished":
+            return False
+        now = time.time()
+        # A retry resets available_at, so a resume gets the full startup window.
+        if not item.final:
+            if now < item.available_at + SERVE_WAIT_S:
+                self.settle_after(scenario, evaluation_id, now + SERVE_POLL_S)
+                return True
+            # Inference can finish between the read and the timeout.
+            stopped = self.queue.cancel(SERVING_QUEUE, item.id, "the evaluation server did not become ready in time")
+            if stopped is not None and stopped.state == "finished":
+                return False
+            if stopped is not None:
+                item = stopped
+        error = f"inference could not serve the evaluation: {item.error}"
+        self.clear_wait_marks(scenario, evaluation_id, error)
+        failed = store.fail(evaluation_id, error=error, finished_at=now)
+        self.keep_progress(scenario, store, failed)
         return True
 
     def settle_rollout_prefix(self, scenario: str, stored: StoredEvaluation) -> bool | None:
@@ -564,6 +602,8 @@ class EvaluationResults:
         with self.dispatcher.locked_scenario(scenario) as current:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state in ("finished", "failed"):
+                return
+            if self.waiting_for_server(scenario, current.store.evaluations, evaluation_id):
                 return
             started = self.settle_rollout_prefix(scenario, stored)
             if started is not None:
@@ -651,9 +691,18 @@ class EvaluationResults:
             waiting = 0 if unstarted_at_stop else len(missing)
             retry_waiting = [item for item in items if rollout_waits(item)]
             if waiting > 0 or retry_waiting:
-                # An evaluation on e2b can have template items and no rollout yet; the task's first rollout is the
-                # payload of its template item.
-                first = rollout_of(seed or (items[0] if items else next(iter(templates.values()))))
+                if not items and not templates:
+                    # The first task has no queue row yet. Recover it from the accepted plan, including
+                    # its pinned task digest and the exact harness that the client selected.
+                    work = self.queue.read(SERVING_QUEUE, preparation_id(evaluation_id))
+                    if work is None:
+                        raise MessageError("missing the initial work of the evaluation")
+                    plan = SERVE_ARTIFACT_KIND_CONTRACT.payload_of(work).rollout_seed
+                    if plan is None:
+                        raise MessageError("missing the evaluation rollout seed")
+                    first = EvaluationRollout.from_json(plan)
+                else:
+                    first = rollout_of(seed or (items[0] if items else next(iter(templates.values()))))
                 # A rollout that requires prepared templates also waits for its task's template item, which a retry
                 # or a resume queued again. A task whose item the queue no longer holds lets its rollouts go: the
                 # worker then fails them, with that reason.
@@ -883,6 +932,9 @@ class EvaluationResults:
                             and not self.rollouts(stored.evaluation_id, scenario, payload=False)
                             and not self.templates(stored.evaluation_id, scenario, payload=False)
                         ):
+                            if self.preparation(stored.evaluation_id) is not None:
+                                self.settle_after(scenario, stored.evaluation_id, time.time())
+                                continue
                             evaluations.fail(
                                 stored.evaluation_id,
                                 error=STOPPED_ERROR,
