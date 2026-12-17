@@ -21,19 +21,12 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from reef.protocol.artifact import validate_component_name
+
 COMPONENTS_METADATA_KEY = "components"
 
 #: The component a scenario's only trainer is bound to when the scenario serves no component at all.
 RECORDS_COMPONENT = "records"
-
-
-def validate_component_name(name: object) -> str:
-    """A component name doubles as its directory name in a multi-component snapshot."""
-    if not isinstance(name, str) or not name:
-        raise ValueError("component name must be a non-empty string")
-    if name in (".", "..") or "/" in name or "\\" in name or name.startswith("."):
-        raise ValueError(f"component name {name!r} must be a plain directory name")
-    return name
 
 
 @dataclass(frozen=True)

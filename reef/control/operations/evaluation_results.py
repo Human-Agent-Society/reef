@@ -59,7 +59,7 @@ from reef.evaluation.service.worker import (
     TASK_TEMPLATE_KIND_CONTRACT,
     rollout_of,
 )
-from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
+from reef.protocol.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
 from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 

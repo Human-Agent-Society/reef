@@ -9,10 +9,10 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 
-from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
 from reef.core.values import JsonValue
 from reef.data.client import RemoteWorkQueue
-from reef.storage.coordination.served_models import ServedModelsWriter, ServePayload
+from reef.protocol.inference import INFERENCE_OWNER_QUEUE, ScenarioModel, ScheduledStop, ServedArtifact, ServePayload
+from reef.storage.coordination.served_models import ServedModelsWriter
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError
 
 
@@ -29,7 +29,7 @@ class RemoteServedModels(ServedModelsWriter):
 
     def owner_claim(self, owner: WorkItem | None, worker_id: str) -> dict[str, object]:
         """Require the inference-owner credential acquired through this same HTTP client."""
-        if owner is None or owner.queue != "inference-owner" or owner.kind != "inference-owner":
+        if owner is None or owner.queue != INFERENCE_OWNER_QUEUE or owner.kind != INFERENCE_OWNER_QUEUE:
             raise WorkLeaseLostError("HTTP serving operations require the inference owner")
         _item, credential = self.queue.held_claim(owner.queue, owner.id, worker_id, owner)
         return {"owner_id": owner.id, "claim": credential}

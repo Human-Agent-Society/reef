@@ -12,16 +12,10 @@ from dataclasses import replace
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ReefError
-from reef.core.served_models import CACHE_SECONDS
 from reef.execution.workers import ServiceWorker
+from reef.protocol.inference import CACHE_SECONDS, WITHDRAWAL, ServePayload, ServeRequest, automatic_retry_count
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
-from reef.storage.coordination.served_models import (
-    WITHDRAWAL,
-    ControlLeaseConflictError,
-    ServePayload,
-    ServeRequest,
-    automatic_retry_count,
-)
+from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import clock
 

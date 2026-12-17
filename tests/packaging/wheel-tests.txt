@@ -209,6 +209,7 @@ tests/storage/test_data_queue_messages.py
 tests/storage/test_postgres_records.py
 tests/storage/test_queue_contracts.py
 tests/storage/test_remote_work_queue.py
+tests/storage/test_serving_contracts.py
 tests/storage/test_sqlite_database.py
 tests/storage/test_scenario_store.py
 tests/tinker_backend/test_tinker_backend.py

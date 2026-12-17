@@ -12,9 +12,8 @@ from sqlalchemy import ColumnElement, and_, delete, exists, insert, not_, select
 from sqlalchemy.engine import Connection, RowMapping
 
 from reef.core.messages import EmptyMessage
-from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
 from reef.core.values import canonical_json, require_text
-from reef.storage.coordination.served_models import (
+from reef.protocol.inference import (
     AUTOMATIC_RETRIES,
     INFERENCE_OWNER_QUEUE,
     RECOVERY,
@@ -23,12 +22,14 @@ from reef.storage.coordination.served_models import (
     SERVING_KIND,
     SERVING_QUEUE,
     STOP_SERVING_KIND,
-    ControlLeaseConflictError,
-    ServedModelsWriter,
+    ScenarioModel,
+    ScheduledStop,
+    ServedArtifact,
     ServePayload,
     ServeResult,
     serving_serial_key,
 )
+from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, clock
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import (

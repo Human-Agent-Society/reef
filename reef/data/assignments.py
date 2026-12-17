@@ -28,6 +28,7 @@ from reef.data.wire import (
     verify_claim,
     verify_log_claim,
 )
+from reef.protocol.inference import SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
 from reef.protocol.recipe.commands import RECIPE_COMMAND, RecipeCommandResult
 from reef.protocol.training.queues import (
     ANSWER_READ_KEY,
@@ -41,7 +42,6 @@ from reef.protocol.training.requests import REQUEST_FAILURE_KEY
 from reef.samples.service.generating import GeneratedTasks, TaskWork
 from reef.samples.service.worker import TRIGGERS, SelectionProgress
 from reef.storage.coordination.contracts import QueueContract
-from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
 from reef.storage.coordination.work_queue import (
     MAX_LOG_LINES,
     RUN_SCOPE,

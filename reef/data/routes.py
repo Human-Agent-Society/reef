@@ -39,6 +39,7 @@ from reef.data.tasks import (
 )
 from reef.data.wire import claim_for, log_line, task_incarnation, task_response, utc_time, work_item
 from reef.execution.workers import SERVICE_NAMES
+from reef.protocol.inference import SERVING_QUEUE
 from reef.protocol.recipe.commands import RECIPE_COMMANDS
 from reef.protocol.scenario import DELETES_QUEUE
 from reef.storage.coordination.served_models import ControlLeaseConflictError
@@ -99,9 +100,9 @@ def authorize(role: str, name: str, action: str, body: dict[str, JsonValue]) -> 
     elif (
         (action == "submit" and role in contract.producers)
         or (action == "metadata" and role == "evaluation" and name == "evaluations")
-        or (action == "cancel" and role == "evaluation" and name == "serving")
-        or (action in ("cancel", "retry") and role == "control" and name == "serving")
-        or (role == "control" and role in contract.producers and name != "serving")
+        or (action == "cancel" and role == "evaluation" and name == SERVING_QUEUE)
+        or (action in ("cancel", "retry") and role == "control" and name == SERVING_QUEUE)
+        or (role == "control" and role in contract.producers and name != SERVING_QUEUE)
         or (role == "samples" and action == "metadata" and name == "samples")
     ):
         return

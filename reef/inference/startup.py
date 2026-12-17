@@ -26,7 +26,7 @@ from dataclasses import dataclass
 
 from reef.core.errors import InternalError
 from reef.inference.interfaces import StartupStep, StartupSteps
-from reef.storage.coordination.served_models import PHASES, StartupPhase, StartupReport
+from reef.protocol.inference import PHASES, StartupPhase, StartupReport
 from reef.storage.coordination.work_queue import WorkQueue
 
 #: The start of the error of a serving work item that failed with ``StartupFailedError``: the status gives the rest.

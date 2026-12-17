@@ -28,10 +28,10 @@ from typing import Any
 from reef.artifact.artifact import Artifact
 from reef.core.errors import ReefError
 from reef.core.evaluation import ArtifactKind
-from reef.core.served_models import ServedArtifact
 from reef.core.values import JsonValue
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime, full_weight_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, SavedWeightServingRuntime
+from reef.protocol.inference import ServedArtifact
 
 logger = logging.getLogger(__name__)
 
