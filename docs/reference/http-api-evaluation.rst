@@ -215,12 +215,17 @@ first).
 ``error``, ``cause`` (the `failure cause <#failure-causes>`__ of a rollout that ended with no score, else null; also
 null for a rollout that a cancel or a failure stop ended),
 ``trial_exception`` (the class of the error that ended the trial, such as ``AgentTimeoutError``),
-``truncated_calls`` (null for an older result or a rollout with no result), and ``calls`` and ``verifier_calls``
-as ``{count, failed, prompt_tokens, completion_tokens}``.
+``truncated_calls`` (null for an older result or a rollout with no result), and three call totals.
+Each total is ``{count, failed, prompt_tokens, completion_tokens}`` or null if Reef kept no matching call.
+
+- ``calls`` counts agent calls across all attempts.
+- ``verifier_calls`` counts verifier calls across all attempts.
+- ``latest_calls`` counts agent calls for ``attempt_count`` only. It stays null until that attempt has a call.
+  It is also null if the queue no longer holds the rollout.
 
 ``truncated_calls`` counts the agent calls of the attempt that gave the result whose finish reason shows that a token
-limit cut the reply short. ``calls.count`` adds the calls of every attempt, so after a retry it can count truncated
-calls of an earlier attempt that ``truncated_calls`` leaves out. The finish reasons are ``length`` (Chat
+limit cut the reply short. After a retry, ``calls.count`` can include truncated calls from an earlier attempt
+that ``truncated_calls`` leaves out. The finish reasons are ``length`` (Chat
 Completions), ``max_output_tokens`` (Responses), and ``max_tokens`` or ``model_context_window_exceeded`` (Messages). A Chat Completions ``length`` can also be a stop at the context window,
 which the reply does not tell apart; it counts. A Responses call that would pass the context window gets an error, not
 a reply, so it does not count.
