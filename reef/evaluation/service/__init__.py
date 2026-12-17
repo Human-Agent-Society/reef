@@ -1,6 +1,6 @@
 """The evaluation service: it runs the rollouts of an artifact evaluation through the ``evaluations`` work queue.
 
-``reef.protocol.evaluation.queues`` defines the queue, messages and item IDs. ``messages`` re-exports them.
+``reef.core.work.evaluation`` defines the queue, messages and item IDs. ``messages`` re-exports them.
 In ``worker``, ``EvaluationRolloutWorker`` runs a rollout and writes its score. ``TaskTemplateWorker`` builds
 a task's sandbox templates. ``harnesses`` turns a tree specification into a runnable agent. ``endpoints`` opens the candidate's model for each
 rollout, and ``calls`` keeps the model calls of a rollout and of its task's verifier. ``artifact_endpoint`` answers

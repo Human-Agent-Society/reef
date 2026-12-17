@@ -14,6 +14,7 @@ from reef.control.trainers.trainer import Trainer
 from reef.core.messages import MessageError
 from reef.core.requirements import parse_requires
 from reef.core.training_request import TrainingRequest
+from reef.core.work import requests as work_requests
 from reef.protocol.training import requests, requirements
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import NewWork
@@ -201,10 +202,10 @@ def test_the_failure_of_a_request_is_its_metadata_and_a_cancel_keeps_the_first_f
 @pytest.mark.unit
 def test_training_request_imports_share_the_protocol_definitions() -> None:
     assert TrainingRequest is requests.TrainingRequest
-    assert RequestConsumed is requests.RequestConsumed
-    assert TRAINING_REQUEST_KIND_CONTRACT is requests.TRAINING_REQUEST_KIND_CONTRACT
-    assert TRAINING_REQUESTS_CONTRACT is requests.TRAINING_REQUESTS_CONTRACT
+    assert RequestConsumed is work_requests.RequestConsumed
+    assert TRAINING_REQUEST_KIND_CONTRACT is work_requests.TRAINING_REQUEST_KIND_CONTRACT
+    assert TRAINING_REQUESTS_CONTRACT is work_requests.TRAINING_REQUESTS_CONTRACT
     assert parse_requires is requirements.parse_requires
-    assert request_of is requests.request_of
-    assert request_json is requests.request_json
-    assert training_request_kind is requests.training_request_kind
+    assert request_of is work_requests.request_of
+    assert request_json is work_requests.request_json
+    assert training_request_kind is work_requests.training_request_kind

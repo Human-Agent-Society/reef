@@ -21,9 +21,9 @@ from pathlib import Path
 
 from reef.core.http.public import ROUTES
 from reef.core.work.catalog import QUEUES
+from reef.core.work.queue import AnyWorkKind, EmptyMessage, QueueContract
 from reef.data.contracts import SERVICES, ServiceContract
-from reef.protocol.message import EmptyMessage, Message
-from reef.protocol.queue import AnyWorkKind, QueueContract
+from reef.protocol.message import Message
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "reference" / "services.rst"

@@ -14,7 +14,7 @@ from reef.control.workers.scenario_deletes import (
     request_cleanup,
 )
 from reef.core.messages import EmptyMessage, MessageError
-from reef.protocol import scenario
+from reef.core.work import scenario
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue

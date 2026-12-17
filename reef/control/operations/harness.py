@@ -27,12 +27,13 @@ from reef.control.trainers.job_loop import TRAINING_JOB_KEY, JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.errors import ReefError
 from reef.core.requirements import required_by
+from reef.core.work.harness import HarnessImportAnswer
+from reef.core.work.requests import request_of
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.sync import HarnessFiles, import_files, layer_install, merge_trees
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_value
-from reef.protocol.harness import HarnessImportAnswer
-from reef.protocol.training.requests import TrainingRequest, request_of
+from reef.protocol.training.requests import TrainingRequest
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.records import read_job_records
 from reef.train.service.worker import job_records_content

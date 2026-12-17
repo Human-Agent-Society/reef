@@ -11,8 +11,9 @@ import time
 from reef.core.http.data import closed_fields, object_value, task_response
 from reef.core.messages import read_bool, read_int, read_number, read_object, read_text
 from reef.core.values import JsonValue
+from reef.core.work.inference import INFERENCE_OWNER_QUEUE, SERVING_QUEUE, ScheduledStop, ServePayload
 from reef.data.wire import verify_claim
-from reef.protocol.inference import INFERENCE_OWNER_QUEUE, SERVING_QUEUE, ScheduledStop, ServedArtifact, ServePayload
+from reef.protocol.inference import ServedArtifact
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError
 from reef.storage.sql.coordination.control_lease import SQLControlLease

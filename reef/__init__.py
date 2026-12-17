@@ -12,8 +12,6 @@ installed Reef package.
 
 from importlib import import_module
 
-from reef.core.version import __version__
-
 export_modules = {
     "ActivationRule": "reef.evaluation",
     "AgentRecord": "reef.core",
@@ -44,6 +42,7 @@ export_modules = {
     "UpdateCandidate": "reef.evaluation",
     "build_default_dispatcher": "reef.control.dispatcher",
     "parse_request_headers": "reef.protocol.headers",
+    "__version__": "reef.core.version",
 }
 
 
@@ -60,4 +59,4 @@ def __dir__() -> list[str]:
     return sorted(set(globals()).union(__all__))
 
 
-__all__ = [*export_modules, "__version__"]
+__all__ = list(export_modules)

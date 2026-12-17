@@ -6,6 +6,7 @@ import pytest
 from tests.support.procedures import NoRecipe, StateOnly
 
 from reef.control.recipe.base import Recipe
+from reef.control.recipe.history import action_json
 from reef.control.recipe.interface import CallFinished, CommandGiven, JobEnded, RequestTraining, StartEvaluation
 from reef.control.recipe.program import advance
 from reef.control.recipe.research import AutoResearcher, TrainAndScore
@@ -13,7 +14,7 @@ from reef.control.recipe.runs import RunSettings, StepRunner
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
-from reef.protocol.recipe import RunRecipe, Step, action_json
+from reef.protocol.recipe import RunRecipe, Step
 
 pytestmark = pytest.mark.unit
 

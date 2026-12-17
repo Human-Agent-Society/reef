@@ -18,6 +18,7 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import CompositeRecipe
 from reef.control.recipe.context import Checkpoint, Finish, Invocation, StepRejectedError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.history import HistoryEntry, action_from_json, action_json
 from reef.control.recipe.interface import (
     CallFinished,
     CommandGiven,
@@ -41,20 +42,8 @@ from reef.control.recipe.triggers import RunTrigger
 from reef.core.job_data import JobOutcome, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_integer, require_text
-from reef.protocol.recipe import (
-    Await,
-    Entry,
-    HistoryEntry,
-    RunRecipe,
-    RunResult,
-    Step,
-    StepKind,
-    action_from_json,
-    action_json,
-    json_copy,
-    object_copy,
-)
-from reef.protocol.training.requests import REQUEST_CANCELLED_ERROR
+from reef.core.work.requests import REQUEST_CANCELLED_ERROR
+from reef.protocol.recipe import Await, Entry, RunRecipe, RunResult, Step, StepKind, json_copy, object_copy
 
 RUNS_KEY = "recipe_runs"
 STATE_KEY = "procedure"

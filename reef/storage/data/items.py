@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.errors import MissingResourceError, ReefError, ResourceConflictError
-from reef.protocol import data
+from reef.core.work import data
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.tasks import SPLIT_NAMES
 

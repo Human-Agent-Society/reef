@@ -16,9 +16,10 @@ from reef.control.trainers.recipe_calls import RecipeCall
 from reef.control.trainers.trainer import Trainer
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
+from reef.core.work.requests import request_of
 from reef.harness.tree.checks import directive_shaped, secret_shaped
 from reef.protocol.training import TrainingSource
-from reef.protocol.training.requests import TrainingRequest, request_of
+from reef.protocol.training.requests import TrainingRequest
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.items import ItemUse
 from reef.storage.data.queries import MAX_QUERY_LIMIT

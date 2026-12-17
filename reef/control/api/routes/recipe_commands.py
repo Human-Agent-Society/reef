@@ -11,17 +11,12 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.recipe_snapshot import read_command_receipt, read_snapshot
 from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError, ServiceUnavailableError
+from reef.core.http.commands import COMMAND_QUEUE_PATH, MAX_COMMAND_BYTES
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route
 from reef.core.values import JsonValue, canonical_json, require_text
-from reef.protocol.recipe.commands import (
-    COMMAND_QUEUE_PATH,
-    MAX_COMMAND_BYTES,
-    RECIPE_COMMAND,
-    RECIPE_COMMANDS,
-    CommandStatus,
-    CommandSubmission,
-)
+from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
+from reef.protocol.recipe.commands import CommandStatus, CommandSubmission
 from reef.storage.coordination.work_queue import HELD_STATES, WorkConflictError
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 

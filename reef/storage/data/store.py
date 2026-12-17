@@ -33,7 +33,7 @@ from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
 from reef.core.trajectory.index import RecordLink, TrajectoryIndex
 from reef.core.values import canonical_json
-from reef.protocol.training.jobs import JobLoader, JobPayload
+from reef.core.work.jobs import JobLoader, JobPayload
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
 from reef.storage.data.items import (
     DeletedItem,

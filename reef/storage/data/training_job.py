@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.job_data import JobData
+from reef.core.work.jobs import JobPayload, JobRequestSummary, JobSource
 from reef.protocol.training import JobDataKind, SourceCounts
-from reef.protocol.training.jobs import JobPayload, JobRequestSummary, JobSource
 from reef.storage.data.job_data import JobDataRef
 
 

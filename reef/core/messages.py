@@ -1,7 +1,7 @@
 """Compatibility imports for the queue message API in reef.protocol.message."""
 
+from reef.core.work.queue import EmptyMessage
 from reef.protocol.message import (
-    EmptyMessage,
     Message,
     MessageError,
     read_bool,

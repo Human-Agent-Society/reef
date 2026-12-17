@@ -19,7 +19,8 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from reef.core.values import JsonValue
-from reef.protocol.recipe.commands import RECIPE_COMMANDS, RecipeCommandResult
+from reef.core.work.commands import RECIPE_COMMANDS
+from reef.protocol.recipe.commands import RecipeCommandResult
 from reef.protocol.recipe.snapshot import RecipeRevision
 from reef.storage.coordination.control_lease import ControlLease
 from reef.storage.coordination.served_models import ControlLeaseConflictError

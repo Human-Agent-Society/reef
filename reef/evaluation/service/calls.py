@@ -24,10 +24,10 @@ from reef_client.serve import CapturedTurn, has_tools
 from reef.core.errors import UpstreamLimit
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
 from reef.core.trajectory.payloads import TRUNCATED_FINISH_REASONS
+from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.harness.capture import CaptureObserver, call_answered
-from reef.protocol.evaluation.queues import EvaluationRollout
 from reef.storage.coordination.work_queue import JsonValue
 
 logger = logging.getLogger(__name__)

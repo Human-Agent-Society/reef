@@ -49,26 +49,7 @@ from typing import TypeVar
 
 from reef.core.errors import ReefError
 from reef.core.evaluation import TRIAL_EXCEPTION_CAUSES, RolloutRequest
-from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
-from reef.evaluation.service.endpoints import CandidateEndpoints
-from reef.evaluation.service.harnesses import TreeHarness
-from reef.evaluation.service.task_templates import TaskTemplateBuilder
-from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
-from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
-from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages, prepared_images_from_json
-from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
-from reef.execution.workers import (
-    ItemAttemptFailedError,
-    ItemDeferredError,
-    ItemFailedError,
-    ItemHandedBackError,
-    QueueWorker,
-    WorkerStoppedError,
-)
-from reef.harness.adapters import get_adapter
-from reef.harness.harbor.agent import task_agent_tools, trial_directory
-from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
-from reef.protocol.evaluation.queues import (
+from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
@@ -93,7 +74,27 @@ from reef.protocol.evaluation.queues import (
     sandbox_requeue_metadata,
     template_item_id,
 )
-from reef.protocol.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE, ServedArtifact
+from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
+from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
+from reef.evaluation.service.endpoints import CandidateEndpoints
+from reef.evaluation.service.harnesses import TreeHarness
+from reef.evaluation.service.task_templates import TaskTemplateBuilder
+from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
+from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
+from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages, prepared_images_from_json
+from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
+from reef.execution.workers import (
+    ItemAttemptFailedError,
+    ItemDeferredError,
+    ItemFailedError,
+    ItemHandedBackError,
+    QueueWorker,
+    WorkerStoppedError,
+)
+from reef.harness.adapters import get_adapter
+from reef.harness.harbor.agent import task_agent_tools, trial_directory
+from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
+from reef.protocol.inference import ServedArtifact
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)

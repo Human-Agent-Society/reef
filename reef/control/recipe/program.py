@@ -19,9 +19,10 @@ from typing import Any, ClassVar, Self
 
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import Checkpoint, Invocation
+from reef.control.recipe.history import HistoryEntry, action_json
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_text
-from reef.protocol.recipe import Action, HistoryEntry, RunResult, Step, action_json, call, json_copy
+from reef.protocol.recipe import Action, RunResult, Step, call, json_copy
 
 
 @dataclass(frozen=True)

@@ -18,21 +18,8 @@ from reef.artifact.repository import Repository, RepositoryBackendFactory
 from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.live_objects import LiveObjects, scenario_components
 from reef.core.messages import EmptyMessage
-from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
-from reef.inference.interfaces import InferenceOwnerLostError, InferenceRuntime
-from reef.inference.startup import (
-    STARTUP_FAILED_PREFIX,
-    RequestingAttempt,
-    StartupFailedError,
-    StartupReporter,
-    StartupStoppedError,
-    redeploying,
-    reporting_startup,
-    serving_work,
-    stopping,
-)
-from reef.protocol.evaluation.queues import EVALUATIONS_QUEUE, PREPARATION_PREFIX, candidate_rollout
-from reef.protocol.inference import (
+from reef.core.work.evaluation import EVALUATIONS_QUEUE, PREPARATION_PREFIX, candidate_rollout
+from reef.core.work.inference import (
     ACTIVE,
     CACHE_SECONDS,
     INFERENCE_OWNER_QUEUE,
@@ -46,11 +33,24 @@ from reef.protocol.inference import (
     STOP_SERVING_KIND_CONTRACT,
     ServeArtifactRequest,
     ServeArtifactResult,
-    ServedArtifact,
     ServeRequest,
     ServeResult,
     StartupReport,
 )
+from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
+from reef.inference.interfaces import InferenceOwnerLostError, InferenceRuntime
+from reef.inference.startup import (
+    STARTUP_FAILED_PREFIX,
+    RequestingAttempt,
+    StartupFailedError,
+    StartupReporter,
+    StartupStoppedError,
+    redeploying,
+    reporting_startup,
+    serving_work,
+    stopping,
+)
+from reef.protocol.inference import ServedArtifact
 from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkItem, WorkLeaseLostError, WorkQueue
 

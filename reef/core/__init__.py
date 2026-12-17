@@ -17,6 +17,7 @@ by runtimes and training; ``weight_layout`` holds the values that
 reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tinker.sampling``;
 ``reef.inference`` imports ``reef.integration.tinker``, but the split is here because training
 imports ``reef.integration.tinker`` and never ``reef.inference``.
+``work/`` defines internal work items, queue contracts and service messages.
 ``http/`` holds common HTTP utilities. Its ``wire`` module re-exports the header and report types from
 ``reef.protocol.headers``. The shared report body lives in ``reports/``.
 Importing core does not construct a service or load the web server.

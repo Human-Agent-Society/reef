@@ -10,8 +10,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Self
 
+from reef.core.work.harness import token_limits
 from reef.protocol.base import JsonValue, require_text
-from reef.protocol.harness import token_limits
 from reef.protocol.message import MessageError, read_text, read_text_map
 
 #: The variable of a tree harness's ``env`` that caps the agent's wall-clock time, in seconds.

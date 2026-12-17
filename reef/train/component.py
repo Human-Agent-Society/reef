@@ -40,13 +40,14 @@ from reef.core.errors import InternalError, ReefError, RuntimeConfigError
 from reef.core.snapshot import RootSource
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
+from reef.core.work import jobs as work_jobs
 from reef.protocol.training import JobDataKind, jobs
 from reef.protocol.training.jobs import JobStatus, SavedCheckpoint
 from reef.storage.data.training_job import TrainingJob
 
 # Keep the original component imports for training backends.
 JobState = jobs.JobState
-job_id_for = jobs.job_id_for
+job_id_for = work_jobs.job_id_for
 
 #: The first characters of a start that names a snapshot (``SnapshotStart.to_text``). No component's own start
 #: begins with them.

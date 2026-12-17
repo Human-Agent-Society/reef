@@ -1,9 +1,10 @@
-"""Reef contracts shared by producers, consumers and installed programs.
+"""Public contracts for Reef extension authors and API callers.
 
-Weight layouts live in ``reef.protocol.weights``.
-Import records from ``reef.protocol.records``. Import messages and field readers from ``reef.protocol.message``, work item
-values and contracts from ``reef.protocol.queue``, and operations from their
-domain, such as ``reef.protocol.inference`` for serving and inference ownership.
-Find the ordered queues, their name index and internal HTTP routes in ``reef.core.work.catalog``.
-Protocol modules depend only on each other and the standard library. Storage owns queue operations and leases.
+Use ``recipe`` to declare a program and issue calls, ``samples`` and ``training``
+for algorithm inputs and outputs, and ``evaluation`` for scoring.
+``records`` and ``headers`` describe requests and reports. ``artifact``,
+``weights`` and ``inference`` describe what a runtime serves.
+
+Each domain can be imported with just the standard library. Services consume
+these same values and own their transport, persistence and scheduling.
 """

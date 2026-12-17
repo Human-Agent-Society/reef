@@ -19,6 +19,8 @@ from reef.data.contracts import QUEUES, SERVICES
 from reef.data.resources import RESOURCES
 from reef.data.routes import register_internal_routes
 from reef.execution.workers import SERVICE_NAMES
+from reef.protocol.recipe import RecipeCommand, RecipeCommandResult
+from reef.protocol.training.requests import TrainingRequest
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -66,7 +68,7 @@ def test_every_queue_contract_in_the_code_is_registered() -> None:
                 or (isinstance(constructor, ast.Attribute) and constructor.attr == "QueueContract")
             ):
                 continue
-            assert path.is_relative_to(REPO_ROOT / "reef/protocol"), path
+            assert path.is_relative_to(REPO_ROOT / "reef/core/work"), path
             target = node.targets[0] if isinstance(node, ast.Assign) else node.target
             assert isinstance(target, ast.Name), path
             module = ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
@@ -81,7 +83,9 @@ def test_data_operations_cover_exactly_the_registered_kinds() -> None:
     for queue in QUEUES:
         for kind in queue.kinds:
             for message in (kind.payload, kind.result, kind.progress):
-                assert message.__module__.startswith("reef.protocol."), (queue.name, kind.kind, message)
+                # These public values are consumed directly, without a second set of DTOs.
+                if message not in (RecipeCommand, RecipeCommandResult, TrainingRequest):
+                    assert message.__module__.startswith("reef.core.work."), (queue.name, kind.kind, message)
         resource = RESOURCES[queue.name]
         if resource.prefix:
             assert not resource.operations

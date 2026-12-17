@@ -26,16 +26,16 @@ from reef.core.http.resources import RESOURCES
 from reef.core.messages import read_bool, read_int, read_number, read_optional_text, read_text, read_texts
 from reef.core.values import JsonValue, canonical_json
 from reef.core.work.catalog import CONTRACTS
-from reef.data.wire import verify_claim, verify_log_claim
-from reef.protocol.evaluation.queues import (
+from reef.core.work.commands import RECIPE_COMMAND
+from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
     RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_REQUEUE_COUNT_METADATA,
 )
-from reef.protocol.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
-from reef.protocol.recipe.commands import RECIPE_COMMAND, RecipeCommandResult
-from reef.protocol.samples.queues import (
+from reef.core.work.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
+from reef.core.work.requests import REQUEST_FAILURE_KEY
+from reef.core.work.samples import (
     BACKGROUND_POLL_METADATA_KEY,
     PROGRESS_METADATA_KEY,
     SAMPLES_QUEUE,
@@ -45,7 +45,7 @@ from reef.protocol.samples.queues import (
     SelectionProgress,
     TaskWork,
 )
-from reef.protocol.training.queues import (
+from reef.core.work.training import (
     ANSWER_READ_KEY,
     ASKED_AT_KEY,
     EXPERIMENT_METADATA_KEY,
@@ -53,7 +53,8 @@ from reef.protocol.training.queues import (
     STORED_CONTENT_KEY,
     ExperimentRun,
 )
-from reef.protocol.training.requests import REQUEST_FAILURE_KEY
+from reef.data.wire import verify_claim, verify_log_claim
+from reef.protocol.recipe.commands import RecipeCommandResult
 from reef.storage.coordination.contracts import QueueContract
 from reef.storage.coordination.work_queue import (
     MAX_LOG_LINES,

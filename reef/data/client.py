@@ -24,7 +24,7 @@ from reef.core.errors import ReefError
 from reef.core.http.data import CLAIM_FIELDS, log_line, parse_log_line, task_incarnation, utc_time, work_item
 from reef.core.http.resources import RESOURCES, ROOT, Resource, data_path
 from reef.core.values import JsonValue, require_integer, require_text, strict_json_object
-from reef.protocol.training.queues import JOBS_QUEUE
+from reef.core.work.training import JOBS_QUEUE
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import (
     NewWork,

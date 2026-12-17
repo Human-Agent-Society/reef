@@ -21,8 +21,8 @@ from referencing.jsonschema import DRAFT202012
 
 from reef.core.trajectory.rendering import trained_turns
 from reef.core.work.catalog import QUEUES
+from reef.core.work.samples import MadeSamples
 from reef.protocol.samples import TrajectorySample
-from reef.protocol.samples.queues import MadeSamples
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 

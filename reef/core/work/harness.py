@@ -12,9 +12,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Self, TypeGuard, get_args
 
+from reef.core.work.queue import EmptyMessage, QueueContract, WorkKind
 from reef.protocol.base import JsonValue
 from reef.protocol.message import (
-    EmptyMessage,
     Message,
     MessageError,
     read_bool,
@@ -24,7 +24,6 @@ from reef.protocol.message import (
     read_text,
     read_texts,
 )
-from reef.protocol.queue import QueueContract, WorkKind
 
 #: The queue of control's harness syncs, and the kind of its items.
 HARNESS_SYNC_QUEUE = "harness_sync"

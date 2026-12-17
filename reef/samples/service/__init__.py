@@ -1,6 +1,6 @@
 """The samples service: it turns a scenario's new records into samples through the ``samples`` work queue.
 
-``reef.protocol.samples.queues`` defines the messages and queue. ``worker`` holds
+``reef.core.work.samples`` defines the messages and queue. ``worker`` holds
 ``request_selection``, the ``SampleProducers`` contract and the
 ``SamplesWorker``. ``making`` handles ``make_samples`` items: the samples of record sets that control formed, which
 control queues (``QueuedSampleSets``) and the samples service makes (``SampleMaker``). ``generating`` handles the
@@ -9,7 +9,7 @@ and the samples service runs (``TaskGeneration``). ``records`` reads a trainer's
 (``TrainerRecords``). The service runs the samples classes (``reef.samples``).
 """
 
-from reef.protocol.samples.queues import (
+from reef.core.work.samples import (
     BACKGROUND_POLL_METADATA_KEY,
     GENERATE_TASKS_KIND,
     GENERATE_TASKS_KIND_CONTRACT,

@@ -1,11 +1,10 @@
-"""Training contracts shared by Control, Data and training workers.
+"""Training requests and job inputs and outputs for component authors.
 
 Requests select trajectory sets or benchmarks. Control resolves the selectors
-before it queues work. The requests module owns the request and its receipt.
+before it queues work. The requests module defines a training request.
 The requirements module checks the requirements attached to a request.
 The job_data module defines job inputs and outcomes.
-The jobs module defines the job messages and checkpoints.
-The queues module defines work kinds, contracts and item metadata.
+The jobs module defines job status and checkpoints.
 """
 
 from __future__ import annotations

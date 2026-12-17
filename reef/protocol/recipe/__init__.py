@@ -5,7 +5,7 @@ Control saves the request before dispatch, then resumes the program with a JSON
 reply. A normal return finishes the run with a JSON value. No scheduler, service
 client or backend is needed to construct or inspect a call.
 
-``call`` encodes suspended actions and completed history entries.
+``call`` declares awaitable actions.
 ``commands`` defines direct and queued commands, submissions and status replies.
 ``snapshot`` defines the revision Control commits and the snapshot Data serves.
 """
@@ -17,17 +17,7 @@ from dataclasses import dataclass, field
 from typing import Self
 
 from reef.protocol.base import JsonValue, require_text
-from reef.protocol.recipe.call import (
-    Action,
-    Await,
-    HistoryEntry,
-    RunRecipe,
-    Step,
-    StepKind,
-    action_from_json,
-    action_json,
-    call,
-)
+from reef.protocol.recipe.call import Action, Await, RunRecipe, Step, StepKind, call
 from reef.protocol.recipe.commands import (
     CommandReply,
     CommandStatus,
@@ -95,7 +85,6 @@ __all__ = [
     "CommandSubmission",
     "DirectCommand",
     "Entry",
-    "HistoryEntry",
     "JsonValue",
     "RecipeCommand",
     "RecipeCommandResult",
@@ -105,8 +94,6 @@ __all__ = [
     "RunResult",
     "Step",
     "StepKind",
-    "action_from_json",
-    "action_json",
     "call",
     "json_copy",
     "object_copy",

@@ -41,7 +41,7 @@ from reef.core.evaluation import (
     mean_benchmark_score,
     mean_score,
 )
-from reef.protocol.evaluation.queues import (
+from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
     agent_calls_kept,

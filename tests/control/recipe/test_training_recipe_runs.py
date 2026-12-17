@@ -6,11 +6,12 @@ import pytest
 
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.context import Invocation
+from reef.control.recipe.history import action_json
 from reef.control.recipe.program import advance
 from reef.core.job_data import SampleKind
 from reef.core.training_request import TrainingRequest
 from reef.core.values import JsonValue
-from reef.protocol.recipe import RunResult, Step, action_json
+from reef.protocol.recipe import RunResult, Step
 from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 from reef.train.objectives import WeightAlgorithm, class_reference
 

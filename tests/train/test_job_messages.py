@@ -7,8 +7,10 @@ from tests.support.job_data import job_data_ref
 
 from reef.core.job_data import JobData
 from reef.core.messages import Message, MessageError
+from reef.core.work import jobs
+from reef.core.work import training as queues
 from reef.observability.base import ExperimentRun
-from reef.protocol.training import jobs, queues
+from reef.protocol.training import jobs as progress
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
@@ -173,14 +175,14 @@ def test_the_metadata_of_an_item_reads_with_its_defaults() -> None:
 
 @pytest.mark.unit
 def test_worker_and_component_imports_keep_the_same_protocol_types() -> None:
-    assert JobStatus is jobs.JobStatus
+    assert JobStatus is progress.JobStatus
     assert job_id_for is jobs.job_id_for
     assert JobPayload is jobs.JobPayload
     assert JobResult is jobs.JobResult
     assert CheckPayload is jobs.CheckPayload
     assert CheckResult is jobs.CheckResult
     assert StoredCheckpoint is jobs.StoredCheckpoint
-    assert SavedCheckpoint is jobs.SavedCheckpoint
+    assert SavedCheckpoint is progress.SavedCheckpoint
     assert JobMetadata is queues.JobMetadata
     assert CheckMetadata is queues.CheckMetadata
     assert ExperimentRun is queues.ExperimentRun

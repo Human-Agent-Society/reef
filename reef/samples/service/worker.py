@@ -47,9 +47,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
-from reef.execution.jobs import JOB_LISTENER, JobListener
-from reef.execution.workers import QueueWorker
-from reef.protocol.samples.queues import (
+from reef.core.work.samples import (
     BACKGROUND_POLL_METADATA_KEY,
     GENERATE_TASKS_KIND,
     GENERATE_TASKS_KIND_CONTRACT,
@@ -70,6 +68,8 @@ from reef.protocol.samples.queues import (
     selection_triggers,
     service_item_component,
 )
+from reef.execution.jobs import JOB_LISTENER, JobListener
+from reef.execution.workers import QueueWorker
 from reef.samples.service.generating import TaskGeneration
 from reef.samples.service.making import SampleMaker
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue

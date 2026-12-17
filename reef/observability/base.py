@@ -8,7 +8,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.core.artifact_selection import ArtifactSelection
-from reef.protocol.training.queues import ExperimentRun
+from reef.core.work.training import ExperimentRun
 
 
 @dataclass(frozen=True, slots=True)
