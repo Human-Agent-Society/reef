@@ -1,5 +1,6 @@
 """Reef contracts shared by producers, consumers and installed programs.
 
+Scenario registration metadata and commit records live in reef.protocol.commits.
 Snapshot locators and manifests live in reef.protocol.snapshot and reef.protocol.components.
 Import records from ``reef.protocol.records``. Import messages and field readers from ``reef.protocol.message``, work item
 values and contracts from ``reef.protocol.queue``, and operations from their
