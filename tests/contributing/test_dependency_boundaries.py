@@ -734,7 +734,6 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
         "core": (
             "reef.core",
             "reef.protocol.evaluation",
-            "reef.protocol.headers",
             "reef.protocol.reports",
             "reef.protocol.recipe",
             "reef.protocol.records",
@@ -746,8 +745,6 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
         "storage": (
             "reef.core",
             "reef.protocol.base",
-            "reef.protocol.recipe.commands",
-            "reef.protocol.recipe.snapshot",
             "reef.protocol.training.JobDataKind",
             "reef.protocol.training.SourceCounts",
             "reef.protocol.training.job_data",

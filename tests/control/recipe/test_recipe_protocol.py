@@ -3,24 +3,18 @@
 import pytest
 
 from reef.control.recipe.history import HistoryEntry, action_from_json, action_json
-from reef.core.work import commands
-from reef.protocol.recipe import (
-    VERSION,
-    Action,
-    Await,
+from reef.core.recipe_commands import (
     CommandReply,
     CommandStatus,
     CommandSubmission,
     DirectCommand,
-    Entry,
-    JsonValue,
     RecipeCommand,
     RecipeCommandResult,
     RecipeRevision,
     RecipeSnapshot,
-    RunRecipe,
-    Step,
 )
+from reef.core.work import commands
+from reef.protocol.recipe import VERSION, Action, Await, Entry, JsonValue, RunRecipe, Step
 from reef.storage.coordination import recipe_commands
 
 pytestmark = pytest.mark.unit

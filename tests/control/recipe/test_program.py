@@ -11,10 +11,10 @@ import reef.protocol
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import Invocation
 from reef.control.recipe.history import action_json
-from reef.control.recipe.program import Program, Sequence, advance
+from reef.control.recipe.program import Program, RunResult, Sequence, advance
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
-from reef.protocol.recipe import Action, RunRecipe, RunResult, Step, call
+from reef.protocol.recipe import Action, RunRecipe, Step, call
 
 
 @pytest.mark.unit

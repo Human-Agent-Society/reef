@@ -6,8 +6,7 @@ from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Self, cast, get_args, overload
 
-from reef.protocol.base import JsonValue, require_text
-from reef.protocol.recipe.result import object_copy
+from reef.protocol.base import JsonValue, object_copy, require_text
 from reef.protocol.training import command_sets
 
 StepKind = Literal["evaluate", "process", "train"]

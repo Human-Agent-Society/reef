@@ -20,14 +20,6 @@ class RequestType(StrEnum):
     REPORT = "report"
 
 
-#: The request header that names the scenario of a request.
-SCENARIO_HEADER = "x-reef-scenario"
-#: The request header that marks an inference call of a rollout that Reef runs itself. The service
-#: serves the call from the scenario's snapshot as it serves any other, keeps no record of it, and returns the
-#: response with its training block. Such a rollout is not user data, so it never becomes a record.
-ROLLOUT_HEADER = "x-reef-rollout"
-
-
 def parse_references(payload: Mapping[str, Any]) -> tuple[str, ...]:
     value = payload.get("references", ())
     if not isinstance(value, (list, tuple)) or any(not isinstance(reference, str) for reference in value):
@@ -102,16 +94,3 @@ class AgentRecord:
             references=parse_references(payload) if references is None else references,
             artifact_id=artifact_id,
         )
-
-
-def decode_record_artifact_id(value: object, payload: Mapping[str, object]) -> str | None:
-    """Read a record's artifact ID: ``value``, or the ``artifact_id`` of ``payload`` when ``value`` is None."""
-    identity = payload.get("artifact_id") if value is None else value
-    if identity is not None and (not isinstance(identity, str) or not identity):
-        raise ValueError("a record artifact_id must be a nonempty string or null")
-    return identity
-
-
-def stored_record_artifact_id(record: Mapping[str, object], payload: Mapping[str, object]) -> str | None:
-    """The artifact ID of a stored or uploaded record mapping ``record`` with ``payload``."""
-    return decode_record_artifact_id(record.get("artifact_id"), payload)

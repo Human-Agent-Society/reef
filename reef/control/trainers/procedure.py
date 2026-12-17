@@ -13,10 +13,9 @@ from reef.control.recipe.interface import (
 )
 from reef.control.recipe.interface.decisions import decision_from_json
 from reef.control.recipe.runs import RUNS_KEY, RunState, call_id_for
+from reef.core.recipe_commands import RecipeCommandResult, RecipeRevision
 from reef.core.values import JsonValue
 from reef.core.work.commands import RECIPE_COMMAND
-from reef.protocol.recipe.commands import RecipeCommandResult
-from reef.protocol.recipe.snapshot import RecipeRevision
 from reef.storage.coordination.control_lease import ControlLease
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.tasks import TaskStorage

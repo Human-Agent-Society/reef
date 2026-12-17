@@ -26,6 +26,7 @@ from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError
+from reef.core.recipe_commands import RecipeCommandResult
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.core.trajectory.index import RecordLink
@@ -34,7 +35,6 @@ from reef.core.work.commands import RECIPE_COMMAND
 from reef.core.work.samples import ProducedSamples
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
-from reef.protocol.recipe.commands import RecipeCommandResult
 from reef.protocol.training.requests import TrainingRequest
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service import Selection

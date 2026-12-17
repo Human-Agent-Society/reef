@@ -13,7 +13,8 @@ from typing import Any
 from reef.control.recipe.context import Invocation
 from reef.core.job_data import SampleKind
 from reef.core.values import JsonValue, require_text
-from reef.protocol.recipe import call, object_copy
+from reef.protocol.base import object_copy
+from reef.protocol.recipe import call
 from reef.protocol.training import request_sets
 from reef.protocol.training.requests import TrainingRequest
 

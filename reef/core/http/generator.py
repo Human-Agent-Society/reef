@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import TypedDict
 
 from reef.core.http.routes import Route, check_routes
+from reef.core.records_types import stored_record_artifact_id
 from reef.protocol.base import ReefError
-from reef.protocol.records import AgentRecord, RequestType, stored_record_artifact_id
+from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples.generator import (
     BINARY_FILE_KEY,
     DesignerRequest,

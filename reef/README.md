@@ -89,7 +89,7 @@ Shared building blocks that the layers above use.
 
 - **`core/`**: shared data types, snapshot locators and component manifests, config parsing and errors.
   Shared component selection, weight formats, checkpoint progress and model routes live in
-  `artifact_selection.py`, `weight_layout.py`, `training_jobs.py` and `serving.py`.
+  `artifact_selection.py`, `weight_layout.py`, `training_jobs.py` and `serving.py`. `recipe_commands.py` defines command and snapshot API values.
   - `evaluation/`: rollout execution, evaluation requests, collection results, captured calls and candidate selection.
   - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
     It also provides web server setup, authentication, CORS and error responses.
@@ -98,11 +98,11 @@ Shared building blocks that the layers above use.
   - `reports/`: shared report subclasses and loading of configured reports.
   - `tasks/`: data types of Harbor tasks.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
-- **`protocol/`**: contracts for installed programs and API callers. These modules import only each other
-  and the standard library. `records.py` and `headers.py` describe recorded requests. `reports.py` defines
+- **`protocol/`**: learning contracts for recipes and algorithms. These modules import only each other
+  and the standard library. `records.py` describes recorded requests. `reports.py` defines
   the `Report` base class, its validation rules and its schema.
   - `evaluation/`: rollout scores, paired comparisons and acceptance rules.
-  - `recipe/`: entries, awaitable calls, results, commands and public snapshots.
+  - `recipe/`: versioned program entries and awaitable calls.
   - `samples/`: trajectories, tasks, sample stage results and generator inputs and outputs.
   - `training/`: input selectors, requests, job data and outcomes.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.

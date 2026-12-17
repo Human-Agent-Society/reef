@@ -8,8 +8,8 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.tasks import opened_task_store
 from reef.control.trainers.pipeline import RECIPE_STATE_STORE_NAME
 from reef.core.errors import ScenarioNotFoundError
+from reef.core.recipe_commands import RecipeCommandResult, RecipeRevision, RecipeSnapshot
 from reef.core.values import JsonValue
-from reef.protocol.recipe import RecipeCommandResult, RecipeRevision, RecipeSnapshot
 from reef.storage.scenario.store import recipe_sha256
 from reef.storage.sql.scenario.recipe_journal import read_journal
 from reef.storage.sql.scenario.tasks import SQLTaskStore

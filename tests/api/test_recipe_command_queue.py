@@ -14,10 +14,9 @@ from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers, remote
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.api.routes.recipe_commands import MAX_PENDING_COMMANDS
 from reef.control.dispatcher import Dispatcher
+from reef.core.recipe_commands import CommandStatus, RecipeCommandResult, RecipeSnapshot
 from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
 from reef.data.app import create_data_app
-from reef.protocol.recipe import CommandStatus, RecipeSnapshot
-from reef.protocol.recipe.commands import RecipeCommandResult
 from reef.storage.data.tasks import TaskStoreError
 from reef.storage.scenario.store import ScenarioSettings, recipe_sha256
 from reef.storage.sql.coordination.store import memory_coordination

@@ -6,8 +6,6 @@ reply. A normal return finishes the run with a JSON value. No scheduler, service
 client or backend is needed to construct or inspect a call.
 
 ``call`` declares awaitable actions.
-``commands`` defines direct and queued commands, submissions and status replies.
-``snapshot`` defines the revision Control commits and the snapshot Data serves.
 """
 
 from __future__ import annotations
@@ -16,18 +14,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Self
 
-from reef.protocol.base import JsonValue, require_text
+from reef.protocol.base import JsonValue, object_copy, require_text
 from reef.protocol.recipe.call import Action, Await, RunRecipe, Step, StepKind, call
-from reef.protocol.recipe.commands import (
-    CommandReply,
-    CommandStatus,
-    CommandSubmission,
-    DirectCommand,
-    RecipeCommand,
-    RecipeCommandResult,
-)
-from reef.protocol.recipe.result import RunResult, json_copy, object_copy
-from reef.protocol.recipe.snapshot import RecipeRevision, RecipeSnapshot
 
 VERSION = "reef.recipe/v1"
 
@@ -80,21 +68,10 @@ __all__ = [
     "VERSION",
     "Action",
     "Await",
-    "CommandReply",
-    "CommandStatus",
-    "CommandSubmission",
-    "DirectCommand",
     "Entry",
     "JsonValue",
-    "RecipeCommand",
-    "RecipeCommandResult",
-    "RecipeRevision",
-    "RecipeSnapshot",
     "RunRecipe",
-    "RunResult",
     "Step",
     "StepKind",
     "call",
-    "json_copy",
-    "object_copy",
 ]
