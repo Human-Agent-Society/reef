@@ -500,3 +500,18 @@ def test_the_last_answer_line_wins(aime):
 
     assert aime.evaluate("problem", pi_run("### 16\nrethinking...\n### 42")) == 1.0
     assert aime.evaluate("problem", pi_run("### 42\nrethinking...\n### 16")) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("gold", "response", "score"),
+    [
+        ("### 17", "### 17.5", 0.0),
+        ("### 1/2", "### 1/20", 0.0),
+        ("### 1/2", "### 1/2", 1.0),
+        ("### 17", "### 17 is the answer", 1.0),
+    ],
+)
+def test_a_non_integer_answer_matches_only_its_own_token(aime, gold, response, score):
+    aime.register([{"input": "problem", "answer": gold}])
+
+    assert aime.evaluate("problem", pi_run(response)) == score

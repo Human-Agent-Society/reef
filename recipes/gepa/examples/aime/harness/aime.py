@@ -212,7 +212,8 @@ def _matches_answer(gold: str, response: str) -> bool:
     substring containment scored a numerically-correct ``### 72`` as 0.0
     against a zero-padded ``### 072`` gold while letting a stray ``### 0335``
     score 1.0 against ``### 033`` (#1477). Non-integer replies fall back to
-    containment so unusual formats keep the old behaviour.
+    an exact match of the answer token, so ``1/2`` matches ``1/2`` and does
+    not match ``1/20`` or ``17.5`` for a gold of ``17``.
     """
     gold_value = gold.removeprefix("###").strip()
     matches = _ANSWER_LINE.findall(response)
@@ -222,7 +223,7 @@ def _matches_answer(gold: str, response: str) -> bool:
     try:
         return int(gold_value) == int(response_value)
     except ValueError:
-        return gold_value in response_value
+        return response_value == gold_value or response_value.startswith(gold_value + " ")
 
 
 def feedback(task: str, output: str, score: float) -> str:
