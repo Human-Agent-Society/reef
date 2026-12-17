@@ -9,6 +9,7 @@ from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.operations.harness_imports import HarnessImports
 from reef.core.http.auth import page_query
 from reef.core.http.payload import read_object
+from reef.core.http.web import add_public_route
 from reef.harness.adapters import available_adapters, get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 from reef.protocol.harness import HarnessSyncRequest
@@ -80,10 +81,10 @@ def register_harness_routes(
             )
         return web.json_response({"adapters": entries})
 
-    app.router.add_get("/reef/harness", manifest)
-    app.router.add_post("/reef/harness/import", import_files)
-    app.router.add_get("/reef/harness/artifacts", artifacts)
-    app.router.add_get("/reef/harness/adapters", adapters)
+    add_public_route(app, "harness.get_manifest", manifest)
+    add_public_route(app, "harness.post_import_files", import_files)
+    add_public_route(app, "harness.get_artifacts", artifacts)
+    add_public_route(app, "harness.get_adapters", adapters)
 
 
 __all__ = ["register_harness_routes"]

@@ -50,10 +50,12 @@ from reef.control.operations.data import (
     update_items,
     update_stored_set,
 )
-from reef.control.operations.data_transfer import TRANSFER_KINDS, item_archive, start_transfer, transfer_status
+from reef.control.operations.data_transfer import item_archive, start_transfer, transfer_status
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.core.http.auth import add_signed_download, signed_download_url
 from reef.core.http.payload import read_object
+from reef.core.http.web import add_public_route
+from reef.protocol.http.public import ROUTES
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 
 #: The content types of a task archive.
@@ -349,40 +351,35 @@ def register_data_routes(
         split = request.query.get("split")
         return web.json_response(await asyncio.to_thread(release_set, data, *names, split))
 
-    base = "/reef/namespaces/{owner}/data"
-    transfers = "{transfer:" + "|".join(TRANSFER_KINDS) + "}"
-    app.router.add_post(base, create)
-    app.router.add_get(base, query)
-    app.router.add_post(f"{base}/trajectories", create_trajectories)
-    app.router.add_post(f"{base}/tasks", create_tasks)
-    app.router.add_put(f"{base}/tasks/{{item_id}}", replace_task)
-    app.router.add_post(f"{base}/metadata", update)
-    # These come before the item routes, whose ID takes the rest of the path.
-    app.router.add_post(f"{base}/{transfers}", start)
-    app.router.add_get(f"{base}/{transfers}/{{transfer_id}}", transfer)
-    app.router.add_get(f"{base}/groups/{{key}}", groups)
-    app.router.add_get(f"{base}/sets/{{kind}}", sets)
-    app.router.add_post(f"{base}/sets/{{kind}}", sets)
-    # A set's name can hold '/', so the route takes the rest of the path.
-    for method in ("GET", "PUT"):
-        app.router.add_route(method, base + "/sets/{kind}/{name:.+}", stored_set)
-    add_signed_download(app, base + "/{item_id:.+}/archive", archive)
-    # An item ID can hold '/', so the route takes the rest of the path.
-    app.router.add_get(base + "/{item_id:.+}", read)
-    app.router.add_delete(base + "/{item_id:.+}", delete)
-    deleted_base = "/reef/namespaces/{owner}/deleted-items"
-    app.router.add_get(deleted_base, deleted)
-    app.router.add_post(f"{deleted_base}/restore", restore)
-    app.router.add_delete(deleted_base + "/{item_id:.+}", purge)
-    stored = "/reef/namespaces/{owner}/collections"
-    app.router.add_get(stored, collections)
-    for method in ("PUT", "GET", "DELETE"):
-        app.router.add_route(method, stored + "/{name}", collection)
-    app.router.add_post(stored + "/{name}/scenarios", collection_scenarios)
-    held = "/reef/namespaces/{owner}/scenarios/{scenario}/{sets:" + "|".join(HOLD_ROUTES) + "}"
-    app.router.add_get(held, holds)
-    for method in ("PUT", "DELETE"):
-        app.router.add_route(method, held + "/{name}", hold)
+    add_public_route(app, "data.post_create", create)
+    add_public_route(app, "data.get_query", query)
+    add_public_route(app, "data.post_create_trajectories", create_trajectories)
+    add_public_route(app, "data.post_create_tasks", create_tasks)
+    add_public_route(app, "data.put_replace_task", replace_task)
+    add_public_route(app, "data.post_update", update)
+    # The item routes below also match transfer and set paths.
+    add_public_route(app, "data.post_start", start)
+    add_public_route(app, "data.get_transfer", transfer)
+    add_public_route(app, "data.get_groups", groups)
+    add_public_route(app, "data.get_sets", sets)
+    add_public_route(app, "data.post_sets", sets)
+    add_public_route(app, "data.get_stored_set", stored_set, head=False)
+    add_public_route(app, "data.put_stored_set", stored_set)
+    add_signed_download(app, ROUTES["data.get_archive"].path, archive)
+    # An item ID can hold '/', so register these routes last under the data prefix.
+    add_public_route(app, "data.get_item", read)
+    add_public_route(app, "data.delete_item", delete)
+    add_public_route(app, "data.get_deleted", deleted)
+    add_public_route(app, "data.post_restore", restore)
+    add_public_route(app, "data.delete_purge", purge)
+    add_public_route(app, "data.get_collections", collections)
+    add_public_route(app, "data.put_collection", collection)
+    add_public_route(app, "data.get_collection", collection, head=False)
+    add_public_route(app, "data.delete_collection", collection)
+    add_public_route(app, "data.post_collection_scenarios", collection_scenarios)
+    add_public_route(app, "data.get_holds", holds)
+    add_public_route(app, "data.put_hold", hold)
+    add_public_route(app, "data.delete_hold", hold)
 
 
 __all__ = ["download_seconds", "register_data_routes"]

@@ -14,8 +14,9 @@ from reef.control.scenario.factory import ModelStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
 from reef.core.http.payload import read_object
+from reef.core.http.web import add_public_route
 from reef.inference.api.service import TrafficWeights
-from reef.protocol.recipe.commands import RECIPE_COMMAND_ROUTE, DirectCommand
+from reef.protocol.recipe.commands import DirectCommand
 from reef.protocol.records import RequestType
 from reef.storage.data.metadata import check_owner
 from reef.train.service.worker import cancel_scenario_job
@@ -88,14 +89,14 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
         contract = request_handling.dispatcher.scenario_contract(scenario)
         return web.json_response(contract, headers={"Cache-Control": "no-store"})
 
-    app.router.add_get("/reef/scenarios", list_scenarios)
-    app.router.add_get("/reef/scenarios/{scenario}/settings", scenario_settings)
-    app.router.add_get("/reef/scenarios/{scenario}/contract", scenario_contract)
-    app.router.add_get("/reef/scenarios/{scenario}/records", record_list)
-    app.router.add_get("/reef/scenarios/{scenario}/commits", commit_list)
-    app.router.add_get("/reef/scenarios/{scenario}/operations", operation_list)
-    app.router.add_get("/reef/scenarios/{scenario}/records/{record_id}", record_detail)
-    app.router.add_get("/reef/scenarios/{scenario}/artifacts", list_artifacts)
+    add_public_route(app, "scenarios.get_scenarios", list_scenarios)
+    add_public_route(app, "scenarios.get_scenario_settings", scenario_settings)
+    add_public_route(app, "scenarios.get_scenario_contract", scenario_contract)
+    add_public_route(app, "scenarios.get_record_list", record_list)
+    add_public_route(app, "scenarios.get_commit_list", commit_list)
+    add_public_route(app, "scenarios.get_operation_list", operation_list)
+    add_public_route(app, "scenarios.get_record_detail", record_detail)
+    add_public_route(app, "scenarios.get_artifacts", list_artifacts)
 
 
 def register_scenario_writes(
@@ -367,19 +368,19 @@ def register_scenario_writes(
             raise web.HTTPNotFound(text=f"no recipe source {digest}")
         return web.json_response({"sha256": digest})
 
-    app.router.add_put("/reef/recipe-sources/{sha256}", put_recipe_source)
-    app.router.add_get("/reef/recipe-sources/{sha256}", read_recipe_source)
-    app.router.add_post("/reef/scenarios", create_scenario)
-    app.router.add_post("/reef/scenarios/{scenario}/update", update_scenario)
-    app.router.add_delete("/reef/scenarios/{scenario}", delete_scenario)
-    app.router.add_post("/reef/scenarios/{scenario}/restore", restore_selection)
-    app.router.add_post("/reef/scenarios/{scenario}/train-from", train_from_artifact)
-    app.router.add_post("/reef/scenarios/{scenario}/redeploy", redeploy_scenario)
-    app.router.add_post(RECIPE_COMMAND_ROUTE, give_recipe_command)
-    app.router.add_get("/reef/scenarios/{scenario}/recipe/runs", read_recipe_run)
-    app.router.add_get("/reef/scenarios/{scenario}/recipe/runs/{run_id}", read_recipe_run)
-    app.router.add_post("/reef/scenarios/{scenario}/jobs/{job_id}/cancel", cancel_job)
-    app.router.add_post("/reef/scenarios/{scenario}/requests/{request_id}/cancel", cancel_request)
+    add_public_route(app, "scenarios.put_recipe_source", put_recipe_source)
+    add_public_route(app, "scenarios.get_recipe_source", read_recipe_source)
+    add_public_route(app, "scenarios.post_create_scenario", create_scenario)
+    add_public_route(app, "scenarios.post_update_scenario", update_scenario)
+    add_public_route(app, "scenarios.delete_scenario", delete_scenario)
+    add_public_route(app, "scenarios.post_restore_selection", restore_selection)
+    add_public_route(app, "scenarios.post_train_from_artifact", train_from_artifact)
+    add_public_route(app, "scenarios.post_redeploy_scenario", redeploy_scenario)
+    add_public_route(app, "scenarios.post_give_recipe_command", give_recipe_command)
+    add_public_route(app, "scenarios.get_recipe_runs", read_recipe_run)
+    add_public_route(app, "scenarios.get_recipe_run", read_recipe_run)
+    add_public_route(app, "scenarios.post_cancel_job", cancel_job)
+    add_public_route(app, "scenarios.post_cancel_request", cancel_request)
 
 
 __all__ = ["register_scenario_reads", "register_scenario_writes"]

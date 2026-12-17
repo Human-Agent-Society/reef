@@ -7,24 +7,27 @@ of their payload, result and progress messages. It uses ``reef.data.contracts.SE
 and the docstrings of the message types.
 
 Run ``python .github/scripts/check_service_reference.py --write`` after you change a service or a queue contract.
-Without ``--write``, the script fails when the page is stale.
+The docs site reads http-routes.json to check public endpoints. Without ``--write`` the script checks both files.
 """
 
 from __future__ import annotations
 
 import argparse
 import inspect
+import json
 import re
 import sys
 from pathlib import Path
 
 from reef.data.contracts import SERVICES, ServiceContract
 from reef.protocol.catalog import QUEUES
+from reef.protocol.http.public import ROUTES
 from reef.protocol.message import EmptyMessage, Message
 from reef.protocol.queue import AnyWorkKind, QueueContract
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "reference" / "services.rst"
+HTTP_ROUTES = PAGE.with_name("http-routes.json")
 COMMAND = "python .github/scripts/check_service_reference.py --write"
 
 #: A key line of the ``JSON keys:`` block of a message docstring: ``- ``key`` (type): text``.
@@ -180,15 +183,26 @@ def undocumented() -> list[str]:
     return sorted(f"{message.__module__}.{message.__name__}" for message in messages if not json_keys(message))
 
 
+def http_routes() -> str:
+    """List every Reef-owned operation in the notation used by the HTTP documentation."""
+    endpoints = [
+        {"operation": name, "method": route.method, "path": path}
+        for name, route in ROUTES.items()
+        for path in route.paths()
+    ]
+    return json.dumps(endpoints, indent=2) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--write", action="store_true", help="write the page from the contracts")
-    page = render()
-    if parser.parse_args().write:
-        PAGE.write_text(page, encoding="utf-8")
-    elif not PAGE.exists() or PAGE.read_text(encoding="utf-8") != page:
-        print(f"{PAGE.relative_to(ROOT)} is stale; run: {COMMAND}", file=sys.stderr)
-        return 1
+    write = parser.parse_args().write
+    for path, content in ((PAGE, render()), (HTTP_ROUTES, http_routes())):
+        if write:
+            path.write_text(content, encoding="utf-8")
+        elif not path.exists() or path.read_text(encoding="utf-8") != content:
+            print(f"{path.relative_to(ROOT)} is stale; run: {COMMAND}", file=sys.stderr)
+            return 1
     missing = undocumented()
     for name in missing:
         print(f"{name} has no 'JSON keys:' block in its docstring", file=sys.stderr)

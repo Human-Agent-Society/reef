@@ -9,6 +9,7 @@ from reef.control.api.pages.artifact import harness_artifact_page
 from reef.control.api.pages.request import harness_request_page
 from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.harness import harness_request_progress, harness_step_records
+from reef.core.http.web import add_public_route
 from reef.protocol.http.headers import scenario_header
 from reef.protocol.records import SCENARIO_HEADER
 
@@ -72,11 +73,11 @@ def register_system_routes(app: web.Application, *, request_handling: RequestHan
         return web.json_response(value)
 
     # One to nine digits: a step that is no number, or longer than any catalog, is no row; the router's own 404 answers it.
-    app.router.add_get(r"/reef/harness/artifacts/{step:\d{1,9}}/page", artifact_page)
-    app.router.add_get(r"/reef/harness/artifacts/{step:\d{1,9}}/records", step_records)
-    app.router.add_get("/reef/harness/requests/{record_id}/page", request_page)
-    app.router.add_get("/reef/harness/requests/{record_id}/progress", request_progress)
-    app.router.add_get("/reef/status", status)
+    add_public_route(app, "system.get_artifact_page", artifact_page)
+    add_public_route(app, "system.get_step_records", step_records)
+    add_public_route(app, "system.get_request_page", request_page)
+    add_public_route(app, "system.get_request_progress", request_progress)
+    add_public_route(app, "system.get_status", status)
 
 
 __all__ = ["register_system_routes"]

@@ -69,7 +69,7 @@ from reef_client.provider_protocol import MODEL_CALL_ROUTES, SSE_DONE, SSEFrameD
 from sqlalchemy.exc import SQLAlchemyError
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, ReefError, UpstreamStatusError, inference_aborted
-from reef.core.http.web import service_application
+from reef.core.http.web import add_public_route, service_application
 from reef.core.messages import MessageError
 from reef.core.values import JsonValue
 from reef.inference.api.streaming import (
@@ -1080,23 +1080,16 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
 
     for path in INFERENCE_PATHS:
         app.router.add_post(path, recorded(path))
-    app.router.add_get("/reef/scenarios/{scenario}/inference/status", startup_status)
-    app.router.add_get("/reef/scenarios/{scenario}/inference/target", target)
-    app.router.add_post("/reef/scenarios/{scenario}/v1/{route:.+}", scenario_inference)
-    app.router.add_post("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", evaluation)
-    app.router.add_post("/reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route:.+}", evaluation)
+    add_public_route(app, "inference.get_startup_status", startup_status)
+    add_public_route(app, "inference.get_target", target)
+    add_public_route(app, "inference.post_scenario_inference", scenario_inference)
+    add_public_route(app, "inference.post_evaluation", evaluation)
+    add_public_route(app, "inference.post_component_evaluation", evaluation)
     # Register before the broad routes. Older replicas reject these suffixes before executing a model.
-    app.router.add_post(
-        "/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route:chat/completions}/{attempt:attempt}", artifact
-    )
-    app.router.add_post(
-        "/reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/{route:chat/completions}/{attempt:attempt}",
-        artifact_evaluation,
-    )
-    app.router.add_post("/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route:.+}", artifact)
-    app.router.add_post(
-        "/reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/{route:.+}", artifact_evaluation
-    )
+    add_public_route(app, "inference.post_artifact_attempt", artifact)
+    add_public_route(app, "inference.post_artifact_evaluation_attempt", artifact_evaluation)
+    add_public_route(app, "inference.post_artifact", artifact)
+    add_public_route(app, "inference.post_artifact_evaluation", artifact_evaluation)
 
 
 def deployment_replica(

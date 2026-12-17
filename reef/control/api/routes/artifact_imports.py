@@ -7,6 +7,7 @@ from aiohttp import web
 from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.core.http.payload import read_object
+from reef.core.http.web import add_public_route
 
 
 def register_artifact_import_routes(
@@ -37,7 +38,7 @@ def register_artifact_import_routes(
             )
         return web.json_response(receipt, status=201)
 
-    app.router.add_post("/reef/scenarios/{scenario}/artifacts", import_artifact)
+    add_public_route(app, "artifact_imports.post_import_artifact", import_artifact)
 
 
 __all__ = ["register_artifact_import_routes"]

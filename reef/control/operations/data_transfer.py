@@ -47,7 +47,6 @@ from reef.control.operations.data import (
     jsonl_trajectories,
 )
 from reef.protocol.data import (
-    DATA_EXPORT_KIND,
     DATA_EXPORT_KIND_CONTRACT,
     DATA_IMPORT_KIND,
     DATA_IMPORT_KIND_CONTRACT,
@@ -58,12 +57,11 @@ from reef.protocol.data import (
     ExportResult,
     ItemCount,
 )
+from reef.protocol.http.public import TRANSFER_KINDS
 from reef.storage.coordination.work_queue import JsonValue, WorkItem
 from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.metadata import check_owner
 
-#: The transfer kinds by the route segment that names them.
-TRANSFER_KINDS = {"imports": DATA_IMPORT_KIND, "exports": DATA_EXPORT_KIND}
 #: The files of trajectories that an import reads at the root of its URI: JSON Lines, and gzip JSON Lines.
 TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
 #: An import ends a transaction at ``MAX_ITEMS_PER_CREATE`` items, or at the line that brings its lines to this
