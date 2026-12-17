@@ -76,4 +76,6 @@ def shared_report_type(report_types: Iterable[type[Report] | None]) -> type[Repo
         return None
     if len(declared) == 1:
         return declared[0]
-    return any_component_report(tuple(declared))
+    # The cache hashes the report classes themselves. Each class is an instance of type.
+    key: tuple[type, ...] = tuple(declared)
+    return any_component_report(key)
