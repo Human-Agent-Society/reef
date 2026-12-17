@@ -210,21 +210,43 @@ class AgentGateway:
         payload: Mapping[str, Any],
         *,
         timeout_s: float,
+        route: str | None = None,
     ) -> Exchange:
         """Send ``payload`` to ``url`` with ``headers`` and relay the answer to ``client`` as it arrives.
 
         The exchange holds the status and the whole answer: the JSON body, or the answer that a stream adds up to.
         The client gets the upstream's own status, also when it asked for a stream. An upstream that does not answer
         gives the client a 502, and an exchange with ``error``.
+
+        With ``route``, a model route, the gateway's observer gets the call as a ``CapturedTurn`` before the client
+        gets the end of the answer, as the observer of a capture proxy does.
         """
         options = payload.get("stream_options")
+        client_stream = payload.get("stream") is True
+
+        def captured(exchange: Exchange) -> None:
+            if self.observer is not None and route is not None:
+                self.observer.call_captured(
+                    CapturedTurn(
+                        "",
+                        route,
+                        exchange.status,
+                        dict(payload),
+                        exchange.response,
+                        exchange.receipt,
+                        client_stream,
+                        exchange.duration_s,
+                    )
+                )
+
         return Relay(client, timeout_s=timeout_s, early_sse_head=False).forward(
             "POST",
             url,
             json.dumps(payload).encode(),
             headers,
-            client_stream=payload.get("stream") is True,
+            client_stream=client_stream,
             include_usage=isinstance(options, Mapping) and bool(options.get("include_usage")),
+            on_exchange=captured,
         )
 
     def call_tool(self, client: BaseHTTPRequestHandler, tool: AgentTool, arguments: Mapping[str, Any]) -> None:
@@ -255,7 +277,12 @@ class AgentGateway:
                 if value:
                     headers[name] = value
         exchange = self.forward(
-            client, f"{self.binding.base_url.rstrip('/')}{route}", headers, payload, timeout_s=self.binding.timeout_s
+            client,
+            f"{self.binding.base_url.rstrip('/')}{route}",
+            headers,
+            payload,
+            timeout_s=self.binding.timeout_s,
+            route=route,
         )
         status = exchange.status
         # The answer as one JSON document: the body, or what the stream added up to.
@@ -277,19 +304,6 @@ class AgentGateway:
         usage = sse_usage(text)
         if usage is not None:
             entry["usage"] = usage
-        if self.observer is not None and exchange.error is None:
-            self.observer.call_captured(
-                CapturedTurn(
-                    "",
-                    route,
-                    status,
-                    payload,
-                    exchange.response,
-                    exchange.receipt,
-                    payload.get("stream") is True,
-                    exchange.duration_s,
-                )
-            )
         self.calls.record(entry)
         # What the agent decided this turn, for the step page: each tool it called, else what it said.
         if status >= 400:
