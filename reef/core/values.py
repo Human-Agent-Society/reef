@@ -7,13 +7,7 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-from reef.protocol.base import JsonValue, canonical_json, require_text
-
-
-def require_integer(value: object, name: str, *, minimum: int = 0) -> None:
-    """Raise ``ValueError`` naming ``name`` unless ``value`` is an integer from ``minimum``."""
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ValueError(f"{name} is an integer from {minimum}")
+from reef.protocol.base import JsonValue, canonical_json, require_integer, require_text
 
 
 def strict_json_object(data: bytes) -> dict[str, object]:

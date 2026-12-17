@@ -14,9 +14,9 @@ from reef.control.scenario.factory import ModelStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
 from reef.core.http.payload import read_object
-from reef.core.records_types import RequestType
 from reef.inference.api.service import TrafficWeights
 from reef.protocol.recipe.commands import RECIPE_COMMAND_ROUTE, DirectCommand
+from reef.protocol.records import RequestType
 from reef.storage.data.metadata import check_owner
 from reef.train.service.worker import cancel_scenario_job
 

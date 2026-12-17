@@ -717,6 +717,8 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.protocol.artifact",
             "reef.protocol.evaluation",
             "reef.protocol.inference",
+            "reef.protocol.http.headers",
+            "reef.protocol.records",
             "reef.protocol.base",
             "reef.protocol.message",
             "reef.protocol.samples",

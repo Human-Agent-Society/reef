@@ -9,11 +9,11 @@ from aiohttp import web
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.core.http.payload import read_object
-from reef.core.records_types import ROLLOUT_HEADER
 from reef.inference.api.routed_inference import RoutedAttempt, RoutedInference
 from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, SSERelay
 from reef.inference.api.streaming import receipt_sse_events, stream_record
 from reef.inference.interfaces import InferenceStream
+from reef.protocol.records import ROLLOUT_HEADER
 from reef.routing.lifecycle import REQUEST_ACCEPTANCE
 from reef.routing.manifest import RoutingAdapter, RoutingRequestError
 

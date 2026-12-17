@@ -9,7 +9,7 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.trainers.recipe_calls import reserved_request_id
 from reef.core.http.auth import page_query
 from reef.core.http.payload import read_object
-from reef.core.records_types import RequestType
+from reef.protocol.records import RequestType
 
 #: The most a record import takes in one request. A one-million-token trajectory is about 5 MB of JSON, so one
 #: imported record or batch can hold it.

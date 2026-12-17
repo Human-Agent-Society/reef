@@ -20,3 +20,9 @@ def require_text(value: object, name: str) -> str:
 def canonical_json(value: object) -> str:
     """Encode a JSON value with sorted keys, compact separators and unescaped Unicode."""
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def require_integer(value: object, name: str, *, minimum: int = 0) -> None:
+    """Raise ``ValueError`` naming ``name`` unless ``value`` is an integer from ``minimum``."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{name} is an integer from {minimum}")

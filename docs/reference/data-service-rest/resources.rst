@@ -145,7 +145,7 @@ requires an explicit scope. Cursor pages report durable ``RecordLoss`` totals;
 retention must not silently become successful consumption. The source contract is
 `RecordStore <https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/scenario/records.py>`_,
 and the payload fields remain those of
-`AgentRecord <https://github.com/Human-Agent-Society/reef/blob/main/reef/core/records_types.py>`_.
+`AgentRecord <https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/records.py>`_.
 
 ``next_cursor`` continues a fixed snapshot; ``resume_cursor`` preserves the
 scanned position for later polling after that snapshot ends. Resume cursors bind

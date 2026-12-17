@@ -20,7 +20,7 @@ from reef.storage.scenario.records import RecordConflictError, RecordStore
 @pytest.mark.unit
 def test_core_package_exports_protocol_and_record_types() -> None:
     assert tuple(RequestType) == (RequestType.INFERENCE, RequestType.REPORT)
-    assert AgentRecord.__module__ == "reef.core.records_types"
+    assert AgentRecord.__module__ == "reef.protocol.records"
     assert RecordStore.__module__ == "reef.storage.scenario.records"
     assert inspect.isabstract(RecordStore)
     assert issubclass(ItemRecordStore, RecordStore)
