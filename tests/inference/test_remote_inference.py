@@ -2083,3 +2083,30 @@ def test_a_runtime_without_an_owner_sequence_starts_no_engine(component):
     with pytest.raises(RuntimeError, match="serving-owner sequence"):
         runtime.open()
     assert component[1] == []
+
+
+def test_remote_control_routes_and_wire_shapes():
+    from reef.protocol.http import remote
+
+    assert remote.engine_group_url is engine_group_url
+    assert remote.unload_adapter("adapter/one") == ("DELETE", "adapters/adapter%2Fone")
+    assert len({path for endpoint in remote.GROUP_ROUTES.values() for path in endpoint.paths()}) == 10
+    for pinned in (False, True):
+        request = remote.EngineStart("sglang", {"port": 8080}, 2, pinned)
+        assert ("request_pinning" in request.to_json()) is pinned
+        assert remote.EngineStart.from_json(request.to_json(), engine="sglang", pinned=pinned) == request
+        assert (
+            "binding_uncertain" in remote.health_report("i", engines=True, pinned=pinned, uncertain=False)
+        ) is pinned
+    with pytest.raises(ValueError, match="positive num_gpus"):
+        remote.EngineStart.from_json(
+            {"backend": "sglang", "config": {}, "num_gpus": True}, engine="sglang", pinned=False
+        )
+    assert remote.weight_fields(remote.weight_query("adapter", "a", "v")) == ("adapter", "a", "v", None)
+
+    assert remote.started_instance({"instance": "r"}, pinned=False) == "r"
+    with pytest.raises(RuntimeError, match="confirm request pinning"):
+        remote.started_instance({"instance": "r"}, pinned=True)
+    assert remote.engines_lost({"instance": "r", "engines": True}, "older")
+    with pytest.raises(RuntimeError, match="replaced-engine count"):
+        remote.replaced_engines({"replaced": False})

@@ -46,6 +46,7 @@ from reef.inference.serving import (
     SavedWeightServingRuntime,
     ServingEngines,
 )
+from reef.protocol.http import remote
 
 
 def serving_engine_config(
@@ -392,10 +393,10 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         if self.owner_sequence is None:
             raise RuntimeError("the engine groups need a serving-owner sequence before they stop or start engines")
         for component in self.remote.components:
-            listing = self.control(component.url).call("GET", "groups", timeout_s=self.remote.startup_timeout_s)
+            listing = self.control(component.url).call(*remote.LIST_GROUPS, timeout_s=self.remote.startup_timeout_s)
             for group in listing["groups"]:
                 if group["engines"]:
-                    self.control(engine_group_url(component.url, group["name"])).call("DELETE", "engines")
+                    self.control(engine_group_url(component.url, group["name"])).call(*remote.STOP)
         self.placements.clear()
 
     def start_group(self, name: str, model: str) -> SavedWeightServingRuntime:
@@ -458,7 +459,7 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
             if not isinstance(engines, ComponentEngines):
                 raise TypeError(f"engine group {name} runs no component engines")
             # A group's engines hold its GPUs until they stop; the component then frees them for the next group.
-            self.control(engines.base_url).call("DELETE", "engines")
+            self.control(engines.base_url).call(*remote.STOP)
 
 
 class RemoteServingRuntimeFactory(RuntimeFactory):

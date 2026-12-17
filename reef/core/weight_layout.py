@@ -11,13 +11,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from reef.core.plugins import ConfiguredPlugin
 
-#: ``"full"`` is a Hugging Face checkpoint of every model weight; ``"adapter"`` is a PEFT adapter directory.
-WeightLayout = Literal["full", "adapter"]
-WEIGHT_LAYOUTS: tuple[WeightLayout, ...] = ("full", "adapter")
+from reef.protocol.artifact import WEIGHT_LAYOUTS, WeightLayout
+
 #: The directory of a snapshot in the ``"adapter"`` layout that holds its PEFT adapter.
 ADAPTER_DIR = "adapter"
 

@@ -152,3 +152,7 @@ BINDING_HEADER = "x-reef-binding-id"
 ATTEMPT_HEADER = "x-reef-attempt-id"
 #: The client appends the record of a stream that it cuts itself, so the replica records no such stream.
 CLIENT_RECORDS_CUT_HEADER = "x-reef-client-records-cut"
+
+#: The request header with the engine-side name of the weights that a request selects. A remote inference
+#: component that keeps each request on its weights admits the request only while it serves that name.
+SERVED_MODEL_HEADER = "x-reef-served-model"

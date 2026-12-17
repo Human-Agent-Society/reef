@@ -36,7 +36,7 @@ from reef.inference.interfaces import (
 )
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
 from reef.inference.residency import ADAPTER_NAME_PREFIX
-from reef.protocol.http.headers import ARTIFACT_HEADER
+from reef.protocol.http.headers import ARTIFACT_HEADER, SERVED_MODEL_HEADER
 from reef.protocol.inference import ServedArtifact
 
 #: Hop-by-hop headers that describe one connection and must not be forwarded.
@@ -56,10 +56,6 @@ HOP_BY_HOP_HEADERS = frozenset(
 
 #: Provider API dialects the proxy can describe to the training side.
 PROVIDER_APIS = ("openai", "responses", "anthropic")
-
-#: The request header with the engine-side name of the weights that a request selects. A remote inference
-#: component that keeps each request on its weights admits the request only while it serves that name.
-SERVED_MODEL_HEADER = "x-reef-served-model"
 
 #: The ``error.metadata.limit_source`` of OpenRouter's temporary limit on the requests of a key in flight.
 OPENROUTER_IN_FLIGHT_LIMIT = "openrouter_in_flight_budget"
