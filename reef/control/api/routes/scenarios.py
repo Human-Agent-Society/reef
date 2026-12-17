@@ -15,10 +15,18 @@ from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route
-from reef.inference.api.service import TrafficWeights
+from reef.protocol.http.scenarios import (
+    ScenarioRequestError,
+    TrafficWeights,
+    artifact_selection,
+    check_update,
+    creation_fields,
+    restore_commit,
+    scenario_response,
+    update_component,
+)
 from reef.protocol.recipe.commands import DirectCommand
 from reef.protocol.records import RequestType
-from reef.storage.data.metadata import check_owner
 from reef.train.service.worker import cancel_scenario_job
 
 
@@ -125,34 +133,10 @@ def register_scenario_writes(
 
     async def create_scenario(request: web.Request) -> web.Response:
         payload = await read_object(request)
-        unknown = sorted(set(payload) - {"name", "owner", "artifact_id", "component", "serves", "recipe", "model"})
-        if unknown:
-            raise web.HTTPBadRequest(
-                text=f"unknown keys {unknown}: a scenario is created from name, owner, artifact_id, component, "
-                "serves, recipe and model; artifact_id names the artifact item of the owner that a new scenario starts "
-                "from, and model the model that it serves"
-            )
-        name = payload.get("name")
-        if not isinstance(name, str) or not name.strip():
-            raise web.HTTPBadRequest(text="name must be a non-empty string")
-        name = name.strip()
-        owner = payload.get("owner")
-        if owner is not None:
-            check_owner(owner)
-        artifact_id, component = payload.get("artifact_id"), payload.get("component")
-        for key, value in (("artifact_id", artifact_id), ("component", component)):
-            if value is not None and (not isinstance(value, str) or not value.strip()):
-                raise web.HTTPBadRequest(text=f"{key} must be a non-empty string")
-        serves = payload.get("serves", True)
-        if not isinstance(serves, bool):
-            raise web.HTTPBadRequest(text="serves must be a boolean: false creates a scenario that serves nothing")
-        if component is not None and artifact_id is None:
-            raise web.HTTPBadRequest(text="component names where artifact_id lands: give artifact_id too")
-        model = payload.get("model")
-        if model is not None and (not isinstance(model, str) or not model.strip()):
-            raise web.HTTPBadRequest(text="model must be a non-empty string")
-        if model is not None and artifact_id is not None:
-            raise web.HTTPBadRequest(text="a scenario starts from artifact_id or from model, not both")
+        try:
+            name, owner, artifact_id, component, serves, model = creation_fields(payload)
+        except ScenarioRequestError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
         dispatcher = request_handling.dispatcher
         if "recipe" in payload:
             require_service_token(request)
@@ -186,43 +170,15 @@ def register_scenario_writes(
             mounted = await asyncio.to_thread(dispatcher.set_recipe, name, payload["recipe"])
             scenario = await asyncio.to_thread(dispatcher.registry.require, name)
         components = dict(scenario.artifact_selection().artifact_ids)
-        answer: dict[str, object] = {
-            "scenario": scenario.name,
-            "owner": dispatcher.scenario_owner(name),
-            "components": components,
-            **mounted,
-        }
-        if len(components) == 1:
-            answer["artifact_id"] = next(iter(components.values()))
+        answer = scenario_response(scenario.name, dispatcher.scenario_owner(name), components, mounted)
         return web.json_response(answer, status=201 if created else 200)
 
     async def update_scenario(request: web.Request) -> web.Response:
         payload = await read_object(request)
-        if "training_mode" in payload:
-            # The recipe is the one source of the mode (RFC #2117).
-            raise ValueError(
-                "a scenario runs the training_mode of its recipe: mount a recipe with config.training_mode "
-                "(POST /reef/scenarios/{scenario}/update with recipe)"
-            )
-        settings = {
-            "artifact_evaluation",
-            "activation",
-            "serving_config",
-            "served",
-            "component",
-            "samples_config",
-            "recipe",
-        }
-        if not payload or set(payload) - settings:
-            raise ValueError(
-                "expected artifact_evaluation, activation, serving_config, served, samples_config or recipe "
-                "settings"
-            )
+        check_update(payload)
         if "recipe" in payload:
             require_service_token(request)
-        component = payload.get("component")
-        if "component" in payload and ("served" not in payload or not isinstance(component, str) or not component):
-            raise ValueError("component is the non-empty name of the component whose served artifacts change")
+        component = update_component(payload)
         name = request.match_info["scenario"]
         result: dict[str, object] = {"scenario": name}
         if "recipe" in payload:
@@ -258,24 +214,9 @@ def register_scenario_writes(
         result = await asyncio.to_thread(request_handling.dispatcher.delete_scenario, request.match_info["scenario"])
         return web.json_response(result)
 
-    async def read_artifact_selection(request: web.Request) -> tuple[str, str | None]:
-        """The ``artifact_id`` and the optional ``component`` that a train-from names."""
-        payload = await read_object(request)
-        artifact_id = payload.get("artifact_id")
-        component = payload.get("component")
-        if not isinstance(artifact_id, str) or not artifact_id.strip():
-            raise ValueError("artifact_id must be a non-empty string")
-        if component is not None and (not isinstance(component, str) or not component.strip()):
-            raise ValueError("component must be a non-empty string")
-        return artifact_id.strip(), None if component is None else component.strip()
-
     async def restore_selection(request: web.Request) -> web.Response:
         payload = await read_object(request)
-        if set(payload) != {"commit_number"}:
-            raise ValueError("restore takes one commit_number naming the scenario selection to restore")
-        commit_number = payload["commit_number"]
-        if not isinstance(commit_number, int) or isinstance(commit_number, bool) or commit_number < 0:
-            raise ValueError("restore commit_number must be a non-negative integer")
+        commit_number = restore_commit(payload)
         scenario = request.match_info["scenario"]
         components = await asyncio.to_thread(request_handling.dispatcher.serving.restore, scenario, commit_number)
         return web.json_response({"scenario": scenario, "components": dict(components)})
@@ -331,7 +272,7 @@ def register_scenario_writes(
 
     async def train_from_artifact(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
-        artifact_id, component = await read_artifact_selection(request)
+        artifact_id, component = artifact_selection(await read_object(request))
         start = await asyncio.to_thread(request_handling.dispatcher.train_from, scenario, artifact_id, component)
         return web.json_response(
             {"scenario": scenario, "component": start.component, "artifact_id": start.artifact_id}

@@ -2,7 +2,8 @@
 
 ``resources`` defines Data collections and their operations. ``data`` encodes responses.
 ``headers`` reads request headers and reports. ``records`` reads complete receipts.
-The public module lists public methods and path templates. Services authenticate requests and enforce access.
+``scenarios`` reads scenario updates and artifact selections.
+``public`` lists public methods and path templates. Services authenticate requests and enforce access.
 """
 
 import re

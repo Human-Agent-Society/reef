@@ -100,7 +100,7 @@ Shared building blocks that the layers above use.
   defines serving requests, routes and inference ownership. `records.py` defines records and their receipts. Protocol modules import only the standard library
   and each other.
   - `evaluation/`: evaluation requests, collections, calls, rollout and template messages, scores, images and harness inputs.
-  - `http/`: public routes in `public.py`, headers, reports, record receipts and Data request and response formats.
+  - `http/`: public routes in `public.py`, headers, records, scenario and artifact requests and Data responses.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
   - `samples/`: trajectory and task values, record selection, sample creation and task generation messages.

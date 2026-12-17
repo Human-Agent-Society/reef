@@ -369,6 +369,17 @@ DATA_SYNC_CONTRACT = QueueContract(
     (DATA_SYNC_KIND_CONTRACT,),
 )
 
+
+def check_owner(owner: object) -> str:
+    """Return ``owner`` if it is a valid owner: a non-empty string without ``/``, other than ``.`` and ``..``.
+
+    These are the rules of a scenario name. Raise ``ValueError`` otherwise.
+    """
+    if not isinstance(owner, str) or not owner or "/" in owner or owner in (".", ".."):
+        raise ValueError(f"owner must be a non-empty name without '/', got {owner!r}")
+    return owner
+
+
 __all__ = [
     "ARTIFACT_COPY_KIND",
     "ARTIFACT_COPY_KIND_CONTRACT",
@@ -392,4 +403,5 @@ __all__ = [
     "ExportResult",
     "ItemCount",
     "ItemKind",
+    "check_owner",
 ]

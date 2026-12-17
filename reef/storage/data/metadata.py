@@ -14,6 +14,7 @@ from typing import Any
 from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
 from reef.core.trajectory.index import declared_parent
 from reef.core.values import require_integer
+from reef.protocol.data import check_owner
 from reef.storage.data.items import ITEM_KINDS, ItemKind
 from reef.storage.data.sets import HOLD_ITEM_KINDS, SET_KEYS
 from reef.storage.data.task_collections import check_names
@@ -27,16 +28,6 @@ FIXED_KEYS = ("kind", "owner", "origin", "evaluation_id")
 #: What made a record item, its ``origin.source``: a scenario's own traffic, or a call of an evaluation rollout. A record
 #: item without ``source`` is ``inference``.
 RECORD_SOURCES = ("inference", "evaluation")
-
-
-def check_owner(owner: object) -> str:
-    """Return ``owner`` if it is a valid owner: a non-empty string without ``/``, other than ``.`` and ``..``.
-
-    These are the rules of a scenario name. Raise ``ValueError`` otherwise.
-    """
-    if not isinstance(owner, str) or not owner or "/" in owner or owner in (".", ".."):
-        raise ValueError(f"owner must be a non-empty name without '/', got {owner!r}")
-    return owner
 
 
 def check_item_id(item_id: object) -> str:

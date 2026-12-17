@@ -36,6 +36,7 @@ from reef.inference.interfaces import (
 )
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
 from reef.inference.residency import ADAPTER_NAME_PREFIX
+from reef.protocol.http.headers import ARTIFACT_HEADER
 from reef.protocol.inference import ServedArtifact
 
 #: Hop-by-hop headers that describe one connection and must not be forwarded.
@@ -165,7 +166,7 @@ def artifact_identity_headers(artifact: InferenceArtifact) -> dict[str, str]:
     carries ``served_model`` when that is a full-weight or adapter name that Reef gave the engines; a provider's
     own model name stays in the request body only.
     """
-    headers = {"x-reef-artifact-id": artifact.artifact_id}
+    headers = {ARTIFACT_HEADER: artifact.artifact_id}
     if artifact.served_model is not None and artifact.served_model.startswith(
         (FULL_WEIGHT_NAME_PREFIX, ADAPTER_NAME_PREFIX)
     ):
