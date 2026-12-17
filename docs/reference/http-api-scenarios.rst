@@ -437,7 +437,7 @@ Omit ``expected_run_id`` when there is no active call. A delayed command with a 
 - ``restart`` makes a stopped runner wait for a new start. It keeps the last tree and trigger cursor.
   A trigger can start a new run on the next poll.
 
-For an `older single-recipe file <../user-guide/recipes/recipe-file.rst#older-recipe-files>`__,
+For a `single automatic procedure <../user-guide/recipes/recipe-file.rst#upgrade-a-catalog>`__,
 ``step`` accepts ``expected_step``. Use ``restart`` when no step runs to start the recipe from the
 beginning. Read the new step number before sending another command.
 
