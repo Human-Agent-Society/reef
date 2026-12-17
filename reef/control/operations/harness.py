@@ -16,7 +16,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
@@ -26,13 +26,12 @@ from reef.control.scenario.snapshot_files import component_files
 from reef.control.trainers.job_loop import TRAINING_JOB_KEY, JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.errors import ReefError
-from reef.core.messages import Message, MessageError, read_bool, read_text, read_texts
 from reef.core.requirements import required_by
-from reef.core.values import JsonValue
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.sync import HarnessFiles, import_files, layer_install, merge_trees
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_value
+from reef.protocol.harness import HarnessImportAnswer
 from reef.protocol.training.requests import TrainingRequest, request_of
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.records import read_job_records
@@ -114,60 +113,6 @@ def harness_manifest(
         }
         manifest["synced"] = list(layer.synced)
     return manifest
-
-
-@dataclass(frozen=True)
-class HarnessImportAnswer(Message):
-    """The answer of a harness sync: the ``answer`` object of a ``HarnessSyncResult``, and the body of a
-    ``POST /reef/harness/import`` response.
-
-    JSON keys:
-
-    - ``parent_artifact_id`` (string): the non-empty ID of the active artifact that the sync merged the files onto.
-    - ``merged`` (boolean): whether the active tree differs from the tree of the artifact that the client installed,
-      so that the sync merged the client's changes onto a newer tree.
-    - ``files`` (list of string): the non-empty paths of the tree after the sync, sorted.
-    - ``ignored`` (list of string): the client's paths that no part of the harness takes, sorted; a path can be empty.
-    - ``artifact_id`` (string): the non-empty ID of the active harness artifact after the sync.
-    - ``changed`` (boolean): whether the sync published a new artifact; when false, ``artifact_id`` is
-      ``parent_artifact_id``.
-
-    Purpose: control makes it in ``harness_import``, and its ``HarnessSyncWorker`` stores it in a
-    ``HarnessSyncResult``; the harness service's ``import_answer`` reads it, and the harness routes send it to the
-    client.
-    """
-
-    artifact_id: str
-    parent_artifact_id: str
-    changed: bool
-    merged: bool
-    files: tuple[str, ...]
-    ignored: tuple[str, ...]
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "parent_artifact_id": self.parent_artifact_id,
-            "merged": self.merged,
-            "files": list(self.files),
-            "ignored": list(self.ignored),
-            "artifact_id": self.artifact_id,
-            "changed": self.changed,
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        ignored = value.get("ignored")
-        # A client can send a file at the empty path, which no part takes.
-        if not isinstance(ignored, list) or not all(isinstance(path, str) for path in ignored):
-            raise MessageError("ignored must be a list of strings")
-        return cls(
-            read_text(value, "artifact_id"),
-            read_text(value, "parent_artifact_id"),
-            read_bool(value, "changed"),
-            read_bool(value, "merged"),
-            read_texts(value, "files"),
-            tuple(str(path) for path in ignored),
-        )
 
 
 def harness_import(

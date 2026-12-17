@@ -40,6 +40,7 @@ from reef.protocol.data import (
     DataImportRequest,
     DataSyncRequest,
 )
+from reef.protocol.scenario import DELETE_KIND, cleanup_key
 from reef.protocol.training.jobs import CheckPayload, JobCheckPayload, JobPayload
 from reef.protocol.training.queues import (
     CHECKS_QUEUE,
@@ -150,7 +151,7 @@ def submit_task(
     if item_id is None:
         # A repeat of one of these requests wakes existing pending work, even with a new HTTP key.
         shared_key = {
-            "scenario_delete": f"scenario:{scenario}",
+            DELETE_KIND: cleanup_key(scenario),
             "inference-owner": "inference-owner",
             ARTIFACT_COPY_KIND: artifact_copy_key(scenario),
         }.get(kind)

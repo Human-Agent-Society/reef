@@ -40,6 +40,7 @@ from reef.data.tasks import (
 from reef.data.wire import claim_for, log_line, task_incarnation, task_response, utc_time, work_item
 from reef.execution.workers import SERVICE_NAMES
 from reef.protocol.recipe.commands import RECIPE_COMMANDS
+from reef.protocol.scenario import DELETES_QUEUE
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
 from reef.storage.scenario.records import RecordConflictError
@@ -86,7 +87,7 @@ def authorize(role: str, name: str, action: str, body: dict[str, JsonValue]) -> 
         raise TaskNotFoundError
     if action in (*READS, *RESOURCE_READS):
         # Every dispatcher follows scenario deletions, including the non-Control replicas.
-        if role in ("control", *contract.producers, *contract.consumers) or name == "scenario_deletes":
+        if role in ("control", *contract.producers, *contract.consumers) or name == DELETES_QUEUE:
             return
     elif action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
         if role in contract.consumers:

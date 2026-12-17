@@ -13,17 +13,23 @@ import contextlib
 import logging
 import threading
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 from threading import Lock
-from typing import Self
 
 from reef.artifact.repository import RepositoryBackendFactory
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.errors import ReefError
-from reef.core.messages import EmptyMessage, Message, MessageError, read_bool, read_texts
 from reef.execution.workers import ServiceWorker
+from reef.protocol.message import EmptyMessage
+from reef.protocol.scenario import (
+    DELETE_KIND,
+    DELETES_QUEUE,
+    SCENARIO_DELETE_KIND_CONTRACT,
+    SCENARIO_DELETES_CONTRACT,
+    ScenarioCleanupResult,
+    cleanup_key,
+)
 from reef.protocol.training.queues import CHECKS_QUEUE
 from reef.samples.service import (
     GENERATE_TASKS_KIND,
@@ -32,76 +38,14 @@ from reef.samples.service import (
     SAMPLES_QUEUE,
     request_selection,
 )
-from reef.storage.coordination.contracts import QueueContract, WorkKind
-from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
 from reef.train.service.worker import SCENARIO_DELETED_ERROR, archive_item_id, cancel_scenario_jobs
 
 logger = logging.getLogger(__name__)
 
-#: The queue of the cleanup items of deleted scenarios. Control's sweep takes them.
-DELETES_QUEUE = "scenario_deletes"
-#: The kind of a cleanup item.
-DELETE_KIND = "scenario_delete"
 #: The wait, in seconds, between two looks at the items of a deleted scenario that other services answer.
 ANSWER_POLL_SECONDS = 0.05
-
-
-@dataclass(frozen=True)
-class ScenarioCleanupResult(Message):
-    """The result of a ``scenario_delete`` item: what the cleanup of a deleted scenario did.
-
-    ``archived`` is present exactly when ``deleted`` is true.
-
-    JSON keys:
-
-    - ``deleted`` (boolean): whether the scenario was marked deleted, so that the cleanup removed it. False when the
-      delete stopped before its mark: the scenario is whole, and the cleanup removed nothing.
-    - ``archived`` (list of string): the non-empty archive locations of the scenario's storage. Left out when
-      ``deleted`` is false.
-
-    Purpose: control's sweep makes it in ``DeletedScenarioCleanup.clean_up_scenario`` and stores it in ``clean_up``;
-    no service reads it.
-    """
-
-    deleted: bool
-    archived: tuple[str, ...] | None = None
-
-    def __post_init__(self) -> None:
-        if self.deleted != (self.archived is not None):
-            raise MessageError("a cleanup result names its archives exactly when the scenario was deleted")
-        if self.archived is not None and not all(self.archived):
-            raise MessageError("archived must be a list of non-empty strings")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        if self.archived is None:
-            return {"deleted": self.deleted}
-        return {"deleted": self.deleted, "archived": list(self.archived)}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        deleted = read_bool(value, "deleted")
-        return cls(deleted, read_texts(value, "archived") if deleted else None)
-
-
-#: A cleanup item: its payload is ``{}``, because the item's scenario names the deleted scenario.
-SCENARIO_DELETE_KIND_CONTRACT = WorkKind(
-    DELETE_KIND,
-    "Remove what Reef keeps of the item's scenario once its delete marked it, and ask the training and samples "
-    "services to remove what they keep.",
-    EmptyMessage,
-    ScenarioCleanupResult,
-    EmptyMessage,
-)
-#: The queue of the cleanup items. Control's sweep takes them; every other process reads them to drop its copies.
-SCENARIO_DELETES_CONTRACT = QueueContract(
-    DELETES_QUEUE,
-    "The cleanups of deleted scenarios, one queued item for each scenario; every service drops its copies of the "
-    "scenario when it sees an item.",
-    ("control",),
-    ("control",),
-    (SCENARIO_DELETE_KIND_CONTRACT,),
-)
 
 
 class AnswerPendingError(ReefError):
@@ -113,7 +57,7 @@ def request_cleanup(queue: WorkQueue, scenario: str) -> None:
     """Add the cleanup item of ``scenario``, unless a queued one covers it (``WorkQueue.request``). A delete calls
     it before it archives the registration, so a stop between the two leaves an item and no mark: the sweep then
     finds the scenario whole and ends the item."""
-    queue.request(DELETES_QUEUE, scenario, DELETE_KIND, f"scenario:{scenario}", EmptyMessage().to_json())
+    queue.request(DELETES_QUEUE, scenario, DELETE_KIND, cleanup_key(scenario), EmptyMessage().to_json())
 
 
 class DeletedScenarioFollower(ServiceWorker):
