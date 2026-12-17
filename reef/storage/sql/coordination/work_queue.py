@@ -39,6 +39,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from reef.core.errors import ReefError
 from reef.core.messages import read_text
 from reef.core.values import canonical_json, require_integer, require_text
+from reef.protocol.data import DATA_SYNC_KIND
 from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import (
     DEFERRED_ATTEMPTS,
@@ -368,7 +369,7 @@ class SQLWorkQueue(WorkQueue):
             .limit(1)
         )
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            if kind == "data_sync":
+            if kind == DATA_SYNC_KIND:
                 owner = read_text(payload, "owner")
                 if connection.dialect.name == "sqlite":
                     waiting = waiting.where(func.json_extract(self.table.c.payload_json, "$.owner") == owner)

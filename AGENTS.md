@@ -62,7 +62,8 @@ package, to find the owner of a change.
 - Services talk only through the work queues of the shared store. The recipe
   command queue lives in `reef.protocol.recipe.commands`. Training jobs and
   checks live in `reef.protocol.training.queues`. Control's training requests
-  live in `reef.protocol.training.requests`. Other queues still define their
+  live in `reef.protocol.training.requests`. The `data` and `data_sync` queues live
+  in `reef.protocol.data`. Other queues still define their
   `QueueContract` beside the code that runs their items. Each
   payload, result and progress entry is a `Message` (`reef.protocol.message`).
   Build and read items only through the contract (`WorkKind.new_work`,

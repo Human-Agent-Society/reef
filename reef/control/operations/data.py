@@ -33,12 +33,12 @@ from reef.core.errors import ServiceUnavailableError
 from reef.core.job_data import TrajectorySample
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.core.trajectory.atif import has_image_content
+from reef.protocol.data import DATA_SYNC_QUEUE
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import ITEM_KINDS, DeletedItem, ItemKind, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import check_item_id, check_owner, check_scenarios, created_metadata, patched_metadata
 from reef.storage.data.queries import MAX_QUERY_LIMIT, check_sets
-from reef.storage.data.queue import DATA_SYNC_QUEUE
 from reef.storage.data.sets import SetNotFoundError, StoredSet, held_sets
 from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS, DataStore
 from reef.storage.data.sync import ScenarioUses, request_data_sync

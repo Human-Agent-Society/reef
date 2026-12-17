@@ -322,7 +322,12 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.protocol.training.jobs",
             "reef.storage.data.job_data",
         ),
-        "reef.storage.data.items": ("reef.core", "reef.storage.data.item_kinds", "reef.storage.data.tasks"),
+        "reef.storage.data.items": (
+            "reef.core",
+            "reef.protocol.data",
+            "reef.storage.data.item_kinds",
+            "reef.storage.data.tasks",
+        ),
         "reef.storage.data.sets": ("reef.core", "reef.storage.data.items", "reef.storage.data.tasks"),
         "reef.storage.data.metadata": (
             "reef.core",
@@ -333,7 +338,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         ),
         "reef.storage.data.queries": (
             "reef.core",
-            "reef.storage.data.items",
+            "reef.protocol.data",
             "reef.storage.data.metadata",
             "reef.storage.data.sets",
         ),
@@ -683,6 +688,7 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-E",
             "-S",
             "-c",
+            "import reef.protocol.data; "
             "import sys; import reef.protocol.message, reef.protocol.queue, reef.protocol.recipe, reef.protocol.training; "
             "import reef.protocol.training.jobs, reef.protocol.training.queues, reef.protocol.training.requests; "
             "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', 'reef.control', "
@@ -698,6 +704,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
         "core": ("reef.core", "reef.protocol.base", "reef.protocol.message", "reef.protocol.training"),
         "storage": (
             "reef.core",
+            "reef.protocol.data",
             "reef.protocol.queue",
             "reef.protocol.recipe.commands",
             "reef.protocol.recipe.snapshot",

@@ -12,6 +12,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from reef.core.values import JsonValue, require_text
+from reef.protocol.data import (
+    ARTIFACT_COPY_KIND,
+    DATA_EXPORT_KIND,
+    DATA_IMPORT_KIND,
+    DATA_QUEUE,
+    DATA_SYNC_KIND,
+    DATA_SYNC_QUEUE,
+    OWNER_SCOPED_KINDS,
+)
 from reef.protocol.recipe.commands import INTERNAL_COMMANDS_PATH, RECIPE_COMMAND, RECIPE_COMMANDS
 from reef.protocol.training.queues import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
 from reef.protocol.training.requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
@@ -74,7 +83,7 @@ class Resource:
         if body.keys() & {self.id_field, "ordering_key", "available_at", "max_attempts"}:
             raise ValueError("message contains reserved resource fields")
         # An export's optional scenario filter is independent of the transfer's data owner.
-        scope = "owner" if kind in ("data_import", "data_export") else "scenario"
+        scope = "owner" if kind in OWNER_SCOPED_KINDS else "scenario"
         if body.get(scope, scenario) != scenario:
             raise ValueError(f"message and resource {scope} disagree")
         body[scope] = scenario
@@ -119,13 +128,13 @@ RESOURCES = {
         {"serve": "serve", "stop": "stop_serving", "candidate": "serve_artifact"},
     ),
     "inference-owner": Resource("/serving/owners", "owner_id", "ownership", {"acquire": "inference-owner"}),
-    "data": Resource(
+    DATA_QUEUE: Resource(
         "/data/transfers",
         "transfer_id",
         "transfer",
-        {"import": "data_import", "export": "data_export", "copy_artifacts": "artifact_copy"},
+        {"import": DATA_IMPORT_KIND, "export": DATA_EXPORT_KIND, "copy_artifacts": ARTIFACT_COPY_KIND},
     ),
-    "data_sync": Resource("/data/syncs", "sync_id", "sync", {"sync": "data_sync"}),
+    DATA_SYNC_QUEUE: Resource("/data/syncs", "sync_id", "sync", {"sync": DATA_SYNC_KIND}),
     "harness_sync": Resource("/harness/imports", "import_id", "harness", {"import": "harness_sync"}),
     RECIPE_COMMANDS: Resource(INTERNAL_COMMANDS_PATH, "command_id", "request", {"command": RECIPE_COMMAND.kind}),
     "scenario_deletes": Resource("/scenarios/deletions", "deletion_id", "deletion", {"delete": "scenario_delete"}),

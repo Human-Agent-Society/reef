@@ -23,10 +23,7 @@ from reef.control.operations.data_transfer import ArchiveWriters, run_export, ru
 from reef.control.scenario.live_objects import harness_adapter
 from reef.core.messages import Message
 from reef.execution.workers import QueueWorker
-from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
-from reef.storage.data.artifact_items import artifact_item
-from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem
-from reef.storage.data.queue import (
+from reef.protocol.data import (
     ARTIFACT_COPY_KIND,
     DATA_EXPORT_KIND,
     DATA_EXPORT_KIND_CONTRACT,
@@ -36,6 +33,9 @@ from reef.storage.data.queue import (
     ExportResult,
     ItemCount,
 )
+from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
+from reef.storage.data.artifact_items import artifact_item
+from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem
 
 
 def copy_scenario_artifacts(dispatcher: Dispatcher, scenario: str) -> int:
@@ -84,7 +84,7 @@ class DataJob(ABC):
     """The work of one kind of ``data`` queue item, which the data service runs.
 
     Values: ``kind`` is the item kind that it runs. ``run(item)`` does the work of ``item``, an item of ``kind``,
-    and returns its result message (``reef.storage.data.queue.DATA_CONTRACT``).
+    and returns its result message (``reef.protocol.data.DATA_CONTRACT``).
 
     Purpose: ``data_jobs`` makes the data service's jobs; ``DataWorker`` runs each item with the job of its kind.
     """

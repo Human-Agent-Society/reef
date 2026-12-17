@@ -14,8 +14,8 @@ from collections.abc import Iterable, Mapping
 
 from reef.core.messages import EmptyMessage
 from reef.execution.workers import QueueWorker
+from reef.protocol.data import DATA_SYNC_KIND, DATA_SYNC_KIND_CONTRACT, DATA_SYNC_QUEUE
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
-from reef.storage.data.queue import DATA_SYNC_KIND, DATA_SYNC_KIND_CONTRACT, DATA_SYNC_QUEUE
 
 
 class ItemSync(ABC):
