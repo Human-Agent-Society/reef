@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 
 
 def json_copy(value: object) -> JsonValue:

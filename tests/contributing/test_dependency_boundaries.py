@@ -654,10 +654,35 @@ def test_storage_subpackages_import_in_one_direction() -> None:
                 ), f"{path.relative_to(REPO_ROOT)} imports {target}"
 
 
+def test_protocol_depends_only_on_itself_and_the_standard_library() -> None:
+    for path in sorted((REPO_ROOT / "reef/protocol").rglob("*.py")):
+        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
+        for target in _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package):
+            if target.partition(".")[0] in sys.stdlib_module_names:
+                continue
+            assert target == "reef.protocol" or target.startswith("reef.protocol."), f"{path} imports {target}"
+
+
+def test_protocol_imports_without_site_packages_or_service_implementations() -> None:
+    # Exercise package initializers too. A normal test process already has the server dependencies installed.
+    subprocess.run(
+        [
+            sys.executable,
+            "-E",
+            "-S",
+            "-c",
+            "import sys; import reef.protocol.message, reef.protocol.queue, reef.protocol.recipe, reef.protocol.training; "
+            "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', 'reef.control'})",
+        ],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+
+
 def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
     allowed = {
-        "core": ("reef.core",),
-        "storage": ("reef.core", "reef.storage"),
+        "core": ("reef.core", "reef.protocol.base", "reef.protocol.message", "reef.protocol.training"),
+        "storage": ("reef.core", "reef.protocol.queue", "reef.storage"),
         "execution/sandbox": (
             "reef.core",
             "reef.execution.lifecycle",

@@ -8,9 +8,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Self
 
-from reef.core.messages import Message, MessageError
 from reef.core.requirements import parse_requires
 from reef.core.values import JsonValue
+from reef.protocol.message import Message, MessageError
+from reef.protocol.training import TrainingSource, command_sets, request_sets
 
 ClientReport = dict[str, str | dict[str, bool]]
 
@@ -63,82 +64,6 @@ def request_from_parameters(parameters: Mapping[str, Any]) -> TrainingRequest | 
     if not isinstance(value, Mapping) or not isinstance(value.get("id"), str) or not value["id"]:
         raise ValueError("parameters.request must be a training request with its id, or null")
     return TrainingRequest.from_json(value, request_id=value["id"])
-
-
-@dataclass(frozen=True)
-class TrainingSource:
-    """One selector of a training request.
-
-    Values: a trajectory set has a name and an optional scenario filter. A benchmark has a name.
-    Both refer to the scenario owner's store. A benchmark selects its training uses in the active scenario.
-
-    Purpose: admission records which selected IDs each source contributed. Job listings repeat the
-    selectors with counts, without exposing IDs or depending on current membership.
-    """
-
-    kind: str
-    name: str
-    scenario: str | None = None
-
-    def __post_init__(self) -> None:
-        if self.kind not in ("set", "benchmark"):
-            raise MessageError("unknown training source")
-        if not isinstance(self.name, str) or not self.name.strip():
-            raise MessageError("a set or benchmark needs a non-empty name")
-        if self.scenario is not None and (
-            self.kind != "set" or not isinstance(self.scenario, str) or not self.scenario
-        ):
-            raise MessageError("only a trajectory set can name a non-empty scenario")
-
-    def selector(self) -> dict[str, JsonValue]:
-        """The public selector. Only the queue stores the positions of resolved samples."""
-        if self.kind == "benchmark":
-            return {"benchmark": self.name}
-        return {"name": self.name, **({"scenario": self.scenario} if self.scenario else {})}
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "kind": self.kind,
-            "name": self.name,
-            **({"scenario": self.scenario} if self.scenario else {}),
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, Any]) -> Self:
-        return cls(value.get("kind", ""), value.get("name", ""), value.get("scenario"))
-
-
-def command_sets(body: Mapping[str, Any]) -> tuple[TrainingSource, ...]:
-    """Validate selectors before a recipe step or an external command can supply inputs."""
-    if body.keys() & {"samples", "sample_ids", "sources", "datasets", "task_datasets"}:
-        raise MessageError("select training data with sets, using trajectory sets or benchmarks")
-    if "sets" in body and body["sets"] is None:
-        raise MessageError("sets must be a non-empty list")
-    return request_sets(body.get("sets"))
-
-
-def request_sets(value: object) -> tuple[TrainingSource, ...]:
-    """The distinct selectors of a train call. Tasks always use the training scenario's train split."""
-    if value is None:
-        return ()
-    if not isinstance(value, list) or not value:
-        raise MessageError("sets must be a non-empty list")
-    sets: list[TrainingSource] = []
-    for chosen in value:
-        if not isinstance(chosen, Mapping):
-            raise MessageError("each set must be an object")
-        if set(chosen) == {"benchmark"}:
-            sets.append(TrainingSource("benchmark", chosen["benchmark"]))
-        elif "name" in chosen and chosen.keys() <= {"name", "scenario"}:
-            scenario = chosen.get("scenario")
-            sets.append(TrainingSource("set", chosen["name"], None if scenario == "" else scenario))
-        else:
-            raise MessageError("each set must name a trajectory set or benchmark")
-    if len(set(sets)) != len(sets):
-        raise MessageError("sets must not name one set twice")
-    if len({source.kind for source in sets}) > 1:
-        raise MessageError("sets cannot mix trajectories and tasks")
-    return tuple(sets)
 
 
 # Positions point into the request's distinct sample IDs. Overlapping sources share positions.
@@ -322,3 +247,23 @@ class TrainingRequest(Message):
             **({"train_from": self.train_from} if self.train_from else {}),
             **({"isolated": True} if self.isolated else {}),
         }
+
+
+__all__ = [
+    "CLIENT_WORD",
+    "COMMAND_NAME",
+    "MAX_CLIENT_COMMANDS",
+    "MAX_PARAMETERS_BYTES",
+    "ClientReport",
+    "SourceCounts",
+    "SourceMembers",
+    "TrainingRequest",
+    "TrainingSource",
+    "command_sets",
+    "parse_client",
+    "read_members",
+    "request_from_parameters",
+    "request_parameter",
+    "request_sets",
+    "source_fields",
+]

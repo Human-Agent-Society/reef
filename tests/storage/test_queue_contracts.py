@@ -1,16 +1,17 @@
 """A queue contract builds and reads the items of each kind with the kind's message types."""
 
 import re
-
 from dataclasses import dataclass
 from typing import Self
 
 import pytest
 
-from reef.core.messages import EmptyMessage, Message, MessageError, read_text
-from reef.core.values import JsonValue
-from reef.storage.coordination.contracts import QueueContract, WorkKind
-from reef.storage.coordination.work_queue import WorkItem
+from reef.core import errors, messages, training_request, values
+from reef.protocol import base, message, queue, training
+from reef.protocol.base import JsonValue
+from reef.protocol.message import EmptyMessage, Message, MessageError, read_text
+from reef.protocol.queue import QueueContract, WorkItem, WorkKind
+from reef.storage.coordination import contracts, work_queue
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,43 @@ QUEUE = QueueContract("jobs", "Training jobs.", ("control",), ("training",), (JO
 
 def stored(kind: str, payload: dict, result: dict | None = None) -> WorkItem:
     return WorkItem("jobs", "j1", "s", kind, payload, state="queued" if result is None else "finished", result=result)
+
+
+@pytest.mark.unit
+def test_old_imports_share_the_protocol_types_and_readers() -> None:
+    assert errors.ReefError is base.ReefError
+    assert values.JsonValue is base.JsonValue
+    assert values.require_text is base.require_text
+    assert training_request.TrainingSource is training.TrainingSource
+    assert training_request.command_sets is training.command_sets
+    assert training_request.request_sets is training.request_sets
+    for name in messages.__all__:
+        assert vars(messages)[name] is vars(message)[name]
+    assert contracts.QueueContract is queue.QueueContract
+    assert contracts.WorkKind is queue.WorkKind
+    assert contracts.AnyWorkKind is queue.AnyWorkKind
+    assert work_queue.NewWork is queue.NewWork
+    assert work_queue.WorkItem is queue.WorkItem
+    assert work_queue.WorkLogLine is queue.WorkLogLine
+    assert work_queue.WorkState is queue.WorkState
+
+
+@pytest.mark.unit
+def test_protocol_reads_results_and_progress_from_a_stored_item() -> None:
+    kind = WorkKind("job", "Run a job.", Job, Job, Job)
+    item = work_queue.WorkItem(
+        "jobs",
+        "j1",
+        "s",
+        "job",
+        {"backend": "start"},
+        state="finished",
+        ended_at=1.0,
+        result={"backend": "end"},
+        progress=({"backend": "first"}, {"backend": "second"}),
+    )
+    assert kind.progress_of(item) == (Job("first"), Job("second"))
+    assert kind.result_of(item) == Job("end")
 
 
 @pytest.mark.unit

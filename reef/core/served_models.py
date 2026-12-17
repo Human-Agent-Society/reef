@@ -25,8 +25,8 @@ from urllib.parse import urlparse
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import validate_component_name
-from reef.core.messages import Message, MessageError, read_number
 from reef.core.values import JsonValue, require_text
+from reef.protocol.message import Message, MessageError, read_number
 
 #: The name of a scenario's active artifact in ``ScenarioModel``.
 ACTIVE = "active"
