@@ -268,7 +268,7 @@ class EvaluationReads:
     def rollouts_json(self, scenario: str, evaluation_id: str, *, calls: bool = True) -> list[dict[str, Any]] | None:
         """The rollouts of one evaluation, in task and repeat order, each as ``{task, task_index, repeat, state,
         attempt_count, started_at, ended_at, score, rewards, error, trial_exception, truncated_calls, calls,
-        verifier_calls}``; None when ``scenario`` has no evaluation ``evaluation_id``.
+        verifier_calls, latest_calls}``; None when ``scenario`` has no evaluation ``evaluation_id``.
 
         ``state`` is the rollout's queue state, or ``waiting`` for a rollout that ``max_concurrent_rollouts`` keeps
         out of the queue yet, also one that a retry or a resume runs again (``rollout_waits``). ``started_at`` and
@@ -278,10 +278,10 @@ class EvaluationReads:
         of its verifier (``verifier_rewards``, RFC #1297), and null when it has none, as for a rollout that finished
         before Reef kept them; ``error`` is the reason of a failed rollout, else null. ``calls`` is the ``EvaluationCallTotals`` of the rollout's kept agent calls as JSON,
         or null when the data store keeps no agent call of it; ``verifier_calls`` is the same for its verifier calls.
+        ``latest_calls`` gives the agent totals for ``attempt_count`` only, or null without a kept call for it.
         It reads the call totals that the data store keeps (``DataStore.rollout_call_totals``), and the calls of an
         ended rollout whose totals miss agent calls, which it repairs; until the store knows every total, it reads
-        the metadata of the calls. With ``calls`` false, the views have no ``calls`` and no ``verifier_calls``, and it
-        reads the queue only.
+        the metadata of the calls. With ``calls`` false, it reads the queue only and omits all three totals.
         """
         stored = self.get(scenario, evaluation_id)
         if stored is None:
@@ -397,6 +397,8 @@ class EvaluationReads:
         fields: tuple[tuple[Caller, str], ...] = (("agent", "calls"), ("verifier", "verifier_calls"))
         for view in listed:
             of_rollout = kept.get((view["task_index"], view["repeat"]), {})
+            latest = of_rollout.get((view["attempt_count"], "agent"))
+            view["latest_calls"] = None if latest is None else latest.to_json()
             for caller, field in fields:
                 parts = [found for (_, of_caller), found in of_rollout.items() if of_caller == caller]
                 view[field] = (

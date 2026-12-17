@@ -641,14 +641,16 @@ def test_an_evaluation_keeps_the_calls_and_trajectories_that_its_verifier_wrote(
             rollouts_route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}/rollouts"
             [rollout] = (await (await client.get(rollouts_route, headers=AUTH)).json())["rollouts"]
             assert rollout["calls"]["count"] == 1, "the agent's totals leave out the verifier's calls"
+            assert rollout["latest_calls"] == rollout["calls"]
             assert rollout["score"] == 1.0, "the score is the primary reward"
             assert rollout["rewards"] == {"reward": 1.0, "rule": 1.0, "judge": 0.5}, "only finite rewards stay"
             assert rollout["verifier_calls"] == {"count": 2, "failed": 1, "prompt_tokens": 0, "completion_tokens": 0}
             without_calls = (await (await client.get(f"{rollouts_route}?calls=false", headers=AUTH)).json())[
                 "rollouts"
             ]
+            totals = {"calls", "verifier_calls", "latest_calls"}
             assert without_calls == [
-                {key: value for key, value in rollout.items() if key not in ("calls", "verifier_calls")}
+                {key: value for key, value in rollout.items() if key not in totals}
             ], "a read without the call totals keeps every other field"
             assert (await client.get(f"{rollouts_route}?calls=no", headers=AUTH)).status == 400
             calls_route = f"{rollouts_route}/0/0/calls"
@@ -696,6 +698,7 @@ def test_an_evaluation_keeps_the_calls_and_trajectories_that_its_verifier_wrote(
             assert dispatcher.queue.read(EVALUATIONS_QUEUE, item_id) is None
             [unpaged] = (await (await client.get(rollouts_route, headers=AUTH)).json())["rollouts"]
             assert unpaged["calls"] == rollout["calls"]
+            assert unpaged["latest_calls"] is None, "the queue no longer knows the last attempt"
             assert unpaged["verifier_calls"] == rollout["verifier_calls"]
             page = await (await client.get(f"{rollouts_route}?offset=0&limit=1", headers=AUTH)).json()
             assert (page["offset"], page["total"], page["rollouts"]) == (0, 1, [unpaged])
@@ -2701,13 +2704,14 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
                 call = EvaluationCall(summary, {"messages": []}, {"choices": []})
                 dispatcher.candidates.add_evaluation_call("s", accepted["evaluation_id"], artifact_id, call)
 
-            async def first_calls() -> int:
-                rows = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
-                return rows[0]["calls"]["count"]
+            async def first_calls(query: str = "") -> tuple[int, int | None]:
+                rows = (await (await client.get(f"{route}/rollouts{query}", headers=AUTH)).json())["rollouts"]
+                latest = rows[0]["latest_calls"]
+                return rows[0]["calls"]["count"], None if latest is None else latest["count"]
 
             keep_call(1)
             queue.fail(EVALUATIONS_QUEUE, first.id, "w", "the sandbox stopped", retryable=False)
-            assert await first_calls() == 1
+            assert await first_calls() == (1, 1)
             second = await taken(queue)
             queue.start(EVALUATIONS_QUEUE, second.id, "w")
             assert (await (await client.post(f"{route}/cancel", headers=AUTH)).json())["state"] == "failed"
@@ -2720,10 +2724,12 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
             assert (await (await client.post(f"{route}/retry", headers=AUTH)).json())["state"] == "running"
             item = await taken(queue)
             assert (item.id, item.attempt_count) == (first.id, 2)
+            assert await first_calls("?limit=1") == (1, None)
             keep_call(2)
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             # The totals of the rollout's first end do not hide the call of its second attempt.
-            assert await first_calls() == 2
+            assert await first_calls() == (2, 1)
+            assert await first_calls("?limit=1") == (2, 1)
             answer = await finished(client, accepted["evaluation_id"])
             assert (answer["state"], answer["error"]) == ("failed", CANCELLED_ERROR)
             progress = answer["progress"]
