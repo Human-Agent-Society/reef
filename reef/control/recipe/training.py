@@ -10,10 +10,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from reef.control.recipe.context import RunContext, object_copy
+from reef.control.recipe.context import Invocation
 from reef.core.job_data import SampleKind
 from reef.core.training_request import TrainingRequest, request_sets
 from reef.core.values import JsonValue, require_text
+from reef.protocol.recipe import call, object_copy
 
 
 def training_parameters(by_kind: Mapping[SampleKind, Mapping[str, Any]], kind: SampleKind) -> dict[str, JsonValue]:
@@ -26,7 +27,7 @@ def training_parameters(by_kind: Mapping[SampleKind, Mapping[str, Any]], kind: S
 
 
 async def run_training(
-    ctx: RunContext, parameters_by_kind: Mapping[SampleKind, Mapping[str, Any]], *, task_jobs_only: bool
+    ctx: Invocation, parameters_by_kind: Mapping[SampleKind, Mapping[str, Any]], *, task_jobs_only: bool
 ) -> JsonValue:
     """Train on trajectory sets or benchmarks with the named recipe's backend parameters."""
     inputs = ctx.inputs
@@ -60,7 +61,7 @@ async def run_training(
         "parameters": parameters,
     }
     TrainingRequest.from_command(body)
-    result = await ctx.train(body)
+    result = await call("train", **body)
     return {
         "job_id": require_text(result.get("job_id"), "training job_id"),
         "artifact_id": require_text(result.get("artifact_id"), "training artifact_id"),

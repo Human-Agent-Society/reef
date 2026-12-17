@@ -17,7 +17,11 @@ from reef.samples.context import PipelineContext
 
 EVALUATE = {"kind": "evaluate", "request": {"artifact_id": "a0", "task_names": ["add"]}}
 PROCESS = {"kind": "process", "request": {"evaluation_id": "e1", "steps": []}}
-PROCEDURE = {"module": "tests.support.procedures:ListedSteps", "config": {"steps": [EVALUATE, PROCESS]}}
+PROCEDURE = {
+    "protocol": "reef.recipe/v1",
+    "entrypoint": "tests.support.procedures:ListedSteps.run",
+    "config": {"steps": [EVALUATE, PROCESS]},
+}
 
 
 def stages_with(procedure: object) -> PipelineSettings:
@@ -73,7 +77,13 @@ def test_a_pipeline_refuses_a_procedure_that_is_no_procedure_class_or_whose_conf
         stages_with({"module": "reef.samples:NoSamples"})
     with pytest.raises(PluginConfigError, match="unknown key"):
         PipelineSettings.from_setting({"procedures": PROCEDURE}, spec=PipelineSpec(), environ={})
-    refused = stages_with({"module": "tests.support.procedures:ListedSteps", "config": {"rounds": 3}})
+    refused = stages_with(
+        {
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "tests.support.procedures:ListedSteps.run",
+            "config": {"rounds": 3},
+        }
+    )
     with pytest.raises(PluginConfigError, match="a list of"):
         TrainingPipeline.of(refused, PipelineContext("s"))
 
@@ -86,7 +96,9 @@ def test_a_recipe_mounts_the_rounds_procedure_by_its_reference() -> None:
         "score": {"task_names": ["sum"]},
         "harness": {"name": "terminus-2"},
     }
-    stages = stages_with({"module": "reef.control.recipe.rounds:Rounds", "config": config})
+    stages = stages_with(
+        {"protocol": "reef.recipe/v1", "entrypoint": "reef.control.recipe.rounds:Rounds.run", "config": config}
+    )
     pipeline = TrainingPipeline.of(stages, PipelineContext("s"))
     calls = RecipeCalls()
     pipeline.use_recipe_calls(calls)
@@ -100,7 +112,10 @@ def test_a_recipe_mounts_the_rounds_procedure_by_its_reference() -> None:
     with pytest.raises(PluginConfigError, match="share the tasks add"):
         bad = {**config, "score": {"task_names": ["add"]}}
         TrainingPipeline.of(
-            stages_with({"module": "reef.control.recipe.rounds:Rounds", "config": bad}), PipelineContext("s")
+            stages_with(
+                {"protocol": "reef.recipe/v1", "entrypoint": "reef.control.recipe.rounds:Rounds.run", "config": bad}
+            ),
+            PipelineContext("s"),
         )
 
 

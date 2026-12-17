@@ -394,7 +394,13 @@ def test_composite_recipe_builds_from_config() -> None:
 
 @pytest.mark.unit
 def test_a_composite_procedure_belongs_to_one_component() -> None:
-    pipeline = {"procedure": {"module": "reef.control.recipe.directed:Directed", "config": {"max_steps": 1}}}
+    pipeline = {
+        "procedure": {
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe.directed:Directed.run",
+            "config": {"max_steps": 1},
+        }
+    }
     with pytest.raises(RecipeConfigError, match=r"components\.<name>\.config\.pipeline\.procedure"):
         build_recipe(COMPOSITE, {}, config=composite_config({"implementation": TREE}, pipeline=pipeline))
     harness = {"implementation": TREE, "config": {"pipeline": pipeline}}

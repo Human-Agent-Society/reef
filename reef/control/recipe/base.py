@@ -15,7 +15,7 @@ from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.components import AcceptAnyArtifact
 from reef.artifact.repository import DefaultStart
 from reef.control.recipe.config_fields import ConfigReader, config_field, reader_field
-from reef.control.recipe.context import Await, Checkpoint, Finish, RunContext, Step
+from reef.control.recipe.context import Checkpoint, Finish, Invocation
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec, check_max_artifact_lag
 from reef.core.activation import ActivationRule
@@ -26,6 +26,7 @@ from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.reports import Report
 from reef.core.values import JsonValue
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
+from reef.protocol.recipe import Await, Step
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import DistillJobData, Jobs, NoJobData
 from reef.train.objectives import AlgorithmDeclaration, declared_classes, declared_max_artifact_lag, job_objective
@@ -92,7 +93,7 @@ class Recipe(Plugin):
         fields = recipe_fields(config, cls.config_sections, cls.__name__)
         return cast(Self, load_declared_recipe(cls, fields, {}))
 
-    async def run(self, ctx: RunContext) -> JsonValue | Checkpoint:
+    async def run(self, ctx: Invocation) -> JsonValue | Checkpoint:
         """Return the result of this call, or checkpoint the next step and the state that resumes it."""
         if ctx.command is not None:
             return Checkpoint(*self.command(ctx.state, ctx.command, ctx.arguments))
@@ -363,7 +364,7 @@ class WeightTrainingRecipe(Recipe):
 
     config_sections: ClassVar[tuple[str, ...]] = (ALGORITHM_SECTION,)
 
-    async def run(self, ctx: RunContext) -> JsonValue:
+    async def run(self, ctx: Invocation) -> JsonValue:
         """Train once on the runtime's trainer with the parameters of this invocation's recipe."""
         from reef.control.recipe.training import run_training
 

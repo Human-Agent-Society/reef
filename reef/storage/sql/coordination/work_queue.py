@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import wraps
-from typing import Concatenate, Literal, cast
+from typing import ClassVar, Concatenate, Literal, cast
 
 import sqlalchemy
 from sqlalchemy import (
@@ -136,7 +136,12 @@ class SQLWorkQueue(WorkQueue):
     item row and take no counter. ``take`` selects the oldest item that the worker can take.
     """
 
-    unavailable_errors = (*WorkQueue.unavailable_errors, OperationalError, InterfaceError, PoolTimeoutError)
+    unavailable_errors: ClassVar[tuple[type[Exception], ...]] = (
+        *WorkQueue.unavailable_errors,
+        OperationalError,
+        InterfaceError,
+        PoolTimeoutError,
+    )
 
     def __init__(
         self,

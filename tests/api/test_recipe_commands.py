@@ -49,7 +49,11 @@ def test_a_command_reaches_the_recipe_and_the_answer_holds_the_recipes_status(tm
 @pytest.mark.integration
 def test_a_client_reads_the_step_limits_and_can_correct_a_refused_command(tmp_path: Path) -> None:
     config = {"max_steps": 3, "max_iterations": 1, "max_concurrent_rollouts": 4}
-    procedure = {"module": "reef.control.recipe.directed:Directed", "config": config}
+    procedure = {
+        "protocol": "reef.recipe/v1",
+        "entrypoint": "reef.control.recipe.directed:Directed.run",
+        "config": config,
+    }
     stages = job_sized_stages(UploadRecipe.pipeline_spec(), {"procedure": procedure})
     dispatcher = dispatcher_for(tmp_path, UploadRecipe(training_mode="manual", pipeline_stages=stages))
 
@@ -92,12 +96,17 @@ def test_lookup_by_request_or_run_id_returns_the_public_tree_even_after_it_leave
 ) -> None:
     recipes = {
         "study": {
-            "implementation": "reef.control.recipe.program:Sequence",
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe.program:Sequence.run",
             "config": {"steps": [{"kind": "recipe", "name": "review"}]},
         },
-        "review": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 1}},
+        "review": {
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe.directed:Directed.run",
+            "config": {"max_steps": 1},
+        },
     }
-    settings = {"recipes": recipes, "run_policy": {"max_actions": 1}}
+    settings = {"recipes": recipes}
     stages = job_sized_stages(UploadRecipe.pipeline_spec(), settings)
     dispatcher = dispatcher_for(tmp_path, UploadRecipe(training_mode="manual", pipeline_stages=stages))
 

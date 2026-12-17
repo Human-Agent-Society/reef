@@ -14,11 +14,12 @@ from dataclasses import dataclass
 from typing import Any, Self
 
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.context import RunContext, object_copy
+from reef.control.recipe.context import Invocation
 from reef.core.evaluation import ArtifactEvaluationSettings, RolloutScores, mean_score
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingSource, request_sets
 from reef.core.values import JsonValue, require_text
+from reef.protocol.recipe import call, object_copy
 
 
 def distinct_names(value: object, field: str) -> tuple[str, ...]:
@@ -52,11 +53,9 @@ def evaluation_request(value: object) -> dict[str, JsonValue]:
     return object_copy(value)
 
 
-async def evaluate_artifact(
-    ctx: RunContext, artifact_id: str, evaluation: dict[str, JsonValue]
-) -> dict[str, JsonValue]:
+async def evaluate_artifact(artifact_id: str, evaluation: dict[str, JsonValue]) -> dict[str, JsonValue]:
     """Score an artifact only when every requested rollout has a result and the reported mean agrees."""
-    result = await ctx.evaluate({**evaluation, "artifact_id": artifact_id})
+    result = await call("evaluate", **evaluation, artifact_id=artifact_id)
     policy = result.get("evaluation")
     scores = RolloutScores.from_json(policy.get("scores") if isinstance(policy, dict) else None)
     tasks = [task for task, _ in scores.tasks]
@@ -108,25 +107,24 @@ class TrainAndScore(Recipe):
         except ValueError as exc:
             raise PluginConfigError(f"invalid TrainAndScore config: {exc}") from exc
 
-    async def run(self, ctx: RunContext) -> JsonValue:
+    async def run(self, ctx: Invocation) -> JsonValue:
         start = require_text(ctx.inputs.get("start"), "start")
         evaluation = evaluation_request(ctx.inputs.get("evaluation"))
         if ctx.inputs.keys() & {"sample_ids", "samples"}:
             raise ValueError("select training data with sets")
         if "sets" in ctx.inputs and training_sets(ctx.inputs["sets"]) != self.sets:
             raise ValueError("the requested sets differ from the configured sets")
-        job = await ctx.train(
-            {
-                "text": "Train one research candidate",
-                "session": "",
-                "artifact_id": "",
-                "train_from": start,
-                "sets": [source.selector() for source in self.sets],
-                "parameters": self.parameters,
-            }
+        job = await call(
+            "train",
+            text="Train one research candidate",
+            session="",
+            artifact_id="",
+            train_from=start,
+            sets=[source.selector() for source in self.sets],
+            parameters=self.parameters,
         )
         artifact = require_text(job.get("artifact_id"), "training artifact_id")
-        return await evaluate_artifact(ctx, artifact, evaluation)
+        return await evaluate_artifact(artifact, evaluation)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -159,7 +157,7 @@ class AutoResearcher(Recipe):
         except ValueError as exc:
             raise PluginConfigError(f"invalid AutoResearcher config: {exc}") from exc
 
-    async def run(self, ctx: RunContext) -> JsonValue:
+    async def run(self, ctx: Invocation) -> JsonValue:
         start = require_text(ctx.inputs.get("start"), "start")
         inputs: dict[str, JsonValue] = {"start": start, "evaluation": self.evaluation}
         if ctx.inputs.keys() & {"samples", "sample_ids"}:
@@ -171,20 +169,20 @@ class AutoResearcher(Recipe):
             sets = training_sets(ctx.inputs["sets"])
         if sets is not None:
             inputs["sets"] = [source.selector() for source in sets]
-        best = await evaluate_artifact(ctx, start, self.evaluation)
+        best = await evaluate_artifact(start, self.evaluation)
         best["recipe"] = None
         best_score = score_value(best["mean_score"], "mean_score")
         results: list[JsonValue] = [best]
         for name in self.candidates:
             if self.target_score is not None and best_score >= self.target_score:
                 break
-            candidate = await ctx.run_recipe(name, inputs)
+            candidate = await call("recipe.run", name=name, inputs=inputs)
             if not isinstance(candidate, dict):
                 raise ValueError(f"candidate {name!r} must return a trained or scored artifact")
             artifact = require_text(candidate.get("artifact_id"), "artifact_id")
             if "mean_score" not in candidate and "evaluation_id" not in candidate:
                 require_text(candidate.get("job_id"), "job_id")
-                candidate = await evaluate_artifact(ctx, artifact, self.evaluation)
+                candidate = await evaluate_artifact(artifact, self.evaluation)
             score = score_value(candidate.get("mean_score"), "mean_score")
             entry: dict[str, JsonValue] = {
                 "recipe": name,

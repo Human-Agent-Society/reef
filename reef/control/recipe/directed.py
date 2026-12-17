@@ -27,11 +27,12 @@ from datetime import datetime
 from typing import Any, ClassVar, Self, get_args
 
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.context import Await, Checkpoint, Finish, RunContext, Step, StepKind
+from reef.control.recipe.context import Checkpoint, Finish, Invocation
 from reef.core.evaluation import request_settings
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
 from reef.core.values import JsonValue
+from reef.protocol.recipe import Await, Step, StepKind, call
 
 STEP, FINISH = "step", "finish"
 #: The most characters of a step's note and of the reason of a finish.
@@ -205,13 +206,13 @@ class Directed(Recipe):
         value = self.settings.deadline
         return None if value is None else datetime.fromisoformat(value).timestamp()
 
-    async def run(self, ctx: RunContext) -> Checkpoint:
+    async def run(self, ctx: Invocation) -> Checkpoint:
         """Wait for the next command or record the result of the previously authorized step."""
         if ctx.command is not None:
             return Checkpoint(*self.command(ctx.state, ctx.command, ctx.arguments))
         state, step, result = ctx.state, ctx.completed, ctx.result
         if state is None or step is None or result is None:
-            return Checkpoint(Await("the procedure waits for its first step"), stored([]))
+            return Checkpoint(call("command.wait", reason="the procedure waits for its first step"), stored([]))
         steps = stored_steps(state)
         kept = {key: result[key] for key in RESULT_KEYS if key in result}
         steps[-1] = {**steps[-1], "result": kept}
@@ -221,7 +222,10 @@ class Directed(Recipe):
             return Checkpoint(Finish(f"the procedure ran its {max_iterations} iterations"), stored(steps))
         if max_steps is not None and len(steps) >= max_steps:
             return Checkpoint(Finish(f"the procedure took its {max_steps} steps"), stored(steps))
-        return Checkpoint(Await(f"step {len(steps) - 1} ended: the procedure waits for the next step"), stored(steps))
+        return Checkpoint(
+            call("command.wait", reason=f"step {len(steps) - 1} ended: the procedure waits for the next step"),
+            stored(steps),
+        )
 
     def step_options(self, state: JsonValue) -> dict[str, JsonValue]:
         """The kinds and limits for the next step. A null limit leaves that count unrestricted."""
@@ -289,7 +293,7 @@ class Directed(Recipe):
                     f"the procedure took its {max_iterations} trainings: score the last artifact or finish"
                 )
             TrainingRequest.from_command(request)
-        taken = Step(kind, request)
+        taken = call(kind, **request)
         iteration = trainings + 1 if kind == "train" else ended + 1
         entry = {
             "number": len(steps),

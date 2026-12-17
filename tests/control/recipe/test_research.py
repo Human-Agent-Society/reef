@@ -6,7 +6,6 @@ import pytest
 from tests.support.procedures import NoRecipe, StateOnly
 
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.context import RunRecipe, Step, action_json
 from reef.control.recipe.interface import CallFinished, CommandGiven, JobEnded, RequestTraining, StartEvaluation
 from reef.control.recipe.program import advance
 from reef.control.recipe.research import AutoResearcher, TrainAndScore
@@ -14,6 +13,7 @@ from reef.control.recipe.runs import RunSettings, StepRunner
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
+from reef.protocol.recipe import RunRecipe, Step, action_json
 
 pytestmark = pytest.mark.unit
 
@@ -48,10 +48,17 @@ def test_the_same_start_and_evaluation_apply_to_every_candidate_until_the_target
     target: float | None, scores: list[float], winner: int
 ) -> None:
     settings = {**RESEARCH, **({} if target is None else {"target_score": target})}
-    recipes = {"research": {"implementation": "reef.control.recipe.research:AutoResearcher", "config": settings}}
+    recipes = {
+        "research": {
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe.research:AutoResearcher.run",
+            "config": settings,
+        }
+    }
     for name, rate in (("small", 0.00001), ("large", 0.00002)):
         recipes[name] = {
-            "implementation": "reef.control.recipe.research:TrainAndScore",
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe.research:TrainAndScore.run",
             "config": {"sets": [{"name": "s1"}], "parameters": {"learning_rate": rate}},
         }
     catalog = RunSettings.from_config(
@@ -185,11 +192,13 @@ def test_the_parent_scores_a_plain_weight_recipe_on_the_baseline_tasks() -> None
         {
             "recipes": {
                 "research": {
-                    "implementation": "reef.control.recipe.research:AutoResearcher",
+                    "protocol": "reef.recipe/v1",
+                    "entrypoint": "reef.control.recipe.research:AutoResearcher.run",
                     "config": {"candidates": ["fit"], "evaluation": EVALUATION, "sets": [{"name": "s1"}]},
                 },
                 "fit": {
-                    "implementation": "reef.control.recipe:WeightTrainingRecipe",
+                    "protocol": "reef.recipe/v1",
+                    "entrypoint": "reef.control.recipe:WeightTrainingRecipe.run",
                     "config": {"job_parameters": {"objective": "sft", "learning_rate": 0.0002}},
                 },
             },

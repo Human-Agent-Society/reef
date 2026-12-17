@@ -1820,16 +1820,22 @@ def test_a_procedure_observes_the_end_of_a_training_request_once(tmp_path, case,
     recipe, live = recipe_in("manual", tmp_path, method, evaluation={"policy": "compare", "statistic": "mean"})
     step = {"kind": "train", "request": train_body("train")}
     if named:
-        program = {"module": "reef.control.recipe.program:Sequence", "config": {"steps": [step]}}
-        procedure = {
-            "module": "reef.control.recipe.runs:RecipeRuns",
-            "config": {"recipes": {"fit": program}, "kinds": ["train"], "live_training": True},
+        program = {
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe.program:Sequence.run",
+            "config": {"steps": [step]},
         }
+        settings = {"recipes": {"fit": program}, "run_policy": {"kinds": ["train"], "live_training": True}}
         command, arguments, key = "run", {"name": "fit", "request_id": "one"}, "recipe_runs"
     else:
-        procedure = {"module": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}
+        procedure = {
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe.directed:Directed.run",
+            "config": {"max_steps": 2},
+        }
+        settings = {"procedure": procedure}
         command, arguments, key = "step", step, "procedure"
-    stages = PipelineSettings.from_setting({"procedure": procedure}, spec=recipe.pipeline_spec(), environ={})
+    stages = PipelineSettings.from_setting(settings, spec=recipe.pipeline_spec(), environ={})
     recipe, live = rebuilt_recipe(recipe, live, pipeline_stages=stages)
     calls = RecipeCalls()
     dispatcher = harness_dispatcher(tmp_path, recipe, replace(live, recipe_calls=calls), hold_local_cycles=True)
@@ -1882,17 +1888,17 @@ def test_a_procedure_observes_the_end_of_a_training_request_once(tmp_path, case,
 @pytest.mark.integration
 def test_early_stop_of_an_accepted_request_waits_for_the_cancel_commit(tmp_path):
     recipe, live = recipe_in("manual", tmp_path, lambda workspace, services: None)
-    procedure = {
-        "module": "reef.control.recipe.runs:RecipeRuns",
-        "config": {
-            "recipes": {
-                "fit": {"implementation": "tests.support.run_programs:Experiment", "config": {"max_steps": 3}}
-            },
-            "kinds": ["train"],
-            "live_training": True,
+    settings = {
+        "recipes": {
+            "fit": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "tests.support.run_programs:Experiment.run",
+                "config": {"max_steps": 3},
+            }
         },
+        "run_policy": {"kinds": ["train"], "live_training": True},
     }
-    stages = PipelineSettings.from_setting({"procedure": procedure}, spec=recipe.pipeline_spec(), environ={})
+    stages = PipelineSettings.from_setting(settings, spec=recipe.pipeline_spec(), environ={})
     recipe, live = rebuilt_recipe(recipe, live, pipeline_stages=stages)
     calls = RecipeCalls()
     dispatcher = harness_dispatcher(tmp_path, recipe, replace(live, recipe_calls=calls), hold_local_cycles=True)

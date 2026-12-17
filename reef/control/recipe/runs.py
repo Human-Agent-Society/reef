@@ -16,20 +16,7 @@ from typing import Any, Literal, Self, cast, get_args
 
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import CompositeRecipe
-from reef.control.recipe.context import (
-    Await,
-    Checkpoint,
-    Finish,
-    RunContext,
-    RunRecipe,
-    RunResult,
-    Step,
-    StepKind,
-    StepRejectedError,
-    action_json,
-    json_copy,
-    object_copy,
-)
+from reef.control.recipe.context import Checkpoint, Finish, Invocation, StepRejectedError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.interface import (
     CallFinished,
@@ -47,13 +34,24 @@ from reef.control.recipe.interface import (
     StartEvaluation,
     TimePassed,
 )
-from reef.control.recipe.program import advance
+from reef.control.recipe.program import Program, advance
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.recipe.triggers import RunTrigger
 from reef.core.job_data import JobOutcome, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_integer, require_text
+from reef.protocol.recipe import (
+    Await,
+    Entry,
+    RunRecipe,
+    RunResult,
+    Step,
+    StepKind,
+    action_json,
+    json_copy,
+    object_copy,
+)
 from reef.train.training_requests import REQUEST_CANCELLED_ERROR
 
 RUNS_KEY = "recipe_runs"
@@ -350,7 +348,6 @@ class RunSettings:
             "entrypoints",
             "max_depth",
             "max_runs",
-            "max_actions",  # Keep older mounts in the catalog digest so their runs can resume.
             "kinds",
             "live_training",
             "isolated_training",
@@ -367,26 +364,18 @@ class RunSettings:
             require_text(name, "recipe name")
             if len(name) > 256:
                 raise ValueError("a recipe name must not exceed 256 characters")
-            if isinstance(value, str):
-                value = {"implementation": value}
-            if not isinstance(value, dict):
-                raise ValueError(f"recipes.{name} takes implementation and config")
-            if "module" in value and "implementation" not in value:
-                value = dict(value)
-                value["implementation"] = value.pop("module")
-            if set(value) - {"implementation", "config"}:
-                raise ValueError(f"recipes.{name} takes implementation and config")
-            implementation = require_text(value.get("implementation"), f"recipes.{name}.implementation")
-            recipe_type = recipe_class_for(implementation)
-            if recipe_type is None:
-                raise ValueError(f"unknown recipe {implementation!r}")
-            if (
+            entry = Entry.from_json(value)
+            if entry.binding is None:
+                self.recipes[name] = Program.load(entry.entrypoint)
+                continue
+            recipe_type = recipe_class_for(entry.binding)
+            if recipe_type is None or (
                 issubclass(recipe_type, (CompositeRecipe, HarnessEvolutionRecipe))
                 and recipe_type.run is Recipe.run
                 and recipe_type.next_step is Recipe.next_step
             ):
-                raise ValueError(f"recipes.{name}: {implementation} must implement run to be called by name")
-            self.recipes[name] = recipe_type.from_config(object_copy(value.get("config", {})))
+                raise ValueError(f"recipes.{name}: {entry.entrypoint} must implement run to be called by name")
+            self.recipes[name] = recipe_type.from_config(entry.config)
         names = config.get("entrypoints", list(recipes))
         if not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in recipes for n in names):
             raise ValueError("entrypoints must be a nonempty list of configured recipe names")
@@ -763,7 +752,7 @@ class StepRunner(RecipeAlgorithm):
         current = tree.active
         if current is not None and run.peers:
             try:
-                ctx = RunContext(
+                ctx = Invocation(
                     current.inputs,
                     state=current.state,
                     completed=step,
@@ -820,7 +809,7 @@ class StepRunner(RecipeAlgorithm):
                 recipe = self.recipes[current.name]
                 if self.expired(self.deadline(tree)):
                     return self.expire(RunState("waiting", number, None, current.state, reason=EXPIRED), tree)
-                ctx = RunContext(
+                ctx = Invocation(
                     current.inputs,
                     algorithm_backend=self.algorithm_backend,
                     resources=self.resources,
@@ -871,6 +860,10 @@ class StepRunner(RecipeAlgorithm):
                     continue
                 tree.actions += 1
                 current.pending = action_json(action)
+                if isinstance(action, Await):
+                    if current.compact or not recipe.commands:
+                        raise ValueError("command.wait requires a replay program with commands")
+                    return self.take(action, tree, number)
                 if isinstance(action, RunRecipe):
                     if policy is None or len(stack) >= policy.max_depth or len(tree.runs) >= policy.max_runs:
                         raise ValueError("the recipe tree reached max_depth or max_runs")
@@ -985,7 +978,7 @@ class StepRunner(RecipeAlgorithm):
         policy, active = self.settings, tree.active
         if policy is None or active is None or not self.can_append(run, active):
             raise ValueError("this recipe cannot accept a parallel step")
-        ctx = RunContext(
+        ctx = Invocation(
             active.inputs,
             state=active.state,
             command="step",
@@ -1107,6 +1100,11 @@ class StepRunner(RecipeAlgorithm):
             if run.status != "waiting":
                 raise ValueError(f"the procedure takes {command!r} only while it waits; it is {run.status}")
             self.ready = True
+            if active.pending is not None and active.pending["kind"] == "command.wait":
+                if not {"expected_run_id", "expected_step"} <= arguments.keys():
+                    raise ValueError("a command reply requires expected_run_id and expected_step")
+                active.accept({"command": command, "arguments": object_copy(args)})
+                return self.drive(tree, run.number + 1)
             return self.drive(tree, run.number, command=command, arguments=args)
         names = ", ".join(sorted({RETRY, STOP, RESTART} | self.commands))
         raise ValueError(f"a procedure takes the commands {names}, not {command!r}")

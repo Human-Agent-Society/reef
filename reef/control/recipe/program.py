@@ -4,31 +4,58 @@
 action or the program's return value. Only JSON crosses a suspension. No coroutine survives the call.
 
 Programs must be deterministic and free of side effects, including in cleanup code. Use local variables for
-state and await only the run context's operations. Replay checks the actions that the program requests. It
+state and await only protocol calls. Replay checks the actions that the program requests. It
 cannot prevent arbitrary Python code from doing I/O or consulting a clock.
 """
 
 from __future__ import annotations
 
+import importlib
 import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Self
+from types import ModuleType
+from typing import Any, ClassVar, Self
 
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.context import (
-    Action,
-    ActionRequest,
-    Checkpoint,
-    RunContext,
-    RunResult,
-    Step,
-    action_json,
-    json_copy,
-    object_copy,
-)
+from reef.control.recipe.context import Checkpoint, Invocation
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_text
+from reef.protocol.recipe import Action, RunResult, Step, action_json, call, json_copy
+
+
+@dataclass(frozen=True)
+class Program(Recipe):
+    """An installed module with one async run(inputs) function, selected only by the catalog.
+
+    Control resolves the module at mount time. Each invocation gets a private
+    JSON input and can wait for step or finish commands from an external client.
+    """
+
+    module: ModuleType
+    commands: ClassVar[frozenset[str]] = frozenset({"step", "finish"})
+
+    def __post_init__(self) -> None:
+        entry = vars(self.module).get("run")
+        if not inspect.iscoroutinefunction(entry):
+            raise ValueError("a protocol entrypoint must define async def run(inputs)")
+        parameters = list(inspect.signature(entry).parameters.values())
+        if len(parameters) != 1 or parameters[0].kind not in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            raise ValueError("a protocol entrypoint takes one positional input object")
+
+    @classmethod
+    def load(cls, reference: str) -> Self:
+        module = reference.removesuffix(":run")
+        try:
+            return cls(importlib.import_module(module))
+        except (ImportError, ValueError) as exc:
+            raise PluginConfigError(f"cannot load {reference!r}: {exc}") from exc
+
+    async def run(self, ctx: Invocation) -> JsonValue:
+        return json_copy(await self.module.run(ctx.inputs))
 
 
 @dataclass(frozen=True)
@@ -57,26 +84,26 @@ class Sequence(Recipe):
                 if kind == "recipe" and step.keys() == {"kind", "name"}:
                     actions.append(require_text(step["name"], "recipe name"))
                 elif kind in ("evaluate", "process", "train") and step.keys() == {"kind", "request"}:
-                    actions.append(Step(kind, object_copy(step["request"])))
+                    actions.append(Step(kind, step["request"]))
                 else:
                     raise ValueError("expected recipe with name or evaluate, process or train with request")
             except ValueError as exc:
                 raise PluginConfigError(f"Sequence step {index}: {exc}") from exc
         return cls(tuple(actions))
 
-    async def run(self, ctx: RunContext) -> JsonValue:
+    async def run(self, ctx: Invocation) -> JsonValue:
         result: JsonValue = None
         for step in self.steps:
             if isinstance(step, str):
-                result = await ctx.run_recipe(step, ctx.inputs)
+                result = await call("recipe.run", name=step, inputs=dict(ctx.inputs))
             else:
-                result = dict(await ctx.step(step.kind, step.request))
+                result = await step
         return result
 
 
 def advance(
     recipe: Recipe,
-    inputs: RunContext | Mapping[str, JsonValue],
+    inputs: Invocation | Mapping[str, JsonValue],
     history: list[dict[str, JsonValue]],
 ) -> Action | RunResult | Checkpoint:
     """Replay each ``{action, result}`` in order and return the next action or the final result.
@@ -86,7 +113,7 @@ def advance(
     """
     if not isinstance(history, list):
         raise ValueError("program history must be a list")
-    coroutine = recipe.run(inputs if isinstance(inputs, RunContext) else RunContext(inputs))
+    coroutine = recipe.run(inputs if isinstance(inputs, Invocation) else Invocation(inputs))
     if not inspect.iscoroutine(coroutine):
         raise ValueError("a recipe program must implement async def run")
     result: JsonValue = None
@@ -103,14 +130,14 @@ def advance(
                         raise ValueError("a recipe cannot mix replay and checkpoints") from done
                     return done.value
                 return RunResult(done.value)
-            if not isinstance(request, ActionRequest):
-                raise ValueError("a recipe program can only suspend at a RunContext operation")
+            if not isinstance(request, Action):
+                raise ValueError("a recipe program can only suspend at a protocol call")
             if index == len(history):
-                return request.action
+                return request
             entry = history[index]
             if not isinstance(entry, dict) or entry.keys() != {"action", "result"}:
                 raise ValueError(f"history entry {index} must have an action and a result")
-            if canonical_json(json_copy(entry["action"])) != canonical_json(action_json(request.action)):
+            if canonical_json(json_copy(entry["action"])) != canonical_json(action_json(request)):
                 raise ValueError(f"the requested action differs from history at index {index}")
             result = json_copy(entry["result"])
             index += 1
@@ -118,4 +145,4 @@ def advance(
         coroutine.close()
 
 
-__all__ = ["Sequence", "advance"]
+__all__ = ["Program", "Sequence", "advance"]

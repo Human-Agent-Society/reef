@@ -34,9 +34,10 @@ from fractions import Fraction
 from typing import Any, Literal, Self, get_args
 
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.context import Checkpoint, Finish, RunContext, RunRecipe, Step, StepRejectedError
+from reef.control.recipe.context import Checkpoint, Finish, Invocation, StepRejectedError
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
+from reef.protocol.recipe import Step, call
 
 DataPolicy = Literal["all_rounds", "this_round"]
 RolloutArtifact = Literal["best", "newest"]
@@ -266,7 +267,7 @@ class Rounds(Recipe):
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         return cls(RoundsSettings.from_config(config))
 
-    async def run(self, ctx: RunContext) -> Checkpoint:
+    async def run(self, ctx: Invocation) -> Checkpoint:
         """Train each round locally or call a named recipe with this round's sets and pinned start."""
         if "start" in ctx.inputs and ctx.inputs["start"] != self.settings.start_artifact_id:
             raise ValueError("the requested start differs from the configured start_artifact_id")
@@ -279,12 +280,15 @@ class Rounds(Recipe):
         if isinstance(following, Step):
             if following.kind == "train" and self.settings.training_recipe:
                 return Checkpoint(
-                    RunRecipe(self.settings.training_recipe, {"request": dict(following.request)}), state
+                    call(
+                        "recipe.run", name=self.settings.training_recipe, inputs={"request": dict(following.request)}
+                    ),
+                    state,
                 )
             if following.kind == "process" and ctx.run_id is not None:
                 # A restart reuses this name. A sibling round cannot overwrite the same set.
                 name = f"{following.request['name']} {ctx.run_id}"
-                following = Step("process", {**following.request, "name": name})
+                following = call("process", **{**following.request, "name": name})
         return Checkpoint(following, state)
 
     def evaluation(self, artifact_id: str, tasks: EvaluatedTasks) -> Step:
@@ -296,7 +300,7 @@ class Rounds(Recipe):
         }
         if self.settings.max_concurrent_rollouts is not None:
             request["max_concurrent_rollouts"] = self.settings.max_concurrent_rollouts
-        return Step("evaluate", request)
+        return call("evaluate", **request)
 
     def decide(
         self, rounds: list[dict[str, Any]], scored: dict[str, Any], evaluation_id: JsonValue, mean: float, best: int
@@ -358,7 +362,7 @@ class Rounds(Recipe):
             current["rollout"] = {"evaluation_id": result["evaluation_id"], "mean_score": mean}
             name = f"{settings.set_prefix} round {current['number']}"
             request = {**settings.process, "evaluation_id": result["evaluation_id"], "name": name}
-            return Step("process", request), stored(rounds, "process", best)
+            return call("process", **request), stored(rounds, "process", best)
 
         if phase == "process":
             kept, written = result.get("kept"), result.get("set")
@@ -387,7 +391,7 @@ class Rounds(Recipe):
             }
             if settings.parameters:
                 training["parameters"] = dict(settings.parameters)
-            return Step("train", training), stored(rounds, "train", best)
+            return call("train", **training), stored(rounds, "train", best)
 
         if phase == "train":
             new_artifact_id = result.get("artifact_id")

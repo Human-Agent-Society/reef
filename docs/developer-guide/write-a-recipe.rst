@@ -700,7 +700,8 @@ To adapt your own file, set ``recipe.config.training-mode`` to ``manual`` and ad
 
    recipes:
      fit:
-       implementation: recipes.minimal.recipe:MinimalRecipe
+       protocol: reef.recipe/v1
+       entrypoint: recipes.minimal.recipe:MinimalRecipe.run
    run_policy:
      entrypoints: [fit]
      kinds: [train]
@@ -712,7 +713,7 @@ containing ``start`` and ``samples``. Choose a starting artifact and four passin
 shows the full request and how to find the resulting artifact.
 
 To make decisions between jobs, subclass ``Recipe`` and implement ``async def run(self, ctx)``.
-A parent can ``await ctx.run_recipe("fit", inputs)`` and use the resulting artifact ID for its next
+A parent can ``await call("recipe.run", name="fit", inputs=inputs)`` and use the resulting artifact ID for its next
 evaluation or training job. See `Run a recipe <../user-guide/recipes/recipe-classes.rst#run-a-recipe>`__
 for a complete two-batch example and the replay rules.
 

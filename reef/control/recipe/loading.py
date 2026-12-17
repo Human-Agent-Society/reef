@@ -64,20 +64,13 @@ def load_recipe(
     its sections at the top. ``field_values`` are the ``config_field`` values when the caller resolved them before,
     for example to connect the training component first; else the loader resolves them from ``data`` and
     ``environ``. A recipe that starts its own jobs defaults to ``manual``.
-    A class with its own ``from_config`` reads its fields directly.
+    Declare callable programs under ``recipes``. This loader builds the trainer.
 
     The class's own ``__post_init__`` checks the relations between the values. Raise ``RecipeConfigError`` for an
     invalid config.
     """
     if runs_without_training(recipe_class):
-        data = config.get("data", {})
-        if not isinstance(data, Mapping):
-            raise RecipeConfigError("recipe data must be an object")
-        sections = {key: config[key] for key in recipe_class.config_sections if key in config}
-        try:
-            return recipe_class.from_config({**data, **sections})
-        except ValueError as exc:
-            raise RecipeConfigError(f"invalid {recipe_class.__name__} configuration: {exc}") from exc
+        raise RecipeConfigError(f"declare {recipe_class.__name__}.run in recipes with protocol reef.recipe/v1")
     return load_declared_recipe(recipe_class, config, environ, field_values=field_values)
 
 
