@@ -98,6 +98,50 @@ def test_exact_student_tokens_and_no_scalar_reward_reach_slime(processor: Traini
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("content", "finish_reason", "reply_ids"),
+    [("Okay", "stop", [151667, 35439, 151645]), ("", "stop", [151645]), ("Okay", "length", [151667, 35439])],
+)
+def test_opd_scores_the_sampled_reply_even_when_text_cannot_reproduce_it(
+    processor: TrainingPipeline, content: str, finish_reason: str, reply_ids: list[int]
+) -> None:
+    # The text omits the thinking and stop tokens. A length-capped reply has no stop token.
+    prompt_ids = [11, 12, 13]
+    processor.push(
+        AgentRecord.create(
+            scenario="math",
+            request_type=RequestType.INFERENCE,
+            agent_record_id="i1",
+            artifact_id="slime-v3",
+            payload={
+                "messages": QUESTION,
+                "return_token_ids": True,
+                "response": {
+                    "prompt_token_ids": prompt_ids,
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": content},
+                            "finish_reason": finish_reason,
+                            "token_ids": reply_ids,
+                        }
+                    ],
+                },
+            },
+        )
+    )
+    processor.push(report())
+    batch = processor.build_job_data(1)
+    rendered, left_out = rendered_job_data(batch, CharTemplate())
+    assert left_out == ()
+    prepared = prepare_slime_job(rendered, OPD, {}, StepScheduling(), step_size=1)
+    assert prepared.payload is not None
+    data = to_slime_rollout_data(prepared.payload, resolve_loss_family(OPD))
+    assert data["tokens"] == data["teacher_tokens"] == [prompt_ids + reply_ids]
+    assert data["response_lengths"] == [len(reply_ids)]
+    assert rendered.samples[0].training["loss_mask"] == [1] * len(reply_ids)
+
+
+@pytest.mark.unit
 def test_privileged_teacher_context_is_rejected(processor: TrainingPipeline) -> None:
     processor.push(inference())
     with pytest.raises(ValueError, match="teacher_context must be empty"):

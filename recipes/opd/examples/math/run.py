@@ -135,6 +135,7 @@ class Campaign:
                 "top_p": 1.0,
                 "seed": seed,
                 "max_tokens": self.args.eval_tokens if evaluation else self.args.train_tokens,
+                **({} if evaluation else {"return_token_ids": True}),
             },
         )
         receipt = headers.get("x-reef-agent-record-id")

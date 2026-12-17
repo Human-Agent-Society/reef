@@ -89,9 +89,8 @@ budget, prompt and scorer. The teacher control below was measured that way.
   The checkpoint ships a plain ChatML template without thinking tags. [Setup](#setup-once) replaces it with the
   teacher's Qwen3 template, which renders a single-turn prompt identically, so student and teacher read the same ids.
 - Teacher: [`Qwen/Qwen3-32B`](https://huggingface.co/Qwen/Qwen3-32B), frozen on
-  its own TP2 SGLang engine. It scores the student's prompt and response ids,
-  which the training component renders with the student's chat template. The
-  teacher engine renders no template of its own and retokenizes nothing.
+  its own TP2 SGLang engine. Training requests set `return_token_ids` so the student and teacher use the
+  same prompt and sampled reply IDs. Neither applies the chat template again to the decoded reply.
 - Prompts: DeepMath-103K questions truncated to 1024 tokens, in a seeded order,
   excluding exact-match AIME'24 questions and ten questions that also appear in
   OpenThoughts3 math. That gives 3840 prompts, 64 per update, each used once.

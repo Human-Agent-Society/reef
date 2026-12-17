@@ -33,6 +33,7 @@ def sample(
     artifact_id: str,
     *,
     selector: str = "auto",
+    train: bool = False,
 ) -> dict:
     """Run one completion and match the routed record to the native receipt for the expected student weights."""
     body = {
@@ -43,6 +44,8 @@ def sample(
         "top_p": 1.0,
         "max_tokens": tokens,
     }
+    if train:
+        body["return_token_ids"] = True
     started = time.monotonic()
     reply, headers = outer.post("/v1/chat/completions", SCENARIO, body)
     elapsed = time.monotonic() - started
@@ -237,7 +240,7 @@ def run(
         rollout_start = time.monotonic()
         with ThreadPoolExecutor(max_workers=4) as pool:
             tasks = [
-                pool.submit(infer, q.prompt, step * 2 + repeat, args.train_tokens, "student", current)
+                pool.submit(infer, q.prompt, step * 2 + repeat, args.train_tokens, "student", current, train=True)
                 for q in questions[(step - 1) * 2 : step * 2]
                 for repeat in range(2)
             ]

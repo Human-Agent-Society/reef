@@ -570,14 +570,17 @@ class SlimeJobRunner(SlimeJobs):
             self.check_held_weights(held.rollout_id, job.start)
         data = job.read_data()
         rollout_metrics: dict[str, Any] = {}
-        # A trajectory that serving recorded carries no tokens: the component renders it with the trained model's
-        # chat template, and the actor computes its log-probabilities with the weights of this job's start.
+        # Prepare the recorded trajectories for the actor, which computes log-probabilities with the weights
+        # from the start of this job.
         if needs_rendering(data):
             data, left_out = rendered_job_data(data, self.chat_template())
             if left_out:
                 rollout_metrics["unrenderable_samples"] = len(left_out)
                 if not data.samples:
-                    raise RuntimeError(f"none of the {len(left_out)} trajectories could render with the chat template")
+                    raise RuntimeError(
+                        f"none of the {len(left_out)} trajectories could render for training. "
+                        "Check the chat template, requested token IDs and length limits."
+                    )
         start_state = start.state_for(parameters.objective)
         prepared = prepare_slime_job(
             data,

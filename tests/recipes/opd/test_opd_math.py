@@ -107,6 +107,10 @@ class CampaignService:
         if scenario not in self.created_scenarios:
             raise ReefClientError(404, "No scenario")
         evaluation = payload["max_tokens"] == 4
+        if evaluation:
+            assert "return_token_ids" not in payload
+        else:
+            assert payload["return_token_ids"] is True
         if evaluation and len(self.commits) == 1:
             self.fail_once("eval-1")
         self.inference_calls += 1
