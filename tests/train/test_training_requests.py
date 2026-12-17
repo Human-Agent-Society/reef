@@ -12,12 +12,15 @@ from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.messages import MessageError
+from reef.core.requirements import parse_requires
 from reef.core.training_request import TrainingRequest
+from reef.protocol.training import requests, requirements
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs import Jobs
+from reef.train.service.worker import request_json
 from reef.train.training_requests import (
     REQUEST_CANCELLED_ERROR,
     TRAINING_REQUEST_KIND_CONTRACT,
@@ -193,3 +196,15 @@ def test_the_failure_of_a_request_is_its_metadata_and_a_cancel_keeps_the_first_f
     training_requests.file(request("two"))
     training_requests.cancel("two")
     assert training_requests.failures() == {"one": "RuntimeError: poison method", "two": REQUEST_CANCELLED_ERROR}
+
+
+@pytest.mark.unit
+def test_training_request_imports_share_the_protocol_definitions() -> None:
+    assert TrainingRequest is requests.TrainingRequest
+    assert RequestConsumed is requests.RequestConsumed
+    assert TRAINING_REQUEST_KIND_CONTRACT is requests.TRAINING_REQUEST_KIND_CONTRACT
+    assert TRAINING_REQUESTS_CONTRACT is requests.TRAINING_REQUESTS_CONTRACT
+    assert parse_requires is requirements.parse_requires
+    assert request_of is requests.request_of
+    assert request_json is requests.request_json
+    assert training_request_kind is requests.training_request_kind

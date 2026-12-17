@@ -6,6 +6,8 @@ import pytest
 
 from reef.core.messages import MessageError
 from reef.core.training_request import TrainingRequest
+from reef.protocol.queue import WorkItem
+from reef.protocol.training import TrainingSource, requests
 
 
 def test_request_normalization_preserves_text_and_cleans_optional_fields() -> None:
@@ -106,3 +108,90 @@ def test_legacy_identity_is_normalized_to_artifact_id():
         "requires": [],
     }
     assert TrainingRequest.from_json({**payload, "artifact_id": "selected"}).artifact_id == "selected"
+
+
+@pytest.mark.unit
+def test_queue_restores_the_envelope_id_and_lists_counts_without_private_sample_ids() -> None:
+    payload = {
+        "text": "train",
+        "artifact_id": "a1",
+        "session": "private",
+        "samples": ["x", "y"],
+        "sources": [
+            {"kind": "set", "name": "both", "positions": [0, 1]},
+            {"kind": "set", "name": "first", "positions": [0]},
+        ],
+    }
+    with pytest.raises(MessageError, match="select training data with sets"):
+        requests.TrainingRequest.from_command(payload)
+    request = requests.TrainingRequest.from_json(payload, request_id="r1")
+    work = requests.request_work("demo", request)
+    assert (work.queue, work.kind, work.scenario, work.serial_key) == (
+        "training_requests",
+        "training_request:demo",
+        "demo",
+        "demo",
+    )
+    assert work.payload == {**payload, "requires": []}
+    item = WorkItem(work.queue, work.id, work.scenario, work.kind, {**work.payload, "id": "ignored"})
+    assert requests.request_of(item) == request
+    assert requests.request_parameter(request) == {
+        "id": "r1",
+        "text": "train",
+        "artifact_id": "a1",
+        "session": "private",
+        "requires": [],
+    }
+    assert requests.request_json(item) == {
+        "id": "r1",
+        "text": "train",
+        "sample_count": 2,
+        "sources": [{"kind": "set", "name": "both", "count": 2}, {"kind": "set", "name": "first", "count": 1}],
+        "train_from": None,
+        "created_at": "1970-01-01T00:00:00+00:00",
+        "state": "queued",
+        "error": None,
+    }
+
+
+@pytest.mark.unit
+def test_a_consumed_request_keeps_the_reason_for_its_failure() -> None:
+    item = WorkItem(
+        "training_requests",
+        "r1",
+        "demo",
+        "training_request:demo",
+        {"text": "train", "artifact_id": "", "session": ""},
+        state="finished",
+        result={"consumed": True},
+        ended_at=2,
+    )
+    assert requests.request_json(item)["state"] == "consumed"
+    failed = replace(item, metadata={"failure": "cancelled by request"})
+    summary = requests.request_json(failed)
+    assert (summary["state"], summary["error"]) == ("failed", "cancelled by request")
+    assert requests.RequestCancel(True, None).to_json("demo", "r1") == {
+        "scenario": "demo",
+        "request_id": "r1",
+        "queued": True,
+        "job": None,
+    }
+
+
+def test_direct_construction_and_replacement_keep_requests_readable() -> None:
+    with pytest.raises(MessageError, match="text must be a non-empty string"):
+        TrainingRequest(" ", "", "")
+    request = TrainingRequest("fit", "", "", samples=("a",), client={"platform": " linux "})
+    assert request == TrainingRequest.from_json(request.to_json())
+    with pytest.raises(MessageError, match="isolated training requires train_from"):
+        replace(request, isolated=True)
+    with pytest.raises(MessageError, match="distinct non-empty sample IDs"):
+        replace(request, samples=("a", "a"))
+    with pytest.raises(MessageError, match="parameters must be JSON"):
+        replace(request, parameters={"rate": float("nan")})
+    with pytest.raises(MessageError, match="requires"):
+        replace(request, requires=({"name": "bad name", "kind": "binary"},))
+    selected = replace(request, sources=((TrainingSource("set", "train"), (0,)),))
+    assert selected == TrainingRequest.from_json(selected.to_json())
+    with pytest.raises(MessageError, match="sources must cover all samples"):
+        replace(selected, samples=("a", "b"))

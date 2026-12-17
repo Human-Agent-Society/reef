@@ -37,6 +37,7 @@ from reef.protocol.training.queues import (
     STORED_CONTENT_KEY,
     ExperimentRun,
 )
+from reef.protocol.training.requests import REQUEST_FAILURE_KEY
 from reef.samples.service.generating import GeneratedTasks, TaskWork
 from reef.samples.service.worker import TRIGGERS, SelectionProgress
 from reef.storage.coordination.contracts import QueueContract
@@ -71,7 +72,7 @@ def checked_metadata(contract: QueueContract, item: WorkItem, value: object) -> 
         elif key == "retry_stopped":
             if entry is not False:
                 read_int({key: entry}, key)
-        elif key == "failure":
+        elif key == REQUEST_FAILURE_KEY:
             read_text({key: entry}, key)
         elif key == STORED_CONTENT_KEY:
             read_texts({key: entry}, key)

@@ -15,8 +15,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from reef.core.training_request import TrainingRequest
 from reef.protocol.training import JobDataKind as SampleKind
+from reef.protocol.training.requests import TrainingRequest
 
 #: The lowercase hex SHA-256 that the task file store uses to identify a directory.
 FILES_DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")

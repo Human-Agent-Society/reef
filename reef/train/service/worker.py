@@ -80,7 +80,6 @@ import uuid
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -98,7 +97,7 @@ from reef.observability.base import (
     TrainingExperimentContext,
     TrainingExperimentEvent,
 )
-from reef.protocol.training import JobDataKind, SourceCounts, source_fields
+from reef.protocol.training import JobDataKind, SourceCounts, source_fields, utc_time
 from reef.protocol.training.jobs import (
     ArchiveCheckPayload,
     ArtifactCheckPayload,
@@ -131,6 +130,14 @@ from reef.protocol.training.queues import (
     check_kind,
     job_kind,
 )
+from reef.protocol.training.requests import (
+    REQUEST_CANCELLED_ERROR,
+    TRAINING_REQUESTS_QUEUE,
+    request_failure,
+    request_json,
+    request_of,
+    training_request_kind,
+)
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 from reef.storage.data.store import DataStore
 from reef.train.component import (
@@ -140,13 +147,6 @@ from reef.train.component import (
     TrainingBackendFacts,
     TrainingComponent,
     TrainingJob,
-)
-from reef.train.training_requests import (
-    REQUEST_CANCELLED_ERROR,
-    TRAINING_REQUESTS_QUEUE,
-    request_failure,
-    request_of,
-    training_request_kind,
 )
 
 logger = logging.getLogger(__name__)
@@ -322,46 +322,9 @@ def listed_checkpoints(item: WorkItem) -> list[StoredCheckpoint]:
     return checkpoints
 
 
-def utc_time(seconds: float) -> str:
-    """The time ``seconds`` after the epoch as an ISO 8601 string in UTC, such as ``2026-10-31T08:15:00.250000+00:00``."""
-    return datetime.fromtimestamp(seconds, UTC).isoformat()
-
-
 def scenario_jobs(queue: WorkQueue, scenario: str) -> list[dict[str, JsonValue]]:
     """The training jobs of ``scenario`` in ``queue``, oldest first, each as ``job_json`` gives it."""
     return [job_json(item) for item in queue.items(JOBS_QUEUE, scenario=scenario)]
-
-
-def request_json(item: WorkItem) -> dict[str, JsonValue]:
-    """The training request of the ``training_requests`` item ``item`` as ``GET /reef/scenarios/{scenario}/requests``
-    lists it.
-
-    JSON keys:
-
-    - ``id``: the request's ID, which the ``request.id`` of its job repeats.
-    - ``text``: what the person asked.
-    - ``sources``: the selectors and counts at admission, when known.
-    - ``sample_count``: the number of samples that the request names, 0 or more.
-    - ``train_from``: the artifact that the job starts from, or None.
-    - ``created_at``: the ISO 8601 UTC time at which control stored the request.
-    - ``state``: ``queued`` while no commit consumed the request and its step did not fail; ``failed`` when its step
-      failed or a person cancelled it, before or after a commit consumed it; ``consumed`` when a commit consumed it
-      otherwise, so its job is in the scenario's jobs.
-    - ``error``: what the failed step said, ``REQUEST_CANCELLED_ERROR`` for a cancelled request; None unless
-      ``state`` is ``failed``.
-    """
-    request = request_of(item)
-    failure = request_failure(item)
-    return {
-        "id": request.id,
-        "text": request.text,
-        "sample_count": len(request.samples),
-        **source_fields(request.source_counts),
-        "train_from": request.train_from,
-        "created_at": utc_time(item.created_at),
-        "state": "failed" if failure is not None else "consumed" if item.final else "queued",
-        "error": failure,
-    }
 
 
 def scenario_requests(queue: WorkQueue, scenario: str) -> list[dict[str, JsonValue]]:

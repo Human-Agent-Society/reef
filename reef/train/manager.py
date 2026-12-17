@@ -19,8 +19,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from reef.core.plugins import ConfiguredPlugin
-from reef.core.training_request import TrainingSource
 from reef.core.values import require_text
+from reef.protocol.training import TrainingSource
 
 #: The ``session`` of each training request that a manager's ``Train`` action files.
 MANAGER_SESSION = "training-manager"

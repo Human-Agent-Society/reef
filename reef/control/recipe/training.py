@@ -12,9 +12,10 @@ from typing import Any
 
 from reef.control.recipe.context import Invocation
 from reef.core.job_data import SampleKind
-from reef.core.training_request import TrainingRequest, request_sets
 from reef.core.values import JsonValue, require_text
 from reef.protocol.recipe import call, object_copy
+from reef.protocol.training import request_sets
+from reef.protocol.training.requests import TrainingRequest
 
 
 def training_parameters(by_kind: Mapping[SampleKind, Mapping[str, Any]], kind: SampleKind) -> dict[str, JsonValue]:

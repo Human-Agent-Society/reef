@@ -55,6 +55,7 @@ from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers, Wo
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.protocol.recipe.commands import RECIPE_COMMAND, CommandReply, RecipeCommandResult
 from reef.protocol.training.jobs import JobRequestSummary
+from reef.protocol.training.requests import RequestCancel
 from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
@@ -88,7 +89,7 @@ from reef.train.service.worker import (
     cancel_scenario_job,
     unended_jobs,
 )
-from reef.train.training_requests import RequestCancel, TrainingRequestQueue
+from reef.train.training_requests import TrainingRequestQueue
 
 logger = logging.getLogger(__name__)
 

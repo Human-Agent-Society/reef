@@ -30,8 +30,9 @@ from reef.control.recipe.interface import CallFinished, RequestTraining, StartEv
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.errors import ReefError, ScenarioNotFoundError
 from reef.core.values import JsonValue
+from reef.protocol.training.requests import request_of
 from reef.storage.scenario.evaluations import EvaluationRecipeCall
-from reef.train.training_requests import ScenarioTrainingRequests, request_of
+from reef.train.training_requests import ScenarioTrainingRequests
 
 logger = logging.getLogger(__name__)
 

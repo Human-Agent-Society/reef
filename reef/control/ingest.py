@@ -16,14 +16,14 @@ from reef.control.trainers.recipe_calls import RecipeCall
 from reef.control.trainers.trainer import Trainer
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import ReportValidationError, validate_report_payload
-from reef.core.training_request import TrainingRequest, TrainingSource
 from reef.harness.tree.checks import directive_shaped, secret_shaped
+from reef.protocol.training import TrainingSource
+from reef.protocol.training.requests import TrainingRequest, request_of
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.items import ItemUse
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.scenario.samples import SampleStore
-from reef.train.training_requests import request_of
 
 
 def training_request_refusal(text: str, requires: Sequence[Mapping[str, Any]] = ()) -> str | None:

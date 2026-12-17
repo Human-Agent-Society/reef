@@ -54,7 +54,7 @@ from reef.protocol.recipe import (
     json_copy,
     object_copy,
 )
-from reef.train.training_requests import REQUEST_CANCELLED_ERROR
+from reef.protocol.training.requests import REQUEST_CANCELLED_ERROR
 
 RUNS_KEY = "recipe_runs"
 STATE_KEY = "procedure"
