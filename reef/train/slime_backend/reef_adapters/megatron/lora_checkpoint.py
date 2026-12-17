@@ -13,7 +13,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from reef.artifact.peft import ADAPTER_CONFIG, ADAPTER_METADATA, METADATA_SCHEMA, file_sha256
+from reef.artifact.peft import ADAPTER_CONFIG, file_sha256
+from reef.protocol.weights import ADAPTER_METADATA, adapter_metadata_text
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import build_sglang_lora_config, is_lora_weight_name
 
@@ -142,20 +143,16 @@ def _write_adapter_checkpoint(
         # The checksums cover the two PEFT files, so write the metadata last
         # and it never has to hash itself.
         metadata_path = temporary / ADAPTER_METADATA
-        metadata = {
-            "schema": METADATA_SCHEMA,
-            "base_model": {"name_or_path": base_model, "tokenizer": _tokenizer_identity(base_model)},
-            "peft": dict(peft_config),
-            # Read from the tensors that were written, not from a training
-            # flag, because that is the dtype a loader will actually find.
-            "dtype": _tensor_dtype(tensors),
-            "source": {"rollout_id": rollout_id},
-            "files": {
-                ADAPTER_CONFIG: file_sha256(config_path),
-                ADAPTER_WEIGHTS_FILE: file_sha256(weights_path),
-            },
-        }
-        metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        metadata = adapter_metadata_text(
+            base_model=base_model,
+            tokenizer=_tokenizer_identity(base_model),
+            peft=peft_config,
+            # Use the tensors on disk because the training dtype can differ.
+            dtype=_tensor_dtype(tensors),
+            rollout_id=rollout_id,
+            files={ADAPTER_CONFIG: file_sha256(config_path), ADAPTER_WEIGHTS_FILE: file_sha256(weights_path)},
+        )
+        metadata_path.write_text(metadata, encoding="utf-8")
         for checkpoint_file in (config_path, weights_path, metadata_path):
             descriptor = os.open(checkpoint_file, os.O_RDONLY)
             try:

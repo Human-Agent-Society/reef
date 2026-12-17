@@ -112,3 +112,15 @@ def test_a_repository_registers_a_base_root_and_reads_it_back(tmp_path, fake_git
     # The files that the repository adds beside the base file leave it a base root.
     assert base_root_of(DirectoryFiles(directory)) == BaseRoot(LORA_INPUTS)
     assert (directory / BASE_FILE).read_text(encoding="utf-8") == BaseRoot(LORA_INPUTS).to_text()
+
+
+def test_weight_formats_keep_their_imports_and_json() -> None:
+    from reef.artifact.sources import HuggingFaceRevision
+    from reef.core.weight_layout import ArtifactFormat
+    from reef.protocol import weights
+
+    assert weights.BaseRoot is BaseRoot
+    assert weights.HuggingFaceRevision is HuggingFaceRevision
+    assert weights.ArtifactFormat is ArtifactFormat
+    assert BaseRoot({"model": "m"}).to_text() == '{"format": "reef-base-root-1", "inputs": {"model": "m"}}\n'
+    assert HuggingFaceRevision("org/m", "a" * 40).to_dict() == {"uri": "hf://org/m", "version": "a" * 40}
