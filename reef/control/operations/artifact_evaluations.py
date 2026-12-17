@@ -83,7 +83,7 @@ from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.tree import HarnessTree, validate_tree
-from reef.storage.coordination.served_models import SERVING_QUEUE
+from reef.protocol.inference import SERVING_QUEUE
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, NewWork, WorkItem
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.scenario.commits import CommitRecord

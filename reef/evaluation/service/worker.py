@@ -50,7 +50,6 @@ from typing import TypeVar
 from reef.core.errors import ReefError
 from reef.core.evaluation import TRIAL_EXCEPTION_CAUSES, RolloutRequest
 from reef.core.messages import EmptyMessage
-from reef.core.served_models import ServedArtifact
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
 from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.evaluation.service.messages import (
@@ -80,8 +79,8 @@ from reef.execution.workers import (
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import task_agent_tools, trial_directory
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
+from reef.protocol.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE, ServedArtifact
 from reef.storage.coordination.contracts import QueueContract, WorkKind
-from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)

@@ -97,7 +97,9 @@ Shared building blocks that the layers above use.
 - **`protocol/`**: contracts shared by Reef and installed programs. `message.py` defines the message base class and
   field readers. `queue.py` defines work items, work kinds and queue contracts. `data.py` defines data transfers,
   artifact copies and scenario syncs. `harness.py` defines file sync requests and results. `scenario.py`
-  defines deletion requests and cleanup results. Protocol modules import only the standard library and each other.
+  defines deletion requests and cleanup results. `artifact.py` defines component selections. `inference.py`
+  defines serving requests, routes and inference ownership. Protocol modules import only the standard library
+  and each other.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
   - `training/`: request validation and receipts, input selectors, job and check messages, checkpoint progress,

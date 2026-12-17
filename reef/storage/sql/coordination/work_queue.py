@@ -40,7 +40,7 @@ from reef.core.errors import ReefError
 from reef.core.messages import read_text
 from reef.core.values import canonical_json, require_integer, require_text
 from reef.protocol.data import DATA_SYNC_KIND
-from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE
+from reef.protocol.inference import SERVING_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import (
     DEFERRED_ATTEMPTS,
     FINAL_STATES,

@@ -19,8 +19,8 @@ from reef.evaluation.service.messages import (
 )
 from reef.evaluation.service.worker import EVALUATIONS_QUEUE
 from reef.execution.workers import ServiceWorker
+from reef.protocol.inference import SERVING_QUEUE
 from reef.protocol.training.queues import JOBS_QUEUE
-from reef.storage.coordination.served_models import SERVING_QUEUE
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.train.service.worker import discard_ended_content
 

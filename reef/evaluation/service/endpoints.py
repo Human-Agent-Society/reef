@@ -16,10 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
-from reef.core.served_models import ServedArtifact
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, CandidateArtifacts, ProviderCooldowns
 from reef.evaluation.service.messages import EvaluationRollout
 from reef.execution.workers import ItemDeferredError
+from reef.protocol.inference import ServedArtifact
 
 
 @dataclass(frozen=True)

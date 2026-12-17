@@ -33,7 +33,7 @@ from reef.core.messages import (
 from reef.core.values import require_text
 from reef.evaluation.service.harnesses import TreeHarness, agent_harness
 from reef.execution.sandbox.prepared_images import PreparedImage, prepared_images_from_json
-from reef.storage.coordination.served_models import (
+from reef.protocol.inference import (
     SERVE_ARTIFACT_KIND,
     SERVE_ARTIFACT_KIND_CONTRACT,
     SERVING_QUEUE,

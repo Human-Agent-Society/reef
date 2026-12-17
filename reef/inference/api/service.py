@@ -73,7 +73,6 @@ from reef.core.http.web import service_application
 from reef.core.http.wire import HeaderError, RequestHeaders, parse_request_headers, with_request_tags
 from reef.core.messages import MessageError
 from reef.core.records_types import ROLLOUT_HEADER, AgentRecord, RequestType
-from reef.core.served_models import ACTIVE, CACHE_SECONDS, ServedArtifact
 from reef.core.values import JsonValue
 from reef.inference.api.streaming import (
     chat_completion_chunk_identity,
@@ -97,7 +96,8 @@ from reef.inference.interfaces import (
     StartupSteps,
 )
 from reef.inference.startup import STARTUP_FAILED_PREFIX, reported_steps
-from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServedModels, is_recovery
+from reef.protocol.inference import ACTIVE, CACHE_SECONDS, SERVE_KIND_CONTRACT, ServedArtifact, is_recovery
+from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.store import ScenarioStorage
 
 logger = logging.getLogger(__name__)

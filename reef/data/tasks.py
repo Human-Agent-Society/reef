@@ -40,6 +40,13 @@ from reef.protocol.data import (
     DataImportRequest,
     DataSyncRequest,
 )
+from reef.protocol.inference import (
+    INFERENCE_OWNER_QUEUE,
+    SERVE_ARTIFACT_KIND,
+    SERVING_QUEUE,
+    STOP_SERVING_KIND,
+    ServeArtifactRequest,
+)
 from reef.protocol.scenario import DELETE_KIND, cleanup_key
 from reef.protocol.training.jobs import CheckPayload, JobCheckPayload, JobPayload
 from reef.protocol.training.queues import (
@@ -51,7 +58,6 @@ from reef.protocol.training.queues import (
     check_kind,
 )
 from reef.samples.service.worker import TRIGGERS, RecordSelection, selection_key
-from reef.storage.coordination.served_models import ServeArtifactRequest
 from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, WorkConflictError, WorkItem, WorkQueue
 from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.sync import data_sync_key
@@ -89,10 +95,10 @@ def submit_task(
     scenario = require_text(body.get(scope), scope)
     if max(len(kind), len(scenario)) > 1024:
         raise ValueError("scenario and kind must fit the identifier limit")
-    if name == "serving" and (role, kind) not in {
-        ("inference", "stop_serving"),
-        ("evaluation", "serve_artifact"),
-        ("control", "serve_artifact"),
+    if name == SERVING_QUEUE and (role, kind) not in {
+        ("inference", STOP_SERVING_KIND),
+        ("evaluation", SERVE_ARTIFACT_KIND),
+        ("control", SERVE_ARTIFACT_KIND),
     }:
         raise PermissionError("serving requests require their publication operation")
     if name == "samples" and role == "samples" and kind != "record_selection":
@@ -132,7 +138,7 @@ def submit_task(
         if len(serial) > 1024:
             raise ValueError("ordering_key exceeds the identifier limit")
     item_id = read_text(body, resource.id_field) if resource.id_field in body else None
-    if name == "inference-owner" and (scenario != "inference" or item_id is not None):
+    if name == INFERENCE_OWNER_QUEUE and (scenario != "inference" or item_id is not None):
         raise ValueError("inference ownership is a single deployment-wide resource")
     if isinstance(parsed, ServeArtifactRequest):
         if role == "control":
@@ -152,7 +158,7 @@ def submit_task(
         # A repeat of one of these requests wakes existing pending work, even with a new HTTP key.
         shared_key = {
             DELETE_KIND: cleanup_key(scenario),
-            "inference-owner": "inference-owner",
+            INFERENCE_OWNER_QUEUE: INFERENCE_OWNER_QUEUE,
             ARTIFACT_COPY_KIND: artifact_copy_key(scenario),
         }.get(kind)
         if isinstance(parsed, RecordSelection):
@@ -319,8 +325,8 @@ def producer_operation(
     item = queue.read(name, item_id)
     if item is None:
         raise TaskNotFoundError
-    if name == "serving" and (
-        item.kind != "serve_artifact" or (role == "control") != item.id.startswith(PREPARATION_PREFIX)
+    if name == SERVING_QUEUE and (
+        item.kind != SERVE_ARTIFACT_KIND or (role == "control") != item.id.startswith(PREPARATION_PREFIX)
     ):
         raise PermissionError("only the producer of a candidate can cancel or retry it")
     if role == "samples" and item.kind != "record_selection":

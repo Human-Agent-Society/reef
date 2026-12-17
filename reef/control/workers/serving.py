@@ -18,7 +18,6 @@ from reef.artifact.repository import Repository, RepositoryBackendFactory
 from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.live_objects import LiveObjects, scenario_components
 from reef.core.messages import EmptyMessage
-from reef.core.served_models import ACTIVE, CACHE_SECONDS, ServedArtifact
 from reef.evaluation.service.messages import EVALUATIONS_QUEUE, PREPARATION_PREFIX, candidate_rollout
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.inference.interfaces import InferenceOwnerLostError, InferenceRuntime
@@ -33,7 +32,9 @@ from reef.inference.startup import (
     serving_work,
     stopping,
 )
-from reef.storage.coordination.served_models import (
+from reef.protocol.inference import (
+    ACTIVE,
+    CACHE_SECONDS,
     INFERENCE_OWNER_QUEUE,
     REPLACED,
     SERVE_ARTIFACT_KIND,
@@ -45,6 +46,7 @@ from reef.storage.coordination.served_models import (
     STOP_SERVING_KIND_CONTRACT,
     ServeArtifactRequest,
     ServeArtifactResult,
+    ServedArtifact,
     ServeRequest,
     ServeResult,
     StartupReport,

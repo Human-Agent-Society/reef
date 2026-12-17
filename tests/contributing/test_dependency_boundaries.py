@@ -688,11 +688,12 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-E",
             "-S",
             "-c",
+            "import reef.protocol.artifact, reef.protocol.inference; "
             "import reef.protocol.data, reef.protocol.harness, reef.protocol.scenario; "
             "import sys; import reef.protocol.message, reef.protocol.queue, reef.protocol.recipe, reef.protocol.training; "
             "import reef.protocol.training.jobs, reef.protocol.training.queues, reef.protocol.training.requests; "
             "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', 'reef.control', "
-            "'reef.train', 'reef.observability', 'torch', 'ray', 'sqlalchemy'})",
+            "'reef.inference', 'reef.train', 'reef.observability', 'torch', 'ray', 'sqlalchemy'})",
         ],
         cwd=REPO_ROOT,
         check=True,
@@ -701,10 +702,19 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
 
 def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
     allowed = {
-        "core": ("reef.core", "reef.protocol.base", "reef.protocol.message", "reef.protocol.training"),
+        "core": (
+            "reef.core",
+            "reef.protocol.artifact",
+            "reef.protocol.inference",
+            "reef.protocol.base",
+            "reef.protocol.message",
+            "reef.protocol.training",
+        ),
         "storage": (
             "reef.core",
             "reef.protocol.data",
+            "reef.protocol.base",
+            "reef.protocol.inference",
             "reef.protocol.queue",
             "reef.protocol.recipe.commands",
             "reef.protocol.recipe.snapshot",

@@ -22,6 +22,13 @@ from reef.protocol.data import (
     OWNER_SCOPED_KINDS,
 )
 from reef.protocol.harness import HARNESS_SYNC_KIND, HARNESS_SYNC_QUEUE
+from reef.protocol.inference import (
+    INFERENCE_OWNER_QUEUE,
+    SERVE_ARTIFACT_KIND,
+    SERVING_KIND,
+    SERVING_QUEUE,
+    STOP_SERVING_KIND,
+)
 from reef.protocol.recipe.commands import INTERNAL_COMMANDS_PATH, RECIPE_COMMAND, RECIPE_COMMANDS
 from reef.protocol.scenario import DELETE_KIND, DELETES_QUEUE
 from reef.protocol.training.queues import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
@@ -123,13 +130,13 @@ RESOURCES = {
         "generation",
         {"record_selection": "record_selection", "make_samples": "make_samples", "generate_tasks": "generate_tasks"},
     ),
-    "serving": Resource(
+    SERVING_QUEUE: Resource(
         "/serving/requests",
         "serving_request_id",
         "configuration",
-        {"serve": "serve", "stop": "stop_serving", "candidate": "serve_artifact"},
+        {"serve": SERVING_KIND, "stop": STOP_SERVING_KIND, "candidate": SERVE_ARTIFACT_KIND},
     ),
-    "inference-owner": Resource("/serving/owners", "owner_id", "ownership", {"acquire": "inference-owner"}),
+    INFERENCE_OWNER_QUEUE: Resource("/serving/owners", "owner_id", "ownership", {"acquire": INFERENCE_OWNER_QUEUE}),
     DATA_QUEUE: Resource(
         "/data/transfers",
         "transfer_id",

@@ -429,7 +429,7 @@
         }
       ],
       "description": "A serving request, or exactly {} to withdraw every route of the scenario.",
-      "x-source": "reef/storage/coordination/served_models.py#L190"
+      "x-source": "reef/protocol/inference.py#L330"
     },
     "ServeResult": {
       "type": "object",
@@ -441,7 +441,7 @@
         "minLength": 1
       },
       "description": "Published routes by model name. {} is a withdrawal or replaced request that published no route.",
-      "x-source": "reef/storage/coordination/served_models.py#L244"
+      "x-source": "reef/protocol/inference.py#L384"
     },
     "ScheduledStop": {
       "type": "object",
@@ -458,7 +458,7 @@
         "stop_after"
       ],
       "additionalProperties": false,
-      "x-source": "reef/core/served_models.py#L127"
+      "x-source": "reef/protocol/inference.py#L141"
     },
     "StartupReport": {
       "type": "object",
@@ -516,7 +516,7 @@
       ],
       "additionalProperties": false,
       "description": "Startup report. at is epoch seconds. The source accepts any finite estimate_seconds, including negative values.",
-      "x-source": "reef/storage/coordination/served_models.py#L277"
+      "x-source": "reef/protocol/inference.py#L417"
     },
     "ServeArtifactRequest": {
       "type": "object",
@@ -544,7 +544,7 @@
         "component"
       ],
       "additionalProperties": false,
-      "x-source": "reef/storage/coordination/served_models.py#L338"
+      "x-source": "reef/protocol/inference.py#L478"
     },
     "ServeArtifactResult": {
       "type": "object",
@@ -564,7 +564,7 @@
         "served"
       ],
       "additionalProperties": false,
-      "x-source": "reef/storage/coordination/served_models.py#L369"
+      "x-source": "reef/protocol/inference.py#L538"
     },
     "RecordSelection": {
       "type": "object",
