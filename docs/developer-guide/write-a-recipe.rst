@@ -25,7 +25,7 @@ Use the same types in a local test and in the code that Reef runs.
 - Define feedback with ``reef.protocol.reports.Report``. For an agent that sends feedback over HTTP,
   use the standalone ``reef_client`` package described in `Connect an agent <../user-guide/connect-an-agent.rst>`__.
 - Return samples from ``reef.protocol.samples`` and job inputs from ``reef.protocol.training.job_data``.
-- Write an acceptance rule with ``reef.protocol.evaluation.selection.Evaluation``.
+- Write an acceptance rule with ``reef.protocol.evaluation.Evaluation``.
 
 For training backend and inference runtime integrations, see
 `Production interfaces <production-interfaces.rst>`__.
@@ -331,7 +331,7 @@ The evaluation
 --------------
 
 Each job makes a new version of the model. The recipe's ``evaluation`` class decides whether the version serves,
-unless a rule replaces it (`Who decides`_). It subclasses ``Evaluation`` (``from reef.protocol.evaluation.selection import Evaluation, VersionScores``) and has two members:
+unless a rule replaces it (`Who decides`_). It subclasses ``Evaluation`` (``from reef.protocol.evaluation import Evaluation, VersionScores``) and has two members:
 
 - ``sides``: which scores the decision reads. ``()`` reads none, and ``("candidate",)``, the default, reads the
   scores of the new version.
@@ -582,9 +582,8 @@ gives it, and call ``accepts`` (`test_evaluation.py <../../tests/recipes/minimal
        no_run = [RolloutScore.failed()] * 4
        assert not PassingVersions().accepts(VersionScores(candidate=RolloutScores.by_task(tasks, no_run)))
 
-The test imports ``RolloutScore`` from ``reef.protocol.evaluation``, ``RolloutScores`` from
-``reef.protocol.evaluation.scores`` and both ``Evaluation`` and ``VersionScores`` from
-``reef.protocol.evaluation.selection``. Run the tests from the root of the checkout:
+The test imports ``RolloutScore``, ``RolloutScores``, ``Evaluation`` and ``VersionScores`` from
+``reef.protocol.evaluation``. Run the tests from the root of the checkout:
 
 .. code:: bash
 

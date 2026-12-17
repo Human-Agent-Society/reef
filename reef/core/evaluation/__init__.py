@@ -5,18 +5,28 @@ recipe's ``evaluation``: it reads the scores of a new version (``VersionScores``
 the version. A publication policy of a harness recipe and an activation rule of a weight recipe are both
 evaluations; training on tasks assembles the same rollouts into samples.
 
-The scores, selection, collection, requests and calls modules re-export values from ``reef.protocol.evaluation``.
+Recipe scores and acceptance rules come from ``reef.protocol.evaluation``. This package owns execution and API types.
 
 - ``scores`` groups and averages rollout scores.
 - ``collection`` holds the collection that an evaluation runs on.
 - ``policy`` uses the shared harness and model values to define rollout requests and runners.
 - ``requests`` holds a client's request to evaluate one artifact, and the settings of such an evaluation.
-- ``selection`` holds the base class of a recipe's ``evaluation``, and the contracts that select a candidate.
+- ``selection`` defines backend candidate evaluation and publication decisions.
 - ``calls`` holds the model calls of an evaluation rollout.
 
 The package exports the names of these modules, so ``from reef.core.evaluation import Evaluation`` works.
 """
 
+from reef.core.evaluation.calls import (
+    CALLERS,
+    MAX_CALL_LABEL_CHARACTERS,
+    Caller,
+    EvaluationCall,
+    EvaluationCallSummary,
+    EvaluationCallTotals,
+    EvaluationTrajectory,
+)
+from reef.core.evaluation.collection import COLLECTION_AVERAGES, CollectionAverage, EvaluationCollection
 from reef.core.evaluation.policy import (
     ARTIFACT_KINDS,
     ArtifactKind,
@@ -26,17 +36,7 @@ from reef.core.evaluation.policy import (
     RolloutRequest,
     RolloutRunner,
 )
-from reef.protocol.evaluation.calls import (
-    CALLERS,
-    MAX_CALL_LABEL_CHARACTERS,
-    Caller,
-    EvaluationCall,
-    EvaluationCallSummary,
-    EvaluationCallTotals,
-    EvaluationTrajectory,
-)
-from reef.protocol.evaluation.collection import COLLECTION_AVERAGES, CollectionAverage, EvaluationCollection
-from reef.protocol.evaluation.requests import (
+from reef.core.evaluation.requests import (
     LEGACY_SANDBOX_KEY,
     ArtifactEvaluationRequest,
     ArtifactEvaluationSettings,
@@ -46,7 +46,7 @@ from reef.protocol.evaluation.requests import (
     refuse_legacy_sandbox_key,
     request_settings,
 )
-from reef.protocol.evaluation.scores import (
+from reef.core.evaluation.scores import (
     FAILED,
     OTHER_FAILURE_CAUSE,
     ROLLOUT_FAILURE_CAUSES,
@@ -58,7 +58,7 @@ from reef.protocol.evaluation.scores import (
     mean_score,
     pair_rollouts,
 )
-from reef.protocol.evaluation.selection import (
+from reef.core.evaluation.selection import (
     EVALUATION_SIDES,
     CandidateEvaluationPlugin,
     CandidateEvaluator,

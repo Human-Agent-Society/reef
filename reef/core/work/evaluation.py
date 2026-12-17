@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Self, cast
 
 from reef.core.artifact_selection import ArtifactSelection
+from reef.core.evaluation import LEGACY_SANDBOX_KEY, PolicyModel, RolloutScore
 from reef.core.work.harnesses import TreeHarnessSpec
 from reef.core.work.images import PreparedImage, prepared_images_from_json
 from reef.core.work.inference import (
@@ -24,7 +25,6 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import EmptyMessage, NewWork, QueueContract, WorkItem, WorkKind
 from reef.protocol.base import JsonValue, require_text
-from reef.protocol.evaluation import LEGACY_SANDBOX_KEY, PolicyModel, RolloutScore
 from reef.protocol.message import (
     Message,
     MessageError,

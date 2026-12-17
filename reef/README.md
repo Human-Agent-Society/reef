@@ -90,7 +90,7 @@ Shared building blocks that the layers above use.
 - **`core/`**: shared data types, snapshot locators and component manifests, config parsing and errors.
   Shared component selection, weight formats, checkpoint progress and model routes live in
   `artifact_selection.py`, `weight_layout.py`, `training_jobs.py` and `serving.py`.
-  - `evaluation/`: rollout execution contracts and compatibility imports for evaluation authors.
+  - `evaluation/`: rollout execution, evaluation requests, collection results, captured calls and candidate selection.
   - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
     It also provides web server setup, authentication, CORS and error responses.
   - `work/`: internal messages and queue declarations, grouped by domain. `queue.py` defines work items,
@@ -101,7 +101,7 @@ Shared building blocks that the layers above use.
 - **`protocol/`**: contracts for installed programs and API callers. These modules import only each other
   and the standard library. `records.py` and `headers.py` describe recorded requests. `reports.py` defines
   the `Report` base class, its validation rules and its schema.
-  - `evaluation/`: policy inputs, collection results, model calls, scores and acceptance rules.
+  - `evaluation/`: rollout scores, paired comparisons and acceptance rules.
   - `recipe/`: entries, awaitable calls, results, commands and public snapshots.
   - `samples/`: trajectories, tasks, sample stage results and generator inputs and outputs.
   - `training/`: input selectors, requests, job data and outcomes.

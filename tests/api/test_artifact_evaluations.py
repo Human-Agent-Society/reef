@@ -4633,7 +4633,8 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
 
 def test_client_evaluation_types_have_one_definition() -> None:
     from reef.core import evaluation
-    from reef.protocol.evaluation import calls, collection, requests, scores
+    from reef.core.evaluation import calls, collection, requests
+    from reef.protocol.evaluation import scores
 
     assert evaluation.request_settings is requests.request_settings
     assert evaluation.ArtifactEvaluationRequest is requests.ArtifactEvaluationRequest

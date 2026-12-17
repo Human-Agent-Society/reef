@@ -46,7 +46,7 @@ def test_extension_types_are_identical_at_runtime_and_in_author_imports() -> Non
     assert reef.ReportValidationError is report_types.ReportValidationError
     assert evaluation.Evaluation is selection.Evaluation is rules.Evaluation
     assert evaluation.VersionScores is rules.VersionScores
-    assert reef.CandidateSelector is rules.CandidateSelector
+    assert reef.CandidateSelector is selection.CandidateSelector
     assert stage.SampleResult is samples.SampleResult
     assert stage.SampleStatus is samples.SampleStatus
     assert interfaces.InferenceBackend.__module__ == "reef.inference.interfaces"

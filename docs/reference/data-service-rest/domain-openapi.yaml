@@ -3978,7 +3978,7 @@ components:
       - max_failed_fraction
       - collection
       - log_probs
-      description: ArtifactEvaluationRequest.to_json in reef/protocol/evaluation/requests.py. Exactly one of harness/model is
+      description: ArtifactEvaluationRequest.to_json in reef/core/evaluation/requests.py. Exactly one of harness/model is
         nonnull. Nonempty task_digests has one digest per task in the same order. Empty task_names selects all eval
         tasks during admission, after which Control pins accepted task names/digests. New requests reject legacy
         environment; migrated stored rows normalize it to sandbox. Version 1 admits at most 1000 resolved tasks
