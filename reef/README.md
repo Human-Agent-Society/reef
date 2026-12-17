@@ -96,9 +96,10 @@ Shared building blocks that the layers above use.
 - **`protocol/`**: contracts shared by Reef and installed programs. `message.py` defines the message base class and
   field readers. `catalog.py` lists the queues defined with the types in `queue.py`. `data.py` defines data transfers,
   artifact copies and scenario syncs. `harness.py` defines file sync requests and results. `scenario.py`
-  defines deletion requests and cleanup results. `artifact.py` defines component selections. `inference.py`
-  defines serving requests, routes and inference ownership. `records.py` defines records and their receipts. Protocol modules import only the standard library
-  and each other.
+  defines deletion requests and cleanup results. `artifact.py` defines component selections.
+  `snapshot.py` defines locators, root sources and the artifact manifest. `components.py` defines the component manifest.
+  `inference.py` defines serving requests, routes and inference ownership. `records.py` defines records and their receipts.
+  Protocol modules import only the standard library and each other.
   - `evaluation/`: evaluation requests, collections, calls, rollout and template messages, scores, images and harness inputs.
   - `http/`: public routes in `public.py`, headers, records, scenario and artifact requests and Data responses.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,

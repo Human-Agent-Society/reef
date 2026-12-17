@@ -49,9 +49,8 @@ from reef.artifact.repository import (
 )
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
+from reef.protocol.snapshot import MANIFEST_FILE, manifest_metadata, manifest_parent, manifest_text
 
-#: The file of a snapshot commit that holds its parent revision, source and metadata (``ArtifactManifest``).
-MANIFEST_FILE = "reef-artifact.json"
 #: The directory of a content commit that holds the content's files, beside the backend's own LFS attributes.
 CONTENT_DIRECTORY = "content"
 #: A marker beside a cache entry ``<commit>`` of discarded content: ``<commit>.discarded``.
@@ -103,10 +102,10 @@ def materialized_metadata(checkout: Path) -> Mapping[str, object]:
         manifest = json.loads(manifest_path.read_text())
     except json.JSONDecodeError as exc:
         raise ArtifactMaterializationError(f"invalid artifact manifest in {checkout}") from exc
-    metadata = manifest.get("metadata", {}) if isinstance(manifest, Mapping) else None
-    if not isinstance(metadata, Mapping):
-        raise ArtifactMaterializationError(f"invalid artifact metadata in {checkout}")
-    return dict(metadata)
+    try:
+        return dict(manifest_metadata(manifest))
+    except ValueError as exc:
+        raise ArtifactMaterializationError(f"invalid artifact metadata in {checkout}") from exc
 
 
 class ArtifactManifest:
@@ -115,19 +114,7 @@ class ArtifactManifest:
     def __init__(self, workspace: GitWorkspace) -> None:
         self._workspace = workspace
 
-    @staticmethod
-    def text(
-        *,
-        parent_revision: str | None,
-        source: Mapping[str, object],
-        metadata: Mapping[str, object],
-    ) -> str:
-        manifest = {
-            "parent_revision": parent_revision,
-            "source": dict(source),
-            "metadata": dict(metadata),
-        }
-        return json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    text = staticmethod(manifest_text)
 
     def write(
         self,
@@ -158,9 +145,7 @@ class ArtifactManifest:
     def snapshot(self, version: str, *, local: bool = False) -> SnapshotRef:
         manifest = self.read(version, local=local)
         try:
-            parent_revision = manifest.get("parent_revision")
-            if parent_revision is not None and not isinstance(parent_revision, str):
-                raise TypeError("parent_revision must be a string or null")
+            parent_revision = manifest_parent(manifest)
             return SnapshotRef(
                 revision=(
                     self._workspace.git("rev-parse", version) if local else self._workspace.fetch_version(version)
@@ -258,9 +243,10 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
     def stored_snapshot(self, commit: str) -> Artifact:
         """The snapshot ``commit``, fetched already, with its metadata and without its files."""
         manifest = self._manifest.read(commit, local=True)
-        metadata = manifest.get("metadata", {})
-        if not isinstance(metadata, Mapping):
-            raise ArtifactSourceError(f"invalid artifact metadata at {commit}")
+        try:
+            metadata = manifest_metadata(manifest)
+        except ValueError as exc:
+            raise ArtifactSourceError(f"invalid artifact metadata at {commit}") from exc
         return Artifact(self._manifest.snapshot(commit, local=True), None, metadata=metadata)
 
     def artifact_content(self, ref: SnapshotRef, artifact_id: str) -> tuple[object, dict[str, object]]:
@@ -381,9 +367,10 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         if version is None:
             return None
         manifest = self._manifest.read(version)
-        metadata = manifest.get("metadata", {})
-        if not isinstance(metadata, Mapping):
-            raise ArtifactSourceError(f"invalid artifact metadata at {version}")
+        try:
+            metadata = manifest_metadata(manifest)
+        except ValueError as exc:
+            raise ArtifactSourceError(f"invalid artifact metadata at {version}") from exc
         return {key: value for key, value in metadata.items() if key != ARTIFACT_ID_METADATA_KEY}
 
     def current(self) -> SnapshotRef:
