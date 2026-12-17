@@ -248,5 +248,5 @@ def test_format_two_task_directory_keeps_the_original_digest(tmp_path):
     ).encode()
     line = '{"kind":"task","source_agent_record_ids":[],"metadata":{},"files":{"partition":"store","digest":"digest","name":"task"}}\n'
     assert (directory / "samples.jsonl").read_text() == line
-    assert job_data.job_data_key(data) == key
-    assert list(job_data.decode_samples([line], [sample.task_path], directory)) == [sample]
+    assert job_data_key(data) == key
+    assert list(job_data_samples(directory, [sample.task_path])) == [sample]

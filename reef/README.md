@@ -87,7 +87,7 @@ The features: samples, training, evaluation, serving and agents.
 
 Shared building blocks that the layers above use.
 
-- **`core/`**: shared data types, config parsing and errors.
+- **`core/`**: shared data types, snapshot locators and component manifests, config parsing and errors.
   - `evaluation/`: data types of evaluations: scores, requests, the base class of a recipe's `evaluation`, and model calls.
   - `http/`: shared web server setup, authentication, CORS, JSON parsing, headers and error responses.
   - `reports/`: data types of feedback reports.
@@ -97,9 +97,7 @@ Shared building blocks that the layers above use.
   field readers. `catalog.py` lists the queues defined with the types in `queue.py`. `data.py` defines data transfers,
   artifact copies and scenario syncs. `harness.py` defines file sync requests and results. `scenario.py`
   defines deletion requests and cleanup results. `artifact.py` defines component selections.
-  `weights.py` defines weight layouts, base roots, pinned model references and adapter metadata.
-  `commits.py` defines scenario registration metadata and commit records.
-  `snapshot.py` defines locators, root sources and the artifact manifest. `components.py` defines the component manifest.
+  `weights.py` defines the layouts that training components publish and serving runtimes accept.
   `inference.py` defines serving requests, routes and inference ownership. `records.py` defines records and their receipts.
   Protocol modules import only the standard library and each other.
   - `evaluation/`: evaluation requests, collections, calls, rollout and template messages, scores, images and harness inputs.
@@ -107,11 +105,11 @@ Shared building blocks that the layers above use.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
   - `samples/`: trajectory and task values, record selection, sample creation, designer requests and generator results.
-  - `training/`: request validation and receipts, input selectors, job and check messages, job data files, checkpoint progress,
+  - `training/`: request validation and receipts, input selectors, job and check messages, job data values, checkpoint progress,
     queue contracts and worker metadata shared by Control, Data and Training.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
-  - `scenario/`: storage and record access contracts for one scenario.
-  - `data/`: storage for the data items of each user.
+  - `scenario/`: commit records, recovery and record access for one scenario.
+  - `data/`: user data items and the files of each training job.
   - `coordination/`: the shared work queues, served models and the control lease.
   - `sql/`: the SQLite and PostgreSQL code, in one subpackage for each of the three stores.
 - **`artifact/`**: stores each published version of the weights or the harness.

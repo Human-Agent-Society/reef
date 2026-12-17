@@ -8,17 +8,14 @@ from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 
+from reef.core.components import COMPONENTS_METADATA_KEY, SnapshotComponents, snapshot_components
 from reef.core.errors import MissingResourceError, ResourceConflictError, ServiceUnavailableError
-from reef.protocol.commits import SCENARIO_METADATA_KEY
-from reef.protocol.components import COMPONENTS_METADATA_KEY, SnapshotComponents, snapshot_components
 
 # Re-export the pure identity types while keeping ``reef.core`` independent of
 # storage implementations.
-from reef.protocol.snapshot import (
-    ARTIFACT_ID_METADATA_KEY,
+from reef.core.snapshot import (
     LOCAL_SNAPSHOT_PREFIX,
-    MANIFEST_FILE,
-    TRAINING_STARTS_METADATA_KEY,
+    SCENARIO_METADATA_KEY,
     SnapshotRef,
     decode_snapshot_ref,
     encode_snapshot_ref,
@@ -48,9 +45,14 @@ __all__ = [
 ]
 
 #: Files a repository adds to a materialized snapshot; a snapshot with nothing else holds no weights.
+MANIFEST_FILE = "reef-artifact.json"
 REPOSITORY_FILES = frozenset({".git", ".gitattributes", MANIFEST_FILE})
+#: The stored metadata key of a flat artifact's ID; ``Artifact`` reads it into ``artifact_id`` and writes it back.
+ARTIFACT_ID_METADATA_KEY = "artifact_id"
 #: Metadata keys that describe a snapshot, not the content of the artifact it holds.
 SNAPSHOT_METADATA_KEYS = frozenset({COMPONENTS_METADATA_KEY, SCENARIO_METADATA_KEY})
+#: The key of an artifact's own metadata that names its training starts (RFC #1263).
+TRAINING_STARTS_METADATA_KEY = "training_starts"
 
 
 class ArtifactError(ServiceUnavailableError):

@@ -13,8 +13,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from reef.artifact.peft import ADAPTER_CONFIG, file_sha256
-from reef.protocol.weights import ADAPTER_METADATA, adapter_metadata_text
+from reef.artifact.peft import ADAPTER_CONFIG, ADAPTER_METADATA, adapter_metadata_text, file_sha256
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import build_sglang_lora_config, is_lora_weight_name
 

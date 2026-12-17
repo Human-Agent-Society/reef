@@ -8,7 +8,7 @@
   store. ``task_collections`` holds benchmarks and collections of task items.
 - ``artifact_items`` holds the artifacts of a workspace as items.
 - ``segments`` holds segment files, which keep the large content of items outside the database.
-- ``job_data`` reads and writes the files defined in ``reef.protocol.training.job_data``. ``training_job`` binds a queued job to a data reader.
+- ``job_data`` holds the read-only files of a training job. ``training_job`` binds a queued job to a data reader.
 - ``queue`` re-exports the contracts in ``reef.protocol.data``. After a data write, ``sync`` asks Control to sync a scenario.
 
 These modules import ``reef.core``, ``reef.protocol.data``, ``reef.protocol.training``, ``reef.storage.coordination`` and each other.

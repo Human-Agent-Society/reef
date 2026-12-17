@@ -3,7 +3,7 @@
 Requests select trajectory sets or benchmarks. Control resolves the selectors
 before it queues work. The requests module owns the request and its receipt.
 The requirements module checks the requirements attached to a request.
-The job_data module defines samples on disk, their digest and job outcomes.
+The job_data module defines job inputs and outcomes.
 The jobs module defines the job messages and checkpoints.
 The queues module defines work kinds, contracts and item metadata.
 """

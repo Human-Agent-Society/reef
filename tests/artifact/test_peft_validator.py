@@ -204,7 +204,7 @@ def test_metadata_without_checksums_verifies_nothing(tmp_path: Path) -> None:
 
 
 def test_exported_metadata_reads_as_schema_one(tmp_path: Path) -> None:
-    from reef.protocol.weights import adapter_metadata_text
+    from reef.artifact.peft import adapter_metadata_text
 
     text = adapter_metadata_text(
         base_model="m", tokenizer={"name": "t"}, peft={"r": 8}, dtype=None, rollout_id=3, files={"weights": "checksum"}

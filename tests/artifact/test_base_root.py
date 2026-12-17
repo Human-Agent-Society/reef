@@ -119,8 +119,6 @@ def test_weight_formats_keep_their_imports_and_json() -> None:
     from reef.core.weight_layout import ArtifactFormat
     from reef.protocol import weights
 
-    assert weights.BaseRoot is BaseRoot
-    assert weights.HuggingFaceRevision is HuggingFaceRevision
     assert weights.ArtifactFormat is ArtifactFormat
     assert BaseRoot({"model": "m"}).to_text() == '{"format": "reef-base-root-1", "inputs": {"model": "m"}}\n'
     assert HuggingFaceRevision("org/m", "a" * 40).to_dict() == {"uri": "hf://org/m", "version": "a" * 40}
