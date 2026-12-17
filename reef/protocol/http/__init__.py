@@ -3,6 +3,7 @@
 ``resources`` defines Data collections and their operations. ``data`` encodes responses.
 ``headers`` reads request headers and reports. ``records`` reads complete receipts.
 ``scenarios`` reads scenario updates and artifact selections.
+``generator`` declares the generator routes and codecs.
 ``remote`` describes remote engine control. ``public`` lists public methods and path templates. Services authenticate requests and enforce access.
 """
 

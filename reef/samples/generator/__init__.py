@@ -18,7 +18,7 @@ it uses no shared store and no work queue.
 - ``inputs``: ``TaskGenerationRequest``, what a task generator is asked for, and the materials the designer
   reads.
 - ``server``: the HTTP API and its job runner; ``client``: the same steps as asynchronous calls; ``wire``:
-  the JSON forms. The ``generator`` section that starts the generator is parsed in
+  the Harbor adapter for the JSON forms in ``reef.protocol.http.generator``. The ``generator`` section that starts the generator is parsed in
   ``reef.deploy.generator``, and ``reef.deploy.generator_process`` runs the process.
 
 What is method policy, the prompt's experience section, the measurement arms a task asks for and the score a

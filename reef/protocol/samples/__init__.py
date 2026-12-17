@@ -1,5 +1,7 @@
 """Shared trajectory and task samples.
 
+Generator requests and rollout values live in ``reef.protocol.samples.generator``.
+
 Training job directories and the samples queue use the same JSON for a sample.
 Task paths identify directories. Only the runtime opens them. Queue messages,
 results and selection metadata live in ``reef.protocol.samples.queues``.
