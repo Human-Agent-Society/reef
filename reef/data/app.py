@@ -6,12 +6,11 @@ public reads, Data's internal REST APIs and cleanup for the split process.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Iterable, Mapping
 
 from aiohttp import web
 
-from reef.control.api.app import REQUEST_HANDLING_KEY, maintain_data_store
+from reef.control.api.app import REQUEST_HANDLING_KEY, maintain_data_store, own_dispatcher
 from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.data import register_data_routes
 from reef.control.api.routes.evaluations import register_evaluation_reads
@@ -61,11 +60,7 @@ def create_data_app(
         deployment, roles = internal_api
         register_internal_routes(app, dispatcher.queue, deployment=deployment, tokens=roles, dispatcher=dispatcher)
     maintain_data_store(app, dispatcher)
-
-    async def cleanup(app: web.Application) -> None:
-        await asyncio.to_thread(dispatcher.close)
-
-    app.on_cleanup.append(cleanup)
+    own_dispatcher(app, dispatcher)
     return app
 
 

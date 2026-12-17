@@ -842,22 +842,22 @@ def build_app(
         recipe_calls=recipe_calls,
         components=components,
     )
-    evaluations = ArtifactEvaluations(
-        dispatcher,
-        task_sandbox_provider=settings.task_sandbox_provider,
-        new_artifacts=new_artifacts,
-        sources=ArtifactSources.from_setting(settings.artifact_sources),
-        requires_prepared_templates=settings.evaluation_require_prepared_templates,
-        pin_task_files=settings.evaluation_pin_task_files,
-    )
-    # Reef's own trajectory processor; a deployment can give the runner another one before the app starts.
-    recipe_call_runner = RecipeCallRunner(dispatcher, recipe_calls, evaluations)
-    recipe_call_runner.use_processor(
-        ScoredRolloutProcessor(dispatcher, EvaluationReads(dispatcher, evaluations.results))
-    )
-    # No tokens (e.g. REEF_TOKEN="" in the environment) means no auth,
-    # not auth with the empty string.
     try:
+        evaluations = ArtifactEvaluations(
+            dispatcher,
+            task_sandbox_provider=settings.task_sandbox_provider,
+            new_artifacts=new_artifacts,
+            sources=ArtifactSources.from_setting(settings.artifact_sources),
+            requires_prepared_templates=settings.evaluation_require_prepared_templates,
+            pin_task_files=settings.evaluation_pin_task_files,
+        )
+        # Reef's own trajectory processor; a deployment can give the runner another one before the app starts.
+        recipe_call_runner = RecipeCallRunner(dispatcher, recipe_calls, evaluations)
+        recipe_call_runner.use_processor(
+            ScoredRolloutProcessor(dispatcher, EvaluationReads(dispatcher, evaluations.results))
+        )
+        # No tokens (e.g. REEF_TOKEN="" in the environment) means no auth,
+        # not auth with the empty string.
         app = create_app(
             dispatcher,
             tokens=settings.tokens,
@@ -883,12 +883,12 @@ def build_app(
             inference_timeout_s=settings.inference_timeout_s,
             inference_connection_limit=settings.inference_connection_limit,
         )
+        app.cleanup_ctx.append(EndOnLeaseLoss(dispatcher).run)
+        return app
     except BaseException:
         with suppress(Exception):
             dispatcher.close()
         raise
-    app.cleanup_ctx.append(EndOnLeaseLoss(dispatcher).run)
-    return app
 
 
 class EndOnLeaseLoss:
