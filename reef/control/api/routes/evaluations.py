@@ -9,6 +9,7 @@ from aiohttp import web
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.core.http.payload import read_object
+from reef.core.http.web import add_public_route
 from reef.protocol.evaluation.calls import CALLERS, Caller
 
 
@@ -168,21 +169,13 @@ def register_evaluation_reads(app: web.Application, *, evaluation_reads: Evaluat
             headers={"Cache-Control": "no-store"},
         )
 
-    app.router.add_get("/reef/scenarios/{scenario}/evaluations", newest)
-    app.router.add_get("/reef/scenarios/{scenario}/evaluations/{evaluation_id}", evaluation)
-    app.router.add_get("/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts", rollouts)
-    app.router.add_get(
-        "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls", calls
-    )
-    app.router.add_get(
-        "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls/{attempt}/{index}",
-        call,
-    )
-    app.router.add_get(
-        "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/trajectories",
-        trajectories,
-    )
-    app.router.add_get("/reef/scenarios/{scenario}/evaluations/{evaluation_id}/trajectories", export)
+    add_public_route(app, "evaluations.get_newest", newest)
+    add_public_route(app, "evaluations.get_evaluation", evaluation)
+    add_public_route(app, "evaluations.get_rollouts", rollouts)
+    add_public_route(app, "evaluations.get_calls", calls)
+    add_public_route(app, "evaluations.get_call", call)
+    add_public_route(app, "evaluations.get_trajectories", trajectories)
+    add_public_route(app, "evaluations.get_export", export)
 
 
 def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEvaluations) -> None:
@@ -227,11 +220,11 @@ def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEva
             raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
         return web.json_response(stored.to_json(), status=202)
 
-    app.router.add_get("/reef/scenarios/{scenario}/evaluation-capabilities", capabilities)
-    app.router.add_post("/reef/scenarios/{scenario}/evaluations", start)
-    app.router.add_post("/reef/scenarios/{scenario}/evaluations/{evaluation_id}/cancel", cancel)
-    app.router.add_post("/reef/scenarios/{scenario}/evaluations/{evaluation_id}/retry", retry)
-    app.router.add_post("/reef/scenarios/{scenario}/evaluations/{evaluation_id}/resume", resume)
+    add_public_route(app, "evaluations.get_capabilities", capabilities)
+    add_public_route(app, "evaluations.post_start", start)
+    add_public_route(app, "evaluations.post_cancel", cancel)
+    add_public_route(app, "evaluations.post_retry", retry)
+    add_public_route(app, "evaluations.post_resume", resume)
 
 
 __all__ = ["register_evaluation_reads", "register_evaluation_writes"]

@@ -11,6 +11,7 @@ import re
 from contextlib import closing
 from pathlib import Path
 
+import pytest
 from aiohttp import web
 
 from reef.artifact import InMemoryRepositoryBackend
@@ -20,9 +21,11 @@ from reef.control.api.routes.harness import register_harness_routes
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.operations.harness_imports import QueuedImports
 from reef.data.app import create_data_app
-from reef.inference.api.service import build_inference_app
+from reef.inference.api.service import INFERENCE_PATHS, build_inference_app
 from reef.inference.interfaces import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
+from reef.protocol.http import Route, check_routes
+from reef.protocol.http.public import ROUTES
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -71,8 +74,10 @@ def test_every_route_has_one_section_and_every_section_names_a_route() -> None:
         # One process with every service: control's routes and the data service's routes.
         routes = documented_routes(create_app(dispatcher).router.routes())
     # External routing adds /readyz to the inference app (reef.inference.api.routed.add_replica_routing).
-    assert 'app.router.add_get("/readyz", readiness)' in (REPOSITORY / "reef/inference/api/routed.py").read_text()
+    assert ROUTES["inference.get_readiness"].path == "/readyz"
     routes.add(("GET", "/readyz"))
+    declared = {(route.method, path) for route in ROUTES.values() for path in route.paths()}
+    assert routes == declared | {("POST", path) for path in INFERENCE_PATHS}
     endpoints = page_endpoints()
     assert sorted(routes - endpoints.keys()) == [], "routes without a section on a docs/reference/http-api page"
     assert sorted(endpoints.keys() - routes) == [], "sections that name no route"
@@ -167,3 +172,12 @@ def test_every_grid_table_line_has_its_bars_in_the_same_columns() -> None:
                     block[0]
                 ), f"{where} is {len(line)} characters wide; the table is {len(block[0])}"
                 assert all(line[column] in "+|" for column in columns), f"{where} has a bar off the table's columns"
+
+
+def test_literal_alternatives_cannot_hide_duplicate_operations() -> None:
+    transfer = Route("POST", "/transfers/{kind:imports|exports}")
+    assert transfer.paths() == ("/transfers/imports", "/transfers/exports")
+    with pytest.raises(ValueError, match="duplicate route"):
+        check_routes((transfer, Route("POST", "/transfers/imports")))
+    with pytest.raises(ValueError, match="invalid path parameter"):
+        Route("GET", "/items/{id}suffix")

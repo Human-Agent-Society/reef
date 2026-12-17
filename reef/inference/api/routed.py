@@ -17,6 +17,7 @@ from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from reef.config.settings import ServiceSettings
+from reef.core.http.web import add_public_route
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.inference.api.service import ServedModelsCache
@@ -206,7 +207,7 @@ def add_replica_routing(
 
     # After authentication and error translation, so a routed request gets both.
     app.middlewares.append(route_manifest_scenarios)
-    app.router.add_get("/readyz", readiness)
+    add_public_route(app, "inference.get_readiness", readiness)
     # Cleanup contexts end in reverse order: the routed calls' connections close after their writes end.
     app.cleanup_ctx.append(connections.while_app_runs)
     app.cleanup_ctx.append(run_router_checks)

@@ -11,6 +11,7 @@ from reef.control.operations.tasks import (
     read_task_store_documents,
     read_trainer_records,
 )
+from reef.core.http.web import add_public_route
 
 
 def register_task_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -52,11 +53,11 @@ def register_task_routes(app: web.Application, *, request_handling: RequestHandl
         )
         return web.json_response(found)
 
-    app.router.add_get("/reef/scenarios/{scenario}/tasks", tasks)
-    app.router.add_get("/reef/scenarios/{scenario}/record-reads", record_reads)
-    app.router.add_get("/reef/scenarios/{scenario}/task-store", task_store)
-    app.router.add_get("/reef/scenarios/{scenario}/task-store/documents", store_documents)
-    app.router.add_get("/reef/scenarios/{scenario}/task-store/state-documents", state_documents)
+    add_public_route(app, "tasks.get_tasks", tasks)
+    add_public_route(app, "tasks.get_record_reads", record_reads)
+    add_public_route(app, "tasks.get_task_store", task_store)
+    add_public_route(app, "tasks.get_store_documents", store_documents)
+    add_public_route(app, "tasks.get_state_documents", state_documents)
 
 
 __all__ = ["register_task_routes"]

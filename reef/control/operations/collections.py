@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.control.operations.data import DataAccess, Use, check_uses, sync_touched
+from reef.protocol.http.public import HOLD_ROUTES
 from reef.storage.data.metadata import check_owner
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.sets import check_hold
@@ -112,10 +113,6 @@ def delete_collection(data: DataAccess, owner: str, name: str) -> dict[str, Any]
     if not store.delete_collection(owner, name):
         raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
     return {"owner": owner, "name": name, "deleted": True}
-
-
-#: The kinds of sets that a scenario holds, by the name of their routes.
-HOLD_ROUTES = {"benchmarks": "benchmark", "trajectory-sets": "trajectory_set"}
 
 
 def checked_hold(data: DataAccess, owner: str, scenario: str, kind: str, split: object) -> str:

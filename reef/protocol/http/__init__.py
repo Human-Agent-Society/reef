@@ -2,13 +2,15 @@
 
 ``resources`` defines Data collections and their operations. ``data`` encodes responses.
 ``headers`` reads request headers and reports. ``records`` reads complete receipts.
-The catalog checks
-them against the work queues. Services authenticate requests and enforce access.
+The public module lists public methods and path templates. Services authenticate requests and enforce access.
 """
 
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+
+
+PARAMETER = re.compile(r"\{(\w+)(?::((?:[^{}]|\{[^{}]*\})+))?\}")
 
 
 @dataclass(frozen=True)
@@ -27,16 +29,29 @@ class Route:
             raise ValueError("expected an uppercase HTTP method")
         if not self.path.startswith("/") or any(c in self.path for c in "?#"):
             raise ValueError("expected an absolute HTTP path without a query or fragment")
-        for part in self.path.split("/"):
-            if ("{" in part or "}" in part) and not re.fullmatch(r"\{\w+\}", part):
-                raise ValueError(f"invalid path parameter in {self.path}")
+        literal = PARAMETER.sub("{}", self.path)
+        if any(("{" in part or "}" in part) and part != "{}" for part in literal.split("/")) or "{}" in self.path:
+            raise ValueError(f"invalid path parameter in {self.path}")
+
+    def paths(self) -> tuple[str, ...]:
+        """Expand literal alternatives and remove server matchers for the HTTP reference."""
+        paths = [self.path]
+        for match in PARAMETER.finditer(self.path):
+            name, pattern = match.groups()
+            if pattern and re.fullmatch(r"[\w/-]+(?:\|[\w/-]+)*", pattern):
+                choices = pattern.split("|")
+            else:
+                choices = ["{" + name + "}"]
+            paths = [path.replace(match[0], choice) for path in paths for choice in choices]
+        return tuple(paths)
 
 
 def check_routes(routes: Iterable[Route]) -> None:
     """Reject repeated methods on the same path, including renamed parameters."""
     seen: set[tuple[str, str]] = set()
     for route in routes:
-        key = route.method, re.sub(r"\{\w+\}", "{}", route.path)
-        if key in seen:
-            raise ValueError(f"duplicate route {route.method} {route.path}")
-        seen.add(key)
+        for path in route.paths():
+            key = route.method, re.sub(r"\{\w+\}", "{}", path)
+            if key in seen:
+                raise ValueError(f"duplicate route {route.method} {route.path}")
+            seen.add(key)

@@ -33,6 +33,7 @@ def reference(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 @pytest.mark.unit
 def test_the_page_is_the_generator_output(reference: ModuleType) -> None:
+    assert reference.HTTP_ROUTES.read_text(encoding="utf-8") == reference.http_routes(), f"run: {reference.COMMAND}"
     assert reference.PAGE.read_text(encoding="utf-8") == reference.render(), f"run: {reference.COMMAND}"
 
 

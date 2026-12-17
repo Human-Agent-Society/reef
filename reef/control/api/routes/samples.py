@@ -8,6 +8,7 @@ from aiohttp import web
 from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.sample_processing import get_processing, list_processing, read_processing_log
 from reef.control.operations.samples import MAX_SAMPLES_PER_PAGE, list_samples, read_next_job
+from reef.core.http.web import add_public_route
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 
 
@@ -82,10 +83,10 @@ def register_sample_reads(app: web.Application, *, request_handling: RequestHand
             raise web.HTTPNotFound(text="sample processing task not found")
         return web.json_response(log)
 
-    app.router.add_get("/reef/scenarios/{scenario}/samples", samples)
-    app.router.add_get("/reef/scenarios/{scenario}/sample-processing", processing)
-    app.router.add_get("/reef/scenarios/{scenario}/sample-processing/{task_id}", processing_detail)
-    app.router.add_get("/reef/scenarios/{scenario}/sample-processing/{task_id}/logs", processing_log)
+    add_public_route(app, "samples.get_samples", samples)
+    add_public_route(app, "samples.get_processing", processing)
+    add_public_route(app, "samples.get_processing_detail", processing_detail)
+    add_public_route(app, "samples.get_processing_log", processing_log)
 
 
 def register_next_job_route(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -98,7 +99,7 @@ def register_next_job_route(app: web.Application, *, request_handling: RequestHa
         )
         return web.json_response(listing)
 
-    app.router.add_get("/reef/scenarios/{scenario}/next-job", next_job)
+    add_public_route(app, "samples.get_next_job", next_job)
 
 
 __all__ = ["register_next_job_route", "register_sample_reads"]

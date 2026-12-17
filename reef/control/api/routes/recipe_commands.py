@@ -12,15 +12,13 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.recipe_snapshot import read_command_receipt, read_snapshot
 from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError, ServiceUnavailableError
 from reef.core.http.payload import read_object
+from reef.core.http.web import add_public_route
 from reef.core.values import JsonValue, canonical_json, require_text
 from reef.protocol.recipe.commands import (
     COMMAND_QUEUE_PATH,
     MAX_COMMAND_BYTES,
     RECIPE_COMMAND,
     RECIPE_COMMANDS,
-    RECIPE_QUEUE_ROUTE,
-    RECIPE_SNAPSHOT_ROUTE,
-    RECIPE_STATUS_ROUTE,
     CommandStatus,
     CommandSubmission,
 )
@@ -140,6 +138,6 @@ def register_recipe_command_routes(app: web.Application, *, request_handling: Re
         )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
-    app.router.add_get(RECIPE_SNAPSHOT_ROUTE, snapshot)
-    app.router.add_post(RECIPE_QUEUE_ROUTE, submit)
-    app.router.add_get(RECIPE_STATUS_ROUTE, status)
+    add_public_route(app, "recipe_commands.get_snapshot", snapshot)
+    add_public_route(app, "recipe_commands.post_submit", submit)
+    add_public_route(app, "recipe_commands.get_status", status)

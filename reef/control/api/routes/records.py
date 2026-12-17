@@ -9,6 +9,7 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.trainers.recipe_calls import reserved_request_id
 from reef.core.http.auth import page_query
 from reef.core.http.payload import read_object
+from reef.core.http.web import add_public_route
 from reef.protocol.records import RequestType
 
 #: The most a record import takes in one request. A one-million-token trajectory is about 5 MB of JSON, so one
@@ -96,10 +97,10 @@ def register_record_routes(app: web.Application, *, request_handling: RequestHan
             {"agent_record_id": accepted_id, "scenario": scenario, "request_type": "train", "page_path": page}
         )
 
-    app.router.add_post("/reef/records", import_record)
-    app.router.add_post("/reef/records/batch", import_records)
-    app.router.add_post("/reef/report", accept_typed(RequestType.REPORT))
-    app.router.add_post("/reef/train", accept_request)
+    add_public_route(app, "records.post_import_record", import_record)
+    add_public_route(app, "records.post_import_records", import_records)
+    add_public_route(app, "records.post_report", accept_typed(RequestType.REPORT))
+    add_public_route(app, "records.post_train", accept_request)
 
 
 __all__ = ["register_record_routes"]

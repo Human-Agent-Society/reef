@@ -6,14 +6,25 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from aiohttp import web
+from aiohttp.typedefs import Handler
 
 from reef.core.http.auth import create_authentication_middleware
 from reef.core.http.errors import translate_errors
+from reef.protocol.http.public import ROUTES
 
 #: The largest request body a service reads. aiohttp's default is 1 MiB, and a coding agent's first call carries
 #: its whole context: Claude Code with a dozen MCP servers and a few hundred skills sends several MiB, which the
 #: default answered with 413 and the agent reported as a request too large.
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
+
+
+def add_public_route(app: web.Application, operation: str, handler: Handler, *, head: bool = True) -> None:
+    """Bind one declared operation. A GET also answers HEAD unless the service disables it."""
+    route = ROUTES[operation]
+    if route.method == "GET" and head:
+        app.router.add_get(route.path, handler)
+    else:
+        app.router.add_route(route.method, route.path, handler)
 
 
 def service_application(
@@ -30,8 +41,8 @@ def service_application(
     async def health(request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
-    app.router.add_get("/healthz", health)
+    add_public_route(app, "service.get_health", health)
     return app
 
 
-__all__ = ["MAX_REQUEST_BYTES", "service_application"]
+__all__ = ["MAX_REQUEST_BYTES", "add_public_route", "service_application"]
