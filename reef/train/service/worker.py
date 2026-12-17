@@ -89,7 +89,7 @@ from reef.artifact.repository import RegistrationAwareRepositoryBackendFactory, 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError, ReefError
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
-from reef.core.training_request import source_fields, utc_time
+from reef.core.training_request import SourceCounts, source_fields, utc_time
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import (
     ArchiveCheckPayload,
@@ -137,7 +137,7 @@ from reef.observability.base import (
     TrainingExperimentContext,
     TrainingExperimentEvent,
 )
-from reef.protocol.training import JobDataKind, SourceCounts
+from reef.protocol.training import JobDataKind
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 from reef.storage.data.store import DataStore
 from reef.train.component import (

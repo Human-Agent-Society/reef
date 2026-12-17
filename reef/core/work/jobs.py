@@ -29,9 +29,9 @@ from reef.core.messages import (
     read_texts,
 )
 from reef.core.training_jobs import SavedCheckpoint
-from reef.core.training_request import source_fields
+from reef.core.training_request import SourceCounts, source_fields
 from reef.protocol.base import JsonValue
-from reef.protocol.training import JobDataKind, SourceCounts, TrainingSource
+from reef.protocol.training import JobDataKind, TrainingSource
 
 
 def job_id_for(backend: str, start: str, data_identity: object, parameters: Mapping[str, Any]) -> str:

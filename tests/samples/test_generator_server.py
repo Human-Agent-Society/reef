@@ -1126,6 +1126,7 @@ def test_worker_scope_stops_harbor_without_a_shared_registry(tmp_path: Path, mon
 
 def test_generator_contracts_decode_without_a_task_loader():
     from reef.core.http import generator
+    from reef.core.task_document import task_document
     from reef.protocol.samples import generator as values
     from reef.samples.generator import DesignerRequest, OracleResult, TaskGenerationRequest, wire
 
@@ -1136,7 +1137,7 @@ def test_generator_contracts_decode_without_a_task_loader():
     request = DesignerRequest(TaskGenerationRequest((), "compare two rows", asset_files={"table.txt": "a"}))
     body = generator.propose_body(request, scenario="s", generation=1, index=2, tags={}, model=None)
     assert generator.designer_request(body) == ("s", request)
-    document = values.task_document("demo", {"binary": b"\xff"}, {}, {}, ())
+    document = task_document("demo", {"binary": b"\xff"}, {}, {}, ())
     assert generator.task_fields(document)["files"] == {"binary": b"\xff"}
     with pytest.raises(generator.WireError, match="valid base64"):
         generator.task_fields({"name": "demo", "files": {"binary": {"base64": "!"}}})

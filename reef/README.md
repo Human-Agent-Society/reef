@@ -90,10 +90,11 @@ Shared building blocks that the layers above use.
 - **`core/`**: shared data types, snapshot locators and component manifests, config parsing and errors.
   Shared component selection, weight formats, checkpoint progress and model routes live in
   `artifact_selection.py`, `weight_layout.py`, `training_jobs.py` and `serving.py`. `recipe_commands.py` defines command and snapshot API values.
+  `messages.py` validates service messages. `training_request.py` adds resolved sample IDs and client context.
+  `task_document.py` encodes task files for Harbor digests and the generator API.
   - `evaluation/`: rollout execution, evaluation requests, collection results, captured calls and candidate selection.
   - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
     It also provides web server setup, authentication, CORS and error responses.
-  `messages.py` validates service messages. `training_request.py` adds resolved sample IDs and client context.
   - `work/`: internal messages and queue declarations, grouped by domain. `queue.py` defines work items,
     kinds and contracts. Data and the service reference share the index in `catalog.py`.
   - `reports/`: shared report subclasses and loading of configured reports.

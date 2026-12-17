@@ -37,6 +37,7 @@ from reef.harness.harbor.rollouts import (
     call_aborted,
     main,
     rewards_of,
+    rollout_line,
     rollout_reward,
     task_identity,
 )
@@ -696,7 +697,7 @@ def test_refused_model_calls_are_named_in_the_error_whether_or_not_the_rollout_i
     assert ran.reward == 1.0 and ran.receipts == () and ran.report_agent_record_ids == ()
     assert ran.failed_calls == 2
     assert ran.error == "2 model calls failed; the first answered 401: invalid service token"
-    assert ran.as_line()["failed_calls"] == 2
+    assert rollout_line(ran)["failed_calls"] == 2
     assert unrecorded_ran.turns == () and unrecorded_ran.failed_calls == 2
     assert unrecorded_ran.error.startswith("2 model calls failed; the first answered 401")
 

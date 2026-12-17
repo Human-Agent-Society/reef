@@ -10,16 +10,15 @@ from typing import TypedDict
 
 from reef.core.http.routes import Route, check_routes
 from reef.core.records_types import stored_record_artifact_id
+from reef.core.task_document import BINARY_FILE_KEY
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples.generator import (
-    BINARY_FILE_KEY,
     DesignerRequest,
     OracleResult,
     RolloutTurn,
     TaskGenerationRequest,
     TaskRollout,
-    record_document,
 )
 
 HEALTH = Route("GET", "/healthz")
@@ -98,7 +97,7 @@ def designer_request_document(request: DesignerRequest) -> dict[str, object]:
         "turn_limit": request.turn_limit,
         "grounding": request.grounding,
         "experience_text": request.experience_text,
-        "source_records": [record_document(record) for record in request.inputs.source_records],
+        "source_records": [record.to_json() for record in request.inputs.source_records],
         "asset_files": dict(request.inputs.asset_files),
     }
 

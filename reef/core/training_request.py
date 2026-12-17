@@ -14,10 +14,11 @@ from typing import Any, Self
 
 from reef.core.messages import Message, MessageError
 from reef.protocol.base import JsonValue
-from reef.protocol.training import SourceCounts, TrainingSource, command_sets, request_sets
+from reef.protocol.training import TrainingSource, command_sets, request_sets
 from reef.protocol.training.requests import MAX_PARAMETERS_BYTES
 from reef.protocol.training.requests import TrainingRequest as LearningRequest
 
+SourceCounts = tuple[tuple[TrainingSource, int], ...]
 ClientReport = dict[str, str | dict[str, bool]]
 
 

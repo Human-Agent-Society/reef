@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import re
 from collections.abc import Mapping
@@ -73,11 +72,6 @@ class TaskGenerationRequest:
                 raise ValueError("asset_files must contain UTF-8 text") from exc
 
 
-def record_document(record: AgentRecord) -> dict[str, object]:
-    """Keep all source record fields, including the artifact and referenced receipts."""
-    return record.to_json()
-
-
 DIFFICULTIES = ("easy", "medium", "hard")
 DEFAULT_TURN_LIMIT = 12
 SKILL_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
@@ -115,7 +109,7 @@ class DesignerRequest:
         try:
             source_json = json.dumps(
                 {
-                    "source_records": [record_document(record) for record in self.inputs.source_records],
+                    "source_records": [record.to_json() for record in self.inputs.source_records],
                     "asset_files": dict(self.inputs.asset_files),
                 },
                 allow_nan=False,
@@ -217,37 +211,5 @@ class TaskRollout:
         """
         return self.reward is None and bool(self.error)
 
-    def as_line(self) -> dict[str, object]:
-        """The JSON line the command prints for this task."""
-        return {
-            "task": self.name,
-            "reward": self.reward,
-            "receipts": len(self.receipts),
-            "failed_calls": self.failed_calls,
-            "reports": list(self.report_agent_record_ids),
-            "error": self.error,
-        }
 
-
-#: In ``HarborTask.document()``, a binary file is ``{BINARY_FILE_KEY: <its bytes, base64 encoded>}``.
-BINARY_FILE_KEY = "base64"
-
-
-def task_document(
-    name: str,
-    files: Mapping[str, str | bytes],
-    config: Mapping[str, object],
-    metadata: Mapping[str, object],
-    source_agent_record_ids: tuple[str, ...],
-) -> dict[str, object]:
-    """Encode the fields used by the generator and task digest, including tagged binary files."""
-    return {
-        "name": name,
-        "files": {
-            path: content if isinstance(content, str) else {BINARY_FILE_KEY: base64.b64encode(content).decode()}
-            for path, content in files.items()
-        },
-        "config": dict(config),
-        "metadata": dict(metadata),
-        "source_agent_record_ids": list(source_agent_record_ids),
-    }
+__all__ = ["DesignerRequest", "OracleResult", "RolloutTurn", "TaskGenerationRequest", "TaskRollout"]
