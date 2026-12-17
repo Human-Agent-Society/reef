@@ -61,7 +61,7 @@ class Provider(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         Provider.seen.append((self.path, {key.lower(): value for key, value in self.headers.items()}, request))
         if request.get("busy"):
-            self.answer(429, "application/json", b'{"error": {"message": "slow down"}}')
+            self.answer(429, "application/json", b'{"error":{"message":"slow down"}}')
         elif request.get("stream"):
             events = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in CHUNKS) + "data: [DONE]\n\n"
             self.answer(200, "text/event-stream", events.encode())
@@ -176,7 +176,8 @@ def test_a_model_call_reaches_the_binding_and_an_observer_gets_it_whole(provider
     assert calls.notes == [
         ("agent", "hello", False),
         ("agent", "read a.py", False),
-        ("agent", 'bound answered 429: {"error": {"message": "slow down"}}', True),
+        # The note has the refusal as the provider wrote it.
+        ("agent", 'bound answered 429: {"error":{"message":"slow down"}}', True),
     ]
 
     first, second, third = turns.turns
