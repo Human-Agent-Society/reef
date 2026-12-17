@@ -22,10 +22,10 @@ from referencing.jsonschema import DRAFT202012
 
 from reef.core.values import JsonValue
 from reef.data.record_client import record_from_json
-from reef.data.resources import RESOURCES
 from reef.data.tasks import read_tasks, submit_task
 from reef.data.wire import work_item
-from reef.protocol.catalog import CONTRACTS
+from reef.protocol.catalog import CONTRACTS, DATA_ROUTES
+from reef.protocol.http.resources import RESOURCES
 from reef.protocol.inference import SERVING_QUEUE
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
@@ -44,6 +44,17 @@ def schema_validator(path: Path, name: str, registry: Registry) -> Draft202012Va
 
 def validate_runtime(documents: dict[Path, dict[str, JsonValue]], registry: Registry) -> tuple[int, int]:
     """Check collection coverage, actual admission, response decoding and important limits."""
+    documented = {
+        (method.upper(), path)
+        for source, document in documents.items()
+        if source.parent == DIRECTORY
+        for path, item in cast(dict, document.get("paths", {})).items()
+        for method in item
+        if method in {"get", "post", "put", "delete", "patch", "options", "head", "trace"}
+    }
+    registered = {(route.method, route.path) for route, _, _ in DATA_ROUTES}
+    if documented != registered:
+        raise ValueError(f"Runtime routes differ from Data operations: {sorted(documented ^ registered)}")
     resources = {resource.path: (name, resource) for name, resource in RESOURCES.items()}
     covered: set[str] = set()
     example_count = 0

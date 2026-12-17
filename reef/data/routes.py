@@ -22,10 +22,8 @@ from reef.core.values import JsonValue, canonical_json, require_text, strict_jso
 from reef.data.assignments import worker_operation
 from reef.data.client import RevisionConflictError
 from reef.data.records import record_operation
-from reef.data.resources import RESOURCES
 from reef.data.serving import serving_operation
 from reef.data.tasks import (
-    READS,
     TaskNotFoundError,
     check_fields,
     evaluation_results,
@@ -38,8 +36,9 @@ from reef.data.tasks import (
 )
 from reef.data.wire import claim_for, log_line, task_incarnation, task_response, utc_time, work_item
 from reef.execution.workers import SERVICE_NAMES
-from reef.protocol.catalog import CONTRACTS
+from reef.protocol.catalog import CONTRACTS, DATA_ROUTES
 from reef.protocol.evaluation.queues import EVALUATIONS_QUEUE
+from reef.protocol.http.resources import READS, RESOURCE_READS, RESOURCES, ROOT, SERVING_ACTIONS, WORKER_ACTIONS
 from reef.protocol.inference import SERVING_QUEUE
 from reef.protocol.recipe.commands import RECIPE_COMMANDS
 from reef.protocol.samples.queues import RECORD_SELECTION_KIND, SAMPLES_QUEUE
@@ -50,12 +49,6 @@ from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue, WorkRequestConflictError
 
 logger = logging.getLogger(__name__)
-
-WORKER_ACTIONS = ("claims", "start", "heartbeat", "progress", "complete", "fail", "release", "logs")
-PRODUCER_ACTIONS = ("cancel", "retry", "failure-annotation", "metadata")
-SERVING_ACTIONS = ("request", "current-request", "publish", "complete-stop", "recover")
-ROOT = "/internal/v1"
-RESOURCE_READS = ("read", "read-logs", "read-progress", "read-results")
 
 
 class EmptyPollError(ReefError):
@@ -434,30 +427,9 @@ def register_internal_routes(
             return problem(503, "unavailable", "queue storage is unavailable")
         return web.Response(body=encoded, status=status, content_type="application/json")
 
-    def register(method: str, path: str, name: str, action: str) -> None:
-        route = app.router.add_route(method, ROOT + path, handle)
+    for endpoint, name, action in DATA_ROUTES:
+        if name == "records" and dispatcher is None:
+            continue
+        route = app.router.add_route(endpoint.method, endpoint.path, handle)
         operations[route] = (name, action)
         routes.add(route)
-
-    for name, resource in RESOURCES.items():
-        collection = resource.path
-        item = collection + "/{" + resource.id_field + "}"
-        register("POST", collection, name, "submit")
-        register("POST", collection + "/claim", name, "claims")
-        register("GET", item, name, "read")
-        for suffix in ("logs", "progress", "results"):
-            path = collection + "/{evaluation_id}" if name == EVALUATIONS_QUEUE and suffix == "results" else item
-            register("GET", path + "/" + suffix, name, "read-" + suffix)
-        for action in (*READS, "cancel-batch"):
-            register("POST", collection + "/" + action, name, action)
-        for action in (*WORKER_ACTIONS[1:], *PRODUCER_ACTIONS):
-            register("POST", item + "/" + action, name, action)
-    for action in ("retention", "requeue-expired"):
-        register("POST", "/maintenance/" + action, "maintenance", action)
-    for action in SERVING_ACTIONS:
-        register("POST", "/serving/" + action, "serving", action)
-    if dispatcher is not None:
-        register("POST", "/records", "records", "append")
-        register("POST", "/records/batch", "records", "append-batch")
-        register("GET", "/records", "records", "list")
-        register("GET", "/records/{record_id}", "records", "read")

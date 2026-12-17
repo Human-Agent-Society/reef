@@ -22,8 +22,8 @@ import httpx
 
 from reef.core.errors import ReefError
 from reef.core.values import JsonValue, require_integer, require_text, strict_json_object
-from reef.data.resources import RESOURCES, Resource
 from reef.data.wire import log_line, parse_log_line, task_incarnation, utc_time, work_item
+from reef.protocol.http.resources import RESOURCES, ROOT, Resource
 from reef.protocol.training.queues import JOBS_QUEUE
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import (
@@ -129,7 +129,7 @@ class RemoteWorkQueue(WorkQueue):
             raise ValueError("timeout_seconds must be positive and finite")
         if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
             raise ValueError("retries must be a nonnegative integer")
-        self.base_url = url.rstrip("/") + "/internal/v1"
+        self.base_url = url.rstrip("/") + ROOT
         self.retries = retries
         self.lock_queue = lock_queue
         self.claim_lock = threading.Lock()
