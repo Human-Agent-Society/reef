@@ -34,15 +34,13 @@ from reef.data.tasks import (
     submit_task,
     task_list,
 )
-from reef.data.wire import claim_for, log_line, task_incarnation, task_response, utc_time, work_item
+from reef.data.wire import claim_for
 from reef.execution.workers import SERVICE_NAMES
-from reef.protocol.catalog import CONTRACTS, DATA_ROUTES
+from reef.protocol.catalog import CONTRACTS, DATA_ROUTES, data_access
 from reef.protocol.evaluation.queues import EVALUATIONS_QUEUE
+from reef.protocol.http.data import log_line, task_incarnation, task_response, utc_time, work_item
 from reef.protocol.http.resources import READS, RESOURCE_READS, RESOURCES, ROOT, SERVING_ACTIONS, WORKER_ACTIONS
-from reef.protocol.inference import SERVING_QUEUE
-from reef.protocol.recipe.commands import RECIPE_COMMANDS
 from reef.protocol.samples.queues import RECORD_SELECTION_KIND, SAMPLES_QUEUE
-from reef.protocol.scenario import DELETES_QUEUE
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
 from reef.storage.scenario.records import RecordConflictError
@@ -60,48 +58,11 @@ class QueueResponseTooLargeError(ReefError, ValueError):
 
 
 def authorize(role: str, name: str, action: str, body: dict[str, JsonValue]) -> None:
-    """Check role grants before reading a task, looking up a receipt or executing a write."""
-    if action in SERVING_ACTIONS:
-        if action == "current-request":
-            return
-        if action == "request" and role == "control":
-            return
-        if action in ("publish", "complete-stop", "recover") and role == "inference":
-            return
-        raise PermissionError
-    if action == "requeue-expired":
-        return
-    if name == RECIPE_COMMANDS and action == "submit":
-        # Only the public scenario route may admit a command. It checks the snapshot and assigns the ordering key.
-        raise PermissionError
-    if action == "retention":
-        if role == "control":
-            return
-        raise PermissionError
-    contract = CONTRACTS.get(name)
-    if contract is None:
+    """Enforce the operation grant before reading a task, replaying a receipt or writing."""
+    if name not in CONTRACTS and name != "maintenance":
         raise TaskNotFoundError
-    if action in (*READS, *RESOURCE_READS):
-        # Every dispatcher follows scenario deletions, including the non-Control replicas.
-        if role in ("control", *contract.producers, *contract.consumers) or name == DELETES_QUEUE:
-            return
-    elif action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
-        if role in contract.consumers:
-            if name == SAMPLES_QUEUE and action == "claims":
-                for kind in read_texts(body, "operations"):
-                    if (kind == RECORD_SELECTION_KIND) != (role == "control"):
-                        raise PermissionError
-            return
-    elif (
-        (action == "submit" and role in contract.producers)
-        or (action == "metadata" and role == "evaluation" and name == EVALUATIONS_QUEUE)
-        or (action == "cancel" and role == "evaluation" and name == SERVING_QUEUE)
-        or (action in ("cancel", "retry") and role == "control" and name == SERVING_QUEUE)
-        or (role == "control" and role in contract.producers and name != SERVING_QUEUE)
-        or (role == "samples" and action == "metadata" and name == SAMPLES_QUEUE)
-    ):
-        return
-    raise PermissionError
+    if not data_access(role, name, action, body):
+        raise PermissionError
 
 
 def read_task(
@@ -305,7 +266,7 @@ def records_request(
     body: dict[str, JsonValue],
 ) -> bytes:
     """Keep record identity and transaction ownership in the scenario store."""
-    if role != "control":
+    if not data_access(role, "records", action, body):
         raise PermissionError
     if action in ("read", "list"):
         if "record_id" in query:

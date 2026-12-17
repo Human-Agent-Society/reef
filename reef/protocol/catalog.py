@@ -7,11 +7,11 @@ objects by name for dispatch and the ordered tuple for documentation.
 from collections.abc import Mapping
 from types import MappingProxyType
 
+from reef.protocol.base import JsonValue
 from reef.protocol.data import DATA_CONTRACT, DATA_SYNC_CONTRACT
 from reef.protocol.evaluation.queues import EVALUATIONS_CONTRACT
 from reef.protocol.harness import HARNESS_SYNC_CONTRACT
-from reef.protocol.http import check_routes
-from reef.protocol.http.resources import RESOURCES, Resource, operations
+from reef.protocol.http.resources import DATA_ROUTES, RESOURCES, Resource, permitted
 from reef.protocol.inference import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
 from reef.protocol.queue import QueueContract
 from reef.protocol.recipe.commands import RECIPE_COMMAND_CONTRACT
@@ -67,5 +67,11 @@ def check_resources(resources: Mapping[str, Resource]) -> None:
 
 
 check_resources(RESOURCES)
-DATA_ROUTES = tuple(operations())
-check_routes(route for route, _, _ in DATA_ROUTES)
+
+
+def data_access(role: str, name: str, action: str, body: Mapping[str, JsonValue]) -> bool:
+    """Look up the queue grants for a Data action before the service checks the stored item."""
+    return permitted(CONTRACTS, role, name, action, body)
+
+
+__all__ = ["CONTRACTS", "DATA_ROUTES", "QUEUES", "check_resources", "data_access", "queue_index"]

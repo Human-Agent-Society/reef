@@ -19,7 +19,6 @@ from reef.core.messages import (
 from reef.core.values import JsonValue, require_text
 from reef.data.assignments import checked_metadata
 from reef.data.client import RevisionConflictError, check_path_identifier
-from reef.data.wire import closed_fields, optional_time, parse_time, task_incarnation, task_response
 from reef.protocol.catalog import CONTRACTS
 from reef.protocol.data import (
     ARTIFACT_COPY_KIND,
@@ -41,6 +40,7 @@ from reef.protocol.evaluation.queues import (
     rollout_of,
     template_item_id,
 )
+from reef.protocol.http.data import closed_fields, optional_time, parse_time, task_incarnation, task_response
 from reef.protocol.http.resources import RESOURCES
 from reef.protocol.inference import (
     INFERENCE_OWNER_QUEUE,

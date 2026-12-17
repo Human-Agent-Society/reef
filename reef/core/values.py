@@ -7,12 +7,7 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-from reef.protocol.base import JsonValue, require_text
-
-
-def canonical_json(value: object) -> str:
-    """Encode a JSON value with sorted keys, compact separators and unescaped Unicode."""
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+from reef.protocol.base import JsonValue, canonical_json, require_text
 
 
 def require_integer(value: object, name: str, *, minimum: int = 0) -> None:

@@ -10,7 +10,8 @@ import time
 
 from reef.core.messages import read_bool, read_int, read_number, read_object, read_text
 from reef.core.values import JsonValue
-from reef.data.wire import closed_fields, object_value, task_response, verify_claim
+from reef.data.wire import verify_claim
+from reef.protocol.http.data import closed_fields, object_value, task_response
 from reef.protocol.inference import INFERENCE_OWNER_QUEUE, SERVING_QUEUE, ScheduledStop, ServedArtifact, ServePayload
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError

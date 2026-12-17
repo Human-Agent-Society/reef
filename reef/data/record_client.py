@@ -10,7 +10,8 @@ from reef.core.messages import read_bool, read_optional_text, read_text, read_te
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
 from reef.data.client import RemoteWorkQueue
-from reef.data.wire import closed_fields, number_value, object_value, text_value
+from reef.protocol.http.data import closed_fields, number_value, object_value, text_value
+from reef.protocol.http.resources import data_path
 from reef.storage.coordination.work_queue import WorkConflictError
 from reef.storage.scenario.records import RecordAccess, RecordConflictError
 
@@ -47,7 +48,9 @@ class RemoteRecords(RecordAccess):
     def append(self, item: AgentRecord) -> tuple[AgentRecord, bool]:
         """Persist ``item``, returning the stored receipt and whether Data inserted it."""
         try:
-            response = self.queue.request_json("POST", "/records", {"record": item.to_json()}, missing_ok=True)
+            response = self.queue.request_json(
+                "POST", data_path("records", "append"), {"record": item.to_json()}, missing_ok=True
+            )
         except WorkConflictError as error:
             raise RecordConflictError(str(error)) from error
         if response is None:
@@ -61,7 +64,10 @@ class RemoteRecords(RecordAccess):
             raise ValueError("a record batch must not be empty")
         try:
             response = self.queue.request_json(
-                "POST", "/records/batch", {"records": [item.to_json() for item in items]}, missing_ok=True
+                "POST",
+                data_path("records", "append-batch"),
+                {"records": [item.to_json() for item in items]},
+                missing_ok=True,
             )
         except WorkConflictError as error:
             raise RecordConflictError(str(error)) from error
@@ -80,7 +86,7 @@ class RemoteRecords(RecordAccess):
         # Percent-encode dots too: an opaque receipt must never become a URL path traversal.
         encoded_id = quote(record_id, safe="").replace(".", "%2E")
         response = self.queue.request_json(
-            "GET", f"/records/{encoded_id}", params={"scenario": scenario}, missing_ok=True
+            "GET", data_path("records", "read", encoded_id), params={"scenario": scenario}, missing_ok=True
         )
         return None if response is None else object_value(response.get("record"), "record detail")
 
@@ -91,7 +97,7 @@ class RemoteRecords(RecordAccess):
         params: dict[str, str | int] = {"scenario": scenario, "after_sequence": after_sequence, "limit": limit}
         if request_type is not None:
             params["request_type"] = request_type.value
-        response = self.queue.request_json("GET", "/records", params=params, missing_ok=True)
+        response = self.queue.request_json("GET", data_path("records", "list"), params=params, missing_ok=True)
         if response is None:
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         fields = object_value(response, "record page")

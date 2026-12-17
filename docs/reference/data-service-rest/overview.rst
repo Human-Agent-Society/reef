@@ -60,7 +60,7 @@ Where the code lives
   `worker operations <../../../reef/data/assignments.py>`__,
   `serving <../../../reef/data/serving.py>`__ and
   `records <../../../reef/data/records.py>`__ validate business requests.
-  `Resource responses <../../../reef/data/wire.py>`__ define the shared fields.
+  `Resource responses <../../../reef/protocol/http/data.py>`__ define the shared fields.
 * `Service selection <../../../reef/deploy/server/services.py>`__ maps ``--service data``
   to the Data Service. `Server startup <../../../reef/deploy/server/startup.py>`__ opens storage
   and configures each process's clients.
