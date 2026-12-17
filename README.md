@@ -238,9 +238,10 @@ names one: `job-parameters.objective` for weights, and `evolution.method` for a 
 - The recipes and the examples are in the [`recipes/`](recipes/) cookbook of this repository, and do not ship in the
   wheel. The [full catalog](https://reefinfra.ai/docs/user-guide/recipes/) lists every recipe and algorithm, the beta
   ones included.
-- To write a recipe, start from [`recipes/minimal/`](recipes/minimal/) and read
-  [Write a recipe](docs/developer-guide/write-a-recipe.rst). A new training algorithm goes into its backend: read
-  [Write an algorithm](docs/developer-guide/write-an-algorithm.rst).
+- Start with [Python protocols](docs/reference/python-protocols.rst) to try `reef.protocol` without a server.
+  Use [`recipes/minimal/`](recipes/minimal/) to [write a recipe](docs/developer-guide/write-a-recipe.rst),
+  [write an algorithm](docs/developer-guide/write-an-algorithm.rst) or
+  [chain jobs in a recipe program](docs/user-guide/recipes/recipe-programs.rst).
 
 **Recipes**
 

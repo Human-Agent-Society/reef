@@ -406,7 +406,7 @@ installed asynchronous function. Pass its inputs in the run command. For a confi
 ``package.module:Class.run`` and optionally supply the class's ``config``. Each call gets its own inputs and result.
 
 Use only trusted installed modules. The protocol checks requests and replays replies. It does not sandbox
-arbitrary Python code. Run inputs cannot select modules. See `Run a recipe <recipe-classes.rst#run-a-recipe>`__.
+arbitrary Python code. Run inputs cannot select modules. See `Run a recipe <recipe-programs.rst#run-a-recipe>`__.
 
 
 Train one isolated candidate
@@ -499,14 +499,14 @@ including while a recipe waits for a client. Pick one condition.
 - ``{name: fit, inputs: {start: M0, sets: [{name: examples}]}, interval_seconds: 3600}`` starts on the first
   idle poll and then at most once per hour. Missed intervals produce one start.
 
-See `Call another recipe <recipe-classes.rst#call-another-recipe>`__ for a comparison with two settings.
+See `Call another recipe <recipe-programs.rst#call-another-recipe>`__ for a comparison with two settings.
 
 Run without a trainer that updates weights
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Put ``Directed`` on a record-only trainer and send the ``run`` command with ``name: review``.
 This mount allows evaluations. For training, use a weight trainer as in
-`the client example <recipe-classes.rst#directed>`__.
+`the client example <recipe-programs.rst#directed>`__.
 
 .. code:: yaml
 

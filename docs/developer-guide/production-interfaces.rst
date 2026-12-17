@@ -1,9 +1,11 @@
 Production interfaces
 =====================
 
-This page gives the contract of each point where a deployment plugs its own infrastructure into Reef. Read it to
-write a class of your own, or to know what a built-in option guarantees.
-`Run Reef in production <../user-guide/production.rst>`__ is the task guide for the same choices.
+Use this reference to connect a model server, training backend, sandbox or store to Reef.
+For setup instructions, see `Run Reef in production <../user-guide/production.rst>`__.
+
+To define which examples train or how to score a version, start with
+`Python protocols <../reference/python-protocols.rst>`__.
 
 The deployment file, ``serve.yaml`` (`The deployment file <../reference/configuration.rst>`__), holds the setting
 of each plug point except the activation rule. The recipe file holds that one, so each scenario can have its own

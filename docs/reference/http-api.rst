@@ -1,9 +1,11 @@
 HTTP API
 ========
 
-Reef answers model requests in the OpenAI Chat Completions, OpenAI Responses and Anthropic Messages formats, and its
-own operations under ``/reef/*``. This page gives what all endpoints share and where each one is documented. The
-`quickstart <../user-guide/connect-an-agent.rst>`__ sends a first request.
+Use HTTP to call a model, send feedback or manage a deployment. Reef accepts OpenAI Chat Completions,
+OpenAI Responses and Anthropic Messages. Reef-specific operations use ``/reef/*``.
+
+`Connect an agent <../user-guide/connect-an-agent.rst>`__ walks through a request and its report.
+For Python code that processes feedback inside a recipe, see `Python protocols <python-protocols.rst>`__.
 
 Endpoints
 ---------

@@ -1,11 +1,14 @@
 """Replay a recipe program from its inputs and completed action results, with no event loop."""
 
 import asyncio
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Self
 
 import pytest
+import yaml
+from tests.support.guide_code_blocks import code_blocks
 
 import reef.protocol
 from reef.control.recipe.base import Recipe
@@ -14,7 +17,7 @@ from reef.control.recipe.history import action_json
 from reef.control.recipe.program import Program, RunResult, Sequence, advance
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
-from reef.protocol.recipe import Action, RunRecipe, Step, call
+from reef.protocol.recipe import Action, Entry, RunRecipe, Step, call
 
 
 @pytest.mark.unit
@@ -243,6 +246,27 @@ def test_a_sequence_can_return_a_child_value() -> None:
 def test_sequence_checks_the_whole_config_before_execution(config: dict[str, Any]) -> None:
     with pytest.raises(PluginConfigError, match="Sequence"):
         Sequence.from_config(config)
+
+
+@pytest.mark.unit
+def test_documented_program_starts_each_job_from_the_preceding_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    page = (Path(__file__).resolve().parents[3] / "docs/user-guide/recipes/recipe-programs.rst").read_text(
+        encoding="utf-8"
+    )
+    (tmp_path / "two_batches.py").write_text(code_blocks(page, "python")[0], encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    entries = yaml.safe_load(code_blocks(page, "yaml")[0])
+    command = json.loads(code_blocks(page, "json")[0])["arguments"]
+    recipe = Program.load(Entry.from_json(entries[command["name"]]).entrypoint)
+    inputs = command["inputs"]
+    history: list[dict[str, JsonValue]] = []
+    for start, name, artifact in [("M0", "A", "M1"), ("M1", "B", "M2")]:
+        action = advance(recipe, inputs, history)
+        assert action == RunRecipe("fit", {"start": start, "sets": [{"name": name}]})
+        history.append({"action": action_json(action), "result": {"job_id": name, "artifact_id": artifact}})
+    assert advance(recipe, inputs, history) == RunResult({"job_id": "B", "artifact_id": "M2"})
 
 
 @pytest.mark.unit

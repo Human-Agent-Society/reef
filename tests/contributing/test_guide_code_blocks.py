@@ -1,13 +1,9 @@
-"""The guides "Production interfaces" and "Connect an agent" show only code of the repository, and the deployment
-files of the first load.
-
-A code block that is a run of lines of a file cannot go out of date without a failure here. The two deployment
-files of this suite, and the recipe file of the weight deployment, name a class of the repository's test doubles at
-each plug point.
-"""
+"""Run the Python protocol examples and check the source and deployment excerpts in the guides."""
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -46,6 +42,22 @@ ENVIRONMENT = {
     "REEF_RECORD_DATABASE_URL": "postgresql://reef:secret@database.example/reef",
     "REEF_UPSTREAM_API_KEY": "test-key",
 }
+
+
+@pytest.mark.unit
+def test_python_protocol_examples_run_independently_without_site_packages() -> None:
+    page = (REPO_ROOT / "docs/reference/python-protocols.rst").read_text(encoding="utf-8")
+    examples = code_blocks(page, "python")
+    assert examples
+    for example, output in zip(examples, code_blocks(page, "text"), strict=True):
+        result = subprocess.run(
+            [sys.executable, "-E", "-S", "-c", example],
+            cwd=REPO_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert result.stdout == output, example
 
 
 def loaded(name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ServiceSettings:
