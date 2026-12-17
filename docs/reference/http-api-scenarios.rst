@@ -168,7 +168,7 @@ entry of `GET /reef/status <http-api-status.rst#get-reef-status>`__ for each tra
   Check the first entry's ``result`` or ``error`` when the tree ends. The runner then waits for
   another start. ``history`` lists up to ten previous trees, oldest first.
   `Read a recipe run`_ by ID for an older result.
-- While `Directed <../user-guide/recipes/recipe-classes.rst#directed>`__ waits for a client, read
+- While `Directed <../user-guide/recipes/recipe-programs.rst#directed>`__ waits for a client, read
   ``step_options`` for the allowed ``kinds``, ``remaining_steps``, ``remaining_trainings`` and
   ``max_concurrent_rollouts``. A null limit leaves that quantity unrestricted.
   ``status.procedure.procedure.steps`` gives the active call's step summaries. A completed
@@ -444,12 +444,12 @@ beginning. Read the new step number before sending another command.
 **Response:** 200 with ``{scenario, status}``. ``status`` is the recipe's status after the command.
 An accepted command can still be running. Poll the client contract to check its result.
 
-Python command types previously imported from ``reef.protocol.recipe`` now live in
-``reef.core.recipe_commands``. Programs continue to import ``call`` from ``reef.protocol.recipe``.
+With ``reef-infra``, import ``DirectCommand`` and ``CommandReply`` from ``reef.core.recipe_commands``.
+Use ``DirectCommand`` to build the HTTP request and ``CommandReply.from_json`` to read the response.
+Only the `queued route <#queue-a-recipe-command>`__ takes a snapshot version and an idempotency key.
 
-With ``reef-infra``, use ``reef.core.recipe_commands.DirectCommand`` to build this request and
-``reef.core.recipe_commands.CommandReply.from_json`` to read the response. Only the queued route below
-takes a snapshot version and an idempotency key.
+Inside a `recipe program <../user-guide/recipes/recipe-programs.rst>`__, import ``call``
+from ``reef.protocol.recipe`` to request the next action.
 
 **Errors:**
 

@@ -65,33 +65,36 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "getting-started/quickstart.rst",
       "getting-started/concepts.rst",
       "getting-started/installation.rst",
+      "reference/glossary.rst",
     ],
   },
   {
-    title: "Core Guides",
+    title: "Guides",
     files: [
       "user-guide/use-reef.rst",
-      "developer-guide/write-a-recipe.rst",
+      "user-guide/connect-an-agent.rst",
       "user-guide/evolve-your-model.rst",
       "user-guide/evolve-your-harness.rst",
-      "user-guide/connect-an-agent.rst",
-      "user-guide/production.rst",
+      "user-guide/evolve-your-harness-memory.rst",
     ],
   },
   {
-    title: "More Guides",
+    title: "Python API",
     files: [
-      "user-guide/evolve-your-harness-memory.rst",
+      "reference/python-protocols.rst",
+      "developer-guide/write-a-recipe.rst",
       "developer-guide/write-an-algorithm.rst",
-      "developer-guide/production-interfaces.rst",
+      "user-guide/recipes/recipe-classes.rst",
+      "user-guide/recipes/recipe-programs.rst",
+    ],
+  },
+  {
+    title: "Deployment",
+    files: [
+      "user-guide/production.rst",
       "user-guide/operate.rst",
       "concepts/state-model.rst",
-    ],
-  },
-  {
-    // The deployment file: what reef serve reads once.
-    title: "Deployment Reference",
-    files: [
+      "developer-guide/production-interfaces.rst",
       "reference/cli.rst",
       "reference/configuration.rst",
       "reference/configuration-inference.rst",
@@ -107,9 +110,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     title: "Recipes",
     files: [
       "user-guide/recipes.rst",
-      // The recipe file that a scenario mounts, and the classes that a recipe file names
       "user-guide/recipes/recipe-file.rst",
-      "user-guide/recipes/recipe-classes.rst",
       // Methods of Reef's own classes
       "user-guide/recipes/sft.rst",
       "user-guide/recipes/generated-tasks.rst",
@@ -137,9 +138,8 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
-    title: "API Reference",
+    title: "HTTP API",
     files: [
-      "reference/services.rst",
       "reference/http-api.rst",
       "reference/http-api-inference.rst",
       "reference/http-api-records.rst",
@@ -151,18 +151,18 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "reference/http-api-data-items.rst",
       "reference/http-api-data-upload.rst",
       "reference/http-api-status.rst",
-      "reference/glossary.rst",
     ],
   },
   {
     title: "Contributing",
     files: [
       "contributing/codebase-structure.rst",
+      "reference/services.rst",
       "contributing/development.rst",
     ],
   },
   {
-    title: "Proposed Service Protocol",
+    title: "Service API Proposal",
     files: [
       "reference/data-service-rest/overview.rst",
       "reference/data-service-rest/runtime-training.rst",
@@ -639,8 +639,16 @@ const docDescriptions: Partial<Record<string, string>> = {
     "Install the service, GPU training image, or client.",
   "user-guide/use-reef":
     "One workload through the whole loop: call, report, train, serve.",
+  "reference/python-protocols":
+    "Find the reef.protocol types for feedback, samples, jobs, evaluation and recipe calls.",
   "developer-guide/write-a-recipe":
-    "Write a whole recipe, one class for each step of the loop.",
+    "Turn passing runs into training samples and test the recipe offline.",
+  "developer-guide/write-an-algorithm":
+    "Use JobData to assign an advantage to each trajectory and test the loss without a GPU.",
+  "user-guide/recipes/recipe-classes":
+    "Look up the inputs and return values of each recipe method.",
+  "user-guide/recipes/recipe-programs":
+    "Use await call to run named recipes, pass results between steps and resume a run.",
   "user-guide/recipes":
     "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":

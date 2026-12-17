@@ -86,6 +86,12 @@ OpenClaw-RL
 
 A `recipe <../../recipes/openclawrl/README.md>`__ that learns from later conversation turns.
 
+Python protocols
+----------------
+
+The types that recipe and algorithm authors use to describe feedback, training examples, jobs,
+scores and program actions. See `reef.protocol <python-protocols.rst>`__ for examples.
+
 Receipt
 -------
 
