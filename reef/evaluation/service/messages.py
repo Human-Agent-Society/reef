@@ -32,8 +32,11 @@ from reef.core.messages import (
 from reef.core.values import require_text
 from reef.evaluation.service.harnesses import TreeHarness, agent_harness
 from reef.execution.sandbox.prepared_images import PreparedImage, prepared_images_from_json
+from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND
 from reef.storage.coordination.work_queue import JsonValue
 
+#: The queue of evaluations and their rollouts.
+EVALUATIONS_QUEUE = "evaluations"
 #: The kind of the item of one rollout.
 EVALUATION_ROLLOUT_KIND = "evaluation_rollout"
 #: The kind of the item that builds the sandbox templates of one task of an evaluation on e2b.
@@ -210,6 +213,19 @@ def rollout_item_id(evaluation_id: str, task_index: int, repeat: int) -> str:
     return f"{EVALUATION_ROLLOUT_KIND}:{evaluation_id}:{task_index:05d}:{repeat:05d}"
 
 
+def candidate_item_id(rollout_id: str, attempt: int) -> str:
+    """Keep the attempt out of the payload so that rollouts can share a successful candidate start."""
+    return f"{SERVE_ARTIFACT_KIND}:{rollout_id}:{attempt}"
+
+
+def candidate_rollout(item_id: str) -> tuple[str, int] | None:
+    """Return the requesting rollout and attempt. Older serve items have random IDs with no rollout."""
+    if not item_id.startswith(f"{SERVE_ARTIFACT_KIND}:{EVALUATION_ROLLOUT_KIND}:"):
+        return None
+    rollout_id, attempt = item_id.removeprefix(f"{SERVE_ARTIFACT_KIND}:").rsplit(":", 1)
+    return rollout_id, int(attempt)
+
+
 def template_item_id(evaluation_id: str, task_index: int) -> str:
     """The ID of the template item of task ``task_index`` of an evaluation."""
     return f"{TASK_TEMPLATE_KIND}:{evaluation_id}:{task_index:05d}"
@@ -363,6 +379,7 @@ class TaskTemplateResult(Message):
 
 
 __all__ = [
+    "EVALUATIONS_QUEUE",
     "EVALUATION_ROLLOUT_KIND",
     "PREPARED_DIGEST_RESULT",
     "PREPARED_IMAGES_RESULT",
@@ -370,6 +387,8 @@ __all__ = [
     "EvaluationRollout",
     "RolloutResult",
     "TaskTemplateResult",
+    "candidate_item_id",
+    "candidate_rollout",
     "item_position",
     "rollout_item_id",
     "template_item_id",

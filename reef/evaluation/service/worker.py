@@ -41,7 +41,6 @@ import random
 import tempfile
 import threading
 import time
-import uuid
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,10 +55,12 @@ from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_o
 from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.evaluation.service.messages import (
     EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_QUEUE,
     TASK_TEMPLATE_KIND,
     EvaluationRollout,
     RolloutResult,
     TaskTemplateResult,
+    candidate_item_id,
     template_item_id,
 )
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
@@ -89,8 +90,6 @@ from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseL
 
 logger = logging.getLogger(__name__)
 
-#: The queue of evaluations and their rollouts.
-EVALUATIONS_QUEUE = "evaluations"
 #: The metadata of a rollout item that counts the agent calls of each attempt: the attempt, as a decimal string, to the
 #: number of agent calls that its worker captured (``RolloutCalls``). The worker writes it before the attempt ends; the
 #: calls can still be on their way to the data store then (``agent_calls_kept``).
@@ -558,7 +557,9 @@ class EvaluationRolloutWorker(QueueWorker):
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
 
-    def served_candidate(self, rollout: EvaluationRollout, lease_lost: threading.Event) -> ServedArtifact | None:
+    def served_candidate(
+        self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
+    ) -> ServedArtifact | None:
         """Ask inference to serve the candidate of ``rollout``, wait until it is ready, and return the value that
         reaches it: None for a runtime with no address. Raise ``ReefError`` when inference fails or takes too long, so
         that the rollout fails and does not score 0.
@@ -566,7 +567,7 @@ class EvaluationRolloutWorker(QueueWorker):
         The serve items of one candidate run one at a time, in order: the rollouts of an evaluation wait for one start
         and do not fill each serving slot of inference with the same start. A rollout that stops waiting cancels its
         item, so that inference does not start the candidate for a rollout that is gone."""
-        item_id = f"{SERVE_ARTIFACT_KIND}:{uuid.uuid4().hex}"
+        item_id = candidate_item_id(rollout.item_id(), attempt)
         candidate = ServeArtifactRequest(
             ArtifactSelection.from_dict(rollout.selection),
             rollout.component,
@@ -660,7 +661,7 @@ class EvaluationRolloutWorker(QueueWorker):
                         f"task {rollout.task_name!r} needs {', '.join(tools)}, which adapter {rollout.tree.adapter!r} "
                         "does not give its agent"
                     )
-            served = self.served_candidate(rollout, lease_lost)
+            served = self.served_candidate(rollout, lease_lost, attempt)
             # A tree in a remote environment reaches the capture proxy through the bridge, on loopback (RFC #986).
             bridged = rollout.tree is not None and rollout.sandbox != "docker"
             calls = RolloutCalls(self.endpoints, rollout, attempt, self.pending_calls)
