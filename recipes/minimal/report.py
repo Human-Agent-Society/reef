@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from reef.core.reports import Report
+from reef.protocol.reports import Report
 
 
 @dataclass(frozen=True)

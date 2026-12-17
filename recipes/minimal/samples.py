@@ -9,8 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from reef.core.config import config_option
-from reef.core.job_data import Sample
 from reef.core.plugins import PluginSettings
+from reef.protocol.samples import Sample
 from reef.samples import ReportContext, ReportSamples, SkippedReport
 
 

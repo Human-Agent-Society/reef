@@ -28,6 +28,35 @@ def test_core_package_exports_protocol_and_record_types() -> None:
 
 
 @pytest.mark.unit
+def test_extension_types_are_identical_at_runtime_and_in_author_imports() -> None:
+    from reef.core import evaluation, reports, weight_layout
+    from reef.core.evaluation import selection
+    from reef.core.reports import base
+    from reef.inference import interfaces
+    from reef.protocol import artifact, inference
+    from reef.protocol import reports as report_types
+    from reef.protocol import samples, weights
+    from reef.protocol.evaluation import selection as rules
+    from reef.protocol.training import job_data, jobs
+    from reef.samples import base as stage
+    from reef.train import component
+
+    assert reef.Report is reports.Report is base.Report is report_types.Report
+    assert reef.ReportValidationError is report_types.ReportValidationError
+    assert evaluation.Evaluation is selection.Evaluation is rules.Evaluation
+    assert evaluation.VersionScores is rules.VersionScores
+    assert reef.CandidateSelector is rules.CandidateSelector
+    assert stage.SampleResult is samples.SampleResult
+    assert stage.SampleStatus is samples.SampleStatus
+    assert interfaces.InferenceBackend is inference.InferenceBackend
+    assert interfaces.WeightFiles is weight_layout.WeightFiles is weights.WeightFiles
+    assert weight_layout.WEIGHT_LAYOUTS is artifact.WEIGHT_LAYOUTS
+    assert component.JobStatus is jobs.JobStatus
+    assert component.SavedCheckpoint is jobs.SavedCheckpoint
+    assert stage.JobOutcome is job_data.JobOutcome
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("module", ["reef.headers", "reef.runtime", "reef.wire"])
 def test_non_public_modules_are_not_shipped(module: str) -> None:
     assert importlib.util.find_spec(module) is None

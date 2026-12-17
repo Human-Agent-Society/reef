@@ -88,20 +88,21 @@ The features: samples, training, evaluation, serving and agents.
 Shared building blocks that the layers above use.
 
 - **`core/`**: shared data types, snapshot locators and component manifests, config parsing and errors.
-  - `evaluation/`: data types of evaluations: scores, requests, the base class of a recipe's `evaluation`, and model calls.
+  - `evaluation/`: rollout execution contracts and compatibility imports for evaluation authors.
   - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
     It also provides web server setup, authentication, CORS and error responses.
   - `work/`: internal messages and queue declarations, grouped by domain. `queue.py` defines work items,
     kinds and contracts. Data and the service reference share the index in `catalog.py`.
-  - `reports/`: data types of feedback reports.
+  - `reports/`: shared report subclasses and loading of configured reports.
   - `tasks/`: data types of Harbor tasks.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
 - **`protocol/`**: contracts for installed programs and API callers. These modules import only each other
-  and the standard library. `records.py` and `headers.py` describe recorded requests and reports.
-  `artifact.py`, `weights.py` and `inference.py` describe component selection, weight formats and served models.
-  - `evaluation/`: policy inputs, evaluations, collection results, model calls and scores.
+  and the standard library. `records.py` and `headers.py` describe recorded requests. `reports.py` defines
+  the `Report` base class, its validation rules and its schema.
+  `artifact.py`, `weights.py` and `inference.py` define component selection, saved weights and `InferenceBackend`.
+  - `evaluation/`: policy inputs, collection results, model calls, scores and acceptance rules.
   - `recipe/`: entries, awaitable calls, results, commands and public snapshots.
-  - `samples/`: trajectories, tasks and generator requests and results.
+  - `samples/`: trajectories, tasks, sample stage results and generator inputs and outputs.
   - `training/`: input selectors, requests, job data, checkpoints and job status.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: commit records, recovery and record access for one scenario.

@@ -5,7 +5,7 @@ recipe's ``evaluation``: it reads the scores of a new version (``VersionScores``
 the version. A publication policy of a harness recipe and an activation rule of a weight recipe are both
 evaluations; training on tasks assembles the same rollouts into samples.
 
-The scores, collection, requests and calls modules re-export values from ``reef.protocol.evaluation``.
+The scores, selection, collection, requests and calls modules re-export values from ``reef.protocol.evaluation``.
 
 - ``scores`` groups and averages rollout scores.
 - ``collection`` holds the collection that an evaluation runs on.
@@ -25,17 +25,6 @@ from reef.core.evaluation.policy import (
     PolicyModel,
     RolloutRequest,
     RolloutRunner,
-)
-from reef.core.evaluation.selection import (
-    EVALUATION_SIDES,
-    CandidateEvaluationPlugin,
-    CandidateEvaluator,
-    CandidateSelector,
-    Evaluation,
-    EvaluationResult,
-    SelectionDecision,
-    UpdateCandidate,
-    VersionScores,
 )
 from reef.protocol.evaluation.calls import (
     CALLERS,
@@ -68,6 +57,17 @@ from reef.protocol.evaluation.scores import (
     mean_benchmark_score,
     mean_score,
     pair_rollouts,
+)
+from reef.protocol.evaluation.selection import (
+    EVALUATION_SIDES,
+    CandidateEvaluationPlugin,
+    CandidateEvaluator,
+    CandidateSelector,
+    Evaluation,
+    EvaluationResult,
+    SelectionDecision,
+    UpdateCandidate,
+    VersionScores,
 )
 
 __all__ = [

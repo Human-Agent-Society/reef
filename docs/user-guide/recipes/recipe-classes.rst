@@ -44,7 +44,7 @@ Report
 .. code:: text
 
    @dataclass(frozen=True)
-   class Report:                                  # reef/core/reports/base.py
+   class Report:                                  # reef/protocol/reports.py
        def validate(self) -> None                 # optional: rules between fields
 
 A subclass is a frozen dataclass. Each field is one field of the report body:
@@ -115,7 +115,7 @@ Samples
      - The report's ``score``. Raises ``ValueError`` when the report has no finite score, which fails the item of
        the report
 
-``Sample`` is ``TrajectorySample | TaskSample`` (`job_data.py <../../../reef/core/job_data.py>`__):
+``Sample`` is ``TrajectorySample | TaskSample`` (`samples <../../../reef/protocol/samples/__init__.py>`__):
 
 .. list-table::
    :header-rows: 1
@@ -204,7 +204,7 @@ Jobs
   subclass only ``PluginSettings`` refuse ``recipe.jobs.job-samples`` as an unknown field.
 - ``recipe.jobs.job-samples`` sets how many samples start a job.
 
-``JobData`` (`job_data.py <../../../reef/core/job_data.py>`__): ``data_id``, the job's ID, and ``samples``, the samples
+``JobData`` (`job_data.py <../../../reef/protocol/training/job_data.py>`__): ``data_id``, the job's ID, and ``samples``, the samples
 that the job trains.
 
 Algorithm
@@ -344,7 +344,7 @@ Evaluation
 
 .. code:: text
 
-   class Evaluation:                              # reef/core/evaluation/selection.py
+   class Evaluation:                              # reef/protocol/evaluation/selection.py
        sides: tuple[str, ...] = ("candidate",)
        def accepts(self, scores: VersionScores) -> bool
 
@@ -397,7 +397,7 @@ A harness recipe's training job calls ``accepts(scores)`` of the recipe's ``eval
 method, and keeps the tree when it returns True. The activation rule then decides, as in the last row, whether the
 kept version serves.
 
-``VersionScores`` (`selection.py <../../../reef/core/evaluation/selection.py>`__):
+``VersionScores`` (`selection.py <../../../reef/protocol/evaluation/selection.py>`__):
 
 .. list-table::
    :header-rows: 1

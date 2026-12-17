@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from reef.protocol.artifact import WEIGHT_LAYOUTS, WeightLayout
@@ -70,3 +71,24 @@ class ArtifactFormat:
         if not isinstance(modules, (list, tuple)):
             raise ValueError("a artifact format's adapter_target_modules is a list of module names")
         return cls(value["layout"], value.get("adapter_rank"), tuple(modules))
+
+
+@dataclass(frozen=True)
+class WeightFiles:
+    """Saved weights as files, for the serving engines to load.
+
+    ``path`` is a directory on the control plane's node. ``layout`` names what
+    it holds: ``"full"`` is a Hugging Face checkpoint of every model weight,
+    and ``"adapter"`` is a PEFT adapter directory. The serving runtimes in
+    ``reef.inference.serving`` make the values from a published snapshot and pass
+    them to ``InferenceBackend.load_weight_files``.
+    """
+
+    path: Path
+    layout: WeightLayout
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, Path):
+            raise TypeError("weight files path must be a Path")
+        if self.layout not in WEIGHT_LAYOUTS:
+            raise ValueError(f"weight files layout must be full or adapter, got {self.layout!r}")

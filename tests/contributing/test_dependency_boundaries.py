@@ -697,6 +697,7 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-S",
             "-c",
             "import importlib, pkgutil, reef.protocol, sys; "
+            "from reef import AgentRecord, CandidateSelector, ReefError, Report, ReportValidationError, RequestType; "
             "modules = pkgutil.walk_packages(reef.protocol.__path__, 'reef.protocol.'); "
             "[importlib.import_module(m.name) for m in modules]; "
             "loaded = {m for m in sys.modules if m.startswith('reef.')}; "
@@ -737,6 +738,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.protocol.evaluation",
             "reef.protocol.inference",
             "reef.protocol.headers",
+            "reef.protocol.reports",
             "reef.protocol.recipe",
             "reef.protocol.records",
             "reef.protocol.base",
@@ -956,6 +958,11 @@ def test_record_to_sample_stage_depends_only_on_contracts_below_training() -> No
     allowed = (
         "reef.core",
         "reef.execution.jobs",
+        "reef.protocol.samples.Sample",
+        "reef.protocol.samples.SampleResult",
+        "reef.protocol.samples.SampleStatus",
+        "reef.protocol.samples.TrajectorySample",
+        "reef.protocol.training.job_data.JobOutcome",
         "reef.samples.context",
         "reef.samples",
     )

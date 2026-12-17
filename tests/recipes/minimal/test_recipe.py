@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from reef.core.reports import ReportValidationError
+from reef.protocol.reports import ReportValidationError
 from reef.testing import OfflinePipeline
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "minimal" / "examples" / "tinker"

@@ -6,6 +6,7 @@ import dataclasses
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from pathlib import Path
 from typing import Any, get_args
 
@@ -172,6 +173,42 @@ class TaskSample:
 #: ``JobData.samples`` holds them.
 Sample = TrajectorySample | TaskSample
 SAMPLE_KINDS: tuple[SampleKind, ...] = get_args(SampleKind)
+
+
+class SampleStatus(Enum):
+    """What the stage made of a record set. The status settles all records of the set together."""
+
+    #: The set has one or more samples. Its records wait in one record set unit until the pipeline stores them.
+    READY = "ready"
+    #: The set has no sample and cannot train. The stage ends its records.
+    SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class SampleResult:
+    """The samples made from one record set, and what the stage does with the set.
+
+    Values: a ``READY`` result holds one or more samples. A ``SKIPPED`` result holds no sample. The constructor
+    checks both.
+    Purpose: ``Samples.make_samples`` returns it, and ``SampleStage.form`` reads it.
+    """
+
+    status: SampleStatus
+    samples: tuple[Sample, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (self.status is SampleStatus.READY) != bool(self.samples):
+            raise ValueError("a READY result holds one or more samples, and a SKIPPED result holds no sample")
+
+    @classmethod
+    def ready(cls, samples: tuple[Sample, ...]) -> SampleResult:
+        """The set trains as ``samples``."""
+        return cls(SampleStatus.READY, samples)
+
+    @classmethod
+    def skipped(cls) -> SampleResult:
+        """The set cannot train. The stage ends its records."""
+        return cls(SampleStatus.SKIPPED)
 
 
 def check_record_ids(record_ids: tuple[str, ...]) -> None:
