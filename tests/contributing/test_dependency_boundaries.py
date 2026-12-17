@@ -298,7 +298,7 @@ def test_http_app_requires_dispatcher_without_selecting_storage() -> None:
 
 def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> None:
     allowed_domains = {
-        "reef.storage.scenario.commits": ("reef.core",),
+        "reef.storage.scenario.commits": ("reef.protocol.commits", "reef.protocol.snapshot.SnapshotRef"),
         "reef.storage.data.tasks": ("reef.core",),
         "reef.storage.durable_files": (),
         "reef.storage.data.segments": ("reef.core", "reef.storage.durable_files"),
@@ -702,7 +702,7 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "from reef.protocol.catalog import QUEUES, CONTRACTS; "
             "from reef.protocol.http import data, generator, headers, public, records, remote, scenarios; "
             "from reef.protocol.evaluation import calls, requests; "
-            "from reef.protocol import snapshot, components; "
+            "from reef.protocol import snapshot, components, commits; "
             "assert all(m.startswith('reef.protocol') for m in set(sys.modules) - before if m.startswith('reef.')); "
             "assert tuple(CONTRACTS.values()) == QUEUES; "
             "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', "
@@ -733,6 +733,8 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
         ),
         "storage": (
             "reef.core",
+            "reef.protocol.commits",
+            "reef.protocol.snapshot.SnapshotRef",
             "reef.protocol.data",
             "reef.protocol.base",
             "reef.protocol.inference",

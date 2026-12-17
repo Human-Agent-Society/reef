@@ -97,6 +97,7 @@ Shared building blocks that the layers above use.
   field readers. `catalog.py` lists the queues defined with the types in `queue.py`. `data.py` defines data transfers,
   artifact copies and scenario syncs. `harness.py` defines file sync requests and results. `scenario.py`
   defines deletion requests and cleanup results. `artifact.py` defines component selections.
+  `commits.py` defines scenario registration metadata and commit records.
   `snapshot.py` defines locators, root sources and the artifact manifest. `components.py` defines the component manifest.
   `inference.py` defines serving requests, routes and inference ownership. `records.py` defines records and their receipts.
   Protocol modules import only the standard library and each other.
