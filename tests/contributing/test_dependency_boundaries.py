@@ -256,7 +256,6 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
                 "reef.storage.data.artifact_items",
                 "reef.storage.coordination.contracts",
                 "reef.storage.coordination.control_lease",
-                "reef.storage.coordination.recipe_commands",
                 "reef.storage.coordination.store",
                 "reef.storage.data.store",
                 "reef.storage.data.items",
@@ -682,7 +681,13 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
 def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
     allowed = {
         "core": ("reef.core", "reef.protocol.base", "reef.protocol.message", "reef.protocol.training"),
-        "storage": ("reef.core", "reef.protocol.queue", "reef.storage"),
+        "storage": (
+            "reef.core",
+            "reef.protocol.queue",
+            "reef.protocol.recipe.commands",
+            "reef.protocol.recipe.snapshot",
+            "reef.storage",
+        ),
         "execution/sandbox": (
             "reef.core",
             "reef.execution.lifecycle",

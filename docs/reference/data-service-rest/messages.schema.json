@@ -2372,7 +2372,7 @@
         "expected_recipe_sha256"
       ],
       "additionalProperties": false,
-      "x-source": "reef/storage/coordination/recipe_commands.py#L26"
+      "x-source": "reef/protocol/recipe/commands.py#L34"
     },
     "RecipeCommandResult": {
       "oneOf": [
@@ -2426,7 +2426,7 @@
           "additionalProperties": false
         }
       ],
-      "x-source": "reef/storage/coordination/recipe_commands.py#L91"
+      "x-source": "reef/protocol/recipe/commands.py#L94"
     },
     "ScenarioCleanupResult": {
       "oneOf": [

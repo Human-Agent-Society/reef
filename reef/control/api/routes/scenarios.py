@@ -16,6 +16,7 @@ from reef.core.http.auth import holds_service_token
 from reef.core.http.payload import read_object
 from reef.core.records_types import RequestType
 from reef.inference.api.service import TrafficWeights
+from reef.protocol.recipe.commands import COMMANDS_PATH, DirectCommand
 from reef.storage.data.metadata import check_owner
 from reef.train.service.worker import cancel_scenario_job
 
@@ -284,23 +285,13 @@ def register_scenario_writes(
         return web.json_response({"scenario": scenario})
 
     async def give_recipe_command(request: web.Request) -> web.Response:
-        payload = await read_object(request)
-        unknown = sorted(set(payload) - {"command", "arguments", "component"})
-        if unknown:
-            raise ValueError(f"unknown keys {unknown}: expected command, arguments, component")
-        command, arguments, component = payload.get("command"), payload.get("arguments", {}), payload.get("component")
-        if not isinstance(command, str) or not command:
-            raise ValueError("command must be a non-empty string")
-        if not isinstance(arguments, dict):
-            raise ValueError("arguments must be an object")
-        if component is not None and (not isinstance(component, str) or not component):
-            raise ValueError("component must be a non-empty string")
+        command = DirectCommand.from_json(await read_object(request))
         answer = await asyncio.to_thread(
             request_handling.dispatcher.give_recipe_command,
             request.match_info["scenario"],
-            command,
-            arguments,
-            component,
+            command.command,
+            command.arguments,
+            command.component,
         )
         return web.json_response(answer)
 
@@ -386,7 +377,7 @@ def register_scenario_writes(
     app.router.add_post("/reef/scenarios/{scenario}/restore", restore_selection)
     app.router.add_post("/reef/scenarios/{scenario}/train-from", train_from_artifact)
     app.router.add_post("/reef/scenarios/{scenario}/redeploy", redeploy_scenario)
-    app.router.add_post("/reef/scenarios/{scenario}/recipe/commands", give_recipe_command)
+    app.router.add_post("/reef/scenarios/{scenario}" + COMMANDS_PATH, give_recipe_command)
     app.router.add_get("/reef/scenarios/{scenario}/recipe/runs", read_recipe_run)
     app.router.add_get("/reef/scenarios/{scenario}/recipe/runs/{run_id}", read_recipe_run)
     app.router.add_post("/reef/scenarios/{scenario}/jobs/{job_id}/cancel", cancel_job)

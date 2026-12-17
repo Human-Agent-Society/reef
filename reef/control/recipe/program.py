@@ -21,7 +21,7 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import Checkpoint, Invocation
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_text
-from reef.protocol.recipe import Action, RunResult, Step, action_json, call, json_copy
+from reef.protocol.recipe import Action, HistoryEntry, RunResult, Step, action_json, call, json_copy
 
 
 @dataclass(frozen=True)
@@ -134,12 +134,10 @@ def advance(
                 raise ValueError("a recipe program can only suspend at a protocol call")
             if index == len(history):
                 return request
-            entry = history[index]
-            if not isinstance(entry, dict) or entry.keys() != {"action", "result"}:
-                raise ValueError(f"history entry {index} must have an action and a result")
-            if canonical_json(json_copy(entry["action"])) != canonical_json(action_json(request)):
+            entry = HistoryEntry.from_json(history[index])
+            if canonical_json(action_json(entry.action)) != canonical_json(action_json(request)):
                 raise ValueError(f"the requested action differs from history at index {index}")
-            result = json_copy(entry["result"])
+            result = entry.result
             index += 1
     finally:
         coroutine.close()

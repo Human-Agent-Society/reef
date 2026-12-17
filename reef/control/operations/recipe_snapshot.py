@@ -9,7 +9,7 @@ from reef.control.operations.tasks import opened_task_store
 from reef.control.trainers.pipeline import RECIPE_STATE_STORE_NAME
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.values import JsonValue
-from reef.storage.coordination.recipe_commands import RecipeCommandResult
+from reef.protocol.recipe import RecipeCommandResult, RecipeRevision, RecipeSnapshot
 from reef.storage.scenario.store import recipe_sha256
 from reef.storage.sql.scenario.recipe_journal import read_journal
 from reef.storage.sql.scenario.tasks import SQLTaskStore
@@ -39,9 +39,12 @@ def read_command_receipt(
 def read_snapshot(dispatcher: Dispatcher, scenario: str, component: str | None = None) -> dict[str, JsonValue] | None:
     """Return a snapshot with its version and time. A lease change makes it stale until Control reloads it."""
     snapshot = read_entry(dispatcher, scenario, component, "snapshot")
-    if snapshot is None or snapshot["recipe_sha256"] != recipe_sha256(dispatcher.stored_settings(scenario).recipe):
+    if snapshot is None:
         return None
-    epoch = snapshot.pop("epoch")
+    revision = RecipeRevision.from_json(snapshot)
+    if revision.recipe_sha256 != recipe_sha256(dispatcher.stored_settings(scenario).recipe):
+        return None
+    epoch = snapshot["epoch"]
     lease = dispatcher.coordination.control_lease.current()
-    snapshot["stale"] = lease is None or lease.number != epoch or lease.expires_at <= time.time()
-    return snapshot
+    stale = lease is None or lease.number != epoch or lease.expires_at <= time.time()
+    return RecipeSnapshot(revision, stale).to_json()

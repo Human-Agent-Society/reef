@@ -13,12 +13,18 @@ from reef.control.operations.recipe_snapshot import read_command_receipt, read_s
 from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError, ServiceUnavailableError
 from reef.core.http.payload import read_object
 from reef.core.values import JsonValue, canonical_json, require_text
-from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RECIPE_COMMANDS, RecipeCommand
+from reef.protocol.recipe.commands import (
+    COMMAND_QUEUE_PATH,
+    MAX_COMMAND_BYTES,
+    RECIPE_COMMAND,
+    RECIPE_COMMANDS,
+    SNAPSHOT_PATH,
+    CommandStatus,
+    CommandSubmission,
+)
 from reef.storage.coordination.work_queue import HELD_STATES, WorkConflictError
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
-# Reserve space for the assignment envelope and the result in the remote worker's 64 MiB transport.
-MAX_COMMAND_BYTES = 4 * 1024 * 1024
 MAX_PENDING_COMMANDS = 32
 
 
@@ -27,15 +33,10 @@ def enqueue_command(dispatcher: Dispatcher, scenario: str, body: dict[str, JsonV
     queue = dispatcher.queue
     if not isinstance(queue, SQLWorkQueue):
         raise ServiceUnavailableError("recipe commands require the Data service's SQL work queue")
-    body = body.copy()
-    key = require_text(body.pop("idempotency_key", None), "idempotency_key")
-    if len(key) > 256:
-        raise ValueError("idempotency_key must be at most 256 characters")
-    # Lookup mode changes admission only. The original payload must still match the retained fingerprint.
-    replay_only = body.pop("replay_only", False)
-    if not isinstance(replay_only, bool):
-        raise ValueError("replay_only must be a boolean")
-    payload = RecipeCommand.from_json(body)
+    submission = CommandSubmission.from_json(body)
+    key = submission.idempotency_key
+    replay_only = submission.replay_only
+    payload = submission.payload
     encoded = canonical_json(payload.to_json()).encode()
     if len(encoded) > MAX_COMMAND_BYTES:
         raise RequestStatusError(
@@ -67,13 +68,13 @@ def enqueue_command(dispatcher: Dispatcher, scenario: str, body: dict[str, JsonV
                 RECIPE_COMMANDS, command_id, scenario, RECIPE_COMMAND.kind, payload, serial_key=scenario
             )
         )
-        return {"command_id": command_id, "status": "queued"}
+        return CommandStatus(command_id, "queued").to_json()
 
     try:
         reply, _ = queue.request_transaction(
             principal,
             "POST",
-            "/recipe/commands/queue",
+            COMMAND_QUEUE_PATH,
             key,
             fingerprint,
             admit,
@@ -100,19 +101,17 @@ def command_status(dispatcher: Dispatcher, scenario: str, command_id: str) -> di
         or dispatcher.registry.was_deleted(scenario)
     ):
         raise MissingResourceError("unknown recipe command")
-    reply: dict[str, JsonValue] = {"command_id": command_id}
     decision = RECIPE_COMMAND.result_of(item)
     if decision is None and item.attempt_count:
         # A commit survives loss of the queue acknowledgement, even on the last allowed attempt.
         decision = read_command_receipt(dispatcher, scenario, item.id, RECIPE_COMMAND.payload_of(item).component)
     if decision is None:
         if item.state == "failed":
-            # A worker exception can contain SQL parameters or private inputs.
-            return {**reply, "status": "failed", "error": "Control could not complete the recipe command"}
-        return {**reply, "status": "processing" if item.state in HELD_STATES else "queued"}
-    if decision.result is not None and decision.result["scenario"] != scenario:
+            return CommandStatus(command_id, "failed").to_json()
+        return CommandStatus(command_id, "processing" if item.state in HELD_STATES else "queued").to_json()
+    if not decision.matches_scenario(scenario):
         raise ServiceUnavailableError("the recipe command result does not match its scenario")
-    return {**reply, "status": "applied" if decision.result is not None else "rejected", **decision.to_json()}
+    return CommandStatus(command_id, decision).to_json()
 
 
 def register_recipe_command_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -139,6 +138,7 @@ def register_recipe_command_routes(app: web.Application, *, request_handling: Re
         )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
-    app.router.add_get("/reef/scenarios/{scenario}/recipe/snapshot", snapshot)
-    app.router.add_post("/reef/scenarios/{scenario}/recipe/commands/queue", submit)
-    app.router.add_get("/reef/scenarios/{scenario}/recipe/commands/queue/{command_id}", status)
+    scenario_path = "/reef/scenarios/{scenario}"
+    app.router.add_get(scenario_path + SNAPSHOT_PATH, snapshot)
+    app.router.add_post(scenario_path + COMMAND_QUEUE_PATH, submit)
+    app.router.add_get(scenario_path + COMMAND_QUEUE_PATH + "/{command_id}", status)

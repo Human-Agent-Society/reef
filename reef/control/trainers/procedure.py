@@ -14,8 +14,9 @@ from reef.control.recipe.interface import (
 from reef.control.recipe.interface.decisions import decision_from_json
 from reef.control.recipe.runs import RUNS_KEY, RunState, call_id_for
 from reef.core.values import JsonValue
+from reef.protocol.recipe.commands import RECIPE_COMMAND, RecipeCommandResult
+from reef.protocol.recipe.snapshot import RecipeRevision
 from reef.storage.coordination.control_lease import ControlLease
-from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RecipeCommandResult
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.sql.scenario.recipe_journal import RecipeJournal, open_journal, read_journal
@@ -51,10 +52,11 @@ class ProcedureTransitions:
 
     def __init__(self, journal: RecipeJournal) -> None:
         self.journal = journal
-        snapshot = read_journal(journal.store, "snapshot")
-        self.version: int = 0 if snapshot is None else snapshot["version"]
-        self.same_mount = snapshot is not None and snapshot["recipe_sha256"] == journal.digest
-        self.initial_state: JsonValue = None if snapshot is None else snapshot["state"]
+        document = read_journal(journal.store, "snapshot")
+        snapshot = None if document is None else RecipeRevision.from_json(document)
+        self.version: int = 0 if snapshot is None else snapshot.version
+        self.same_mount = snapshot is not None and snapshot.recipe_sha256 == journal.digest
+        self.initial_state: JsonValue = None if snapshot is None else snapshot.state
         self.restoring = True
         self.invalid = False
         self.reply: RecipeCommandResult | None = None
@@ -115,7 +117,5 @@ class ProcedureTransitions:
         self.restoring = False
         self.same_mount = True
         if item is not None:
-            self.reply = RecipeCommandResult(
-                self.version, result={"scenario": item.scenario, "status": {"procedure": state}}
-            )
+            self.reply = RecipeCommandResult.applied(self.version, item.scenario, state)
         return tuple(remaining)

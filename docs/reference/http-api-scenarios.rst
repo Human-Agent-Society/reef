@@ -444,6 +444,10 @@ beginning. Read the new step number before sending another command.
 **Response:** 200 with ``{scenario, status}``. ``status`` is the recipe's status after the command.
 An accepted command can still be running. Poll the client contract to check its result.
 
+With ``reef-infra``, use ``reef.protocol.recipe.DirectCommand`` to build this request and
+``reef.protocol.recipe.CommandReply.from_json`` to read the response. Only the queued route below
+takes a snapshot version and an idempotency key.
+
 **Errors:**
 
 .. container:: errors
@@ -465,6 +469,22 @@ Read a recipe snapshot
    **Served by:** `data <services.rst#data>`__
 
 Read the last recipe state that Control published. This read also works during a Control restart.
+
+Python callers with ``reef-infra`` can use ``reef.protocol.recipe`` to read a snapshot, prepare a request and
+check a receipt. Given the JSON response ``body`` and a fresh caller-scoped ``key``, prepare a stop command
+for a scenario with one trainer as follows.
+
+.. code-block:: python
+
+   from reef.protocol.recipe import CommandStatus, CommandSubmission, RecipeCommand, RecipeSnapshot
+
+   snapshot = RecipeSnapshot.from_json(body)
+   revision = snapshot.revision
+   command = RecipeCommand("stop", {}, revision.version, revision.recipe_sha256)
+   request = CommandSubmission(command, key).to_json()
+
+Send ``request`` to the queue endpoint below. Use ``CommandStatus.from_json(reply)`` for both the receipt
+and the subsequent status reads. A queued receipt confirms admission. Only ``applied`` confirms execution.
 
 **Request:** No body. Include the query parameter ``component`` when the scenario has several trainers.
 

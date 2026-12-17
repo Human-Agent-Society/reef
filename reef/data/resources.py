@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from reef.core.values import JsonValue, require_text
+from reef.protocol.recipe.commands import COMMANDS_PATH, RECIPE_COMMAND, RECIPE_COMMANDS
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,7 @@ RESOURCES = {
     ),
     "data_sync": Resource("/data/syncs", "sync_id", "sync", {"sync": "data_sync"}),
     "harness_sync": Resource("/harness/imports", "import_id", "harness", {"import": "harness_sync"}),
-    "recipe_commands": Resource("/recipe/commands", "command_id", "request", {"command": "recipe_command"}),
+    RECIPE_COMMANDS: Resource(COMMANDS_PATH, "command_id", "request", {"command": RECIPE_COMMAND.kind}),
     "scenario_deletes": Resource("/scenarios/deletions", "deletion_id", "deletion", {"delete": "scenario_delete"}),
 }
 

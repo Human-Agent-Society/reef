@@ -15,7 +15,8 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.control.api.routes.recipe_commands import MAX_PENDING_COMMANDS
 from reef.control.dispatcher import Dispatcher
 from reef.data.app import create_data_app
-from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RECIPE_COMMANDS, RecipeCommandResult
+from reef.protocol.recipe import CommandStatus, RecipeSnapshot
+from reef.protocol.recipe.commands import RECIPE_COMMAND, RECIPE_COMMANDS, RecipeCommandResult
 from reef.storage.data.tasks import TaskStoreError
 from reef.storage.scenario.store import ScenarioSettings, recipe_sha256
 from reef.storage.sql.coordination.store import memory_coordination
@@ -68,10 +69,12 @@ def test_admission_requires_public_auth_and_a_snapshot_and_keeps_the_journal_pri
             assert (await client.get(f"{QUEUE}/unknown")).status == 401
             assert (await client.get(SNAPSHOT, headers=AUTH)).status == 404
             assert (await client.post(QUEUE, headers=AUTH, json=COMMAND)).status == 409
-            publish(dispatcher, "demo", "weights/recipe-journal")
+            publish(dispatcher, "demo", "weights/recipe-journal", private="internal")
             assert (await client.post(QUEUE, headers=AUTH, json=COMMAND)).status == 409
             response = await client.get(SNAPSHOT + "?component=weights", headers=AUTH)
-            assert await response.json() == {**PUBLISHED, "stale": True}
+            snapshot = await response.json()
+            assert snapshot == {**PUBLISHED, "stale": True}
+            assert RecipeSnapshot.from_json(snapshot).to_json() == snapshot
             assert response.headers["Cache-Control"] == "no-store"
             assert dispatcher.coordination.control_lease.acquire("controller") is not None
             response = await client.get(SNAPSHOT + "?component=weights", headers=AUTH)
@@ -133,10 +136,14 @@ def test_duplicate_admission_scenario_isolation_and_control_delivery_over_http(t
             async def status(command_id: str) -> dict:
                 response = await client.get(f"{QUEUE}/{command_id}", headers=AUTH)
                 assert response.status == 200, await response.text()
-                return await response.json()
+                reply = await response.json()
+                assert CommandStatus.from_json(reply).to_json() == reply
+                return reply
 
             first, duplicate = await asyncio.gather(submit(), submit())
             command_id = first["command_id"]
+            # The same request must find receipts written before the protocol move.
+            assert command_id == "83476fac21888dfa4b8b80743949b8c057f603e9b2a96b5078cb80bf3c66b871"
             assert first == duplicate == {"command_id": command_id, "status": "queued"}
             assert await status(command_id) == first
             publish(dispatcher, "demo", version=2, recipe_sha256="b" * 64)
