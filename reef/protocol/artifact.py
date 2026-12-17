@@ -7,6 +7,13 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 
+from typing import Literal
+
+#: ``"full"`` is a Hugging Face checkpoint of every model weight; ``"adapter"`` is a PEFT adapter directory.
+WeightLayout = Literal["full", "adapter"]
+WEIGHT_LAYOUTS: tuple[WeightLayout, ...] = ("full", "adapter")
+
+
 def validate_component_name(name: object) -> str:
     """A component name doubles as its directory name in a multi-component snapshot."""
     if not isinstance(name, str) or not name:

@@ -6,7 +6,6 @@ import asyncio
 import hmac
 import json
 import logging
-import math
 import shutil
 import tarfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -17,18 +16,18 @@ from uuid import uuid4
 
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
-from reef.core.weight_layout import WEIGHT_LAYOUTS, WeightFiles
+from reef.core.weight_layout import WeightFiles
 from reef.inference.deployment import InferenceResources, InferenceService, inference_service_for
 from reef.inference.http import HOP_BY_HOP_HEADERS, SERVED_MODEL_HEADER
 from reef.inference.interfaces import InferenceBackend
 from reef.inference.remote.config import (
-    CONTROL_PATH,
     ENGINE_GROUP_NAME,
     ENGINE_GROUPS_PATH,
     OWNER_SEQUENCE_HEADER,
     require_no_external_kv_cache,
 )
 from reef.inference.remote.pins import RequestPins, generation_stopped
+from reef.protocol.http import remote
 
 logger = logging.getLogger(__name__)
 
@@ -207,9 +206,10 @@ class RemoteInferenceServer:
         value = request.headers.get(OWNER_SEQUENCE_HEADER)
         if value is None and not (required or (group is not None and group.pins.enabled)):
             return
-        if value is None or not value.isascii() or not value.isdecimal() or int(value) <= 0:
-            raise web.HTTPPreconditionFailed(text="a serving-owner sequence is required")
-        sequence = int(value)
+        try:
+            sequence = remote.owner_sequence(value)
+        except ValueError as exc:
+            raise web.HTTPPreconditionFailed(text=str(exc)) from exc
         if sequence < self.owner_sequence:
             raise web.HTTPPreconditionFailed(text="the inference owner has been superseded")
         if sequence > self.owner_sequence:
@@ -264,20 +264,21 @@ class RemoteInferenceServer:
 
     def application(self) -> web.Application:
         app = web.Application(client_max_size=MAX_REQUEST_BYTES, middlewares=[self.report_errors])
-        app.router.add_route("GET", f"{CONTROL_PATH}/groups", self.list_groups)
-        group_control = [
-            ("PUT", "engines", self.start_engines),
-            ("DELETE", "engines", self.stop_engines),
-            ("GET", "health", self.health),
-            ("GET", "runtime-load-ids", self.runtime_load_ids),
-            ("POST", "initialize-version", self.initialize_version),
-            ("POST", "{operation:pause|resume|recover|abort}", self.receiver_operation),
-            ("PUT", "weights", self.load_weights),
-            ("DELETE", "adapters/{name}", self.unload_adapter),
-        ]
-        for method, route, handler in group_control:
-            app.router.add_route(method, f"{ENGINE_GROUPS_PATH}/{{group}}{CONTROL_PATH}/{route}", handler)
-        app.router.add_route("*", f"{ENGINE_GROUPS_PATH}/{{group}}/{{path:.*}}", self.forward)
+        groups = remote.COMPONENT_GROUPS
+        app.router.add_route(groups.method, groups.path, self.list_groups)
+        handlers = {
+            remote.START: self.start_engines,
+            remote.STOP: self.stop_engines,
+            remote.HEALTH: self.health,
+            remote.LOAD_IDS: self.runtime_load_ids,
+            remote.INITIALIZE: self.initialize_version,
+            remote.RECEIVER: self.receiver_operation,
+            remote.WEIGHTS: self.load_weights,
+            remote.UNLOAD: self.unload_adapter,
+        }
+        for operation, endpoint in remote.GROUP_ROUTES.items():
+            app.router.add_route(endpoint.method, endpoint.path, handlers[operation])
+        app.router.add_route("*", remote.GROUP_ROOT + "/{path:.*}", self.forward)
         app.on_startup.append(self.open_session)
         app.on_cleanup.append(self.close_application)
         return app
@@ -358,33 +359,15 @@ class RemoteInferenceServer:
         group = self.control_group(request)
         self.check_owner(request, group)
         body = await request.json()
-        if not isinstance(body, Mapping):
-            raise web.HTTPBadRequest(text="the engine request must be a JSON object")
-        backend_name, config, num_gpus = body.get("backend"), body.get("config"), body.get("num_gpus")
-        if not isinstance(backend_name, str) or not backend_name or not isinstance(config, Mapping):
-            raise web.HTTPBadRequest(text="the engine request needs a backend name and its config object")
-        if backend_name != self.engine:
-            # The control plane chooses engine input, never which code this host imports.
-            raise web.HTTPBadRequest(text=f"this component starts only {self.engine!r} engines, not {backend_name!r}")
-        if isinstance(num_gpus, bool) or not isinstance(num_gpus, int) or num_gpus <= 0:
-            raise web.HTTPBadRequest(text="the engine request needs a positive num_gpus")
-        pinning = body.get("request_pinning", False)
-        if not isinstance(pinning, bool):
-            raise web.HTTPBadRequest(text="request_pinning must be a bool")
-        if group.pins.enabled and not pinning:
-            raise web.HTTPConflict(text="restart the component before disabling request pinning")
-        layout = body.get("weight_layout", "full")
-        drain_timeout_s = body.get("drain_timeout_s", 300.0)
+        try:
+            start = remote.EngineStart.from_json(body, engine=self.engine, pinned=group.pins.enabled)
+        except remote.PinningConflictError as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        backend_name, config, num_gpus = start.backend, start.config, start.num_gpus
+        pinning = start.request_pinning
         if pinning:
-            if backend_name not in ("sglang", "vllm") or layout not in WEIGHT_LAYOUTS:
-                raise web.HTTPBadRequest(text="request pinning requires a built-in engine and a weight layout")
-            if (
-                isinstance(drain_timeout_s, bool)
-                or not isinstance(drain_timeout_s, (int, float))
-                or not math.isfinite(drain_timeout_s)
-                or drain_timeout_s <= 0
-            ):
-                raise web.HTTPBadRequest(text="drain_timeout_s must be positive and finite")
             # Every pause follows a fresh start or a completed drain, so a retracting pause finds no request to
             # retract: it only clears the engine's own prefix cache, and its failure quarantines the engines. The
             # native configuration decides whether that cache is safe, and no pause clears KV outside the engines.
@@ -413,8 +396,8 @@ class RemoteInferenceServer:
                 if pinning:
                     # Only a pinned start checked these values. Pinning stays on until the component restarts.
                     group.pins.enabled = True
-                    group.pins.layout = layout
-                    group.pins.drain_timeout_s = drain_timeout_s
+                    group.pins.layout = start.weight_layout
+                    group.pins.drain_timeout_s = start.drain_timeout_s
                 try:
                     await self.control_call(group, group.start_stack, backend_name, config, num_gpus)
                     self.check_owner(request, group)
@@ -459,12 +442,12 @@ class RemoteInferenceServer:
                     raise
                 group.pins.quarantine()
         return web.json_response(
-            {
-                "ok": True,
-                "instance": self.instance_id,
-                "engines": group.backend is not None,
-                **({"request_pinning": True, "binding_uncertain": group.pins.uncertain} if group.pins.enabled else {}),
-            }
+            remote.health_report(
+                self.instance_id,
+                engines=group.backend is not None,
+                pinned=group.pins.enabled,
+                uncertain=group.pins.uncertain,
+            )
         )
 
     async def runtime_load_ids(self, request: web.Request) -> web.StreamResponse:
@@ -480,9 +463,10 @@ class RemoteInferenceServer:
         group = self.control_group(request)
         self.check_owner(request, group)
         body = await request.json()
-        runtime_load_id = body.get("runtime_load_id") if isinstance(body, Mapping) else None
-        if not isinstance(runtime_load_id, str) or not runtime_load_id:
-            raise web.HTTPBadRequest(text="initialize-version needs a runtime_load_id")
+        try:
+            runtime_load_id = remote.version_id(body)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
         async with self.control_lock(request, group):
             if group.pins.enabled and group.pins.loaded:
                 raise web.HTTPConflict(text="a loaded binding cannot be relabelled")
@@ -560,12 +544,10 @@ class RemoteInferenceServer:
         self.authorize(request, self.control_token)
         group = self.control_group(request)
         self.check_owner(request, group)
-        layout = request.query.get("layout")
-        adapter_name = request.query.get("adapter_name")
-        runtime_load_id = request.query.get("runtime_load_id")
-        if layout not in WEIGHT_LAYOUTS or (adapter_name is None) != (layout == "full"):
-            raise web.HTTPBadRequest(text="weights need layout full, or layout adapter with an adapter_name")
-        path = request.query.get("path")
+        try:
+            layout, adapter_name, runtime_load_id, path = remote.weight_fields(request.query)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
         # Only an uploaded directory is this component's own, to remove after the load.
         uploaded = path is None
         if path is not None:

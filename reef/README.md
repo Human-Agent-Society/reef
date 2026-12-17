@@ -73,7 +73,7 @@ The features: samples, training, evaluation, serving and agents.
   - `api/`: Entry layer for model routes, routed inference, streaming responses and receipts.
   - `engines/`: runs serving engines on this machine: `sglang/` and `vllm/`, on a shared engine control, worker
     and process launch.
-  - `remote/`: controls engines on another machine.
+  - `remote/`: controls engines on another machine with `protocol/http/remote.py`.
 - **`routing/`**: sends each request to the model that Semantic Router picks.
   - `managed/`: starts, watches and stops the Semantic Router of a managed deployment.
 - **`harness/`**: builds the harness for an agent, runs the agent and reads the result.
