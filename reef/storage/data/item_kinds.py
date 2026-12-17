@@ -16,6 +16,7 @@ This module imports no store, so that each store and each kind's own module can 
 from __future__ import annotations
 
 import hashlib
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -43,6 +44,31 @@ def json_digest(content: Mapping[str, Any]) -> str:
     """The SHA-256 of the canonical JSON of ``content``: sorted keys, no spaces, UTF-8."""
     encoded = canonical_json(content).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+#: The ``run.session`` of an evaluation call: ``<task_index>:<repeat>:<attempt>``, with ``:verifier`` for a verifier call.
+EVALUATION_SESSION = re.compile(r"(0|[1-9][0-9]*):(0|[1-9][0-9]*):([1-9][0-9]*)(?::(verifier))?")
+
+
+def evaluation_call_location(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """The place and the summary of the evaluation call with ``metadata``, from either form of its origin
+    (``check_record_origin``): ``evaluation_id`` and the fields of its ``EvaluationCallSummary``. A call kept before
+    RFC #1293 has no ``caller`` and no ``label``."""
+    origin = metadata["origin"]
+    if "run" not in origin:
+        return dict(origin["evaluation"])
+    found = EVALUATION_SESSION.fullmatch(origin["run"]["session"])
+    if found is None:
+        raise ValueError(f"{origin['run']['session']!r} is no session of an evaluation call")
+    task_index, repeat, attempt, caller = found.groups()
+    return {
+        "evaluation_id": origin["run"]["id"],
+        "task_index": int(task_index),
+        "repeat": int(repeat),
+        "attempt": int(attempt),
+        **origin["call"],
+        "caller": caller or "agent",
+    }
 
 
 def evaluation_rollout_id_prefix(evaluation_id: str, task_index: int, repeat: int) -> str:
@@ -210,7 +236,7 @@ class TrajectoryRules(JsonItemRules):
 
 class RecordRules(JsonItemRules):
     """A record's content and ID are what ``copied_record`` reads, for the scenario of its ``origin``. The record ID of
-    an evaluation call is the ``evaluation_call_id`` of its ``origin.evaluation``. The record ID of a call of another
+    an evaluation call is the ``evaluation_call_id`` of its place (``evaluation_call_location``). The record ID of a call of another
     run is a ``run_call_id`` of its ``origin.source`` and ``origin.run``.
 
     Its digest is ``json_digest`` of the content without ``created_at``, as the record store's retry fingerprint,
@@ -230,7 +256,8 @@ class RecordRules(JsonItemRules):
     def check_json(self, item_id: str, content: Mapping[str, Any], metadata: Mapping[str, Any]) -> None:
         origin = metadata["origin"]["scenario"]
         record = copied_record(item_id, content, origin, origin)
-        location = metadata["origin"].get("evaluation")
+        is_evaluation = metadata["origin"].get("source") == "evaluation"
+        location = evaluation_call_location(metadata) if is_evaluation else None
         if location is not None and record.agent_record_id != f"{origin}/" + evaluation_call_id(
             location["evaluation_id"],
             location["task_index"],
@@ -243,7 +270,7 @@ class RecordRules(JsonItemRules):
                 f"an evaluation call has the ID {origin}/<evaluation_id>:<task_index>:<repeat>:<attempt>:<index>,"
                 " with verifier: before the index of a verifier call"
             )
-        run = metadata["origin"].get("run")
+        run = None if is_evaluation else metadata["origin"].get("run")
         if run is not None:
             prefix = f"{origin}/" + run_session_id_prefix(metadata["origin"]["source"], run["id"], run["session"])
             if (
@@ -306,6 +333,7 @@ ITEM_KIND_RULES: dict[str, ItemKindRules] = {
 
 __all__ = [
     "ARTIFACT_CONTENT_KEYS",
+    "EVALUATION_SESSION",
     "ITEM_KIND_RULES",
     "RECORD_CONTENT_KEYS",
     "TASK_PARTITION_PREFIX",
@@ -319,6 +347,7 @@ __all__ = [
     "check_artifact_content",
     "copied_record",
     "evaluation_call_id",
+    "evaluation_call_location",
     "evaluation_trajectory_id",
     "json_digest",
     "run_call_id",

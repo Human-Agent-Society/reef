@@ -474,7 +474,7 @@ class EvaluationReads:
             return True
         task_index, repeat = item_position(item.id)[1:]
         kept = Counter(
-            int(call.metadata["origin"]["evaluation"]["attempt"])
+            evaluation_call_summary(call).attempt
             for call in self.rollout_items(scenario, evaluation_id, task_index, repeat, "agent")
         )
         return agent_calls_kept(item, kept)
@@ -491,13 +491,8 @@ class EvaluationReads:
             else evaluation_call_items(*place, scenario, evaluation_id, content=False, rollout=(task_index, repeat))
         )
         found = [item for item in kept if evaluation_call_summary(item).caller == caller]
-        return sorted(
-            found,
-            key=lambda item: (
-                item.metadata["origin"]["evaluation"]["attempt"],
-                item.metadata["origin"]["evaluation"]["index"],
-            ),
-        )
+        summaries = {item.item_id: evaluation_call_summary(item) for item in found}
+        return sorted(found, key=lambda item: (summaries[item.item_id].attempt, summaries[item.item_id].index))
 
     def rollout_calls(
         self,

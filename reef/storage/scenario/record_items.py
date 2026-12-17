@@ -43,6 +43,7 @@ from reef.core.values import JsonValue
 from reef.storage.data.item_kinds import (
     copied_record,
     evaluation_call_id,
+    evaluation_call_location,
     evaluation_rollout_id_prefix,
     evaluation_trajectory_id,
     record_digest,
@@ -152,7 +153,7 @@ def evaluation_call_summary(item: StoredItem) -> EvaluationCallSummary:
     content. ``ValueError`` for an item that is no evaluation call."""
     if item.kind != "record" or record_source(item.metadata) != "evaluation":
         raise ValueError(f"item {item.item_id!r} is no evaluation call")
-    location = dict(item.metadata["origin"]["evaluation"])
+    location = evaluation_call_location(item.metadata)
     location.pop("evaluation_id")
     return EvaluationCallSummary(**location)
 

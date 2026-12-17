@@ -1616,6 +1616,54 @@ def evaluation_call(turns: int, attempt: int, index: int, status: int = 200, res
     return call, evaluation_call_item("coding", "a1", "e1", call)
 
 
+def run_form(item: NewItem) -> NewItem:
+    """``item``, an evaluation call, with the run form of its origin (RFC #2246): the same ID and content."""
+    origin = dict(item.metadata["origin"])
+    location = origin.pop("evaluation")
+    caller = location.pop("caller")
+    session = ":".join(str(location.pop(name)) for name in ("task_index", "repeat", "attempt"))
+    origin["run"] = {
+        "id": location.pop("evaluation_id"),
+        "session": session if caller == "agent" else f"{session}:{caller}",
+    }
+    origin["call"] = location
+    return NewItem(item.item_id, item.content, {**item.metadata, "origin": origin})
+
+
+def test_an_evaluation_call_in_the_run_form_reads_and_links_as_one_in_the_form_before(store):
+    first, second = evaluation_call(1, 1, 0), evaluation_call(2, 1, 1)
+    agent, _ = evaluation_call(1, 1, 0)
+    judged = EvaluationCall(replace(agent.summary, caller="verifier", label="judge"), agent.request, agent.response)
+    verifier = evaluation_call_item("coding", "a1", "e1", judged)
+    # One attempt holds a call of each form: the new call links to the stored one.
+    store.create("acme", [first[1], run_form(second[1]), run_form(verifier)])
+    entries = {turns: call_key(conversation("c", turns).payload).entry_count for turns in (1, 2)}
+    assert store.record_links("acme", [second[1].item_id, verifier.item_id]) == {
+        second[1].item_id: RecordLink(first[1].item_id, entries[2]),
+        verifier.item_id: RecordLink(None, entries[1]),
+    }
+    assert stored_evaluation_call(store.read("acme", second[1].item_id)) == second[0]
+    assert stored_evaluation_call(store.read("acme", verifier.item_id)) == judged
+    found = evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(0, 0))
+    assert [item.item_id for item in found] == [first[1].item_id, second[1].item_id, verifier.item_id]
+    totals = store.rollout_call_totals("acme", "coding", "e1", [(0, 0)])
+    assert {key: total.count for key, total in totals[(0, 0)].items()} == {(1, "agent"): 2, (1, "verifier"): 1}
+
+    changed = run_form(evaluation_call(3, 1, 2)[1])
+    for change, message in (
+        (lambda origin: {**origin, "run": {**origin["run"], "session": "0:0"}}, "session"),
+        (lambda origin: {**origin, "run": {**origin["run"], "session": "0:0:2"}}, "evaluation call has the ID"),
+        (lambda origin: {**origin, "run": {**origin["run"], "id": "e2"}}, "evaluation_id"),
+        (lambda origin: {**origin, "call": {**origin["call"], "task_index": 0}}, "origin.call"),
+        (lambda origin: {**origin, "call": {**origin["call"], "status": 99}}, "status"),
+        (lambda origin: {**origin, "evaluation": {}}, "run and call"),
+    ):
+        metadata = {**changed.metadata, "origin": change(changed.metadata["origin"])}
+        with pytest.raises(ValueError, match=message):
+            store.create("acme", [NewItem(changed.item_id, changed.content, metadata)])
+    assert store.create("acme", [changed])[0].inserted
+
+
 def test_the_calls_of_one_rollout_leave_out_the_other_rollouts_of_the_evaluation(store):
     def call_item(task_index: int, repeat: int, caller: str = "agent") -> NewItem:
         summary = EvaluationCallSummary(

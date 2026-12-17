@@ -16,6 +16,7 @@ from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTo
 from reef.core.trajectory.index import declared_parent
 from reef.core.values import require_integer
 from reef.core.work.data import check_owner
+from reef.storage.data.item_kinds import EVALUATION_SESSION, evaluation_call_location
 from reef.storage.data.items import ITEM_KINDS, ItemKind
 from reef.storage.data.sets import HOLD_ITEM_KINDS, SET_KEYS
 from reef.storage.data.task_collections import check_names
@@ -28,6 +29,9 @@ FIXED_KEYS = ("kind", "owner", "origin", "evaluation_id")
 
 #: The ``origin.source`` of a record item that is a scenario's own traffic. A record item without ``source`` has it.
 INFERENCE_SOURCE = "inference"
+
+#: The fields of an ``EvaluationCallSummary`` that the ``run.session`` of an evaluation call holds.
+SESSION_FIELDS = ("task_index", "repeat", "attempt", "caller")
 
 #: The ``origin.source`` of a record item that is a model call of a run (RFC #2246): the kind of the run, such as
 #: ``evaluation``. At most 31 characters, so it is never an evaluation ID.
@@ -95,13 +99,18 @@ def check_record_origin(value: object) -> dict[str, Any]:
     """Return ``value`` as the ``origin`` of a record item, or raise ``ValueError``.
 
     The origin is ``{scenario, artifact_id}`` (``check_origin``), with an optional ``source``: ``INFERENCE_SOURCE``,
-    or the kind of a run (``RUN_SOURCE``) for a model call of that run (RFC #2246). The origin of an evaluation call,
-    whose source is ``evaluation``, also has ``evaluation``: the non-empty ``evaluation_id`` and each field of the
-    call's ``EvaluationCallSummary``, which its constructor checks. ``caller`` and ``label`` may be absent, as in a
-    call kept before RFC #1293: the call is then an agent call without a label. The summary is in the metadata so
-    that a reader of the calls of an evaluation needs no content. The origin of a call of another run also has
-    ``run``, ``{id, session}``: ``id`` names the run and is a non-empty string without ``:`` and ``/``, and
+    or the kind of a run (``RUN_SOURCE``) for a model call of that run (RFC #2246). The origin of a call of a run also
+    has ``run``, ``{id, session}``: ``id`` names the run and is a non-empty string without ``:`` and ``/``, and
     ``session`` names the calls of the run that can link to each other and is a non-empty string without ``/``.
+
+    An evaluation call, whose source is ``evaluation``, has one of two forms, and ``evaluation_call_location`` reads
+    both. In the run form, ``run.id`` is the evaluation ID, ``run.session`` matches ``EVALUATION_SESSION``, and the
+    origin also has ``call``: each field of the call's ``EvaluationCallSummary`` that the session does not hold, but
+    ``label`` may be absent. In the form from before RFC #2246, the origin has no ``run`` and no ``call``, and has
+    ``evaluation``: the non-empty ``evaluation_id`` and each field of the summary, where ``caller`` and ``label``
+    may be absent, as in a call kept before RFC #1293: the call is then an agent call without a label. The
+    constructor of the summary checks its fields in both forms. The summary is in the metadata so that a reader of
+    the calls of an evaluation needs no content.
     """
     if not isinstance(value, Mapping):
         raise ValueError("metadata.origin must be {scenario, artifact_id}")
@@ -113,32 +122,18 @@ def check_record_origin(value: object) -> dict[str, Any]:
         )
     keys = {"scenario", "artifact_id"} | ({"source"} if "source" in value else set())
     if source == "evaluation":
-        keys.add("evaluation")
+        keys.update(("run", "call") if "run" in value else ("evaluation",))
     elif source != INFERENCE_SOURCE:
         keys.add("run")
     if set(value) != keys:
         raise ValueError(
-            "metadata.origin of a record is {scenario, artifact_id}, with an optional source, evaluation exactly "
-            "when the source is evaluation, and run exactly when the source is another kind of run"
+            "metadata.origin of a record is {scenario, artifact_id}, with an optional source, and run exactly when "
+            "the source is the kind of a run; an evaluation call has run and call, or evaluation in place of both"
         )
     origin: dict[str, Any] = check_origin({key: value[key] for key in ("scenario", "artifact_id")})
     if "source" in value:
         origin["source"] = source
-    if source == "evaluation":
-        location = value["evaluation"]
-        names = ("evaluation_id", *(entry.name for entry in fields(EvaluationCallSummary)))
-        optional = {"caller", "label"}
-        if not isinstance(location, Mapping) or not set(names) - optional <= set(location) <= set(names):
-            raise ValueError("metadata.origin.evaluation must be {" + ", ".join(names) + "}")
-        names = tuple(name for name in names if name in location)
-        if not isinstance(location["evaluation_id"], str) or not location["evaluation_id"]:
-            raise ValueError("metadata.origin.evaluation.evaluation_id must be a non-empty string")
-        try:
-            EvaluationCallSummary(**{name: location[name] for name in names[1:]})
-        except TypeError as exc:
-            raise ValueError(f"metadata.origin.evaluation is no call summary: {exc}") from exc
-        origin["evaluation"] = {name: location[name] for name in names}
-    elif source != INFERENCE_SOURCE:
+    if source != INFERENCE_SOURCE and "run" in value:
         run = value["run"]
         if (
             not isinstance(run, Mapping)
@@ -152,6 +147,36 @@ def check_record_origin(value: object) -> dict[str, Any]:
                 "session without '/'"
             )
         origin["run"] = {"id": run["id"], "session": run["session"]}
+    if source == "evaluation" and "run" in value:
+        call = value["call"]
+        names = tuple(entry.name for entry in fields(EvaluationCallSummary) if entry.name not in SESSION_FIELDS)
+        if not EVALUATION_SESSION.fullmatch(origin["run"]["session"]):
+            raise ValueError(
+                "metadata.origin.run.session of an evaluation call is <task_index>:<repeat>:<attempt>, with "
+                ":verifier for a verifier call"
+            )
+        if not isinstance(call, Mapping) or not set(names) - {"label"} <= set(call) <= set(names):
+            raise ValueError("metadata.origin.call must be {" + ", ".join(names) + "}")
+        origin["call"] = {name: call[name] for name in names if name in call}
+        location = evaluation_call_location({"origin": origin})
+        try:
+            EvaluationCallSummary(**{name: item for name, item in location.items() if name != "evaluation_id"})
+        except TypeError as exc:
+            raise ValueError(f"metadata.origin.call is no call summary: {exc}") from exc
+    elif source == "evaluation":
+        location = value["evaluation"]
+        names = ("evaluation_id", *(entry.name for entry in fields(EvaluationCallSummary)))
+        optional = {"caller", "label"}
+        if not isinstance(location, Mapping) or not set(names) - optional <= set(location) <= set(names):
+            raise ValueError("metadata.origin.evaluation must be {" + ", ".join(names) + "}")
+        names = tuple(name for name in names if name in location)
+        if not isinstance(location["evaluation_id"], str) or not location["evaluation_id"]:
+            raise ValueError("metadata.origin.evaluation.evaluation_id must be a non-empty string")
+        try:
+            EvaluationCallSummary(**{name: location[name] for name in names[1:]})
+        except TypeError as exc:
+            raise ValueError(f"metadata.origin.evaluation is no call summary: {exc}") from exc
+        origin["evaluation"] = {name: location[name] for name in names}
     return origin
 
 
@@ -175,7 +200,7 @@ def sum_evaluation_calls(metadata: Iterable[Mapping[str, Any]]) -> dict[tuple[st
         if value["kind"] != "record" or record_source(value) != "evaluation":
             continue
         origin = value["origin"]
-        call = origin["evaluation"]
+        call = evaluation_call_location(value)
         rollout = summed.setdefault(
             (origin["scenario"], call["evaluation_id"], call["task_index"], call["repeat"]), {}
         )
@@ -200,12 +225,12 @@ def declared_item_id(payload: Mapping[str, Any], metadata: Mapping[str, Any]) ->
 def record_link_scope(metadata: Mapping[str, Any]) -> str:
     """The calls that a record item with ``metadata`` can link to (RFC #1054): those of the same scope.
 
-    The scope of a scenario's own call is its origin scenario. The scope of an agent call of an evaluation is its
-    evaluation attempt, ``<scenario>/<evaluation_id>:<task_index>:<repeat>:<attempt>``, and the scope of a verifier
-    call that attempt with ``:verifier``. The scope of a call of another run is one session of the run,
-    ``<scenario>/<source>:<run id>:<session>`` (RFC #2246). A scenario name has no ``/``, so a call of a run never
-    links to a scenario's own call, nor a scenario's own call to a call of a run. A source is no evaluation ID
-    (``RUN_SOURCE``), so a call of another run never links to an evaluation call.
+    The scope of a scenario's own call is its origin scenario. The scope of a call of a run is one session of the
+    run, ``<scenario>/<source>:<run id>:<session>`` (RFC #2246). The scope of an evaluation call has no source, as
+    before that RFC: ``<scenario>/<evaluation_id>:<task_index>:<repeat>:<attempt>`` for an agent call, and that
+    attempt with ``:verifier`` for a verifier call, in both forms of its origin. A scenario name has no ``/``, so a
+    call of a run never links to a scenario's own call, nor a scenario's own call to a call of a run. A source is
+    no evaluation ID (``RUN_SOURCE``), so a call of another run never links to an evaluation call.
     """
     origin = metadata["origin"]
     source = record_source(metadata)
@@ -213,7 +238,7 @@ def record_link_scope(metadata: Mapping[str, Any]) -> str:
         return origin["scenario"]
     if source != "evaluation":
         return f"{origin['scenario']}/{source}:{origin['run']['id']}:{origin['run']['session']}"
-    location = origin["evaluation"]
+    location = evaluation_call_location(metadata)
     rollout = ":".join(str(location[name]) for name in ("evaluation_id", "task_index", "repeat", "attempt"))
     caller = location.get("caller", "agent")
     return f"{origin['scenario']}/{rollout}" + ("" if caller == "agent" else f":{caller}")
@@ -246,10 +271,11 @@ def created_metadata(owner: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
     check_set_names(created)
     if kind == "record":
         created["origin"] = check_record_origin(metadata.get("origin"))
-        evaluation = created["origin"].get("evaluation")
-        if record_source(created) != INFERENCE_SOURCE and created["scenarios"]:
+        source = record_source(created)
+        if source != INFERENCE_SOURCE and created["scenarios"]:
             raise ValueError("a call of a run is the data of no scenario, so metadata.scenarios is empty")
-        if created.get("evaluation_id") != (None if evaluation is None else evaluation["evaluation_id"]):
+        evaluation_id = evaluation_call_location(created)["evaluation_id"] if source == "evaluation" else None
+        if created.get("evaluation_id") != evaluation_id:
             raise ValueError("metadata.evaluation_id is the evaluation of an evaluation call, and only of one")
     elif kind == "artifact" and "origin" in metadata:
         origin = check_origin(metadata["origin"])
