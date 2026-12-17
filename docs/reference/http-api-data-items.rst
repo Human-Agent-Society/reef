@@ -25,7 +25,9 @@ Reef reads these metadata keys; other keys are the caller's:
        A record that is a model call of a run, not the scenario's own traffic, also has ``source``, the kind of the
        run: a lowercase name of at most 31 characters. Its ``scenarios`` is empty, so no trainer and no record route
        of the scenario reads it, and Reef does not prune it. Such a call has ``run``, ``{id, session}``, and the ID
-       ``<scenario>/<source>:<id>:<session>:<index>``. Calls link into trajectories only within one session.
+       ``<scenario>/<source>:<id>:<session>:<index>``. Calls link into trajectories only within one session. Its
+       ``call`` is the summary of the call: ``index``, ``path``, ``status``, ``started_at``, ``duration_s``,
+       ``prompt_tokens``, ``completion_tokens``, ``finish_reason`` and ``tool_calls``.
 
        An evaluation call has the source ``evaluation`` and the ID ``<scenario>/<id>:<session>:<index>``, with no
        source. Its ``run`` is the evaluation ID and the session ``<task_index>:<repeat>:<attempt>``, with

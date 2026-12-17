@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import closing, nullcontext
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 import sqlalchemy
@@ -24,6 +24,7 @@ from reef.config.settings import ServiceSettings
 from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory
 from reef.core.job_data import JobData
+from reef.core.model_calls import CallSummary
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
 from reef.core.trajectory.index import TrajectoryIndex, call_key, trajectory_calls
 from reef.core.trajectory.payloads import canonical_json
@@ -2007,7 +2008,8 @@ def run_call(turns: int, session: str, index: int, run_id: str = "r1") -> NewIte
     """The record item of call ``index`` of session ``session`` of the generation run ``run_id`` of ``coding``: a
     conversation of ``turns`` turns."""
     record = conversation(run_call_id("generation", run_id, session, index), turns, scenario="coding")
-    return run_call_item(replace(record, artifact_id="a1"), "generation", run_id, session)
+    summary = CallSummary(index, "/v1/chat/completions", 200, 10.0 + index, 0.5)
+    return run_call_item(replace(record, artifact_id="a1"), "generation", run_id, session, asdict(summary))
 
 
 def test_a_call_of_a_run_links_only_within_its_session_and_is_no_scenarios_data(store):
@@ -2055,13 +2057,48 @@ def test_a_call_of_a_run_links_only_within_its_session_and_is_no_scenarios_data(
         (lambda metadata: {**metadata, "evaluation_id": "e1"}, "evaluation_id"),
         (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "Generation"}}, "source"),
         (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "g" * 32}}, "source"),
-        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "inference"}}, "run exactly"),
+        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "inference"}}, "run and call"),
         (
             lambda metadata: {
                 **metadata,
                 "origin": {key: value for key, value in metadata["origin"].items() if key != "run"},
             },
-            "run exactly",
+            "run and call",
+        ),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {key: value for key, value in metadata["origin"].items() if key != "call"},
+            },
+            "run and call",
+        ),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "label": "x"}},
+            },
+            "origin.call",
+        ),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "status": 99}},
+            },
+            "status",
+        ),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "duration_s": None}},
+            },
+            "no call summary",
+        ),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "index": 3}},
+            },
+            "call of a run is an inference with the ID",
         ),
         (lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r1"}}}, "origin.run"),
         (

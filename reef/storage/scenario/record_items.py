@@ -37,6 +37,7 @@ from itertools import batched
 from typing import Any, cast
 
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
+from reef.core.model_calls import CallSummary
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
 from reef.core.trajectory.index import RecordLink, trajectory_calls
 from reef.core.values import JsonValue
@@ -108,26 +109,29 @@ def evaluation_call_item(scenario: str, artifact_id: str, evaluation_id: str, ca
         record_id, scenario, RequestType.INFERENCE, payload, summary.started_at, artifact_id=artifact_id
     )
     session = f"{summary.task_index}:{summary.repeat}:{summary.attempt}"
-    item = run_call_item(
-        record, "evaluation", evaluation_id, session if summary.caller == "agent" else f"{session}:{summary.caller}"
-    )
     held = ("task_index", "repeat", "attempt", "caller")
-    call_summary = {name: value for name, value in asdict(summary).items() if name not in held}
-    return NewItem(
-        item.item_id,
-        item.content,
-        {**item.metadata, "evaluation_id": evaluation_id, "origin": {**item.metadata["origin"], "call": call_summary}},
+    item = run_call_item(
+        record,
+        "evaluation",
+        evaluation_id,
+        session if summary.caller == "agent" else f"{session}:{summary.caller}",
+        {name: value for name, value in asdict(summary).items() if name not in held},
     )
+    return NewItem(item.item_id, item.content, {**item.metadata, "evaluation_id": evaluation_id})
 
 
-def run_call_item(record: AgentRecord, source: str, run_id: str, session: str) -> NewItem:
+def run_call_item(
+    record: AgentRecord, source: str, run_id: str, session: str, call: Mapping[str, JsonValue]
+) -> NewItem:
     """The record item of ``record``, a model call of session ``session`` of the run ``run_id`` of the kind ``source``
     (RFC #2246).
 
     ``record`` is an inference of the scenario that the run belongs to: its ID is a ``run_call_id`` of ``source``,
     ``run_id`` and ``session``, or for an evaluation its ``evaluation_call_id``, and its payload the request body with ``response``, the response body or null. The
-    item's ID is ``<scenario>/<record ID>``. Its metadata is ``kind: record``, empty ``scenarios``, and the origin
-    ``{scenario, artifact_id, source, run: {id, session}}``. ``DataStore.create`` checks these values.
+    item's ID is ``<scenario>/<record ID>``. ``call`` is the summary of the call: each field of its ``CallSummary``,
+    and for an evaluation those of its ``EvaluationCallSummary`` that the session does not hold. The item's
+    metadata is ``kind: record``, empty ``scenarios``, and the origin ``{scenario, artifact_id, source, run: {id,
+    session}, call}``. ``DataStore.create`` checks these values.
     """
     return NewItem(
         f"{record.scenario}/{record.agent_record_id}",
@@ -140,9 +144,18 @@ def run_call_item(record: AgentRecord, source: str, run_id: str, session: str) -
                 "artifact_id": record.artifact_id,
                 "source": source,
                 "run": {"id": run_id, "session": session},
+                "call": dict(call),
             },
         },
     )
+
+
+def run_call_summary(item: StoredItem) -> CallSummary:
+    """The summary of ``item``, a call of a run that is no evaluation (``run_call_item``), from its metadata alone, so
+    the item can be read without its content. ``ValueError`` for another item."""
+    if item.kind != "record" or record_source(item.metadata) in ("inference", "evaluation"):
+        raise ValueError(f"item {item.item_id!r} is no call of a run")
+    return CallSummary(**item.metadata["origin"]["call"])
 
 
 def evaluation_call_summary(item: StoredItem) -> EvaluationCallSummary:
@@ -317,22 +330,22 @@ class RunCallStore:
         """The ID of the record item of call ``index`` of the session."""
         return f"{self.scenario}/{run_call_id(self.source, self.run_id, self.session, index)}"
 
-    def append(self, index: int, payload: Mapping[str, Any], started_at: float) -> None:
-        """Store call ``index`` of the session (``run_call_item``): ``payload`` is the request body with ``response``,
-        and ``started_at`` the start of the call in seconds. ``index`` is an integer from 0 that no other call of
-        the session has. ``ValueError`` for values that the data store refuses.
+    def append(self, summary: CallSummary, payload: Mapping[str, Any]) -> None:
+        """Store the call with ``summary`` (``run_call_item``): ``payload`` is the request body with ``response``.
+        ``summary.index`` is an integer from 0 that no other call of the session has. ``ValueError`` for values
+        that the data store refuses.
 
         A call that comes after the end of the scenario's generation is written for the current one, as an
         evaluation call is (``ScenarioCandidates.add_evaluation_call``)."""
         record = AgentRecord(
-            run_call_id(self.source, self.run_id, self.session, index),
+            run_call_id(self.source, self.run_id, self.session, summary.index),
             self.scenario,
             RequestType.INFERENCE,
             payload,
-            started_at,
+            summary.started_at,
             artifact_id=self.artifact_id,
         )
-        item = run_call_item(record, self.source, self.run_id, self.session)
+        item = run_call_item(record, self.source, self.run_id, self.session, asdict(summary))
         try:
             self.data.create(self.owner, [item], generation=self.generation)
         except ScenarioArchivedError:
@@ -557,6 +570,7 @@ __all__ = [
     "record_content",
     "record_item",
     "run_call_item",
+    "run_call_summary",
     "stored_evaluation_call",
     "used_record",
     "used_records",

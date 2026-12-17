@@ -10,6 +10,7 @@ from typing import Any
 
 from reef_client.serve import CapturedTurn
 
+from reef.core.model_calls import CallSummary
 from reef.harness.capture import CaptureObserver
 from reef.storage.scenario.record_items import RunCallStore
 
@@ -39,7 +40,8 @@ class RunCalls(CaptureObserver):
     def call_captured(self, turn: CapturedTurn) -> None:
         """Keep ``turn`` as the next call of the session. Its payload is the request body with ``response``: the
         response body without its ``training`` block, or null. A body that is not a JSON object is kept as an
-        empty request or a null response. Its time is the start of the call."""
+        empty request or a null response. Its summary is ``CallSummary.of_answer`` of the answer, and its time the
+        start of the call."""
         payload: dict[str, Any] = dict(turn.request) if isinstance(turn.request, Mapping) else {}
         response = turn.response if isinstance(turn.response, Mapping) else None
         if response is not None and "training" in response:
@@ -53,17 +55,20 @@ class RunCalls(CaptureObserver):
         with self.lock:
             index = self.next_index
             self.next_index += 1
+            summary = CallSummary.of_answer(
+                index, turn.path, turn.status, turn.at - turn.duration_s, turn.duration_s, response
+            )
             try:
-                self.writer.submit(self.keep, index, payload, turn.at - turn.duration_s)
+                self.writer.submit(self.keep, summary, payload)
             except RuntimeError:
                 logger.warning("call %s ended after its session; not kept", self.store.item_id(index))
 
-    def keep(self, index: int, payload: Mapping[str, Any], started_at: float) -> None:
+    def keep(self, summary: CallSummary, payload: Mapping[str, Any]) -> None:
         try:
-            self.store.append(index, payload, started_at)
+            self.store.append(summary, payload)
         except Exception:
             # The kept calls are for people to read: a call that the store refuses must not change the session.
-            logger.exception("could not keep call %s", self.store.item_id(index))
+            logger.exception("could not keep call %s", self.store.item_id(summary.index))
 
     def close(self) -> None:
         """Take no new call, and return when the store keeps each captured call or has refused it."""

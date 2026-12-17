@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from reef.core.model_calls import CallSummary
 from reef.protocol.base import JsonValue, require_integer, require_text
 from reef.protocol.samples import TrajectorySample
 
@@ -58,27 +58,21 @@ class EvaluationCallSummary:
     label: str | None = None
 
     def __post_init__(self) -> None:
-        for count, name in (
-            (self.task_index, "task_index"),
-            (self.repeat, "repeat"),
-            (self.index, "index"),
-            (self.tool_calls, "tool_calls"),
-        ):
+        for count, name in ((self.task_index, "task_index"), (self.repeat, "repeat")):
             require_integer(count, name)
         require_integer(self.attempt, "attempt", minimum=1)
-        require_integer(self.status, "status", minimum=100)
-        for tokens, name in ((self.prompt_tokens, "prompt_tokens"), (self.completion_tokens, "completion_tokens")):
-            if tokens is not None:
-                require_integer(tokens, name)
-        require_text(self.path, "path")
-        if not math.isfinite(self.started_at):
-            raise ValueError("a call's started_at is a finite time")
-        if not math.isfinite(self.duration_s) or self.duration_s < 0:
-            raise ValueError("a call's duration_s is a finite number of seconds from 0")
-        if self.finish_reason is not None and (not isinstance(self.finish_reason, str) or not self.finish_reason):
-            raise ValueError("a call's finish_reason is a non-empty string or None")
-        if self.status != 200 and (self.finish_reason is not None or self.tool_calls):
-            raise ValueError("a failed call has no finish_reason and no tool call")
+        # The values that every model call of a run has.
+        CallSummary(
+            self.index,
+            self.path,
+            self.status,
+            self.started_at,
+            self.duration_s,
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.finish_reason,
+            self.tool_calls,
+        )
         if self.caller not in CALLERS:
             raise ValueError(f"a call's caller is one of {', '.join(CALLERS)}")
         if self.label is not None and (

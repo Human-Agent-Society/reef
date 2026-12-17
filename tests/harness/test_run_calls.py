@@ -13,7 +13,11 @@ from reef.storage.scenario.record_items import RunCallStore
 
 def turn(messages: list[dict[str, str]], reply: str, *, status: int = 200) -> CapturedTurn:
     """A captured chat completion with ``messages`` that ended at second 10 after half a second."""
-    response = {"choices": [{"message": {"role": "assistant", "content": reply}}], "training": {"token_ids": [1]}}
+    response = {
+        "choices": [{"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 1},
+        "training": {"token_ids": [1]},
+    }
     request = {"model": "m", "messages": messages, "metadata": {"tags": {"client": "pi"}}}
     return CapturedTurn("", "/v1/chat/completions", status, request, response, None, False, 0.5, at=10.0)
 
@@ -50,11 +54,29 @@ def test_each_captured_call_becomes_a_record_item_of_its_session(tmp_path):
         "artifact_id": "a1",
         "source": "generation",
         "run": {"id": "r1", "session": "s1"},
+        "call": {
+            "index": 1,
+            "path": "/v1/chat/completions",
+            "status": 200,
+            "started_at": 9.5,
+            "duration_s": 0.5,
+            "prompt_tokens": 4,
+            "completion_tokens": 1,
+            "finish_reason": "stop",
+            "tool_calls": 0,
+        },
     }
+    assert (kept[failed].metadata["origin"]["call"]["status"], kept[failed].metadata["origin"]["call"]["index"]) == (
+        502,
+        1,
+    )
     assert item.content["created_at"] == 9.5
     payload = item.content["payload"]
     assert payload["messages"] == second
-    assert payload["response"] == {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+    assert payload["response"] == {
+        "choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 1},
+    }
     assert payload["metadata"] == {"tags": {"client": "pi", "stage": "mine"}}
     assert kept[failed].content["payload"] == {"response": None}
     assert kept[ids[2]].content["payload"]["metadata"] == {"tags": {"client": "pi"}}

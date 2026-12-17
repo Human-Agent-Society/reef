@@ -13,6 +13,7 @@ from dataclasses import fields
 from typing import Any
 
 from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
+from reef.core.model_calls import CallSummary
 from reef.core.trajectory.index import declared_parent
 from reef.core.values import require_integer
 from reef.core.work.data import check_owner
@@ -101,7 +102,9 @@ def check_record_origin(value: object) -> dict[str, Any]:
     The origin is ``{scenario, artifact_id}`` (``check_origin``), with an optional ``source``: ``INFERENCE_SOURCE``,
     or the kind of a run (``RUN_SOURCE``) for a model call of that run (RFC #2246). The origin of a call of a run also
     has ``run``, ``{id, session}``: ``id`` names the run and is a non-empty string without ``:`` and ``/``, and
-    ``session`` names the calls of the run that can link to each other and is a non-empty string without ``/``.
+    ``session`` names the calls of the run that can link to each other and is a non-empty string without ``/``. It
+    also has ``call``, each field of the call's ``CallSummary``, which its constructor checks: the summary is in the
+    metadata so that a reader of the calls of a run needs no content.
 
     An evaluation call, whose source is ``evaluation``, has one of two forms, and ``evaluation_call_location`` reads
     both. In the run form, ``run.id`` is the evaluation ID, ``run.session`` matches ``EVALUATION_SESSION``, and the
@@ -124,11 +127,11 @@ def check_record_origin(value: object) -> dict[str, Any]:
     if source == "evaluation":
         keys.update(("run", "call") if "run" in value else ("evaluation",))
     elif source != INFERENCE_SOURCE:
-        keys.add("run")
+        keys.update(("run", "call"))
     if set(value) != keys:
         raise ValueError(
-            "metadata.origin of a record is {scenario, artifact_id}, with an optional source, and run exactly when "
-            "the source is the kind of a run; an evaluation call has run and call, or evaluation in place of both"
+            "metadata.origin of a record is {scenario, artifact_id}, with an optional source, and run and call "
+            "exactly when the source is the kind of a run; an evaluation call can have evaluation in place of both"
         )
     origin: dict[str, Any] = check_origin({key: value[key] for key in ("scenario", "artifact_id")})
     if "source" in value:
@@ -177,6 +180,16 @@ def check_record_origin(value: object) -> dict[str, Any]:
         except TypeError as exc:
             raise ValueError(f"metadata.origin.evaluation is no call summary: {exc}") from exc
         origin["evaluation"] = {name: location[name] for name in names}
+    elif source != INFERENCE_SOURCE:
+        call = value["call"]
+        names = tuple(entry.name for entry in fields(CallSummary))
+        if not isinstance(call, Mapping) or set(call) != set(names):
+            raise ValueError("metadata.origin.call must be {" + ", ".join(names) + "}")
+        try:
+            CallSummary(**{name: call[name] for name in names})
+        except TypeError as exc:
+            raise ValueError(f"metadata.origin.call is no call summary: {exc}") from exc
+        origin["call"] = {name: call[name] for name in names}
     return origin
 
 
