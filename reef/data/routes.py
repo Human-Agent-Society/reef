@@ -25,7 +25,6 @@ from reef.data.records import record_operation
 from reef.data.resources import RESOURCES
 from reef.data.serving import serving_operation
 from reef.data.tasks import (
-    CONTRACTS,
     READS,
     TaskNotFoundError,
     check_fields,
@@ -39,6 +38,8 @@ from reef.data.tasks import (
 )
 from reef.data.wire import claim_for, log_line, task_incarnation, task_response, utc_time, work_item
 from reef.execution.workers import SERVICE_NAMES
+from reef.protocol.catalog import CONTRACTS
+from reef.protocol.evaluation.queues import EVALUATIONS_QUEUE
 from reef.protocol.inference import SERVING_QUEUE
 from reef.protocol.recipe.commands import RECIPE_COMMANDS
 from reef.protocol.samples.queues import RECORD_SELECTION_KIND, SAMPLES_QUEUE
@@ -100,7 +101,7 @@ def authorize(role: str, name: str, action: str, body: dict[str, JsonValue]) -> 
             return
     elif (
         (action == "submit" and role in contract.producers)
-        or (action == "metadata" and role == "evaluation" and name == "evaluations")
+        or (action == "metadata" and role == "evaluation" and name == EVALUATIONS_QUEUE)
         or (action == "cancel" and role == "evaluation" and name == SERVING_QUEUE)
         or (action in ("cancel", "retry") and role == "control" and name == SERVING_QUEUE)
         or (role == "control" and role in contract.producers and name != SERVING_QUEUE)
@@ -198,7 +199,7 @@ def queue_request(
             ],
         }
     authorize(role, name, action, body)
-    if action == "read-results" and name == "evaluations":
+    if action == "read-results" and name == EVALUATIONS_QUEUE:
         return 200, encode_response(evaluation_results(queue, item_id, query))
     if action == "read-logs":
         # Retention and allocation take the same counter lock. Keep both log queries
@@ -445,7 +446,7 @@ def register_internal_routes(
         register("POST", collection + "/claim", name, "claims")
         register("GET", item, name, "read")
         for suffix in ("logs", "progress", "results"):
-            path = collection + "/{evaluation_id}" if name == "evaluations" and suffix == "results" else item
+            path = collection + "/{evaluation_id}" if name == EVALUATIONS_QUEUE and suffix == "results" else item
             register("GET", path + "/" + suffix, name, "read-" + suffix)
         for action in (*READS, "cancel-batch"):
             register("POST", collection + "/" + action, name, action)

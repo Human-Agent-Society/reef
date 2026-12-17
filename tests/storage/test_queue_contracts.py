@@ -7,7 +7,7 @@ from typing import Self
 import pytest
 
 from reef.core import errors, job_data, messages, training_request, values
-from reef.protocol import base, message, queue, samples, training
+from reef.protocol import base, catalog, message, queue, samples, training
 from reef.protocol.base import JsonValue
 from reef.protocol.message import EmptyMessage, Message, MessageError, read_text
 from reef.protocol.queue import QueueContract, WorkItem, WorkKind
@@ -142,3 +142,18 @@ def test_sample_messages_refuse_invalid_direct_construction() -> None:
         sample_queues.GeneratedTasks(-1, True, "")
     with pytest.raises(MessageError, match="record IDs"):
         sample_queues.SetToMake("s", "trajectory", ("", "s"))
+
+
+@pytest.mark.unit
+def test_the_catalog_refuses_duplicate_queues_and_ambiguous_kinds() -> None:
+    with pytest.raises(ValueError, match="duplicate queue"):
+        catalog.queue_index((QUEUE, QUEUE))
+    for name in ("job:slime", "job:remote:{backend}", "job:{backend}"):
+        overlap = WorkKind(name, "Another job.", Job, EmptyMessage, EmptyMessage)
+        with pytest.raises(ValueError, match="overlapping kinds"):
+            QueueContract("jobs", "Jobs.", ("control",), ("training",), (overlap, JOB))
+    # A family requires a nonempty suffix. The literal prefix remains distinct.
+    literal = WorkKind("job:", "One job.", Job, EmptyMessage, EmptyMessage)
+    both = QueueContract("jobs", "Jobs.", ("control",), ("training",), (JOB, literal))
+    assert both.work_kind("job:") is literal
+    assert both.work_kind("job:x") is JOB

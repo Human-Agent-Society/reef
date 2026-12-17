@@ -37,27 +37,25 @@ from reef.core.evaluation import (
     mean_score,
 )
 from reef.core.messages import MessageError
-from reef.evaluation.service.messages import (
-    EVALUATION_ROLLOUT_KIND,
-    TASK_TEMPLATE_KIND,
-    EvaluationRollout,
-    RolloutResult,
-    item_position,
-    preparation_id,
-    rollout_item_id,
-    template_item_id,
-)
-from reef.evaluation.service.worker import (
+from reef.evaluation.service.harnesses import rollout_harness
+from reef.evaluation.service.worker import SERVE_POLL_S, SERVE_WAIT_S
+from reef.protocol.evaluation.queues import (
     CAPACITY_WAIT_ERROR,
+    EVALUATION_ROLLOUT_KIND,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
     FAILURE_CAUSE_METADATA,
     RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
-    SERVE_POLL_S,
-    SERVE_WAIT_S,
+    TASK_TEMPLATE_KIND,
     TASK_TEMPLATE_KIND_CONTRACT,
+    EvaluationRollout,
+    RolloutResult,
+    item_position,
+    preparation_id,
+    rollout_item_id,
     rollout_of,
+    template_item_id,
 )
 from reef.protocol.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
 from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
@@ -795,7 +793,7 @@ class EvaluationResults:
                 ]
                 end_error = None
                 end_reason = None
-                result = PolicyEvaluation(first.policy_harness(), first.model, RolloutScores.by_task(names, scores))
+                result = PolicyEvaluation(rollout_harness(first), first.model, RolloutScores.by_task(names, scores))
             # The end is stored under the lock that the rollouts were read under: a retry that came between the two
             # would queue rollouts again, and the evaluation would end with the scores from before the retry.
             activates = self.end(

@@ -10,26 +10,25 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from reef.core.evaluation import PolicyHarness
-from reef.core.messages import MessageError, read_text, read_text_map
-from reef.core.values import require_text
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import tree_agent
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
-from reef.harness.runs.model_binding import token_limits
 from reef.harness.tree import HarnessTree, render_tree
-from reef.storage.coordination.work_queue import JsonValue
+from reef.protocol.evaluation import PolicyHarness
+from reef.protocol.evaluation.harnesses import (
+    AGENT_TIMEOUT_ENV,
+    AGENT_TIMEOUT_MULTIPLIER_ENV,
+    TreeHarnessSpec,
+    agent_timeout_multiplier,
+    agent_timeout_seconds,
+)
+from reef.protocol.evaluation.queues import EvaluationRollout
 
 #: The limit of a tree agent's command, in seconds. Harbor's agent timeout of each task ends the run first.
 TREE_AGENT_TIMEOUT_S = 24 * 3600.0
-#: The variable of a tree harness's ``env`` that caps the agent's wall-clock time, in seconds.
-AGENT_TIMEOUT_ENV = "REEF_AGENT_TIMEOUT_SECONDS"
-#: The variable of a tree harness's ``env`` that scales the ``[agent].timeout_sec`` of each task's ``task.toml``.
-AGENT_TIMEOUT_MULTIPLIER_ENV = "REEF_AGENT_TIMEOUT_MULTIPLIER"
 
 
 def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
@@ -56,36 +55,6 @@ def agent_harness(agent: Mapping[str, object]) -> PolicyHarness:
     return PolicyHarness(name)
 
 
-def agent_timeout_seconds(env: Mapping[str, str]) -> float | None:
-    """Return the positive finite wall-clock timeout in seconds from ``AGENT_TIMEOUT_ENV`` in ``env``, or None when
-    unset. Raise ``ValueError`` for any other value."""
-    raw = env.get(AGENT_TIMEOUT_ENV)
-    if raw is None:
-        return None
-    try:
-        seconds = float(raw.strip())
-    except ValueError as exc:
-        raise ValueError(f"{AGENT_TIMEOUT_ENV} must be a positive number of seconds, not {raw!r}") from exc
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError(f"{AGENT_TIMEOUT_ENV} must be a positive number of seconds, not {raw!r}")
-    return seconds
-
-
-def agent_timeout_multiplier(env: Mapping[str, str]) -> float | None:
-    """Return the positive finite factor from ``AGENT_TIMEOUT_MULTIPLIER_ENV`` in ``env``, or None when unset. Raise
-    ``ValueError`` for any other value."""
-    raw = env.get(AGENT_TIMEOUT_MULTIPLIER_ENV)
-    if raw is None:
-        return None
-    try:
-        factor = float(raw.strip())
-    except ValueError as exc:
-        raise ValueError(f"{AGENT_TIMEOUT_MULTIPLIER_ENV} must be a positive number, not {raw!r}") from exc
-    if not math.isfinite(factor) or factor <= 0:
-        raise ValueError(f"{AGENT_TIMEOUT_MULTIPLIER_ENV} must be a positive number, not {raw!r}")
-    return factor
-
-
 def task_agent_timeout_seconds(task_directory: Path) -> float | None:
     """Return the positive finite ``[agent].timeout_sec`` parsed by Harbor from ``task_directory/task.toml``, or None
     when the file or timeout is absent."""
@@ -100,36 +69,13 @@ def task_agent_timeout_seconds(task_directory: Path) -> float | None:
     return float(timeout)
 
 
-@dataclass(frozen=True)
-class TreeHarness:
-    """A harness tree that a rollout runs, read from an artifact item.
+class TreeHarness(TreeHarnessSpec):
+    """Render a queued tree and run its agent with a worker's adapter and task directory."""
 
-    Values: ``adapter`` is the name of an adapter, ``api`` the API dialect of the model calls, and ``files`` maps
-    each path of the tree to its text. ``env`` maps the name of each variable that the agent's commands get to its
-    value; its token limits, when it sets them, are positive integers (``token_limits``), and
-    ``REEF_AGENT_TIMEOUT_SECONDS``, when set, is a positive finite number of seconds (``agent_timeout_seconds``), and
-    ``REEF_AGENT_TIMEOUT_MULTIPLIER``, when set, a positive finite factor (``agent_timeout_multiplier``).
-    Purpose: control reads it once when it accepts an evaluation, so that each rollout runs the same tree; a worker
-    runs it.
-    """
-
-    adapter: str
-    api: str
-    files: Mapping[str, str]
-    env: Mapping[str, str] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        require_text(self.adapter, "adapter")
-        require_text(self.api, "api")
-        if not isinstance(self.files, Mapping):
-            raise TypeError("files is a mapping of paths to text")
-        if not isinstance(self.env, Mapping) or not all(
-            isinstance(name, str) and name and isinstance(value, str) for name, value in self.env.items()
-        ):
-            raise TypeError("env maps non-empty variable names to text")
-        token_limits(self.env)
-        agent_timeout_seconds(self.env)
-        agent_timeout_multiplier(self.env)
+    @classmethod
+    def from_spec(cls, tree: TreeHarnessSpec) -> TreeHarness:
+        """Bind a serializable tree to the evaluation worker's rendering and launch operations."""
+        return cls(tree.adapter, tree.api, tree.files, tree.env)
 
     def policy_harness(self) -> PolicyHarness:
         """The harness side of the policy: the adapter, with the tree rendered with no model binding."""
@@ -173,27 +119,23 @@ class TreeHarness:
             return {**config, "override_timeout_sec": override_timeout}
         return config
 
-    def to_json(self) -> dict[str, JsonValue]:
-        value: dict[str, JsonValue] = {"adapter": self.adapter, "api": self.api, "files": dict(self.files)}
-        if self.env:
-            value["env"] = dict(self.env)
-        return value
 
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> TreeHarness:
-        """The tree harness of the JSON object that ``to_json`` gave. Raise ``MessageError`` for another value."""
-        try:
-            # A rollout stored before a tree harness had an env has none.
-            env = read_text_map(value, "env") if "env" in value else {}
-            return cls(read_text(value, "adapter"), read_text(value, "api"), read_text_map(value, "files"), env)
-        except (TypeError, ValueError) as error:
-            raise MessageError(f"tree: {error}") from error
+def rollout_harness(rollout: EvaluationRollout) -> PolicyHarness:
+    """Render the harness side of the policy for a completed rollout."""
+    if rollout.tree is not None:
+        return TreeHarness.from_spec(rollout.tree).policy_harness()
+    if rollout.agent is None:
+        raise ValueError("a rollout must name an agent or a tree")
+    return agent_harness(rollout.agent)
 
 
 __all__ = [
     "AGENT_TIMEOUT_ENV",
+    "AGENT_TIMEOUT_MULTIPLIER_ENV",
     "TreeHarness",
     "agent_harness",
+    "agent_timeout_multiplier",
     "agent_timeout_seconds",
     "harbor_agent",
+    "rollout_harness",
 ]

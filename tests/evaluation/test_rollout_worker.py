@@ -96,6 +96,8 @@ from reef.execution.workers import ItemDeferredError, ItemFailedError, ServiceWo
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.interfaces import InferenceHandler, InferenceRuntime
+from reef.protocol.evaluation import queues as evaluation_queues
+from reef.protocol.evaluation.harnesses import TreeHarnessSpec
 from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError, WorkQueue
 from reef.storage.data.tasks import LocalTaskFileStore
@@ -2283,6 +2285,10 @@ def tree_rollout() -> EvaluationRollout:
 @pytest.mark.unit
 def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_before_them():
     tree = tree_rollout()
+    assert EvaluationRollout is evaluation_queues.EvaluationRollout
+    assert TASK_TEMPLATE_KIND_CONTRACT is evaluation_queues.TASK_TEMPLATE_KIND_CONTRACT
+    assert type(tree.tree) is TreeHarnessSpec
+    assert TreeHarness.from_spec(tree.tree).to_json() == tree.tree.to_json()
     pinned = replace(tree, task_digest=TASK_DIGEST)
     # The payload as ``EvaluationRollout.to_payload`` wrote it: ``task_digest`` is left out when None.
     old = {

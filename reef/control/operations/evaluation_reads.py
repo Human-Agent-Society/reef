@@ -41,11 +41,12 @@ from reef.core.evaluation import (
     mean_benchmark_score,
     mean_score,
 )
-from reef.evaluation.service.messages import item_position, rollout_item_id
-from reef.evaluation.service.worker import (
+from reef.protocol.evaluation.queues import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
     agent_calls_kept,
+    item_position,
+    rollout_item_id,
     rollout_of,
 )
 from reef.storage.coordination.work_queue import JsonValue, WorkItem

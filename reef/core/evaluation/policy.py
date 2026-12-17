@@ -9,95 +9,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any
 
 from reef.core.evaluation.scores import RolloutScore, RolloutScores, mean_score
-
-
-#: The kind of an artifact. A ``harness`` is a whole agent harness that Reef runs as it is, such as a Harbor agent
-#: or an adapter's binary. A ``harness_plugin`` installs into a base harness, such as an evolved tree, a skill
-#: tree, or request defaults. A ``model`` is a whole model, such as a provider's model or full weights. A ``model_adapter`` is a LoRA
-#: adapter on a base model.
-ArtifactKind = Literal["harness", "harness_plugin", "model", "model_adapter"]
-
-
-ARTIFACT_KINDS: tuple[ArtifactKind, ...] = ("harness", "harness_plugin", "model", "model_adapter")
-
-
-@dataclass(frozen=True)
-class PolicyHarness:
-    """The harness side of a policy: a base harness, with the plugin that installs into it.
-
-    Values: ``base`` is the non-empty name of the base harness: an adapter name, such as ``pi`` or ``native``, or a
-    Harbor agent name, such as ``terminus-2``. ``plugin`` maps each relative path of the plugin's files to the
-    file's text. An empty ``plugin`` runs the base harness as it is.
-    Purpose: a ``RolloutRequest`` names the harness of its rollout, and a ``RolloutRunner`` runs it.
-    ``kind`` is ``harness_plugin`` when ``plugin`` has files, else ``harness``.
-    """
-
-    base: str
-    plugin: Mapping[str, str] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.base, str) or not self.base:
-            raise ValueError("a policy harness names its base harness")
-        if not isinstance(self.plugin, Mapping) or any(
-            not isinstance(path, str) or not path or not isinstance(text, str) for path, text in self.plugin.items()
-        ):
-            raise ValueError("a policy harness plugin maps non-empty file paths to text")
-        object.__setattr__(self, "plugin", MappingProxyType(dict(self.plugin)))
-
-    @property
-    def kind(self) -> ArtifactKind:
-        return "harness_plugin" if self.plugin else "harness"
-
-    def to_json(self) -> dict[str, Any]:
-        return {"base": self.base, "plugin": dict(self.plugin)}
-
-    @classmethod
-    def from_json(cls, value: object) -> PolicyHarness:
-        """The harness that ``to_json`` gave; raise ``ValueError`` for any other value."""
-        if not isinstance(value, Mapping) or set(value) != {"base", "plugin"}:
-            raise ValueError("a policy harness is an object of base and plugin")
-        return cls(value["base"], value["plugin"])
-
-
-@dataclass(frozen=True)
-class PolicyModel:
-    """The model side of a policy: a model, with at most one LoRA adapter on it.
-
-    Values: ``name`` is the non-empty name that an endpoint serves the model under: a provider's model name, or the
-    name that a deployment serves its weights under. ``adapter`` is None, or the non-empty location of a LoRA
-    adapter on that model, such as a Tinker sampler path.
-    Purpose: a ``RolloutRequest`` names the model of its rollout, and a ``RolloutRunner`` serves it.
-    ``kind`` is ``model_adapter`` when ``adapter`` is set, else ``model``.
-    """
-
-    name: str
-    adapter: str | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name:
-            raise ValueError("a policy model names the model")
-        if self.adapter is not None and (not isinstance(self.adapter, str) or not self.adapter):
-            raise ValueError("a policy model adapter is None or a non-empty location")
-
-    @property
-    def kind(self) -> ArtifactKind:
-        return "model" if self.adapter is None else "model_adapter"
-
-    def to_json(self) -> dict[str, Any]:
-        return {"name": self.name, "adapter": self.adapter}
-
-    @classmethod
-    def from_json(cls, value: object) -> PolicyModel:
-        """The model that ``to_json`` gave; raise ``ValueError`` for any other value."""
-        if not isinstance(value, Mapping) or set(value) != {"name", "adapter"}:
-            raise ValueError("a policy model is an object of name and adapter")
-        return cls(value["name"], value["adapter"])
+from reef.protocol.evaluation import ARTIFACT_KINDS, ArtifactKind, PolicyHarness, PolicyModel
 
 
 @dataclass(frozen=True)

@@ -26,8 +26,8 @@ from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, Evaluati
 from reef.core.trajectory.payloads import TRUNCATED_FINISH_REASONS
 from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.evaluation.service.endpoints import CandidateEndpoints
-from reef.evaluation.service.messages import EvaluationRollout
 from reef.harness.capture import CaptureObserver, call_answered
+from reef.protocol.evaluation.queues import EvaluationRollout
 from reef.storage.coordination.work_queue import JsonValue
 
 logger = logging.getLogger(__name__)

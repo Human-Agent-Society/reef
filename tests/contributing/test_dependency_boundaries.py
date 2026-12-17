@@ -602,10 +602,18 @@ def test_shared_trial_code_reads_prepared_images_without_a_provider_adapter() ->
             for target in _imports_of(imported, "reef.execution.sandbox.agentenv")
         )
     assert offenders == []
-    # The contract is plain data: it imports no provider, SDK, HTTP client or other part of Reef beyond its core.
+    # A template can be decoded without any provider or other Reef module.
+    descriptor = REPO_ROOT / "reef/protocol/evaluation/images.py"
+    dependencies = _imported_modules(
+        ast.parse(descriptor.read_text(encoding="utf-8")), package="reef.protocol.evaluation"
+    )
+    assert all(target.partition(".")[0] in sys.stdlib_module_names for target in dependencies)
+
+    # The runtime also needs Core's JSON reader for task manifests.
     contract = REPO_ROOT / "reef/execution/sandbox/prepared_images.py"
     imported = _imported_modules(ast.parse(contract.read_text(encoding="utf-8")), package="reef.execution.sandbox")
-    assert [target for target in imported if target.startswith("reef.") and not target.startswith("reef.core.")] == []
+    allowed = ("reef.core.values.strict_json_object", "reef.protocol.evaluation.images.")
+    assert [target for target in imported if target.startswith("reef.") and not target.startswith(allowed)] == []
     assert [target for module in ("aiohttp", "e2b", "harbor") for target in _imports_of(imported, module)] == []
 
 
@@ -678,6 +686,7 @@ def test_protocol_depends_only_on_itself_and_the_standard_library() -> None:
             if target.partition(".")[0] in sys.stdlib_module_names:
                 continue
             assert target == "reef.protocol" or target.startswith("reef.protocol."), f"{path} imports {target}"
+            assert target.split(".")[:3] != ["reef", "protocol", "catalog"], f"{path} imports the queue catalog"
 
 
 def test_protocol_imports_without_site_packages_or_service_implementations() -> None:
@@ -688,12 +697,13 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-E",
             "-S",
             "-c",
-            "import reef.protocol.artifact, reef.protocol.inference, reef.protocol.samples.queues; "
-            "import reef.protocol.data, reef.protocol.harness, reef.protocol.scenario; "
-            "import sys; import reef.protocol.message, reef.protocol.queue, reef.protocol.recipe, reef.protocol.training; "
-            "import reef.protocol.training.jobs, reef.protocol.training.queues, reef.protocol.training.requests; "
-            "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', 'reef.control', "
-            "'reef.inference', 'reef.samples', 'reef.train', 'reef.observability', 'torch', 'ray', 'sqlalchemy'})",
+            "import reef, sys; before = set(sys.modules); "
+            "from reef.protocol.catalog import QUEUES, CONTRACTS; "
+            "assert all(m.startswith('reef.protocol') for m in set(sys.modules) - before if m.startswith('reef.')); "
+            "assert tuple(CONTRACTS.values()) == QUEUES; "
+            "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', "
+            "'reef.control', 'reef.inference', 'reef.samples', 'reef.train', 'reef.evaluation', 'reef.harness', "
+            "'reef.observability', 'torch', 'ray', 'sqlalchemy'})",
         ],
         cwd=REPO_ROOT,
         check=True,
@@ -705,6 +715,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
         "core": (
             "reef.core",
             "reef.protocol.artifact",
+            "reef.protocol.evaluation",
             "reef.protocol.inference",
             "reef.protocol.base",
             "reef.protocol.message",
@@ -726,6 +737,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
         ),
         "execution/sandbox": (
             "reef.core",
+            "reef.protocol.evaluation.images",
             "reef.execution.lifecycle",
             "reef.execution.owner_guard",
             "reef.execution.processes",

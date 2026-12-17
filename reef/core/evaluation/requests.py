@@ -12,11 +12,7 @@ from typing import Any
 
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.job_data import FILES_DIGEST_PATTERN
-
-#: The name that an evaluation's ``sandbox`` had before the deployment's ``sandbox`` section. A stored request or
-#: stored settings, and a queued rollout, can still hold it: each reads it as ``sandbox``. A client's request that names
-#: it is refused (``refuse_legacy_sandbox_key``).
-LEGACY_SANDBOX_KEY = "environment"
+from reef.protocol.evaluation import LEGACY_SANDBOX_KEY
 
 
 def refuse_legacy_sandbox_key(value: object) -> None:

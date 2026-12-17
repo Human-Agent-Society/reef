@@ -12,91 +12,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.values import require_integer
-
-
-#: The JSON value of a failed rollout's score (``RolloutScore.to_json``).
-FAILED = "failed"
-
-
-#: The cause of a rollout that ended with no score, when Reef names none: any other failure.
-OTHER_FAILURE_CAUSE = "harness_error"
-
-
-#: The causes of a rollout that ended with no score (RFC #1632). A reader takes a name outside this list as
-#: ``OTHER_FAILURE_CAUSE``, so that the list can grow.
-ROLLOUT_FAILURE_CAUSES = (
-    "provider_credit",
-    "provider_access",
-    "provider_throttled",
-    "provider_unavailable",
-    "invalid_answer",
-    "sandbox_capacity",
-    "sandbox_start_failed",
-    "sandbox_lost",
-    "verifier_failed",
-    "storage_unavailable",
-    "worker_lost",
+from reef.protocol.evaluation import (
+    FAILED,
     OTHER_FAILURE_CAUSE,
+    ROLLOUT_FAILURE_CAUSES,
+    TRIAL_EXCEPTION_CAUSES,
+    RolloutScore,
 )
-
-
-#: The failure cause of a trial that ended with no score, by the class name of the Harbor error that ended it. Each
-#: other name has ``OTHER_FAILURE_CAUSE``. The evaluation worker and the reader of a rollout's result both use it.
-TRIAL_EXCEPTION_CAUSES = {
-    "VerifierTimeoutError": "verifier_failed",
-    "RewardFileNotFoundError": "verifier_failed",
-    "SandboxBuildFailedError": "sandbox_start_failed",
-    "EnvironmentStartTimeoutError": "sandbox_start_failed",
-}
-
-
-@dataclass(frozen=True)
-class RolloutScore:
-    """The score of one rollout: one run of a task under one policy in one environment.
-
-    Values: ``value`` is a finite number when the rollout ran: the scorer's value, or 0 when the policy gave no
-    answer. ``value`` is None when the rollout failed: the environment could not run it, so the policy did not
-    cause the result. Purpose: a rollout runner makes it; publication policies and sample assembly read it
-    through ``RolloutScores``.
-    """
-
-    value: float | None
-
-    def __post_init__(self) -> None:
-        value = self.value
-        if value is None:
-            return
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ValueError("a rollout score is a finite number, or None for a failed rollout")
-        object.__setattr__(self, "value", float(value))
-
-    @classmethod
-    def scored(cls, value: float) -> RolloutScore:
-        """The score of a rollout that ran; ``ValueError`` unless ``value`` is a finite number."""
-        if value is None:
-            raise ValueError("a scored rollout has a finite value")
-        return cls(value)
-
-    @classmethod
-    def failed(cls) -> RolloutScore:
-        return cls(None)
-
-    @property
-    def is_failed(self) -> bool:
-        return self.value is None
-
-    def to_json(self) -> float | str:
-        """The value, or ``FAILED`` for a failed rollout."""
-        return FAILED if self.value is None else self.value
-
-    @classmethod
-    def from_json(cls, value: object) -> RolloutScore:
-        """Read ``to_json``'s value; ``ValueError`` for another value."""
-        if value == FAILED:
-            return cls.failed()
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"a rollout score is a number or {FAILED!r}, not {value!r}")
-        return cls.scored(value)
 
 
 @dataclass(frozen=True)

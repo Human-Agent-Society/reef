@@ -49,20 +49,9 @@ from typing import TypeVar
 
 from reef.core.errors import ReefError
 from reef.core.evaluation import TRIAL_EXCEPTION_CAUSES, RolloutRequest
-from reef.core.messages import EmptyMessage
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
 from reef.evaluation.service.endpoints import CandidateEndpoints
-from reef.evaluation.service.messages import (
-    EVALUATION_ROLLOUT_KIND,
-    EVALUATIONS_QUEUE,
-    TASK_TEMPLATE_KIND,
-    EvaluationRollout,
-    RolloutResult,
-    TaskTemplateResult,
-    candidate_work,
-    preparation_id,
-    template_item_id,
-)
+from reef.evaluation.service.harnesses import TreeHarness
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
@@ -79,31 +68,36 @@ from reef.execution.workers import (
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import task_agent_tools, trial_directory
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
+from reef.protocol.evaluation.queues import (
+    AGENT_CALLS_METADATA,
+    CAPACITY_WAIT_ERROR,
+    EVALUATION_ROLLOUT_KIND,
+    EVALUATION_ROLLOUT_KIND_CONTRACT,
+    EVALUATIONS_CONTRACT,
+    EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
+    RETRY_STOP_METADATA,
+    RETRY_WAIT_METADATA,
+    SANDBOX_REQUEUE_COUNT_METADATA,
+    SANDBOX_STOP_RECORD_METADATA,
+    TASK_TEMPLATE_KIND,
+    TASK_TEMPLATE_KIND_CONTRACT,
+    EvaluationRollout,
+    RolloutResult,
+    TaskTemplateResult,
+    agent_calls_kept,
+    candidate_work,
+    preparation_id,
+    rollout_of,
+    sandbox_requeue_count,
+    sandbox_requeue_metadata,
+    template_item_id,
+)
 from reef.protocol.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE, ServedArtifact
-from reef.storage.coordination.contracts import QueueContract, WorkKind
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
 
-#: The metadata of a rollout item that counts the agent calls of each attempt: the attempt, as a decimal string, to the
-#: number of agent calls that its worker captured (``RolloutCalls``). The worker writes it before the attempt ends; the
-#: calls can still be on their way to the data store then (``agent_calls_kept``).
-AGENT_CALLS_METADATA = "agent_calls"
-#: The metadata of a rollout item that names why its last failed attempt with a known cause has no score:
-#: ``{"attempt": the attempt, from 1, "cause": a name of ROLLOUT_FAILURE_CAUSES}``. The change that fails the attempt
-#: sets it (``failed_attempt``), also when the queue lets the rollout run again, so no other end of the attempt, such
-#: as an expired lease, sets it. A failed rollout whose last attempt is not ``attempt``, or that Control ended because
-#: the queue lost a rollout of its evaluation, has the cause ``OTHER_FAILURE_CAUSE`` (``reef.core.evaluation``).
-FAILURE_CAUSE_METADATA = "failure_cause"
-#: The metadata of a final rollout item that runs again once ``max_concurrent_rollouts`` lets it: a retry or a
-#: resume chose it, or the worker parked it for want of capacity (``CAPACITY_WAIT_ERROR``).
-RETRY_WAIT_METADATA = "waits_for_retry"
-#: The error of a rollout item that the worker parked because a service that it needs had no capacity: the item is
-#: final and waits (``RETRY_WAIT_METADATA``) until its ``available_at``, and control queues it again from then.
-CAPACITY_WAIT_ERROR = "waiting for capacity"
-#: The metadata of the first rollout item and of each rollout item that a retry of a failure stop ran again: the
-#: number of rollouts that the stop left unstarted, which wait for a resume.
-RETRY_STOP_METADATA = "retry_stopped"
 #: The address at which a task's container reaches this host, by default.
 DEFAULT_AGENT_HOST = "host.docker.internal"
 #: The longest wait for inference to serve a candidate, in seconds: a first start can quantize its weights.
@@ -117,11 +111,6 @@ TEMPLATE_FIRST_RETRY_S = 1.0
 TEMPLATE_MAX_RETRY_S = 30.0
 #: The seconds between two checks of a running trial's lease.
 LEASE_CHECK_S = 1.0
-#: The metadata key of the number of attempts that the worker handed back at the sandbox service's request
-#: (``sandbox_requeue_metadata``). Each later attempt gives it to the handoff.
-SANDBOX_REQUEUE_COUNT_METADATA = "sandbox_requeue_count"
-#: The provider's stop record for the attempt, saved under the rollout lease.
-SANDBOX_STOP_RECORD_METADATA = "sandbox_stop_record"
 #: The first and the longest pause between two tries to show the sandboxes of a moved attempt gone, in seconds.
 HANDOFF_STOP_FIRST_PAUSE_S = 2.0
 HANDOFF_STOP_MAX_PAUSE_S = 60.0
@@ -129,54 +118,6 @@ HANDOFF_STOP_MAX_PAUSE_S = 60.0
 #: back to the queue, where another worker starts it again; ``finish`` takes no new rollout and finishes each one,
 #: and requeues those that still run at the end of the worker's ``finish_timeout_s``.
 ON_STOP_CHOICES = ("requeue", "finish")
-
-
-#: The rollout items of the evaluations queue.
-EVALUATION_ROLLOUT_KIND_CONTRACT = WorkKind(
-    EVALUATION_ROLLOUT_KIND,
-    "Run one rollout of an evaluation: run one task once with the candidate's model and the evaluation's harness, "
-    "and store its score.",
-    EvaluationRollout,
-    RolloutResult,
-    EmptyMessage,
-)
-#: The template items of the evaluations queue: one for each task of an evaluation on e2b.
-TASK_TEMPLATE_KIND_CONTRACT = WorkKind(
-    TASK_TEMPLATE_KIND,
-    "Build the e2b sandbox templates of one task of an evaluation before its rollouts run; the payload is the task's "
-    "first rollout.",
-    EvaluationRollout,
-    TaskTemplateResult,
-    EmptyMessage,
-)
-#: The protocol of the evaluations queue.
-EVALUATIONS_CONTRACT = QueueContract(
-    EVALUATIONS_QUEUE,
-    "The rollouts of the artifact evaluations that control accepted, and on e2b the template builds of their tasks.",
-    producers=("control",),
-    consumers=("evaluation",),
-    kinds=(EVALUATION_ROLLOUT_KIND_CONTRACT, TASK_TEMPLATE_KIND_CONTRACT),
-    metadata={
-        RETRY_WAIT_METADATA: "true on a final rollout item that runs again once max_concurrent_rollouts lets it, "
-        "else false or missing. Control writes it for a retry or a resume; the evaluation worker writes it when it "
-        "parks a rollout that found no capacity, whose error is then 'waiting for capacity' and which waits until "
-        "its available_at. Control reads it.",
-        RETRY_STOP_METADATA: "on the first rollout item and each rollout item that a retry of a failure stop ran "
-        "again, the number of rollouts that the stop left unstarted, which wait for a resume; false or missing "
-        "otherwise. Control writes it, reads it, and sets it to false on a resume.",
-        FAILURE_CAUSE_METADATA: "{attempt, cause}: the last attempt, from 1, that failed with a known cause, and the "
-        "cause, a name of ROLLOUT_FAILURE_CAUSES; the evaluation worker sets it in the change that fails the "
-        "attempt, and control reads it for a failed rollout whose last attempt is that attempt and that control did "
-        "not end for lost rollouts.",
-        AGENT_CALLS_METADATA: "an object of each attempt, as a decimal string, to the number of agent calls that "
-        "it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls "
-        "check them against it (agent_calls_kept).",
-        SANDBOX_REQUEUE_COUNT_METADATA: "number of times the worker requeued this rollout at the sandbox "
-        "provider's request without consuming a retry. Defaults to 0.",
-        SANDBOX_STOP_RECORD_METADATA: "provider record used to stop the attempt's sandboxes and confirm "
-        "they are gone before the rollout runs again. Null or absent when no stop is pending.",
-    },
-)
 
 
 @dataclass(frozen=True)
@@ -213,47 +154,6 @@ def failed_attempt(error: Exception, attempt: int, cause: str) -> ItemAttemptFai
     ``cause``, a name of ``ROLLOUT_FAILURE_CAUSES`` (``FAILURE_CAUSE_METADATA``). The change that fails the attempt
     sets the record, so an attempt that does not end the item records nothing."""
     return ItemAttemptFailedError(error, {FAILURE_CAUSE_METADATA: {"attempt": attempt, "cause": cause}})
-
-
-def sandbox_requeue_count(item: WorkItem) -> int:
-    """Return the number of provider-requested requeues, or zero if the count is missing or invalid."""
-    count = item.metadata.get(SANDBOX_REQUEUE_COUNT_METADATA, 0)
-    return count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else 0
-
-
-def sandbox_requeue_metadata(item: WorkItem) -> dict[str, JsonValue]:
-    """The metadata that the hand-back of ``item`` sets once the sandboxes of its attempt are shown gone: no stop
-    record, and one more requeue (``ItemHandedBackError``)."""
-    return {SANDBOX_STOP_RECORD_METADATA: None, SANDBOX_REQUEUE_COUNT_METADATA: sandbox_requeue_count(item) + 1}
-
-
-def agent_calls_kept(item: WorkItem, kept: Mapping[int, int]) -> bool:
-    """Whether the data store keeps every agent call of the final rollout item ``item``: for each attempt that its
-    ``AGENT_CALLS_METADATA`` counts, ``kept`` maps the attempt to at least that many kept agent calls.
-
-    An attempt without a count captured no call, or its worker stopped before it wrote the count, or an older Reef
-    ran it and kept its calls before it ended the attempt. None of them sends a call later, so it counts as complete.
-    A count that is not an integer of at least 0 is no count.
-    """
-    counts = item.metadata.get(AGENT_CALLS_METADATA)
-    if not isinstance(counts, Mapping):
-        return True
-    for attempt, count in counts.items():
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0 or not str(attempt).isdecimal():
-            continue
-        if kept.get(int(attempt), 0) < count:
-            return False
-    return True
-
-
-def rollout_of(item: WorkItem) -> EvaluationRollout:
-    """The payload of ``item``, a rollout or a template item of the evaluations queue.
-
-    Raises:
-        MessageError: ``item`` is of another kind, or its payload is not a valid ``EvaluationRollout``.
-    """
-    rollout: EvaluationRollout = EVALUATIONS_CONTRACT.work_kind(item.kind).payload_of(item)
-    return rollout
 
 
 def prepared_task_images(template: WorkItem | None, task_digest: str | None) -> tuple[PreparedImage, ...]:
@@ -672,7 +572,9 @@ class EvaluationRolloutWorker(QueueWorker):
                     token=endpoint.token,
                     work_dir=Path(work),
                     agent=(
-                        rollout.tree.agent(Path(work), bridge=bridged, task_directory=task_directory)
+                        TreeHarness.from_spec(rollout.tree).agent(
+                            Path(work), bridge=bridged, task_directory=task_directory
+                        )
                         if rollout.tree is not None
                         else rollout.agent
                     ),

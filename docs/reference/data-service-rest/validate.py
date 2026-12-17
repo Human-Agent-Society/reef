@@ -19,10 +19,10 @@ from openapi_spec_validator import OpenAPIV31SpecValidator
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
-from reef.core.job_data import TrajectorySample
 from reef.core.trajectory.rendering import trained_turns
-from reef.data.contracts import QUEUES
-from reef.samples.service.making import MadeSamples
+from reef.protocol.catalog import QUEUES
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.samples.queues import MadeSamples
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 
@@ -124,7 +124,7 @@ def validate_messages(document: dict[str, JsonValue], registry: Registry) -> int
         for queue in QUEUES
     ]
     if document.get("x-queue-contracts") != expected:
-        raise ValueError("x-queue-contracts differs from reef.data.contracts.QUEUES")
+        raise ValueError("x-queue-contracts differs from reef.protocol.catalog.QUEUES")
 
     definitions = cast(dict[str, dict[str, JsonValue]], document["$defs"])
     kinds = [kind for queue in QUEUES for kind in queue.kinds]

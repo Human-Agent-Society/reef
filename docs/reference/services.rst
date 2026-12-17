@@ -8,7 +8,7 @@ A Reef deployment runs seven services. ``reef serve`` runs all of them in one pr
 
 ``reef serve`` also starts processes that are not services: a local inference engine, the processes of a training backend, and the generator of a ``generator`` section. They have no contract here.
 
-This page is generated from ``reef/data/contracts.py`` (``python .github/scripts/check_service_reference.py --write``). Each queue's messages are typed in the code (``reef.protocol.message``), so a producer and a reader of a queue use the same fields.
+This page is generated from ``reef/data/contracts.py`` and ``reef/protocol/catalog.py`` (``python .github/scripts/check_service_reference.py --write``). Each queue's messages are typed in the code (``reef.protocol.message``), so a producer and a reader of a queue use the same fields.
 
 .. list-table::
    :header-rows: 1
@@ -599,7 +599,7 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
    ``selection`` : object
        the artifact selection that serves the candidate: each component name mapped to an artifact ID (a string).
    ``tree`` : object or null
-       the harness tree (``TreeHarness``); null when ``agent`` is the harness. Its keys are ``adapter`` and ``api`` (non-empty strings), ``files`` (an object of path to text) and ``env`` (an object of variable name to text, left out when empty; missing reads as ``{}``).
+       the harness tree (``TreeHarnessSpec``); null when ``agent`` is the harness. Its keys are ``adapter`` and ``api`` (non-empty strings), ``files`` (an object of path to text) and ``env`` (an object of variable name to text, left out when empty; missing reads as ``{}``).
    ``log_probs`` : boolean
        whether the model calls ask for log probabilities. Missing reads as false.
    ``owner`` : string or null
@@ -658,7 +658,7 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
    ``selection`` : object
        the artifact selection that serves the candidate: each component name mapped to an artifact ID (a string).
    ``tree`` : object or null
-       the harness tree (``TreeHarness``); null when ``agent`` is the harness. Its keys are ``adapter`` and ``api`` (non-empty strings), ``files`` (an object of path to text) and ``env`` (an object of variable name to text, left out when empty; missing reads as ``{}``).
+       the harness tree (``TreeHarnessSpec``); null when ``agent`` is the harness. Its keys are ``adapter`` and ``api`` (non-empty strings), ``files`` (an object of path to text) and ``env`` (an object of variable name to text, left out when empty; missing reads as ``{}``).
    ``log_probs`` : boolean
        whether the model calls ask for log probabilities. Missing reads as false.
    ``owner`` : string or null

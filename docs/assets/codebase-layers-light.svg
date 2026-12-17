@@ -76,9 +76,10 @@
 <text x="50" y="954" font-size="13" fill="#59636e">trajectory/</text>
 <rect x="205" y="838" width="157" height="128" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
 <text x="219" y="860" font-size="14" font-weight="600" fill="#1f2328">protocol</text>
-<text x="219" y="882" font-size="13" fill="#59636e">recipe/</text>
-<text x="219" y="900" font-size="13" fill="#59636e">samples/</text>
-<text x="219" y="918" font-size="13" fill="#59636e">training/</text>
+<text x="219" y="882" font-size="13" fill="#59636e">evaluation/</text>
+<text x="219" y="900" font-size="13" fill="#59636e">recipe/</text>
+<text x="219" y="918" font-size="13" fill="#59636e">samples/</text>
+<text x="219" y="936" font-size="13" fill="#59636e">training/</text>
 <rect x="374" y="838" width="157" height="128" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
 <text x="388" y="860" font-size="14" font-weight="600" fill="#1f2328">storage</text>
 <text x="388" y="882" font-size="13" fill="#59636e">scenario/</text>
