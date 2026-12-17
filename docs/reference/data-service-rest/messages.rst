@@ -751,8 +751,8 @@ examples above are copied from those validated fragments.
 .. _EvaluationRollout: https://github.com/Human-Agent-Society/reef/blob/main/reef/evaluation/service/messages.py#L47
 .. _ExportResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/data.py#L268
 .. _GeneratedTasks: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/generating.py#L147
-.. _HarnessSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/control/operations/harness_imports.py#L45
-.. _HarnessSyncResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/control/operations/harness_imports.py#L132
+.. _HarnessSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/harness.py#L111
+.. _HarnessSyncResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/harness.py#L210
 .. _ItemCount: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/data.py#L73
 .. _JobPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/jobs.py#L213
 .. _JobResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/training/jobs.py#L389
@@ -764,7 +764,7 @@ examples above are copied from those validated fragments.
 .. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/samples/service/making.py#L123
 .. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L38
 .. _RecipeCommandResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/recipe/commands.py#L98
-.. _ScenarioCleanupResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/control/workers/scenario_deletes.py#L49
+.. _ScenarioCleanupResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/protocol/scenario.py#L25
 .. _ScheduledStop: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/served_models.py#L127
 .. _ServeArtifactRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/served_models.py#L338
 .. _ServeArtifactResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/served_models.py#L369

@@ -21,7 +21,9 @@ from reef.protocol.data import (
     DATA_SYNC_QUEUE,
     OWNER_SCOPED_KINDS,
 )
+from reef.protocol.harness import HARNESS_SYNC_KIND, HARNESS_SYNC_QUEUE
 from reef.protocol.recipe.commands import INTERNAL_COMMANDS_PATH, RECIPE_COMMAND, RECIPE_COMMANDS
+from reef.protocol.scenario import DELETE_KIND, DELETES_QUEUE
 from reef.protocol.training.queues import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
 from reef.protocol.training.requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
 
@@ -135,9 +137,9 @@ RESOURCES = {
         {"import": DATA_IMPORT_KIND, "export": DATA_EXPORT_KIND, "copy_artifacts": ARTIFACT_COPY_KIND},
     ),
     DATA_SYNC_QUEUE: Resource("/data/syncs", "sync_id", "sync", {"sync": DATA_SYNC_KIND}),
-    "harness_sync": Resource("/harness/imports", "import_id", "harness", {"import": "harness_sync"}),
+    HARNESS_SYNC_QUEUE: Resource("/harness/imports", "import_id", "harness", {"import": HARNESS_SYNC_KIND}),
     RECIPE_COMMANDS: Resource(INTERNAL_COMMANDS_PATH, "command_id", "request", {"command": RECIPE_COMMAND.kind}),
-    "scenario_deletes": Resource("/scenarios/deletions", "deletion_id", "deletion", {"delete": "scenario_delete"}),
+    DELETES_QUEUE: Resource("/scenarios/deletions", "deletion_id", "deletion", {"delete": DELETE_KIND}),
 }
 
 

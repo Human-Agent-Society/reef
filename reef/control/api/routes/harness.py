@@ -6,12 +6,13 @@ from aiohttp import web
 
 from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.harness import harness_artifacts, harness_manifest
-from reef.control.operations.harness_imports import HarnessImports, HarnessSyncRequest
+from reef.control.operations.harness_imports import HarnessImports
 from reef.core.http.auth import page_query
 from reef.core.http.payload import read_object
 from reef.core.http.wire import scenario_header
 from reef.harness.adapters import available_adapters, get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
+from reef.protocol.harness import HarnessSyncRequest
 
 
 def register_harness_routes(

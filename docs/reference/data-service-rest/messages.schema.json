@@ -2249,7 +2249,7 @@
         "$ref": "#/$defs/JsonValue"
       },
       "description": "Preserve every client key: the deduplication hash covers the complete body. Control refuses a missing/null base after resolving the scenario; the message itself admits it.",
-      "x-source": "reef/control/operations/harness_imports.py#L45"
+      "x-source": "reef/protocol/harness.py#L111"
     },
     "HarnessImportAnswer": {
       "type": "object",
@@ -2340,7 +2340,7 @@
           "additionalProperties": false
         }
       ],
-      "x-source": "reef/control/operations/harness_imports.py#L132"
+      "x-source": "reef/protocol/harness.py#L210"
     },
     "RecipeCommand": {
       "type": "object",
@@ -2463,7 +2463,7 @@
           "additionalProperties": false
         }
       ],
-      "x-source": "reef/control/workers/scenario_deletes.py#L49"
+      "x-source": "reef/protocol/scenario.py#L25"
     },
     "TaskMessage": {
       "description": "Typed message fragment containing only kind and its typed body. Transport fields belong outside this fragment. Queue-kind agreement and authorization are mandatory. EmptyMessage progress is a type declaration, not a requirement to append empty events.",
