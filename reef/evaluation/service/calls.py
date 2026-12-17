@@ -17,12 +17,13 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 from reef_client.serve import CapturedTurn, has_tools
 
 from reef.core.errors import UpstreamLimit
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
+from reef.core.model_calls import reply_summary
 from reef.core.trajectory.payloads import TRUNCATED_FINISH_REASONS
 from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import refusal_limit
@@ -51,53 +52,6 @@ MAX_VERIFIER_BYTES = 32 * 1024 * 1024
 #: The share of a rollout's model-call time that failed calls of the inference service may take before the rollout
 #: has no score: below it, the agent lost little time to the failures, and its score still judges the model.
 SERVICE_FAILURE_SHARE = 0.05
-
-
-def reply_summary(path: str, reply: Mapping[str, Any]) -> tuple[int | None, int | None, str | None, int]:
-    """The prompt tokens, the completion tokens, the finish reason and the number of tool calls of ``reply``, the
-    200 answer to a call to ``path``.
-
-    The fields come from an OpenAI chat completion, an OpenAI response or an Anthropic message, by ``path``. The
-    prompt tokens of an Anthropic message add its cache tokens. The finish reason of an OpenAI response is the reason
-    in its ``incomplete_details``, else its ``status``. A field that the reply does not hold is None, and its tool
-    calls are 0; so is each field of a reply to another path.
-    """
-    usage = reply.get("usage")
-
-    def tokens(*names: str) -> int | None:
-        counts = [usage.get(name) for name in names] if isinstance(usage, Mapping) else []
-        known = [count for count in counts if isinstance(count, int) and not isinstance(count, bool) and count >= 0]
-        return sum(known) if known else None
-
-    def reason(value: object) -> str | None:
-        return value if isinstance(value, str) and value else None
-
-    def objects(value: object) -> list[Mapping[str, Any]]:
-        return [entry for entry in value if isinstance(entry, Mapping)] if isinstance(value, list) else []
-
-    route = path.partition("?")[0]
-    if route == "/v1/chat/completions":
-        choices = objects(reply.get("choices"))
-        choice: Mapping[str, Any] = choices[0] if choices else {}
-        message = choice.get("message")
-        tool_calls = message.get("tool_calls") if isinstance(message, Mapping) else None
-        tool_call_count = len(tool_calls) if isinstance(tool_calls, list) else 0
-        return (
-            tokens("prompt_tokens"),
-            tokens("completion_tokens"),
-            reason(choice.get("finish_reason")),
-            tool_call_count,
-        )
-    if route == "/v1/responses":
-        details = reply.get("incomplete_details")
-        finish = details.get("reason") if isinstance(details, Mapping) else reply.get("status")
-        tool_call_count = sum(entry.get("type") == "function_call" for entry in objects(reply.get("output")))
-        return tokens("input_tokens"), tokens("output_tokens"), reason(finish), tool_call_count
-    if route == "/v1/messages":
-        tool_call_count = sum(entry.get("type") == "tool_use" for entry in objects(reply.get("content")))
-        prompt = tokens("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-        return prompt, tokens("output_tokens"), reason(reply.get("stop_reason")), tool_call_count
-    return None, None, None, 0
 
 
 def evaluation_call(turn: CapturedTurn, rollout: EvaluationRollout, attempt: int, index: int) -> EvaluationCall:
@@ -519,7 +473,6 @@ __all__ = [
     "PendingCalls",
     "RolloutCalls",
     "evaluation_call",
-    "reply_summary",
     "verifier_call",
     "verifier_output",
 ]

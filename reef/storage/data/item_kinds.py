@@ -275,11 +275,11 @@ class RecordRules(JsonItemRules):
             prefix = f"{origin}/" + run_session_id_prefix(metadata["origin"]["source"], run["id"], run["session"])
             if (
                 record.request_type is not RequestType.INFERENCE
-                or not record.agent_record_id.startswith(prefix)
-                or not record.agent_record_id.removeprefix(prefix).isdecimal()
+                or record.agent_record_id != f"{prefix}{metadata['origin']['call']['index']}"
             ):
                 raise ValueError(
-                    f"a call of a run is an inference with the ID {origin}/<source>:<run id>:<session>:<index>"
+                    f"a call of a run is an inference with the ID {origin}/<source>:<run id>:<session>:<index>,"
+                    " with the index of its summary"
                 )
 
 

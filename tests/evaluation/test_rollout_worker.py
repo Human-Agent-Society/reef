@@ -33,6 +33,7 @@ from reef.control.operations.evaluation_results import rollout_failure_cause
 from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
 from reef.core.messages import MessageError
+from reef.core.model_calls import reply_summary
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.values import JsonValue
@@ -46,7 +47,6 @@ from reef.evaluation.service.calls import (
     PendingCalls,
     RolloutCalls,
     evaluation_call,
-    reply_summary,
     verifier_output,
 )
 from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints, LocalCandidateEndpoints
