@@ -33,9 +33,10 @@ from reef.core.values import JsonValue
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.protocol.recipe.commands import RECIPE_COMMAND, RecipeCommandResult
+from reef.protocol.samples.queues import ProducedSamples
 from reef.protocol.training.requests import TrainingRequest
 from reef.samples.context import PipelineContext, RecordReader
-from reef.samples.service import ProducedSamples, Selection
+from reef.samples.service import Selection
 from reef.samples.service.records import TrainerRecords
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.coordination.work_queue import WorkItem

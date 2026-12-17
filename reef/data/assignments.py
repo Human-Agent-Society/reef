@@ -30,6 +30,16 @@ from reef.data.wire import (
 )
 from reef.protocol.inference import SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
 from reef.protocol.recipe.commands import RECIPE_COMMAND, RecipeCommandResult
+from reef.protocol.samples.queues import (
+    BACKGROUND_POLL_METADATA_KEY,
+    PROGRESS_METADATA_KEY,
+    SAMPLES_QUEUE,
+    TRIGGER_METADATA_KEYS,
+    TRIGGER_METADATA_PATTERN,
+    GeneratedTasks,
+    SelectionProgress,
+    TaskWork,
+)
 from reef.protocol.training.queues import (
     ANSWER_READ_KEY,
     ASKED_AT_KEY,
@@ -39,8 +49,6 @@ from reef.protocol.training.queues import (
     ExperimentRun,
 )
 from reef.protocol.training.requests import REQUEST_FAILURE_KEY
-from reef.samples.service.generating import GeneratedTasks, TaskWork
-from reef.samples.service.worker import TRIGGERS, SelectionProgress
 from reef.storage.coordination.contracts import QueueContract
 from reef.storage.coordination.work_queue import (
     MAX_LOG_LINES,
@@ -58,12 +66,12 @@ def checked_metadata(contract: QueueContract, item: WorkItem, value: object) -> 
     """Validate registered worker annotations without granting producer or assignment authority."""
     updates = object_value(value, "metadata")
     for key, entry in updates.items():
-        dynamic_trigger = contract.name == "samples" and key in {f"trigger:{trigger}" for trigger in TRIGGERS}
-        if key in {RUN_SCOPE, "recovery", "agent_calls", "trigger:<name>"} or (
+        dynamic_trigger = contract.name == SAMPLES_QUEUE and key in TRIGGER_METADATA_KEYS
+        if key in {RUN_SCOPE, "recovery", "agent_calls", TRIGGER_METADATA_PATTERN} or (
             key not in contract.metadata and not dynamic_trigger
         ):
             raise ValueError(f"metadata key {key!r} is not a worker annotation of {contract.name}")
-        if dynamic_trigger or key in {ASKED_AT_KEY, "background_poll_seconds"}:
+        if dynamic_trigger or key in {ASKED_AT_KEY, BACKGROUND_POLL_METADATA_KEY}:
             read_number({key: entry}, key)
         elif key in {"automatic_retries", "sandbox_requeue_count"}:
             read_int({key: entry}, key)
@@ -76,7 +84,7 @@ def checked_metadata(contract: QueueContract, item: WorkItem, value: object) -> 
             read_text({key: entry}, key)
         elif key == STORED_CONTENT_KEY:
             read_texts({key: entry}, key)
-        elif key == "progress" and contract.name == "samples":
+        elif key == PROGRESS_METADATA_KEY and contract.name == SAMPLES_QUEUE:
             progress = SelectionProgress.from_json(object_value(entry, key))
             if progress.attempt != item.attempt_count:
                 raise WorkLeaseLostError("selection progress belongs to another attempt")

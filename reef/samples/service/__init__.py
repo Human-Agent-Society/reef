@@ -1,58 +1,58 @@
 """The samples service: it turns a scenario's new records into samples through the ``samples`` work queue.
 
-``worker`` holds the queue protocol (``request_selection``), the ``SampleProducers`` contract and the
-``SamplesWorker``. ``making`` holds the ``make_samples`` items: the samples of record sets that control formed, which
-control queues (``QueuedSampleSets``) and the samples service makes (``SampleMaker``). ``generating`` holds the
+``reef.protocol.samples.queues`` defines the messages and queue. ``worker`` holds
+``request_selection``, the ``SampleProducers`` contract and the
+``SamplesWorker``. ``making`` handles ``make_samples`` items: the samples of record sets that control formed, which
+control queues (``QueuedSampleSets``) and the samples service makes (``SampleMaker``). ``generating`` handles the
 ``generate_tasks`` items: the jobs of a generated-task stage's rounds, which control queues (``QueuedGenerations``)
 and the samples service runs (``TaskGeneration``). ``records`` reads a trainer's records again by ID
 (``TrainerRecords``). The service runs the samples classes (``reef.samples``).
 """
 
-from reef.samples.service.generating import (
+from reef.protocol.samples.queues import (
+    BACKGROUND_POLL_METADATA_KEY,
     GENERATE_TASKS_KIND,
     GENERATE_TASKS_KIND_CONTRACT,
-    GeneratedTasks,
-    QueuedGenerations,
-    TaskGeneration,
-    TaskWork,
-)
-from reef.samples.service.making import (
     MAKE_SAMPLES_KIND,
     MAKE_SAMPLES_KIND_CONTRACT,
-    SAMPLES_QUEUE,
-    MadeSamples,
-    MadeSet,
-    QueuedSampleSets,
-    SampleMaker,
-    SampleSources,
-    SampleWork,
-    ScenarioStores,
-    SetToMake,
-    StoredSampleSources,
-)
-from reef.samples.service.worker import (
-    BACKGROUND_POLL_METADATA_KEY,
-    BACKGROUND_POLL_SECONDS,
-    MAX_BACKGROUND_POLL_SECONDS,
     PROGRESS_METADATA_KEY,
     RECORD_SELECTION_KIND,
     RECORD_SELECTION_KIND_CONTRACT,
     SAMPLES_CONTRACT,
+    SAMPLES_QUEUE,
     TRIGGER_METADATA_PREFIX,
     TRIGGERS,
-    ItemSelection,
+    GeneratedTasks,
+    MadeSamples,
+    MadeSet,
     ProducedSamples,
     RecordSelection,
-    SampleProducers,
-    SamplesWorker,
-    Selection,
+    SampleWork,
     SelectionProgress,
-    SelectionRequest,
-    background_poll_seconds,
-    request_selection,
+    SetToMake,
+    TaskWork,
     running_progress,
     selection_key,
     selection_triggers,
+)
+from reef.samples.service.generating import QueuedGenerations, TaskGeneration
+from reef.samples.service.making import (
+    QueuedSampleSets,
+    SampleMaker,
+    SampleSources,
+    ScenarioStores,
+    StoredSampleSources,
+)
+from reef.samples.service.worker import (
+    BACKGROUND_POLL_SECONDS,
+    MAX_BACKGROUND_POLL_SECONDS,
+    ItemSelection,
+    SampleProducers,
+    SamplesWorker,
+    Selection,
+    SelectionRequest,
+    background_poll_seconds,
+    request_selection,
 )
 
 __all__ = [

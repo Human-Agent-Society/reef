@@ -6,11 +6,13 @@ from typing import Self
 
 import pytest
 
-from reef.core import errors, messages, training_request, values
-from reef.protocol import base, message, queue, training
+from reef.core import errors, job_data, messages, training_request, values
+from reef.protocol import base, message, queue, samples, training
 from reef.protocol.base import JsonValue
 from reef.protocol.message import EmptyMessage, Message, MessageError, read_text
 from reef.protocol.queue import QueueContract, WorkItem, WorkKind
+from reef.protocol.samples import queues as sample_queues
+from reef.samples import service
 from reef.storage.coordination import contracts, work_queue
 
 
@@ -99,3 +101,44 @@ def test_a_contract_refuses_a_wrong_kind_a_wrong_payload_type_and_a_malformed_pa
         JOB.payload_of(stored("job:slime", {}))
     with pytest.raises(MessageError, match=re.escape("is not a 'job:{component}' item")):
         JOB.payload_of(stored("check:slime", {"backend": "slime"}))
+
+
+@pytest.mark.unit
+def test_sample_work_and_job_data_share_the_protocol() -> None:
+    assert service.SAMPLES_CONTRACT is sample_queues.SAMPLES_CONTRACT
+    assert service.RecordSelection is sample_queues.RecordSelection
+    assert service.SampleWork is sample_queues.SampleWork
+    assert service.TaskWork is sample_queues.TaskWork
+    assert job_data.TrajectorySample is samples.TrajectorySample
+    assert job_data.TaskSample is samples.TaskSample
+    assert job_data.sample_from_dict is samples.sample_from_dict
+    stored = {
+        "sets": [
+            {
+                "set_id": "s",
+                "status": "ready",
+                "samples": [
+                    {
+                        "kind": "task",
+                        "task_path": "tasks/a",
+                        "source_agent_record_ids": ["s"],
+                        "metadata": {},
+                        "files": None,
+                    }
+                ],
+            }
+        ]
+    }
+    made = service.MadeSamples.from_json(stored)
+    assert isinstance(made.sets[0].samples[0], job_data.TaskSample)
+    assert made.to_json() == stored
+
+
+@pytest.mark.unit
+def test_sample_messages_refuse_invalid_direct_construction() -> None:
+    with pytest.raises(MessageError, match="attempt"):
+        sample_queues.SelectionProgress(0, 2, 1, 3.0)
+    with pytest.raises(MessageError, match="generation"):
+        sample_queues.GeneratedTasks(-1, True, "")
+    with pytest.raises(MessageError, match="record IDs"):
+        sample_queues.SetToMake("s", "trajectory", ("", "s"))

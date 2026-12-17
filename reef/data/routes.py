@@ -41,6 +41,7 @@ from reef.data.wire import claim_for, log_line, task_incarnation, task_response,
 from reef.execution.workers import SERVICE_NAMES
 from reef.protocol.inference import SERVING_QUEUE
 from reef.protocol.recipe.commands import RECIPE_COMMANDS
+from reef.protocol.samples.queues import RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.protocol.scenario import DELETES_QUEUE
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
@@ -92,9 +93,9 @@ def authorize(role: str, name: str, action: str, body: dict[str, JsonValue]) -> 
             return
     elif action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
         if role in contract.consumers:
-            if name == "samples" and action == "claims":
+            if name == SAMPLES_QUEUE and action == "claims":
                 for kind in read_texts(body, "operations"):
-                    if (kind == "record_selection") != (role == "control"):
+                    if (kind == RECORD_SELECTION_KIND) != (role == "control"):
                         raise PermissionError
             return
     elif (
@@ -103,7 +104,7 @@ def authorize(role: str, name: str, action: str, body: dict[str, JsonValue]) -> 
         or (action == "cancel" and role == "evaluation" and name == SERVING_QUEUE)
         or (action in ("cancel", "retry") and role == "control" and name == SERVING_QUEUE)
         or (role == "control" and role in contract.producers and name != SERVING_QUEUE)
-        or (role == "samples" and action == "metadata" and name == "samples")
+        or (role == "samples" and action == "metadata" and name == SAMPLES_QUEUE)
     ):
         return
     raise PermissionError
@@ -193,7 +194,7 @@ def queue_request(
             "operations": [
                 operation
                 for operation in RESOURCES[name].operations
-                if name != "samples" or (operation == "record_selection") == (role == "control")
+                if name != SAMPLES_QUEUE or (operation == RECORD_SELECTION_KIND) == (role == "control")
             ],
         }
     authorize(role, name, action, body)

@@ -22,6 +22,12 @@ from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.errors import ReefError
 from reef.execution.workers import ServiceWorker
 from reef.protocol.message import EmptyMessage
+from reef.protocol.samples.queues import (
+    GENERATE_TASKS_KIND,
+    RECORD_SELECTION_KIND,
+    RECORD_SELECTION_KIND_CONTRACT,
+    SAMPLES_QUEUE,
+)
 from reef.protocol.scenario import (
     DELETE_KIND,
     DELETES_QUEUE,
@@ -31,13 +37,7 @@ from reef.protocol.scenario import (
     cleanup_key,
 )
 from reef.protocol.training.queues import CHECKS_QUEUE
-from reef.samples.service import (
-    GENERATE_TASKS_KIND,
-    RECORD_SELECTION_KIND,
-    RECORD_SELECTION_KIND_CONTRACT,
-    SAMPLES_QUEUE,
-    request_selection,
-)
+from reef.samples.service import request_selection
 from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
 from reef.train.service.worker import SCENARIO_DELETED_ERROR, archive_item_id, cancel_scenario_jobs

@@ -12,7 +12,8 @@ from reef.control.recipe.host import RecipeHostError
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.execution.workers import ItemFailedError
-from reef.samples.service import ProducedSamples, SampleProducers, Selection
+from reef.protocol.samples.queues import ProducedSamples
+from reef.samples.service import SampleProducers, Selection
 from reef.train.service.worker import SCENARIO_DELETED_ERROR
 
 
