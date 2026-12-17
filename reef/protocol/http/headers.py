@@ -139,3 +139,16 @@ def with_request_tags(payload: Mapping[str, Any], parsed: RequestHeaders) -> Map
     if parsed.parent:
         metadata["parent"] = parsed.parent
     return {**payload, "metadata": metadata}
+
+
+#: A client's identifier of a conversation, which keeps the conversation on one artifact of a traffic split.
+SESSION_KEY_HEADER = "x-reef-session-key"
+#: The header that carries the ID of the request's record.
+RECORD_HEADER = "x-reef-agent-record-id"
+#: The header that carries the ID of the artifact that answered.
+ARTIFACT_HEADER = "x-reef-artifact-id"
+#: Optional strict-call headers: the selected binding and the caller's attempt identifier.
+BINDING_HEADER = "x-reef-binding-id"
+ATTEMPT_HEADER = "x-reef-attempt-id"
+#: The client appends the record of a stream that it cuts itself, so the replica records no such stream.
+CLIENT_RECORDS_CUT_HEADER = "x-reef-client-records-cut"

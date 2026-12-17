@@ -94,27 +94,25 @@ from reef.inference.interfaces import (
     StartupSteps,
 )
 from reef.inference.startup import STARTUP_FAILED_PREFIX, reported_steps
-from reef.protocol.http.headers import HeaderError, RequestHeaders, parse_request_headers, with_request_tags
+from reef.protocol.http.headers import (
+    ARTIFACT_HEADER,
+    ATTEMPT_HEADER,
+    BINDING_HEADER,
+    CLIENT_RECORDS_CUT_HEADER,
+    RECORD_HEADER,
+    SESSION_KEY_HEADER,
+    HeaderError,
+    RequestHeaders,
+    parse_request_headers,
+    with_request_tags,
+)
+from reef.protocol.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.protocol.inference import ACTIVE, CACHE_SECONDS, SERVE_KIND_CONTRACT, ServedArtifact, is_recovery
 from reef.protocol.records import ROLLOUT_HEADER, AgentRecord, RequestType
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.store import ScenarioStorage
 
 logger = logging.getLogger(__name__)
-#: A client's identifier of a conversation, which keeps the conversation on one artifact of a traffic split.
-SESSION_KEY_HEADER = "x-reef-session-key"
-#: The number of buckets for conversations. A weight is a number of buckets.
-BUCKET_COUNT = 100
-
-#: The header that carries the ID of the request's record.
-RECORD_HEADER = "x-reef-agent-record-id"
-#: The header that carries the ID of the artifact that answered.
-ARTIFACT_HEADER = "x-reef-artifact-id"
-#: Optional strict-call headers: the selected binding and the caller's attempt identifier.
-BINDING_HEADER = "x-reef-binding-id"
-ATTEMPT_HEADER = "x-reef-attempt-id"
-#: The client appends the record of a stream that it cuts itself, so the replica records no such stream.
-CLIENT_RECORDS_CUT_HEADER = "x-reef-client-records-cut"
 #: How often a non-streaming call looks whether its client is still connected, while it waits for the engine.
 CLIENT_CHECK_SECONDS = 1.0
 #: The status of a call whose client disconnected before the engine answered. No client reads it; the access log does.
@@ -137,50 +135,6 @@ class NotServedError(ReefError):
 
 class StaleServedModelsError(ReefError):
     """The replica could not read ``served_models`` for longer than it may serve from its cache."""
-
-
-@dataclass(frozen=True)
-class TrafficWeights:
-    """The number of buckets that each artifact of one scenario's traffic split gets.
-
-    Values: ``by_artifact`` maps an artifact ID, a non-empty string, to an integer from 0 to ``BUCKET_COUNT``. It is
-    empty, which means no split, or its values sum to ``BUCKET_COUNT``. Construction checks these conditions.
-
-    Purpose: ``from_json`` makes it from a client's value, and the replica makes it from a stored value. ``is_split`` is
-    true exactly when ``by_artifact`` is not empty. For a split, ``artifact_for`` gives the artifact of a bucket from 0
-    to ``BUCKET_COUNT`` - 1. Artifact IDs in sorted order get consecutive buckets. So a changed weight moves only the
-    buckets that go to another artifact.
-    """
-
-    by_artifact: Mapping[str, int] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        for artifact_id, weight in self.by_artifact.items():
-            if not isinstance(artifact_id, str) or not artifact_id:
-                raise ValueError("a traffic weight must name an artifact ID")
-            if type(weight) is not int or not 0 <= weight <= BUCKET_COUNT:
-                raise ValueError(f"the traffic weight of {artifact_id!r} must be an integer from 0 to {BUCKET_COUNT}")
-        if self.by_artifact and sum(self.by_artifact.values()) != BUCKET_COUNT:
-            raise ValueError(f"the traffic weights must sum to {BUCKET_COUNT}")
-
-    @classmethod
-    def from_json(cls, value: object) -> TrafficWeights:
-        """The weights of ``value``: a mapping, or None for no split. Raise ``ValueError`` for any other value."""
-        if value is None:
-            return cls()
-        if not isinstance(value, Mapping):
-            raise ValueError("the traffic weights must map each artifact ID to its weight")
-        return cls(dict(value))
-
-    @property
-    def is_split(self) -> bool:
-        return bool(self.by_artifact)
-
-    def artifact_for(self, bucket: int) -> str:
-        buckets = [
-            artifact_id for artifact_id in sorted(self.by_artifact) for _ in range(self.by_artifact[artifact_id])
-        ]
-        return buckets[bucket]
 
 
 @dataclass(frozen=True)

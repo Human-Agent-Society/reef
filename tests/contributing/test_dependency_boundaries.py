@@ -331,6 +331,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         "reef.storage.data.sets": ("reef.core", "reef.storage.data.items", "reef.storage.data.tasks"),
         "reef.storage.data.metadata": (
             "reef.core",
+            "reef.protocol.data.check_owner",
             "reef.storage.data.items",
             "reef.storage.data.sets",
             "reef.storage.data.task_collections",

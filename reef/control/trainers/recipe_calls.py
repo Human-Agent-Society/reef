@@ -20,16 +20,7 @@ from dataclasses import dataclass
 
 from reef.control.recipe.interface import CallFinished, ProcessTrajectories, RequestTraining, StartEvaluation
 
-#: Client-supplied training request IDs cannot use the namespace of calls from control.
-RECIPE_CALL_PREFIX = "recipe:"
-TRAINING_PREFIX = "training:"
-
-
-def reserved_request_id(request_id: str) -> bool:
-    """Reserve both legacy local keys and the scenario-qualified keys of recipe training requests."""
-    return request_id.startswith(RECIPE_CALL_PREFIX) or (
-        request_id.startswith(TRAINING_PREFIX) and f":{RECIPE_CALL_PREFIX}" in request_id
-    )
+from reef.protocol.http.records import RECIPE_CALL_PREFIX, TRAINING_PREFIX, reserved_request_id
 
 
 @dataclass(frozen=True)

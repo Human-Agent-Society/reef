@@ -24,13 +24,8 @@ from reef.inference.api.routed_inference import (
     RoutedScenario,
 )
 from reef.inference.interfaces import ProviderConnections
-from reef.protocol.http.headers import (
-    ReportPayload,
-    RequestHeaders,
-    parse_request_headers,
-    scenario_header,
-    with_request_tags,
-)
+from reef.protocol.http.headers import RequestHeaders, parse_request_headers, scenario_header, with_request_tags
+from reef.protocol.http.records import import_record, normalize_request_payload
 from reef.protocol.records import AgentRecord, RequestType
 from reef.routing.lifecycle import PendingWrites
 from reef.routing.manifest import RoutingAdapter
@@ -38,17 +33,6 @@ from reef.routing.selection import TargetSelector
 
 logger = logging.getLogger(__name__)
 WriteResult = TypeVar("WriteResult")
-
-
-def normalize_request_payload(
-    request_type: RequestType,
-    payload: Mapping[str, Any],
-) -> tuple[Mapping[str, Any], tuple[str, ...]]:
-    """Normalize a typed Reef payload; a native provider body passes through."""
-    if request_type is not RequestType.REPORT:
-        return dict(payload), ()
-    report = ReportPayload.from_dict(payload)
-    return report.to_dict(), report.references
 
 
 class DispatcherRecords(RoutedRecords):
@@ -148,27 +132,7 @@ class RequestHandling:
         return self._dispatcher.accept_records(items)
 
     def prepare_import_record(self, headers: Mapping[str, str], body: Mapping[str, object]) -> AgentRecord:
-        if body.keys() - {"agent_record_id", "request_type", "payload"}:
-            raise ValueError("record fields must be agent_record_id, request_type and payload")
-        record_id = body.get("agent_record_id")
-        if not isinstance(record_id, str) or not record_id.strip():
-            raise ValueError("agent_record_id must be a non-empty string")
-        request_type = body.get("request_type")
-        if not isinstance(request_type, str) or request_type not in ("inference", "report"):
-            raise ValueError("import request_type must be 'inference' or 'report'")
-        payload = body.get("payload")
-        if not isinstance(payload, Mapping):
-            raise ValueError("record payload must be an object")
-        parsed = parse_request_headers(headers, RequestType(request_type))
-        normalized, references = normalize_request_payload(parsed.request_type, payload)
-        return AgentRecord.create(
-            scenario=parsed.scenario,
-            request_type=parsed.request_type,
-            payload=with_request_tags(normalized, parsed),
-            agent_record_id=record_id,
-            references=references,
-            artifact_id=normalized.get("artifact_id"),
-        )
+        return import_record(headers, body)
 
     def _accept(
         self,
