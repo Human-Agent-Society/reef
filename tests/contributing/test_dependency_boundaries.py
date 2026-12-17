@@ -697,7 +697,7 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-S",
             "-c",
             "import importlib, pkgutil, reef.protocol, sys; "
-            "from reef import AgentRecord, CandidateSelector, ReefError, Report, ReportValidationError, RequestType; "
+            "from reef import AgentRecord, ReefError, Report, ReportValidationError, RequestType; "
             "modules = pkgutil.walk_packages(reef.protocol.__path__, 'reef.protocol.'); "
             "[importlib.import_module(m.name) for m in modules]; "
             "loaded = {m for m in sys.modules if m.startswith('reef.')}; "

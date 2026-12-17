@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from reef.core.evaluation import PolicyHarness
 from reef.core.work.evaluation import EvaluationRollout
 from reef.core.work.harnesses import (
     AGENT_TIMEOUT_ENV,
@@ -25,7 +26,6 @@ from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import tree_agent
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
 from reef.harness.tree import HarnessTree, render_tree
-from reef.protocol.evaluation import PolicyHarness
 
 #: The limit of a tree agent's command, in seconds. Harbor's agent timeout of each task ends the run first.
 TREE_AGENT_TIMEOUT_S = 24 * 3600.0

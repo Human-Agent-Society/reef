@@ -7,9 +7,7 @@ import pytest
 
 from reef.control.recipe import RecipeConfigError, WeightTrainingRecipe
 from reef.evaluation.activation import EvaluatedActivation
-from reef.protocol.evaluation import RolloutScore
-from reef.protocol.evaluation.scores import RolloutScores
-from reef.protocol.evaluation.selection import Evaluation, VersionScores
+from reef.protocol.evaluation import Evaluation, RolloutScore, RolloutScores, VersionScores
 
 
 class PassingVersions(Evaluation):
