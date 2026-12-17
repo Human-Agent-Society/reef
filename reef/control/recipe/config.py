@@ -47,29 +47,6 @@ def runs_without_training(recipe_class: type[Recipe]) -> bool:
     )
 
 
-def recipe_on_trainer(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Register a directly mounted callable by class name on the record-only trainer.
-
-    Use the same policy and name checks as for a file that lists the callable in ``recipes``.
-    """
-    section = config.get("recipe")
-    if not isinstance(section, Mapping):
-        return dict(config)
-    reference = section.get("implementation")
-    selected = recipe_class_for(reference) if isinstance(reference, str) else None
-    if selected is None or not runs_without_training(selected):
-        return dict(config)
-    recipes = config.get("recipes", {})
-    if not isinstance(recipes, Mapping):
-        raise RecipeConfigError("recipes must be an object")
-    name = selected.__name__
-    if name in recipes:
-        raise RecipeConfigError(f"duplicate recipe name: {name}")
-    trainer = dict(section)
-    called = {"implementation": reference, "config": trainer.pop("config", {})}
-    return {**config, "recipe": {**trainer, "implementation": "recipe"}, "recipes": {**recipes, name: called}}
-
-
 #: The keys of a file's ``recipe`` section that hold the config of a recipe's stage, and the key of that stage in
 #: the ``pipeline`` section.
 RECIPE_STAGE_KEYS: Mapping[str, str] = {"samples": "samples", "jobs": "jobs"}
@@ -188,8 +165,6 @@ def recipe_config_from_file_layout(loaded: Any) -> dict[str, Any]:
     """
     if not isinstance(loaded, Mapping):
         raise RecipeConfigError("recipe config must be a YAML object")
-    if "recipes" in loaded or "run_policy" in loaded or "run-policy" in loaded:
-        loaded = recipe_on_trainer(loaded)
     config = stage_config_in_pipeline(loaded)
     resolved = recipe_config_from_section(config.get("recipe"), "recipe")
     for section in ("execution", "executors", "pipeline", "activation"):

@@ -23,6 +23,7 @@ from typing import Any
 from reef.control.recipe.sources import RecipeSourceError, check_source_digest
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.values import JsonValue
+from reef.protocol import Entry
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import Jobs, NoJobData
 
@@ -178,23 +179,26 @@ class PipelineSettings:
         source = pipeline_source(section.get(SOURCE_KEY))
         from reef.control.recipe.base import Recipe
 
-        legacy = section.get(PROCEDURE_KEY)
+        configured = section.get(PROCEDURE_KEY)
+        procedure = None
         runs = None
         if "recipes" in section or "run_policy" in section:
-            if legacy is not None:
+            if configured is not None:
                 raise PluginConfigError("choose recipes or pipeline.procedure")
             policy = section.get("run_policy", {})
             if not isinstance(policy, Mapping) or "recipes" in policy:
                 raise PluginConfigError("run_policy must be an object without recipes")
             runs = {"recipes": section.get("recipes"), **policy}
-        elif isinstance(legacy, Mapping) and legacy.get("module") in (
-            "reef.control.recipe.runs:RecipeRuns",
-            "reef.control.recipe:RecipeRuns",
-        ):
-            if set(legacy) != {"module", "config"} or not isinstance(legacy["config"], Mapping):
-                raise PluginConfigError("invalid pipeline.procedure.config")
-            runs, legacy = dict(legacy["config"]), None
-        procedure = None if legacy is None else Recipe.reference(legacy, setting="pipeline.procedure")
+        elif configured is not None:
+            try:
+                entry = Entry.from_json(configured)
+            except ValueError as exc:
+                raise PluginConfigError(f"pipeline.procedure: {exc}") from exc
+            if entry.binding is None:
+                raise PluginConfigError("use recipes for module functions")
+            procedure = Recipe.reference(
+                {"module": entry.binding, "config": entry.config}, setting="pipeline.procedure"
+            )
         if source is not None:
             return cls(
                 samples=stage_reference(spec.samples, samples, "samples") or named_stage(samples, "samples"),

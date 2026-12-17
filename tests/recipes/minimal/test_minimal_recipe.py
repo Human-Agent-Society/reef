@@ -124,7 +124,7 @@ def test_the_manual_example_mounts_fit_for_isolated_training(environment) -> Non
     assert isinstance(pipeline.recipe, MinimalRecipe)
     assert pipeline.recipe.training_mode == "manual"
     assert pipeline.recipe.stages().runs == {
-        "recipes": {"fit": {"implementation": "recipes.minimal.recipe:MinimalRecipe"}},
+        "recipes": {"fit": {"protocol": "reef.recipe/v1", "entrypoint": "recipes.minimal.recipe:MinimalRecipe.run"}},
         "entrypoints": ["fit"],
         "kinds": ["train"],
         "isolated_training": True,

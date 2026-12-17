@@ -4,22 +4,16 @@ from collections.abc import Mapping
 from typing import Any, Self
 
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.context import Await, Checkpoint, Finish, RunContext, Step
+from reef.control.recipe.context import Checkpoint, Finish, Invocation
 from reef.control.recipe.directed import Directed
 from reef.core.values import JsonValue
+from reef.protocol import Await, Step, call
 
 
-class Study(Recipe):
-    """Train twice, giving the second child the first child's new artifact as its training start."""
-
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any]) -> Self:
-        return cls()
-
-    async def run(self, ctx: RunContext) -> JsonValue:
-        first = await ctx.run_recipe("fit", {"start": ctx.inputs["start"], "sets": [{"name": "first"}]})
-        assert isinstance(first, dict)
-        return await ctx.run_recipe("fit", {"start": first["artifact_id"], "sets": [{"name": "second"}]})
+async def run(inputs):
+    """Use the output of the first named training job as the second job's parent."""
+    first = await call("recipe.run", name="fit", inputs={"start": inputs["start"], "sets": [{"name": "first"}]})
+    return await call("recipe.run", name="fit", inputs={"start": first["artifact_id"], "sets": [{"name": "second"}]})
 
 
 class Experiment(Directed):
@@ -44,7 +38,7 @@ class Concurrent(Recipe):
     def can_stop_early(self, state: JsonValue, step: Step) -> bool:
         return True
 
-    async def run(self, ctx: RunContext) -> Checkpoint:
+    async def run(self, ctx: Invocation) -> Checkpoint:
         state = dict(ctx.state or {})
         if ctx.command == "step":
             state[str(ctx.step_number)] = None

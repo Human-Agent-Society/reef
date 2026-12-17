@@ -28,7 +28,6 @@ from reef.config.settings import (
     recipe_owned_config,
     service_config_arguments,
 )
-from reef.control.recipe.config import recipe_on_trainer
 from reef.core.config import ConfigArgument, parse_config_values
 from reef.core.http.origins import console_origins
 from reef.routing.managed.settings import routing_deployment_settings
@@ -162,7 +161,7 @@ def mounted_recipe_settings(recipe: Mapping[str, Any]) -> RecipeSettings:
     """
     section = {key: value for key, value in recipe.items() if key not in RECIPE_FILE_SECTIONS}
     public = {key: recipe[key] for key in RECIPE_FILE_SECTIONS if key in recipe}
-    config = translate_layout(recipe_on_trainer({"recipe": section, **public}), recipe=True)
+    config = translate_layout({"recipe": section, **public}, recipe=True)
     arguments = component_config_arguments(config)
     config = normalize_component_layout(config, arguments)
     reject_null_settings(config, arguments)

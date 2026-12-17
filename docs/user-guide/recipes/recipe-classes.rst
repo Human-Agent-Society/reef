@@ -35,7 +35,7 @@ The table shows when Reef uses each class. For a walkthrough, see
      - When training publishes a new version, or when its evaluation finishes
        (`When control asks`_)
 
-When a client, trigger or parent calls a recipe, ``run(ctx)`` decides which steps to take and what to return.
+When a client, trigger or parent calls a recipe, its entrypoint decides which steps to take and what to return.
 See `Run a recipe`_ for training, evaluation and calls to other recipes.
 
 Report
@@ -484,38 +484,44 @@ replaces the recipe's ``evaluation`` class, and a scenario's ``activation`` sett
 Run a recipe
 ------------
 
-A call to ``Recipe.run(ctx)`` starts one run. The same class can run directly, as a child of another recipe,
-or both. A recipe holds configuration. Each run has its own inputs, progress and result. For a first call
-without Python code, `train one isolated candidate <recipe-file.rst#train-one-isolated-candidate>`__.
+Write an installed Python module with one asynchronous function. It receives the JSON object supplied
+when the run starts. It can request work with ``await call(...)`` and return a JSON value. The same
+function can run as a parent, as a child, or both.
 
-To write a recipe, subclass ``Recipe`` and implement ``async def run(self, ctx)``. For example, this recipe
-trains on two batches in sequence. The second job starts from the first job's artifact.
+Save this as ``two_batches.py`` on the Python path of the processes that load and run recipes.
+It calls a named trainer twice. The second job starts from the first job's artifact.
 
 .. code:: python
 
-   from reef.control.recipe import Recipe, RunContext
-   from reef.core.values import JsonValue
+   from reef.protocol import call
 
 
-   class TwoBatches(Recipe):
-       async def run(self, ctx: RunContext) -> JsonValue:
-           start = ctx.inputs["start"]
-           first = await ctx.run_recipe("fit", {"start": start, "sets": ctx.inputs["first"]})
-           if not isinstance(first, dict) or not isinstance(first.get("artifact_id"), str):
-               raise ValueError("fit must return an artifact ID")
-           return await ctx.run_recipe("fit", {"start": first["artifact_id"], "sets": ctx.inputs["second"]})
+   async def run(inputs):
+       first = await call("recipe.run", name="fit", inputs={"start": inputs["start"], "sets": inputs["first"]})
+       return await call("recipe.run", name="fit", inputs={"start": first["artifact_id"], "sets": inputs["second"]})
 
-Install the class where Reef loads recipes. Add it to ``recipes`` beside ``fit`` and include its name in
-``run_policy.entrypoints``. Pass ``start`` and two lists of set references, ``first`` and ``second``.
-Use ``config_field`` for settings. A class with its own config format can override
-``from_config(cls, config)`` and raise ``PluginConfigError`` for invalid settings.
+Add the following entry beside ``fit`` under ``recipes`` in
+`the isolated training example <recipe-file.rst#train-one-isolated-candidate>`__.
+Set ``run_policy.entrypoints`` to ``[study]``. The trainer can still call ``fit`` as a child.
+
+.. code:: yaml
+
+   study:
+     protocol: reef.recipe/v1
+     entrypoint: two_batches:run
+
+Send this body to `the command endpoint <../../reference/http-api-scenarios.rst#give-the-recipe-a-command>`__.
+Replace the artifact and set names with resources held by the scenario.
+
+.. code:: json
+
+   {"command":"run","arguments":{"name":"study","request_id":"study-1","inputs":{
+     "start":"M0","first":[{"name":"A"}],"second":[{"name":"B"}]}}}
 
 What a call can do
 ~~~~~~~~~~~~~~~~~~
 
-``ctx.inputs`` is the call's JSON object. ``ctx.run_id`` identifies this named call, even after a restart.
-Return a JSON value. Await one context operation at a time.
-The caller waits for the result before making its next decision.
+Await one operation at a time. Control checks the entire call tree against the same ``run_policy``.
 
 .. list-table::
    :header-rows: 1
@@ -524,28 +530,53 @@ The caller waits for the result before making its next decision.
    * - Operation
      - Input
      - Result
-   * - ``ctx.run_recipe(name, inputs)``
+   * - ``call("recipe.run", name=name, inputs=inputs)``
      - A name from ``recipes``. Each call receives only the inputs you pass. Omit them for an empty object.
      - The value the child returns.
-   * - ``ctx.evaluate(request)``
+   * - ``call("evaluate", **request)``
      - An `evaluation request <../../reference/http-api-evaluation.rst>`__.
        Give ``artifact_id`` and exactly one of ``harness`` and ``model``. Omit ``start_id``.
      - ``evaluation_id``, ``mean_score`` and ``evaluation`` with each rollout's score.
-   * - ``ctx.process(request)``
+   * - ``call("process", **request)``
      - The deployment's trajectory processor defines the request. Reef's processor takes ``evaluation_id``,
        a set title ``name`` and optionally ``min_score``. It keeps scored rollouts at or above that score.
      - Reef's processor returns ``set``, ``read``, ``kept`` and ``trajectory_count``.
        One rollout can have several scored conversations.
-   * - ``ctx.train(request)``
+   * - ``call("train", **request)``
      - A `training request <../../reference/http-api-training.rst#request-training>`__.
        Include ``text``, ``session`` and ``artifact_id``. The last two can be empty strings.
        Use ``train_from`` to pin the start. The run policy controls isolation.
      - ``request_id``, ``job_id``, ``artifact_id`` of the job's last checkpoint, and ``metrics``.
+   * - ``call("rollout", **request)``
+     - The same request and permission as ``evaluate``. Use separate collection and held-out tasks.
+     - The evaluation result. Pass its ``evaluation_id`` to ``process`` to obtain a set.
+   * - ``call("command.wait", reason="Choose the next step")``
+     - A nonempty reason. A client replies with ``step`` or ``finish``, including ``expected_run_id`` and ``expected_step``.
+     - An object with ``command`` and ``arguments``. The program decides which operation to request next.
 
-Reef replays ``run`` from the beginning with recorded results until the next action. Use only the context
+Reef replays ``run`` from the beginning with recorded results until the next action. Use only protocol calls
 and deterministic calculations. Avoid I/O, clock reads, random sampling and changes to shared state.
 Replay fails if an earlier action's kind or request changes. Keep the saved state within 4 MiB.
 Return IDs and scores for large results. Change ``run_policy.revision`` when you change installed code.
+
+Compare two updates on held-out tasks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The `CLE comparison program <https://github.com/Human-Agent-Society/reef/blob/main/docs/user-guide/recipes/cle_comparison.py>`__
+takes two ordered pairs of trajectory set names. It trains once on the first pair. It forks that checkpoint
+into two jobs. One uses both new sets. The other replaces the first new set with the last old set.
+Only then does it score all four artifacts. It reports task scores and the difference between the branches.
+The benchmark defines the scores. A numeric spot check does not establish official CLE success.
+
+Install the file as ``cle_comparison.py``. Use ``entrypoint: cle_comparison:run`` and ``protocol: reef.recipe/v1``.
+Allow ``[train, evaluate]`` with ``isolated_training: true`` on an SFT trainer. The following example inputs
+use placeholder names. Supply four sets, the initial artifact, your backend's parameters and a fixed
+evaluation request with one rollout per task.
+
+.. code:: json
+
+   {"start":"M0","batches":[["A0","A1"],["B0","B1"]],"parameters":{},
+    "evaluation":{"task_names":["heldout-1","heldout-2"],"harness":{"name":"terminus-2"},"rollouts_per_task":1}}
 
 A named weight recipe
 ~~~~~~~~~~~~~~~~~~~~~
@@ -575,7 +606,8 @@ a supported harness and a training set.
 
    recipes:
      research:
-       implementation: reef.control.recipe.research:AutoResearcher
+       protocol: reef.recipe/v1
+       entrypoint: reef.control.recipe.research:AutoResearcher.run
        config:
          candidates: [small, large]
          sets: [{name: examples}]
@@ -585,11 +617,13 @@ a supported harness and a training set.
            harness: {name: terminus-2}
            rollouts_per_task: 2
      small:
-       implementation: reef.control.recipe:WeightTrainingRecipe
+       protocol: reef.recipe/v1
+       entrypoint: reef.control.recipe:WeightTrainingRecipe.run
        config:
          job-parameters: {objective: sft, learning_rate: 0.00001}
      large:
-       implementation: reef.control.recipe:WeightTrainingRecipe
+       protocol: reef.recipe/v1
+       entrypoint: reef.control.recipe:WeightTrainingRecipe.run
        config:
          job-parameters: {objective: sft, learning_rate: 0.00002}
    run_policy:
@@ -614,14 +648,14 @@ Every requested rollout must have a score. The first run returns the best ``arti
 A null ``recipe`` means the baseline won. The comparison reports the winner and leaves selection to you.
 
 To supply sets at start, move ``sets`` from ``research.config`` to the run inputs. To vary data by
-candidate, omit the shared sets and use ``reef.control.recipe.research:TrainAndScore`` with each
+candidate, omit the shared sets and use ``reef.control.recipe.research:TrainAndScore.run`` with each
 candidate's ``config.sets`` and optional ``config.parameters``. This child trains and scores its own artifact.
 The parent supplies the same ``start`` and ``evaluation`` to each child and uses its returned score.
 
 Combine built-in recipes
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-``reef.control.recipe.program:Sequence`` calls named recipes in order. Each receives the original inputs.
+``reef.control.recipe.program:Sequence.run`` calls named recipes in order. Each receives the original inputs.
 The sequence returns the last result. A step can also specify ``kind: evaluate``, ``process`` or ``train``
 and a fixed ``request``. To use an earlier result in a later request, write a ``run`` method as above.
 
@@ -633,16 +667,19 @@ to improve. Use two different task names from the scenario's evaluation split.
 
    recipes:
      study:
-       implementation: reef.control.recipe.program:Sequence
+       protocol: reef.recipe/v1
+       entrypoint: reef.control.recipe.program:Sequence.run
        config:
          steps:
            - {kind: recipe, name: review}
            - {kind: recipe, name: improve}
      review:
-       implementation: reef.control.recipe.directed:Directed
+       protocol: reef.recipe/v1
+       entrypoint: reef.control.recipe.directed:Directed.run
        config: {max_steps: 3, kinds: [evaluate]}
      improve:
-       implementation: reef.control.recipe.rounds:Rounds
+       protocol: reef.recipe/v1
+       entrypoint: reef.control.recipe.rounds:Rounds.run
        config:
          start_artifact_id: M0
          harness: {name: terminus-2}
@@ -651,7 +688,8 @@ to improve. Use two different task names from the scenario's evaluation split.
          training_recipe: fit
          max_rounds: 2
      fit:
-       implementation: reef.control.recipe:WeightTrainingRecipe
+       protocol: reef.recipe/v1
+       entrypoint: reef.control.recipe:WeightTrainingRecipe.run
        config:
          job-parameters: {objective: sft}
    run_policy:
@@ -666,7 +704,7 @@ training round. To end the entire study, send ``stop``.
 Rounds
 ~~~~~~
 
-``reef.control.recipe.rounds:Rounds`` improves an artifact in rounds. It uses the configured
+``reef.control.recipe.rounds:Rounds.run`` improves an artifact in rounds. It uses the configured
 ``start_artifact_id``. If you pass ``inputs.start``, the two IDs must agree.
 
 #. Round 0 scores the start artifact on the scoring tasks.
@@ -752,7 +790,7 @@ round's artifact. A final evaluation scores the last artifact. These scores meas
 Directed
 ~~~~~~~~
 
-``reef.control.recipe.directed:Directed`` waits for a client to choose each step. It can be a child
+``reef.control.recipe.directed:Directed.run`` waits for a client to choose each step. It can be a child
 such as ``review`` above or a separate entrypoint. For a client that also processes trajectories and
 trains, use these sections on the same SFT trainer.
 
@@ -760,7 +798,8 @@ trains, use these sections on the same SFT trainer.
 
    recipes:
      guide:
-       implementation: reef.control.recipe.directed:Directed
+       protocol: reef.recipe/v1
+       entrypoint: reef.control.recipe.directed:Directed.run
        config: {max_steps: 4, max_iterations: 1}
    run_policy:
      entrypoints: [guide]
@@ -857,8 +896,8 @@ It replaces ``task_names`` with ``task_count``. Read the full evaluation or job 
 Save progress between steps
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A recipe that waits for commands or keeps a short summary can return ``Checkpoint(action, state)``
-from ``run``. The ``state`` is JSON. Choose this form for the entire call. Reef cannot mix it with
+A configured method that keeps a short summary can return ``Checkpoint(action, state)``
+from ``run(self, ctx)``. Control supplies the invocation state in ``ctx``. The ``state`` is JSON. Choose this form for the entire call. Reef cannot mix it with
 replaying earlier ``await`` operations in that call.
 
 - ``Step(kind, request)`` asks for an external step. Reef resumes the recipe with ``ctx.state``,
@@ -871,8 +910,8 @@ replaying earlier ``await`` operations in that call.
 
 The default ``Recipe.run`` supports existing ``next_step(state, step, result)`` and
 ``command(state, name, arguments)`` implementations. Each returns the next action and the new state.
-The first ``next_step`` call receives three null values. ``Directed`` uses these methods.
-``Rounds`` returns checkpoints from its own ``run`` method.
+The first ``next_step`` call receives three null values. ``Directed`` and ``Rounds`` checkpoint the same calls
+that module functions await. This keeps a compact summary instead of the full replay history.
 
 Run independent steps together
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -2,15 +2,17 @@
 
 import asyncio
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Self
 
 import pytest
 
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.context import Action, RunContext, RunRecipe, RunResult, Step, action_json
-from reef.control.recipe.program import Sequence, advance
+from reef.control.recipe.context import Invocation
+from reef.control.recipe.program import Program, Sequence, advance
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
+from reef.protocol import Action, RunRecipe, RunResult, Step, action_json, call
 
 
 class Compare(Recipe):
@@ -20,13 +22,13 @@ class Compare(Recipe):
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         return cls()
 
-    async def run(self, ctx: RunContext) -> JsonValue:
-        baseline = await ctx.run_recipe("baseline")
-        job = await ctx.train({"train_from": baseline, **ctx.inputs})
-        score = await ctx.evaluate({"artifact_id": job["artifact_id"]})
+    async def run(self, ctx: Invocation) -> JsonValue:
+        baseline = await call("recipe.run", name="baseline")
+        job = await call("train", train_from=baseline, **ctx.inputs)
+        score = await call("evaluate", artifact_id=job["artifact_id"])
         if score["improved"]:
-            processed = await ctx.process({"evaluation_id": score["evaluation_id"]})
-            return await ctx.run_recipe("report", {"set": processed["set"]})
+            processed = await call("process", evaluation_id=score["evaluation_id"])
+            return await call("recipe.run", name="report", inputs={"set": processed["set"]})
         return None
 
 
@@ -93,12 +95,12 @@ def test_recipe_cannot_submit_member_ids(field: str) -> None:
 class ChangeLocalCopies(Compare):
     """Modify private copies of the inputs and a child result, including during coroutine cleanup."""
 
-    async def run(self, ctx: RunContext) -> JsonValue:
+    async def run(self, ctx: Invocation) -> JsonValue:
         items = ctx.inputs["items"]
         assert isinstance(items, list)
         try:
             items.append(2)
-            answer = await ctx.run_recipe("child", {"items": items})
+            answer = await call("recipe.run", name="child", inputs={"items": items})
             assert isinstance(answer, list)
             answer.append(4)
             return answer
@@ -128,9 +130,9 @@ class OutsideContext(Compare):
     def __init__(self) -> None:
         self.closed = False
 
-    async def run(self, ctx: RunContext) -> JsonValue:
+    async def run(self, ctx: Invocation) -> JsonValue:
         try:
-            await ctx.run_recipe("child")
+            await call("recipe.run", name="child")
             await asyncio.sleep(0)
             return None
         finally:
@@ -144,7 +146,7 @@ def test_replay_closes_suspended_coroutines_including_on_errors() -> None:
     assert advance(program, {}, []) == child
     assert program.closed
     program = OutsideContext()
-    with pytest.raises(ValueError, match="RunContext"):
+    with pytest.raises(ValueError, match="protocol call"):
         advance(program, {}, [{"action": action_json(child), "result": None}])
     assert program.closed
 
@@ -233,3 +235,40 @@ def test_a_sequence_can_return_a_child_value() -> None:
 def test_sequence_checks_the_whole_config_before_execution(config: dict[str, Any]) -> None:
     with pytest.raises(PluginConfigError, match="Sequence"):
         Sequence.from_config(config)
+
+
+@pytest.mark.unit
+def test_cle_program_freezes_both_branches_before_scoring_the_same_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "docs/user-guide/recipes"))
+    recipe = Program.load("cle_comparison:run")
+    inputs: dict[str, JsonValue] = {
+        "start": "base",
+        "batches": [["a", "b"], ["c", "d"]],
+        "parameters": {},
+        "evaluation": {"task_names": ["x", "y"], "harness": {"name": "terminus-2"}},
+    }
+    history: list[dict[str, JsonValue]] = []
+    for parent, names, child in [("base", "ab", "shared"), ("shared", "cd", "seq"), ("shared", "bd", "replay")]:
+        action = advance(recipe, inputs, history)
+        assert isinstance(action, Step) and action.kind == "train"
+        assert action.request["train_from"] == parent
+        assert action.request["sets"] == [{"name": name} for name in names]
+        history.append({"action": action_json(action), "result": {"artifact_id": child, "job_id": child}})
+    for artifact in ["base", "shared", "seq", "replay"]:
+        action = advance(recipe, inputs, history)
+        assert isinstance(action, Step)
+        assert action == Step(
+            "evaluate", {"artifact_id": artifact, "task_names": ["x", "y"], "harness": {"name": "terminus-2"}}
+        )
+        scores: list[JsonValue] = [{"task": "y", "scores": [1]}, {"task": "x", "scores": [int(artifact == "replay")]}]
+        history.append(
+            {"action": action_json(action), "result": {"evaluation_id": artifact, "evaluation": {"scores": scores}}}
+        )
+    result = advance(recipe, inputs, history)
+    assert isinstance(result, RunResult) and isinstance(result.value, dict)
+    assert result.value["branch_difference"] == 0.5
+    rows = result.value["rows"]
+    assert isinstance(rows, list) and isinstance(rows[0], dict) and rows[0]["scores"] == [0, 1]
+    scores[0] = {"task": "y", "scores": [None]}
+    with pytest.raises(ValueError, match="missing score"):
+        advance(recipe, inputs, history)

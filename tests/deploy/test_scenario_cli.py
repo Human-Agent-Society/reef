@@ -31,7 +31,7 @@ def test_a_recipe_file_is_one_recipe_object(tmp_path: Path, monkeypatch: pytest.
         "activation:\n"
         "  module: never\n"
         "recipes:\n"
-        "  agent: {implementation: reef.control.recipe.directed:Directed, config: {max_steps: 3}}\n"
+        "  agent: {protocol: reef.recipe/v1, entrypoint: reef.control.recipe.directed:Directed.run, config: {max_steps: 3}}\n"
         "run-policy: {entrypoints: [agent]}\n",
     )
     assert recipe_object(path) == {
@@ -40,7 +40,13 @@ def test_a_recipe_file_is_one_recipe_object(tmp_path: Path, monkeypatch: pytest.
         "jobs": {"job-samples": "4"},
         "pipeline": {"samples": {"module": "reef.samples.scored_rollout:ScoredRolloutSamples"}},
         "activation": {"module": "never"},
-        "recipes": {"agent": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 3}}},
+        "recipes": {
+            "agent": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.directed:Directed.run",
+                "config": {"max_steps": 3},
+            }
+        },
         "run_policy": {"entrypoints": ["agent"]},
     }
 

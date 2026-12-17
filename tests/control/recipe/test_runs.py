@@ -27,7 +27,11 @@ pytestmark = pytest.mark.unit
 
 
 def sequence(*steps: dict) -> dict:
-    return {"implementation": "reef.control.recipe.program:Sequence", "config": {"steps": list(steps)}}
+    return {
+        "protocol": "reef.recipe/v1",
+        "entrypoint": "reef.control.recipe.program:Sequence.run",
+        "config": {"steps": list(steps)},
+    }
 
 
 EVALUATE = {"kind": "evaluate", "request": {"artifact_id": "base"}}
@@ -37,7 +41,8 @@ RECIPES = {"study": sequence(CHILD), "child": sequence(EVALUATE)}
 # SHA-256 of the previous named runner's canonical request ["study",{}].
 STUDY_DIGEST = "669d9ba130fc01c151ca7be29ebb5691b206626daa87b65ca785036fe94bfdc4"
 DIRECTED = {
-    "implementation": "reef.control.recipe.directed:Directed",
+    "protocol": "reef.recipe/v1",
+    "entrypoint": "reef.control.recipe.directed:Directed.run",
     "config": {"max_steps": 3, "kinds": ["evaluate"]},
 }
 SCORE = {
@@ -52,9 +57,10 @@ SCORE = {
 }
 TRAINING = {
     "recipes": {
-        "study": {"implementation": "tests.support.run_programs:Study"},
+        "study": {"protocol": "reef.recipe/v1", "entrypoint": "tests.support.run_programs:run"},
         "fit": {
-            "implementation": "reef.control.recipe:WeightTrainingRecipe",
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe:WeightTrainingRecipe.run",
             "config": {"job_parameters": {"objective": "sft", "learning_rate": 0.0001}},
         },
     },
@@ -116,7 +122,8 @@ def test_sequence_awaits_directed_then_runs_a_full_round_on_the_same_trainer() -
             "study": sequence(CHILD, {"kind": "recipe", "name": "rounds"}),
             "child": DIRECTED,
             "rounds": {
-                "implementation": "reef.control.recipe.rounds:Rounds",
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.rounds:Rounds.run",
                 "config": {
                     "start_artifact_id": "base",
                     "harness": {"name": "terminus-2"},
@@ -243,44 +250,16 @@ def test_a_receipt_saved_by_the_earlier_named_runner_still_prevents_a_duplicate(
     assert runs(recipe) == []
 
 
-def test_a_legacy_module_reference_restores_the_pending_call_with_its_original_id() -> None:
-    # A snapshot from before the introduction of implementation references and checkpoint state.
-    study = {"module": "reef.control.recipe.program:Sequence", "config": {"steps": [EVALUATE]}}
-    pending = {
-        "run_id": "020f411a24c5f76ae814627549b3a80f8828411a7ae79b2e4df48f7b61822fcd",
-        "parent_run_id": None,
-        "name": "study",
-        "inputs": {},
-        "status": "running",
-        "history": [],
-        "pending": EVALUATE,
-        "result": None,
-        "error": None,
-    }
-    snapshot = {
-        "status": "running",
-        "reason": None,
-        "number": 1,
-        "attempt": 0,
-        "step": EVALUATE,
-        "request_id": None,
-        "procedure": {
-            "catalog": "8518b6be6eb004a66c6c2fb4e074487438aba7d6ebddf7be15d2384d2628c8e5",
-            "request_id": "r1",
-            "request_digest": STUDY_DIGEST,
-            "source": "manual",
-            "cursor": None,
-            "actions": 1,
-            "runs": [pending],
-        },
-    }
-    control = StateOnly(stored={"recipe_runs": snapshot})
-    restored = runner(recipes={"study": study})
-    assert control.give(restored, TimePassed(1)) == [StartEvaluation("runs-step-1-0", {"artifact_id": "base"})]
-    assert tree(restored)["active_run_id"] == pending["run_id"]
+def test_a_versioned_entry_restores_the_pending_call_with_its_original_id() -> None:
+    control = StateOnly()
+    first = runner()
+    [pending] = control.give(first, start())
+    restored = runner()
+    assert control.give(restored, TimePassed(1)) == [pending]
+    assert tree(restored)["active_run_id"] == tree(first)["active_run_id"]
     with pytest.raises(ValueError, match="expected_run_id"):
         control.give(restored, CommandGiven("stop", {"expected_run_id": "another"}))
-    assert control.give(restored, CallFinished("runs-step-1-0", result={"evaluation_id": "e1"})) == []
+    assert control.give(restored, CallFinished(pending.call_id, result={"evaluation_id": "e1"})) == []
     assert runs(restored)[0]["status"] == "finished"
     assert control.give(restored, start()) == []
 
@@ -371,7 +350,7 @@ def test_automatic_steps_continue_past_128_actions_after_recovery() -> None:
 
 
 def test_directed_child_can_step_past_the_old_action_limit() -> None:
-    recipe = runner(recipes={"study": sequence(CHILD), "child": DIRECTED}, max_actions=2)
+    recipe = runner(recipes={"study": sequence(CHILD), "child": DIRECTED})
     control = StateOnly()
     assert control.give(recipe, start()) == []
     [evaluation] = control.give(recipe, CommandGiven("step", SCORE))
@@ -417,7 +396,7 @@ def test_recursive_program_cannot_escape_tree_limits(limit) -> None:
 
 
 def test_manual_retry_counts_attempts_past_the_old_limit_and_rejects_late_results() -> None:
-    recipe = runner(max_actions=3)
+    recipe = runner()
     control = StateOnly()
     [evaluation] = control.give(recipe, start())
     assert control.give(recipe, CallFinished(evaluation.call_id, error="offline")) == []
@@ -649,9 +628,14 @@ def test_rounds_calls_a_weight_recipe_and_recovers_its_pending_training() -> Non
     }
     settings = {
         "recipes": {
-            "study": {"implementation": "reef.control.recipe.rounds:Rounds", "config": rounds},
+            "study": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.rounds:Rounds.run",
+                "config": rounds,
+            },
             "fit": {
-                "implementation": "reef.control.recipe:WeightTrainingRecipe",
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe:WeightTrainingRecipe.run",
                 "config": {"job_parameters": {"objective": "sft", "learning_rate": 0.001}},
             },
         },
@@ -690,7 +674,13 @@ def test_rounds_calls_a_weight_recipe_and_recovers_its_pending_training() -> Non
 
 
 EXPERIMENT = {
-    "recipes": {"study": {"implementation": "tests.support.run_programs:Experiment", "config": {"max_iterations": 2}}},
+    "recipes": {
+        "study": {
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "tests.support.run_programs:Experiment.run",
+            "config": {"max_iterations": 2},
+        }
+    },
     "kinds": ["train", "evaluate", "process"],
     "live_training": True,
 }
@@ -787,7 +777,7 @@ def test_early_stop_training_waits_for_the_right_commit_and_counts_the_trial(out
         assert result["artifact_id"] == "a1" and "outcome" not in result
 
 
-CONCURRENT = {"study": {"implementation": "tests.support.run_programs:Concurrent"}}
+CONCURRENT = {"study": {"protocol": "reef.recipe/v1", "entrypoint": "tests.support.run_programs:Concurrent.run"}}
 
 
 def test_parallel_calls_restore_cancel_and_complete_in_reverse_order() -> None:
@@ -994,3 +984,66 @@ def test_deadline_cancels_each_parallel_attempt_by_its_original_id(monkeypatch) 
     assert [(c.call_id, c.deadline) for c in cancellations] == [(a.call_id, 0), (b.call_id, 0)]
     assert not control.give(recipe, CallFinished(b.call_id, result={"evaluation_id": "late"}))
     assert recipe.status()["procedure"]["status"] == "stopped"
+
+
+EXPERIENCE = {"protocol": "reef.recipe/v1", "entrypoint": "tests.support.experience_program:run"}
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_function_uses_supplied_or_collected_experience_and_recovers_at_command(stored: bool) -> None:
+    settings = {"recipes": {"study": EXPERIENCE}, "kinds": ["train", "process", "evaluate"], "isolated_training": True}
+    recipe = runner(**settings)
+    control = StateOnly()
+    inputs = {"set": "saved"} if stored else {"tasks": ["collect"]}
+    [action] = control.give(recipe, start(start="base", harness={"name": "terminus-2"}, **inputs))
+    if not stored:
+        assert isinstance(action, StartEvaluation) and action.request["task_names"] == ["collect"]
+        [process] = control.give(recipe, CallFinished(action.call_id, result={"evaluation_id": "rollout"}))
+        assert isinstance(process, ProcessTrajectories) and process.request["evaluation_id"] == "rollout"
+        [action] = control.give(recipe, CallFinished(process.call_id, result={"set": "collected"}))
+    assert isinstance(action, RequestTraining)
+    assert action.request["sets"] == [{"name": "saved" if stored else "collected"}]
+    assert action.request["isolated"] is True
+    result = {"request_id": "req", "job_id": "job", "artifact_id": "fit"}
+    assert control.give(recipe, CallFinished(action.call_id, result=result)) == []
+    control = StateOnly(stored=json.loads(json.dumps(control.stored)))
+    recipe = runner(**settings)
+    assert control.give(recipe, TimePassed(2)) == []
+    guard = {"expected_run_id": tree(recipe)["active_run_id"], "expected_step": recipe.status()["procedure"]["number"]}
+    with pytest.raises(ValueError, match="expected_run_id"):
+        control.give(recipe, CommandGiven("step", {"tasks": ["wrong"]}))
+    if stored:
+        assert control.give(recipe, CommandGiven("finish", guard)) == []
+        assert runs(recipe)[0]["result"] == "fit"
+    else:
+        [score] = control.give(recipe, CommandGiven("step", {**guard, "tasks": ["holdout"]}))
+        assert score.request == {"artifact_id": "fit", "task_names": ["holdout"], "harness": {"name": "terminus-2"}}
+        with pytest.raises(ValueError, match="expected_step"):
+            control.give(recipe, CommandGiven("step", guard))
+        assert control.give(recipe, CallFinished(score.call_id, result={"mean_score": 0})) == []
+        assert runs(recipe)[0]["result"] == {"mean_score": 0}
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "reef.control.recipe.rounds:Rounds",
+        {"module": "reef.control.recipe.directed:Directed"},
+        {"implementation": "reef.control.recipe.program:Sequence", "config": {"steps": [EVALUATE]}},
+        {**EXPERIENCE, "protocol": "reef.recipe/v2"},
+        {**EXPERIENCE, "entrypoint": "os:system"},
+        {**EXPERIENCE, "entrypoint": "os:run"},
+        {**EXPERIENCE, "config": {"data": "fixed"}},
+        {**EXPERIENCE, "extra": True},
+    ],
+)
+def test_unversioned_or_invalid_catalog_entry_fails_before_start(entry) -> None:
+    with pytest.raises(PluginConfigError):
+        runner(recipes={"study": entry})
+
+
+def test_rollout_cannot_bypass_evaluation_permission() -> None:
+    recipe = runner(recipes={"study": EXPERIENCE}, kinds=["process"])
+    assert StateOnly().give(recipe, start(start="base", tasks=["collect"], harness={"name": "terminus-2"})) == []
+    assert runs(recipe)[0]["status"] == "failed"
+    assert "does not allow evaluate" in runs(recipe)[0]["error"]

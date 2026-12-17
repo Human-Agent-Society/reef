@@ -188,7 +188,11 @@ def test_the_training_mode_follows_each_mount_and_an_update_cannot_set_it(tmp_pa
 
 
 #: A procedure that takes no step: it finishes at once.
-NO_STEPS = {"module": "tests.support.procedures:ListedSteps", "config": {"steps": []}}
+NO_STEPS = {
+    "protocol": "reef.recipe/v1",
+    "entrypoint": "tests.support.procedures:ListedSteps.run",
+    "config": {"steps": []},
+}
 
 
 @pytest.mark.unit
@@ -213,9 +217,14 @@ def test_a_recipe_with_a_procedure_runs_manual_and_refuses_auto(tmp_path: Path) 
 
 
 @pytest.mark.unit
-def test_named_and_direct_mounts_keep_their_public_form_and_accept_the_same_commands(tmp_path: Path) -> None:
+def test_weight_and_record_only_mounts_accept_the_same_versioned_program(tmp_path: Path) -> None:
     app = assembly.build_app(deployment(tmp_path), environ={})
-    agent = {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}
+    agent = {
+        "protocol": "reef.recipe/v1",
+        "entrypoint": "reef.control.recipe.directed:Directed.run",
+        "config": {"max_steps": 2},
+    }
+    direct = {"implementation": "recipe", "recipes": {"Directed": agent}}
     study = {
         **SFT_MOUNT,
         "jobs": {"job_samples": 1},
@@ -227,9 +236,9 @@ def test_named_and_direct_mounts_keep_their_public_form_and_accept_the_same_comm
         async with TestClient(TestServer(app)) as client:
             created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": study})
             assert created.status == 201, await created.text()
-            for name, mounted, mode in (("advisor", study, "manual"), ("Directed", agent, "auto")):
-                if mounted is agent:
-                    changed = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": agent})
+            for name, mounted, mode in (("advisor", study, "manual"), ("Directed", direct, "auto")):
+                if mounted is direct:
+                    changed = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": direct})
                     assert changed.status == 200, await changed.text()
                 settings = await settings_of(client, "math")
                 assert settings["recipe"] == mounted
@@ -254,7 +263,13 @@ def test_a_guarded_start_checks_the_mounted_recipe_before_it_uses_the_request_id
     app = assembly.build_app(deployment(tmp_path), environ={})
     recipe = {
         **MOUNTED,
-        "recipes": {"研究": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+        "recipes": {
+            "研究": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.directed:Directed.run",
+                "config": {"max_steps": 2},
+            }
+        },
     }
     # The same named call and policy, but a change to the trainer that Python dict equality would miss.
     original = deep_merge(recipe, {"config": {"job_parameters": {"marker": True}}})
@@ -295,17 +310,25 @@ CHECKED_REFUSALS = [
     pytest.param({"implementation": SFT, "recipes": []}, "recipes must be an object", id="non-object-recipes"),
     pytest.param({"implementation": SFT, "run_policy": {}}, "requires recipes", id="policy-without-recipes"),
     pytest.param(
-        {"implementation": SFT, "recipes": {"a": {"implementation": "reef.control.recipe.directed:Directed"}}},
+        {
+            "implementation": SFT,
+            "recipes": {
+                "a": {"protocol": "reef.recipe/v1", "entrypoint": "reef.control.recipe.directed:Directed.run"}
+            },
+        },
         "max_steps",
         id="invalid-named-recipe",
     ),
     pytest.param(
-        {"implementation": "recipe", "recipes": {"fit": {"implementation": SFT}}},
+        {"implementation": "recipe", "recipes": {"fit": {"protocol": "reef.recipe/v1", "entrypoint": SFT + ".run"}}},
         "requires a mounted weight trainer",
         id="training-on-a-trainer-without-jobs",
     ),
     pytest.param(
-        {"implementation": SFT, "recipes": {"fit": {"implementation": f"{__name__}:TinkerOnlyRecipe"}}},
+        {
+            "implementation": SFT,
+            "recipes": {"fit": {"protocol": "reef.recipe/v1", "entrypoint": f"{__name__}:TinkerOnlyRecipe.run"}},
+        },
         "cannot train on the stub training backend",
         id="named-recipe-for-another-backend",
     ),
@@ -315,7 +338,7 @@ CHECKED_REFUSALS = [
             "config": {"max_steps": 1},
             "run_policy": {"kinds": ["train"], "live_training": True},
         },
-        "has no training component",
+        "run_policy requires recipes",
         id="training-on-direct-agent",
     ),
     pytest.param({"implementation": SFT, "colour": "red"}, "takes the keys", id="unknown-key"),
@@ -489,7 +512,13 @@ def test_a_composite_runs_named_recipes_only_on_the_configured_trainer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = harness_deployment(tmp_path, monkeypatch, weights=True)
-    recipes = {"agent": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}}
+    recipes = {
+        "agent": {
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe.directed:Directed.run",
+            "config": {"max_steps": 2},
+        }
+    }
     mounted = {
         "implementation": "reef.control.recipe.composite:CompositeRecipe",
         "config": {**composite_section(), "training_mode": "manual"},
@@ -686,7 +715,13 @@ def test_durable_recipe_commands_replay_and_refuse_a_stale_step(tmp_path: Path) 
     app = assembly.build_app(deployment(tmp_path), environ={})
     recipe = {
         **MOUNTED,
-        "recipes": {"study": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+        "recipes": {
+            "study": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.directed:Directed.run",
+                "config": {"max_steps": 2},
+            }
+        },
     }
     base = "/reef/scenarios/math/recipe"
     route = f"{base}/commands/queue"
@@ -756,7 +791,13 @@ def test_applied_command_survives_unmount_before_acknowledgement(
     monkeypatch.setattr(RecipeCommandWorker, "start", lambda self: None)
     recipe = {
         **MOUNTED,
-        "recipes": {"study": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+        "recipes": {
+            "study": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.directed:Directed.run",
+                "config": {"max_steps": 2},
+            }
+        },
     }
     with closing(assembly.build_dispatcher(deployment(tmp_path), environ={})) as control:
         control.create_scenario("math", recipe=recipe)
@@ -802,7 +843,13 @@ def test_failed_journal_read_never_exposes_an_unbound_trainer(
     settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
     recipe = {
         **MOUNTED,
-        "recipes": {"study": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+        "recipes": {
+            "study": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.directed:Directed.run",
+                "config": {"max_steps": 2},
+            }
+        },
     }
     with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
         registry = control.registry
@@ -858,7 +905,13 @@ def test_data_takes_a_command_while_control_is_down_and_recovers_a_lost_ack(
     monkeypatch.setattr(RecipeCommandWorker, "start", lambda self: None)
     recipe = {
         **MOUNTED,
-        "recipes": {"study": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+        "recipes": {
+            "study": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.directed:Directed.run",
+                "config": {"max_steps": 2},
+            }
+        },
     }
     with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"data"}))) as data:
         queue = data.queue
@@ -967,7 +1020,13 @@ def test_a_queued_command_checks_the_restored_run_after_a_downgrade(
     settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
     recipe = {
         **MOUNTED,
-        "recipes": {"study": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+        "recipes": {
+            "study": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.directed:Directed.run",
+                "config": {"max_steps": 2},
+            }
+        },
     }
     with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
         current, _ = control.create_scenario("math", recipe=recipe)
@@ -1018,7 +1077,13 @@ def test_memory_trainer_recovers_a_lost_selection_during_journal_restore(
     settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
     recipe = {
         **MOUNTED,
-        "recipes": {"study": {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 2}}},
+        "recipes": {
+            "study": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.directed:Directed.run",
+                "config": {"max_steps": 2},
+            }
+        },
     }
     with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
         control.create_scenario("math", recipe=recipe)
@@ -1061,7 +1126,12 @@ def test_control_restores_each_concurrent_call_from_the_journal(
     settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
-    recipe = {**MOUNTED, "recipes": {"study": {"implementation": "tests.support.run_programs:Concurrent"}}}
+    recipe = {
+        **MOUNTED,
+        "recipes": {
+            "study": {"protocol": "reef.recipe/v1", "entrypoint": "tests.support.run_programs:Concurrent.run"}
+        },
+    }
     calls = RecipeCalls()
     options = {"environ": {}, "components": frozenset({"control"})}
     with closing(assembly.build_dispatcher(settings, recipe_calls=calls, **options)) as control:

@@ -401,8 +401,13 @@ Named recipes
 -------------
 
 Use ``recipe`` to mount the scenario's trainer. Add ``recipes`` to call a recipe by name on that trainer.
-Each entry takes an installed ``Recipe`` class in ``implementation`` and an optional ``config`` object.
-The same class can have several names with different settings. Each call gets its own inputs and result.
+Each entry requires ``protocol: reef.recipe/v1`` and an ``entrypoint``. Use ``package.module:run`` for an
+installed asynchronous function. Pass its inputs in the run command. For a configured method, use
+``package.module:Class.run`` and optionally supply the class's ``config``. Each call gets its own inputs and result.
+
+Use only trusted installed modules. The protocol checks requests and replays replies. It does not sandbox
+arbitrary Python code. Run inputs cannot select modules. See `Run a recipe <recipe-classes.rst#run-a-recipe>`__.
+
 
 Train one isolated candidate
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -425,7 +430,8 @@ a single weight trainer, durable commit history and a backend that supports ``sf
      jobs: {module: reef.train.jobs.sft:SFTJobData}
    recipes:
      fit:
-       implementation: reef.control.recipe:WeightTrainingRecipe
+       protocol: reef.recipe/v1
+       entrypoint: reef.control.recipe:WeightTrainingRecipe.run
        config:
          job-parameters: {objective: sft}
    run_policy:
@@ -477,9 +483,9 @@ The run policy applies to the steps of named recipes. Specify its keys with unde
 - Change ``revision``, a nonempty string, when you change installed recipe code. Changing the named recipes
   or policy stops an unfinished tree on restore and resets the trigger cursor.
 
-The ``actions`` counter includes each child call, external step and explicit retry. Reef ignores
-``max_actions`` in older policies. If you relied on this limit, check how each recipe stops before
-you upgrade. A recipe can keep requesting work until it finishes or you send ``stop``.
+The ``actions`` counter includes each child call, external step and explicit retry. Reef rejects
+``max_actions``. Check how each recipe stops before you upgrade. A recipe can keep requesting work
+until it finishes or you send ``stop``.
 
 Start automatically
 ~~~~~~~~~~~~~~~~~~~
@@ -498,16 +504,19 @@ See `Call another recipe <recipe-classes.rst#call-another-recipe>`__ for a compa
 Run without a trainer that updates weights
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-To let a client choose evaluations, mount ``Directed`` directly. Reef registers it by its class name on a
-record-only trainer. Start it with the ``run`` command and ``name: Directed``. This mount supplies no training
-backend. To include training steps, put ``Directed`` in ``recipes`` on a weight trainer as in
+Put ``Directed`` on a record-only trainer and send the ``run`` command with ``name: review``.
+This mount allows evaluations. For training, use a weight trainer as in
 `the client example <recipe-classes.rst#directed>`__.
 
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe.directed:Directed
-     config: {max_steps: 4, kinds: [evaluate]}
+     implementation: recipe
+   recipes:
+     review:
+       protocol: reef.recipe/v1
+       entrypoint: reef.control.recipe.directed:Directed.run
+       config: {max_steps: 4, kinds: [evaluate]}
 
 The ``pipeline`` section
 ------------------------
@@ -520,21 +529,17 @@ The recipe's algorithm decides which untrained samples are stale, and stale samp
 (``recipe.algorithm.max-artifact-lag``, `Algorithm options`_). Reef refuses a ``max-staleness`` key in
 ``recipe.samples``.
 
-Older recipe files
-~~~~~~~~~~~~~~~~~~
+Upgrade a catalog
+~~~~~~~~~~~~~~~~~
 
-A file with ``pipeline.procedure: {module: ..., config: ...}`` can still start a single step-based recipe
-automatically. Existing ``Directed`` and ``Rounds`` settings keep their saved state and commands. For a single
-recipe, ``restart`` starts again from the first step when no step is running. A retry starts another attempt
-at the failed step.
+Finish active runs before upgrading. Republish every named entry with a protocol version and an entrypoint.
+The catalog rejects bare strings, ``module`` and ``implementation``. The trainer still uses ``recipe.implementation``.
+Move any directly mounted client program under ``recipes``. Remove ``max_actions`` from the run policy.
+Change ``run_policy.revision`` when updating installed code. Changing a catalog stops its active run.
 
-To switch to named calls, finish or stop the old run first. Remove ``pipeline.procedure`` and put its class
-and config under ``recipes.<name>`` as ``implementation`` and ``config``. Choose a ``run_policy`` and start
-with a command or trigger. The old single call has separate state. Reef refuses a file that combines the forms.
-
-For files that used ``reef.control.recipe.runs:RecipeRuns``, move ``pipeline.procedure.config.recipes``
-to ``recipes``. Move its other settings to ``run_policy``. Replace each recipe's ``module`` with
-``implementation``. Reef also reads the older spelling.
+For a single automatic checkpoint method, ``pipeline.procedure`` takes the same versioned method entry.
+For the former ``RecipeRuns`` wrapper, move its catalog to ``recipes`` and its limits to ``run_policy``.
+Choose either named calls or an automatic procedure on a trainer.
 
 Classes from uploaded code
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -24,7 +24,6 @@ from reef.config.loading import DeployConfigError, load_config
 from reef.config.parsing import mounted_recipe_settings, normalize_service_config, service_config_from_mapping
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.config import recipe_config_from_file_layout, stage_config_in_pipeline
-from reef.control.recipe.directed import Directed
 from reef.control.recipe.loading import build_recipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.activation import ActivationRule
@@ -276,8 +275,12 @@ def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
 
 
 def test_named_recipes_load_with_the_same_settings_from_a_file_and_a_scenario():
-    advisor = {"implementation": "reef.control.recipe.directed:Directed", "config": {"max_steps": 3}}
-    policy = {"entrypoints": ["advisor"], "max_actions": 5}
+    advisor = {
+        "protocol": "reef.recipe/v1",
+        "entrypoint": "reef.control.recipe.directed:Directed.run",
+        "config": {"max_steps": 3},
+    }
+    policy = {"entrypoints": ["advisor"]}
     recipe = {"implementation": "reef.control.recipe:WeightTrainingRecipe", "jobs": {"job-samples": 4}}
     config = {"recipes": {"advisor": advisor}, "run_policy": policy}
     settings = mounted({**recipe, **config})
@@ -290,13 +293,10 @@ def test_named_recipes_load_with_the_same_settings_from_a_file_and_a_scenario():
     assert settings.pipeline_settings["recipes"] == config["recipes"]
     assert settings.pipeline_settings["run_policy"] == policy
     assert settings.pipeline_settings["jobs"]["config"] == {"job-samples": 4}
-    single = recipe_config_from_file_layout({"recipe": advisor})
-    configured = build_recipe(single["implementation"], {}, config=single)
-    assert isinstance(configured, Directed) and configured.settings.max_steps == 3
-    policy = {"entrypoints": ["Directed"], "kinds": ["evaluate"]}
-    with_policy = recipe_config_from_file_layout({"recipe": advisor, "run_policy": policy})
-    mounted_agent = build_recipe(with_policy["implementation"], {}, config=with_policy)
-    assert mounted_agent.stages().runs == {"recipes": {"Directed": advisor}, **policy}
+    direct = {"implementation": "reef.control.recipe.directed:Directed", "config": advisor["config"]}
+    single = recipe_config_from_file_layout({"recipe": direct})
+    with pytest.raises(ValueError, match=r"declare Directed\.run in recipes"):
+        build_recipe(single["implementation"], {}, config=single)
 
 
 @pytest.mark.parametrize(
@@ -321,7 +321,11 @@ def test_named_recipe_settings_reject_conflicting_sections(options, error):
 )
 def test_a_named_recipe_must_implement_run(implementation):
     with pytest.raises(ValueError, match="must implement run"):
-        build_recipe("recipe", {}, config={"recipes": {"test": {"implementation": implementation}}})
+        build_recipe(
+            "recipe",
+            {},
+            config={"recipes": {"test": {"protocol": "reef.recipe/v1", "entrypoint": implementation + ".run"}}},
+        )
 
 
 def test_a_deployment_file_holds_no_recipe_section(tmp_path):

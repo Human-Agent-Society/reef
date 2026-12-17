@@ -38,9 +38,10 @@ MOUNT = deep_merge(
         "jobs": {"job_samples": 1},
         "activation": {"module": "always"},
         "recipes": {
-            "study": {"implementation": "tests.support.run_programs:Study"},
+            "study": {"protocol": "reef.recipe/v1", "entrypoint": "tests.support.run_programs:run"},
             "fit": {
-                "implementation": "reef.control.recipe:WeightTrainingRecipe",
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe:WeightTrainingRecipe.run",
                 "config": {"job_parameters": FIT_PARAMETERS},
             },
         },
