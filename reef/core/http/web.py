@@ -10,7 +10,7 @@ from aiohttp.typedefs import Handler
 
 from reef.core.http.auth import create_authentication_middleware
 from reef.core.http.errors import translate_errors
-from reef.protocol.http.public import ROUTES
+from reef.core.http.public import ROUTES
 
 #: The largest request body a service reads. aiohttp's default is 1 MiB, and a coding agent's first call carries
 #: its whole context: Claude Code with a dozen MCP servers and a few hundred skills sends several MiB, which the

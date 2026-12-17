@@ -8,8 +8,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TypedDict
 
+from reef.core.http.routes import Route, check_routes
 from reef.protocol.base import ReefError
-from reef.protocol.http import Route, check_routes
 from reef.protocol.records import AgentRecord, RequestType, stored_record_artifact_id
 from reef.protocol.samples.generator import (
     BINARY_FILE_KEY,

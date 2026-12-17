@@ -61,7 +61,7 @@ package, to find the owner of a change.
   diagram, the docstrings, or the imports disagree.
 - Services talk only through the work queues of the shared store. Define each
   `QueueContract` in its domain under `reef.protocol`. Register the same
-  object in `reef/protocol/catalog.py`. Data uses this catalog for dispatch
+  object in `reef/core/work/catalog.py`. Data uses this catalog for dispatch
   and the services reference. Keep storage, execution and lease management
   in the services. Each payload, result and progress entry is a `Message`
   (`reef.protocol.message`).

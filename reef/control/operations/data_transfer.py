@@ -46,6 +46,7 @@ from reef.control.operations.data import (
     create_trajectory_items,
     jsonl_trajectories,
 )
+from reef.core.http.public import TRANSFER_KINDS
 from reef.protocol.data import (
     DATA_EXPORT_KIND_CONTRACT,
     DATA_IMPORT_KIND,
@@ -57,7 +58,6 @@ from reef.protocol.data import (
     ExportResult,
     ItemCount,
 )
-from reef.protocol.http.public import TRANSFER_KINDS
 from reef.storage.coordination.work_queue import JsonValue, WorkItem
 from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.metadata import check_owner

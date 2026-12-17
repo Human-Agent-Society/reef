@@ -2086,7 +2086,7 @@ def test_a_runtime_without_an_owner_sequence_starts_no_engine(component):
 
 
 def test_remote_control_routes_and_wire_shapes():
-    from reef.protocol.http import remote
+    from reef.core.http import remote
 
     assert remote.engine_group_url is engine_group_url
     assert remote.unload_adapter("adapter/one") == ("DELETE", "adapters/adapter%2Fone")

@@ -20,12 +20,12 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.operations.harness_imports import QueuedImports
+from reef.core.http.public import ROUTES
+from reef.core.http.routes import Route, check_routes
 from reef.data.app import create_data_app
 from reef.inference.api.service import INFERENCE_PATHS, build_inference_app
 from reef.inference.interfaces import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
-from reef.protocol.http import Route, check_routes
-from reef.protocol.http.public import ROUTES
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

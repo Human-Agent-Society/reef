@@ -10,7 +10,7 @@ from reef.control.api.pages.request import harness_request_page
 from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.harness import harness_request_progress, harness_step_records
 from reef.core.http.web import add_public_route
-from reef.protocol.http.headers import scenario_header
+from reef.protocol.headers import scenario_header
 from reef.protocol.records import SCENARIO_HEADER
 
 

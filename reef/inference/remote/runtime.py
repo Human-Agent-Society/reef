@@ -19,6 +19,7 @@ from typing import Any
 
 from reef.core.config import config_metadata, config_option
 from reef.core.errors import ReefError, RuntimeConfigError
+from reef.core.http import remote
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights, WeightLayout
 from reef.inference.deployment import BUILTIN_ENGINES, InferenceConnection
 from reef.inference.engine_groups import (
@@ -46,7 +47,6 @@ from reef.inference.serving import (
     SavedWeightServingRuntime,
     ServingEngines,
 )
-from reef.protocol.http import remote
 
 
 def serving_engine_config(

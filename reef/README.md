@@ -30,7 +30,7 @@ protocol definitions within Reef.
   - `routing/`: commands for a deployment that uses Semantic Router.
   - `server/`: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
 - **`data/`**: the Data Service. Start at `app.py` for the HTTP application and `routes.py`
-  for internal REST endpoints. Data registers the collections in `protocol/http/resources.py`. `worker.py` executes transfers.
+  for internal REST endpoints. Data registers the collections in `core/http/resources.py`. `worker.py` executes transfers.
   Data also serves recipe snapshots and queues commands for Control.
 - **`testing/`**: runs a recipe's pipeline in memory for the recipe's tests, with no server or GPU.
 
@@ -57,7 +57,7 @@ The features: samples, training, evaluation, serving and agents.
   - `service/`: runs record selections, makes samples and generates tasks using `protocol/samples/queues.py`.
   - `generated_tasks/`: the samples class of a recipe that trains on generated tasks, with its task generator contract and
     training pool.
-  - `generator/`: a process that `reef serve` starts beside the services. It uses `protocol/http/generator.py` to exchange tasks and rollouts.
+  - `generator/`: a process that `reef serve` starts beside the services. It uses `core/http/generator.py` to exchange tasks and rollouts.
 - **`train/`**: runs training. It sends the data of each job to a backend.
   - `service/`: runs training jobs and checks with the messages in `protocol/training/`.
   - `jobs/`: puts samples together into the data of one training job: the jobs class that a recipe writes.
@@ -73,7 +73,7 @@ The features: samples, training, evaluation, serving and agents.
   - `api/`: Entry layer for model routes, routed inference, streaming responses and receipts.
   - `engines/`: runs serving engines on this machine: `sglang/` and `vllm/`, on a shared engine control, worker
     and process launch.
-  - `remote/`: controls engines on another machine with `protocol/http/remote.py`.
+  - `remote/`: controls engines on another machine with `core/http/remote.py`.
 - **`routing/`**: sends each request to the model that Semantic Router picks.
   - `managed/`: starts, watches and stops the Semantic Router of a managed deployment.
 - **`harness/`**: builds the harness for an agent, runs the agent and reads the result.
@@ -89,19 +89,20 @@ Shared building blocks that the layers above use.
 
 - **`core/`**: shared data types, snapshot locators and component manifests, config parsing and errors.
   - `evaluation/`: data types of evaluations: scores, requests, the base class of a recipe's `evaluation`, and model calls.
-  - `http/`: shared web server setup, authentication, CORS, JSON parsing, headers and error responses.
+  - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
+    It also provides web server setup, authentication, CORS and error responses.
+  - `work/`: Data and the service reference use the queue index in `catalog.py`.
   - `reports/`: data types of feedback reports.
   - `tasks/`: data types of Harbor tasks.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
 - **`protocol/`**: contracts shared by Reef and installed programs. `message.py` defines the message base class and
-  field readers. `catalog.py` lists the queues defined with the types in `queue.py`. `data.py` defines data transfers,
+  field readers. `headers.py` describes request headers and reports. `queue.py` defines the queue types. `data.py` defines data transfers,
   artifact copies and scenario syncs. `harness.py` defines file sync requests and results. `scenario.py`
   defines deletion requests and cleanup results. `artifact.py` defines component selections.
   `weights.py` defines the layouts that training components publish and serving runtimes accept.
   `inference.py` defines serving requests, routes and inference ownership. `records.py` defines records and their receipts.
   Protocol modules import only the standard library and each other.
   - `evaluation/`: evaluation requests, collections, calls, rollout and template messages, scores, images and harness inputs.
-  - `http/`: public routes in `public.py`, headers, records, scenario and artifact requests and Data responses.
   - `recipe/`: catalog entries, awaitable calls, replay history and results. It also defines the snapshots,
     command queue and public command receipts shared by clients, Data and Control.
   - `samples/`: trajectory and task values, record selection, sample creation, designer requests and generator results.
@@ -139,7 +140,7 @@ subpackage, or change what a package does:
 3. Run `pytest tests/contributing/test_codebase_structure.py`. It fails if a package or a subpackage is missing from
    this page, if a module imports from a higher layer, or if the diagram is out of date. It also checks that parts
    of the same kind keep one layout:
-   - each work queue is defined under `protocol/` and registered in `protocol/catalog.py`;
+   - each work queue is defined under `protocol/` and registered in `core/work/catalog.py`;
    - `storage/sql/` has one subpackage for each storage package;
    - every serving engine under `inference/engines/` has the same module for each role;
    - the Slime and Tinker training backends have the same module for each role.

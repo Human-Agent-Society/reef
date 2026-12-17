@@ -48,6 +48,16 @@ from aiohttp import web
 from reef_client.client import ReefClientError
 
 from reef.core.evaluation import RolloutRequest
+from reef.core.http import generator
+from reef.core.http.generator import (
+    WireError,
+    checked_count,
+    checked_object,
+    checked_string,
+    checked_tags,
+    oracle_document,
+    rollout_document,
+)
 from reef.core.served_models import ACTIVE
 from reef.core.tasks import HarborTask, HarborTaskConflictError, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
@@ -60,16 +70,6 @@ from reef.execution.sandbox.task_environment import (
     task_environment_probes,
 )
 from reef.harness.harbor.rollouts import TaskRollout, TaskRolloutError, TaskRolloutRunner, checked_labels
-from reef.protocol.http import generator
-from reef.protocol.http.generator import (
-    WireError,
-    checked_count,
-    checked_object,
-    checked_string,
-    checked_tags,
-    oracle_document,
-    rollout_document,
-)
 from reef.samples.generator.designer import (
     Designer,
     DesignerError,

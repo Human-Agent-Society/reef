@@ -8,9 +8,9 @@ from aiohttp import web
 from reef.control.api.request_handling import RequestHandling
 from reef.core.http.auth import page_query
 from reef.core.http.payload import read_object
+from reef.core.http.public import ROUTES
+from reef.core.http.records import MAX_RECORD_IMPORT_BYTES, record_receipt, request_identifier
 from reef.core.http.web import add_public_route
-from reef.protocol.http.public import ROUTES
-from reef.protocol.http.records import MAX_RECORD_IMPORT_BYTES, record_receipt, request_identifier
 from reef.protocol.records import RequestType
 
 

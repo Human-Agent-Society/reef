@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.control.operations.data import DataAccess, Use, check_uses, sync_touched
-from reef.protocol.http.public import HOLD_ROUTES
+from reef.core.http.public import HOLD_ROUTES
 from reef.storage.data.metadata import check_owner
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.sets import check_hold

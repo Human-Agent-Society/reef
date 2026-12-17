@@ -1,6 +1,6 @@
 """HTTP routes for Control, including the shared reads used by the Data Service.
 
-The route templates live in ``reef.protocol.http.public``. A route parses the request and calls ``reef.control.api.request_handling`` or an operation of ``reef.control.operations``.
+The route templates live in ``reef.core.http.public``. A route parses the request and calls ``reef.control.api.request_handling`` or an operation of ``reef.control.operations``.
 ``register_routes`` installs the combined or Control routes. See ``reef.data.app`` for the split Data app.
 """
 

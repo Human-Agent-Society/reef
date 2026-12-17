@@ -5,6 +5,9 @@ apply credential, browser and error handling rules. ``payload`` reads JSON bodie
 with optional upload admission checks. ``wire`` re-exports request headers and reports.
 ``origins`` and ``downloads`` provide settings shared with non-HTTP callers.
 
+``routes`` checks declarations for ``public``, ``resources`` (Data), ``remote`` and ``generator``.
+``data``, ``scenarios`` and ``records`` implement their request and response codecs.
+
 Import the needed module directly. Loading this package does not load aiohttp
 or any service implementation.
 """

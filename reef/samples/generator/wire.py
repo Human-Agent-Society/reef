@@ -1,7 +1,6 @@
 """Build Harbor tasks at the service boundary and preserve the original generator codec imports."""
 
-from reef.core.tasks import HarborTask, HarborTaskError
-from reef.protocol.http.generator import (
+from reef.core.http.generator import (
     WireError,
     checked_object,
     checked_optional_number,
@@ -18,6 +17,7 @@ from reef.protocol.http.generator import (
     source_records_from_document,
     task_fields,
 )
+from reef.core.tasks import HarborTask, HarborTaskError
 
 
 def task_document(task: HarborTask) -> dict[str, object]:

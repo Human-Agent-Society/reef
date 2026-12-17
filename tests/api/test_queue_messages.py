@@ -424,9 +424,10 @@ def test_log_logger_names_must_be_strings(logger: object) -> None:
 
 
 def test_data_routes_and_legacy_resources_share_one_definition() -> None:
-    from reef.protocol.catalog import DATA_ROUTES, check_resources
-    from reef.protocol.http import Route, check_routes
-    from reef.protocol.http.resources import RESOURCES as HTTP_RESOURCES
+    from reef.core.http.resources import DATA_ROUTES
+    from reef.core.http.resources import RESOURCES as HTTP_RESOURCES
+    from reef.core.http.resources import check_resources
+    from reef.core.http.routes import Route, check_routes
 
     assert RESOURCES is HTTP_RESOURCES
     assert (
@@ -443,8 +444,8 @@ def test_data_routes_and_legacy_resources_share_one_definition() -> None:
 
 
 def test_data_client_paths_match_every_server_action() -> None:
-    from reef.protocol.http import data
-    from reef.protocol.http.resources import DATA_ROUTES, ROOT, data_path
+    from reef.core.http import data
+    from reef.core.http.resources import DATA_ROUTES, ROOT, data_path
 
     assert task_response is data.task_response
     assert work_item is data.work_item
@@ -460,7 +461,7 @@ def test_data_client_paths_match_every_server_action() -> None:
 
 
 def test_data_access_requires_public_command_admission_and_separates_sample_consumers() -> None:
-    from reef.protocol.catalog import data_access
+    from reef.core.http.resources import data_access
     from reef.protocol.samples.queues import MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND
 
     assert not data_access("control", "recipe_commands", "submit", {})

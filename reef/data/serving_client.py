@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 
+from reef.core.http.resources import data_path
 from reef.core.values import JsonValue
 from reef.data.client import RemoteWorkQueue
-from reef.protocol.http.resources import data_path
 from reef.protocol.inference import INFERENCE_OWNER_QUEUE, ScenarioModel, ScheduledStop, ServedArtifact, ServePayload
 from reef.storage.coordination.served_models import ServedModelsWriter
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError

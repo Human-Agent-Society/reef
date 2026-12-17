@@ -1,7 +1,7 @@
 """The Data Service and its REST clients.
 
 Start at ``app.create_data_app``. Shared owner data routes live in ``reef.control.api.routes.data``.
-``routes`` registers internal endpoints from ``reef.protocol.http.resources``, which names each collection,
+``routes`` registers internal endpoints from ``reef.core.http.resources``, which names each collection,
 its identifier and operation selectors. ``tasks``, ``assignments``, ``serving`` and ``records``
 handle business requests. ``wire`` signs and verifies worker credentials.
 Data also serves recipe snapshots and admits commands for Control on the public scenario routes.

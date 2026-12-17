@@ -13,7 +13,7 @@ from reef.core.http.web import add_public_route
 from reef.harness.adapters import available_adapters, get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 from reef.protocol.harness import HarnessSyncRequest
-from reef.protocol.http.headers import scenario_header
+from reef.protocol.headers import scenario_header
 
 
 def register_harness_routes(

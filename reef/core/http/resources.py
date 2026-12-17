@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 
+from reef.core.http.routes import Route, check_routes
+from reef.core.work.catalog import CONTRACTS
 from reef.protocol.base import JsonValue, require_text
 from reef.protocol.data import (
     ARTIFACT_COPY_KIND,
@@ -24,7 +26,6 @@ from reef.protocol.data import (
 )
 from reef.protocol.evaluation.queues import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND
 from reef.protocol.harness import HARNESS_SYNC_KIND, HARNESS_SYNC_QUEUE
-from reef.protocol.http import Route, check_routes
 from reef.protocol.inference import (
     INFERENCE_OWNER_QUEUE,
     SERVE_ARTIFACT_KIND,
@@ -33,7 +34,6 @@ from reef.protocol.inference import (
     STOP_SERVING_KIND,
 )
 from reef.protocol.message import read_texts
-from reef.protocol.queue import QueueContract
 from reef.protocol.recipe.commands import INTERNAL_COMMANDS_PATH, RECIPE_COMMAND, RECIPE_COMMANDS
 from reef.protocol.samples.queues import GENERATE_TASKS_KIND, MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.protocol.scenario import DELETE_KIND, DELETES_QUEUE
@@ -214,9 +214,27 @@ def data_path(name: str, action: str, encoded_id: str | None = None) -> str:
     return path[:start] + encoded_id + path[path.index("}") + 1 :]
 
 
-def permitted(
-    contracts: Mapping[str, QueueContract], role: str, name: str, action: str, body: Mapping[str, JsonValue]
-) -> bool:
+def check_resources(resources: Mapping[str, Resource]) -> None:
+    """Require one REST collection per queue and a reversible operation for every kind."""
+    if resources.keys() != CONTRACTS.keys():
+        raise ValueError("Data collections must cover exactly the registered queues")
+    identifiers: set[str] = set()
+    for name, resource in resources.items():
+        if resource.id_field in identifiers:
+            raise ValueError(f"duplicate resource identifier {resource.id_field}")
+        identifiers.add(resource.id_field)
+        kinds = CONTRACTS[name].kinds
+        if resource.prefix:
+            if resource.operations or len(kinds) != 1 or kinds[0].prefix != resource.prefix:
+                raise ValueError(f"wrong operation family for {name}")
+        elif len(resource.operations) != len(kinds) or set(resource.operations.values()) != {k.kind for k in kinds}:
+            raise ValueError(f"wrong operations for {name}")
+
+
+check_resources(RESOURCES)
+
+
+def data_access(role: str, name: str, action: str, body: Mapping[str, JsonValue]) -> bool:
     """Whether the authenticated service role may request this Data operation.
 
     Data validates the deployment and credentials. Writes can also depend on
@@ -237,7 +255,7 @@ def permitted(
     if name == RECIPE_COMMANDS and action == "submit":
         # Only the public scenario route checks the snapshot and assigns the ordering key.
         return False
-    contract = contracts[name]
+    contract = CONTRACTS[name]
     if action in (*READS, *RESOURCE_READS):
         return role in ("control", *contract.producers, *contract.consumers) or name == DELETES_QUEUE
     if action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):

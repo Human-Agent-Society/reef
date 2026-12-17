@@ -9,8 +9,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from reef.core.config import config_option
-from reef.core.values import JsonValue
-from reef.protocol.http.remote import (
+from reef.core.http.remote import (
     CONTROL_PATH,
     DEFAULT_ENGINE_GROUP,
     ENGINE_GROUP_NAME,
@@ -18,6 +17,7 @@ from reef.protocol.http.remote import (
     OWNER_SEQUENCE_HEADER,
     engine_group_url,
 )
+from reef.core.values import JsonValue
 
 DEFAULT_CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
 DEFAULT_INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"

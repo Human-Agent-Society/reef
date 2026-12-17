@@ -15,9 +15,9 @@ from types import MappingProxyType
 from typing import Any, Self, cast
 from urllib.parse import quote
 
+from reef.core.http.routes import Route, check_routes
 from reef.protocol.artifact import WEIGHT_LAYOUTS, WeightLayout
 from reef.protocol.base import ReefError
-from reef.protocol.http import Route, check_routes
 
 #: A component's own control routes, and each engine group's, are under this path. Any other path under an engine
 #: group's URL (``engine_group_url``) is an inference request for that group's engines.

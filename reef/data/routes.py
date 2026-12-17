@@ -16,9 +16,21 @@ from aiohttp import web
 from reef.control.dispatcher import Dispatcher
 from reef.core.errors import ReefError, ScenarioNotFoundError
 from reef.core.http.auth import QUEUE_ROUTES
+from reef.core.http.data import log_line, task_incarnation, task_response, utc_time, work_item
+from reef.core.http.resources import (
+    DATA_ROUTES,
+    READS,
+    RESOURCE_READS,
+    RESOURCES,
+    ROOT,
+    SERVING_ACTIONS,
+    WORKER_ACTIONS,
+    data_access,
+)
 from reef.core.http.web import MAX_REQUEST_BYTES
 from reef.core.messages import read_int, read_text, read_texts
 from reef.core.values import JsonValue, canonical_json, require_text, strict_json_object
+from reef.core.work.catalog import CONTRACTS
 from reef.data.assignments import worker_operation
 from reef.data.client import RevisionConflictError
 from reef.data.records import record_operation
@@ -36,10 +48,7 @@ from reef.data.tasks import (
 )
 from reef.data.wire import claim_for
 from reef.execution.workers import SERVICE_NAMES
-from reef.protocol.catalog import CONTRACTS, DATA_ROUTES, data_access
 from reef.protocol.evaluation.queues import EVALUATIONS_QUEUE
-from reef.protocol.http.data import log_line, task_incarnation, task_response, utc_time, work_item
-from reef.protocol.http.resources import READS, RESOURCE_READS, RESOURCES, ROOT, SERVING_ACTIONS, WORKER_ACTIONS
 from reef.protocol.samples.queues import RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page

@@ -7,8 +7,8 @@ and request limits. Model providers own the unprefixed model API paths.
 
 from types import MappingProxyType
 
+from reef.core.http.routes import Route, check_routes
 from reef.protocol.data import DATA_EXPORT_KIND, DATA_IMPORT_KIND
-from reef.protocol.http import Route, check_routes
 from reef.protocol.recipe.commands import (
     RECIPE_COMMAND_ROUTE,
     RECIPE_QUEUE_ROUTE,

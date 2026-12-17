@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 from reef.control.recipe.interface import CallFinished, ProcessTrajectories, RequestTraining, StartEvaluation
 
-from reef.protocol.http.records import RECIPE_CALL_PREFIX, TRAINING_PREFIX, reserved_request_id
+from reef.core.http.records import RECIPE_CALL_PREFIX, TRAINING_PREFIX, reserved_request_id
 
 
 @dataclass(frozen=True)
