@@ -4,11 +4,21 @@ Code outside Reef imports from this module and from ``reef.protocol`` only. Each
 that the import below names. Reef's own code imports from there, not from here.
 """
 
-from reef.train.component import ScenarioRoot, TrainingBackendFacts, TrainingComponent, TrainingComponentFactory
+from reef.train.component import (
+    JobCheckPendingError,
+    ScenarioRoot,
+    TrainingBackendFacts,
+    TrainingComponent,
+    TrainingComponentFactory,
+)
 from reef.train.deployment import InProcessTrainingDeployment
+from reef.train.jobs.base import Jobs, JobsSettings
 
 __all__ = [
     "InProcessTrainingDeployment",
+    "JobCheckPendingError",
+    "Jobs",
+    "JobsSettings",
     "ScenarioRoot",
     "TrainingBackendFacts",
     "TrainingComponent",

@@ -11,6 +11,7 @@ from reef.execution.sandbox.agentenv.build import (
     AgentEnvTemplates,
     AliasConflictError,
     DockerfileBuild,
+    TemplateState,
     TransientBuildError,
     dockerfile_build,
     ensure_aenv_template,
@@ -28,7 +29,14 @@ from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError,
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.process import ProgramLaunchError, SandboxCapacityError, SandboxUnavailableError
 from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
-from reef.execution.workers import SERVICE_NAMES, ItemDeferredError, ItemFailedError, QueueWorker, WorkerStoppedError
+from reef.execution.workers import (
+    SERVICE_NAMES,
+    ItemDeferredError,
+    ItemFailedError,
+    QueueWorker,
+    ServiceWorker,
+    WorkerStoppedError,
+)
 
 __all__ = [
     "COMPOSE_FILE",
@@ -54,7 +62,9 @@ __all__ = [
     "SandboxCapacityError",
     "SandboxHandoff",
     "SandboxUnavailableError",
+    "ServiceWorker",
     "TaskImages",
+    "TemplateState",
     "TransientBuildError",
     "WorkerStoppedError",
     "attempt_scope",

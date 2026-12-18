@@ -7,7 +7,7 @@ that the import below names. Reef's own code imports from there, not from here.
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
 from reef.harness.gateway import AgentGateway, ModelCalls
-from reef.harness.harbor.rollouts import ReefEvalLab, TaskLab, TaskRolloutRunner
+from reef.harness.harbor.rollouts import ReefEvalLab, RolloutRow, TaskLab, TaskRolloutRunner
 from reef.harness.run_calls import RunCalls
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.render import render_tree
@@ -21,6 +21,7 @@ __all__ = [
     "ModelBinding",
     "ModelCalls",
     "ReefEvalLab",
+    "RolloutRow",
     "RunCalls",
     "TaskLab",
     "TaskRolloutRunner",

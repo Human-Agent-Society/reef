@@ -9,7 +9,23 @@ from reef.control.operations.data_transfer import ArchiveWriter, ArchiveWriters,
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.recipe_calls import TrajectoryProcessor
-from reef.control.recipe.host import ProcessHost, RecipeConnection, RecipeHostError, SocketConnection
+from reef.control.recipe.host import (
+    ProcessHost,
+    RecipeChannel,
+    RecipeConnection,
+    RecipeHost,
+    RecipeHostError,
+    SocketConnection,
+)
+from reef.control.recipe.interface.algorithm import (
+    ControlQueries,
+    RecipeAlgorithm,
+    RecipeFacts,
+    RecipeProgress,
+    SampleSummary,
+)
+from reef.control.recipe.interface.decisions import RecipeDecision
+from reef.control.recipe.interface.events import RecipeEvent
 from reef.control.recipe.sources import (
     RecipeSourceError,
     RecipeSourceNotFoundError,
@@ -18,24 +34,37 @@ from reef.control.recipe.sources import (
     check_source_digest,
     recipe_sources,
 )
+from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 
 __all__ = [
     "ArchiveWriter",
     "ArchiveWriters",
+    "ControlQueries",
     "Dispatcher",
     "EvaluationReads",
     "EvaluationResults",
     "FileWriter",
     "LoadAdmission",
     "LoadedScenario",
+    "NamedStage",
+    "PipelineSettings",
+    "PipelineSpec",
     "ProcessHost",
+    "RecipeAlgorithm",
+    "RecipeChannel",
     "RecipeConnection",
+    "RecipeDecision",
+    "RecipeEvent",
+    "RecipeFacts",
+    "RecipeHost",
     "RecipeHostError",
+    "RecipeProgress",
     "RecipeSourceError",
     "RecipeSourceNotFoundError",
     "RecipeSources",
     "S3Writer",
+    "SampleSummary",
     "ScenarioAdmission",
     "ScenarioLimits",
     "SocketConnection",

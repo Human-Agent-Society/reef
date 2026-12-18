@@ -9,9 +9,14 @@ from __future__ import annotations
 
 import ast
 import importlib
+import inspect
+import pkgutil
+import typing
 from pathlib import Path
 
 import pytest
+
+import reef.protocol
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INTERFACES = sorted((REPO_ROOT / "reef").rglob("interfaces.py"))
@@ -52,6 +57,7 @@ def test_the_packages_with_an_interface_are_the_expected_ones() -> None:
         "harness",
         "inference",
         "integration/tinker",
+        "observability",
         "samples",
         "storage",
         "train",
@@ -105,3 +111,62 @@ def test_reef_imports_no_interface() -> None:
             if any(target.startswith("reef.") and target.endswith(".interfaces") for target in targets):
                 importers.append(str(path.relative_to(REPO_ROOT)))
     assert importers == []
+
+
+def _reef_classes(annotation: object, found: set[type]) -> None:
+    if inspect.isclass(annotation):
+        if annotation.__module__.startswith("reef."):
+            found.add(annotation)
+        return
+    for argument in typing.get_args(annotation):
+        _reef_classes(argument, found)
+
+
+def _classes_named_by(cls: type) -> set[type]:
+    """The Reef classes that *cls* inherits from or names in an annotation of its body or of a method."""
+    found = {base for base in cls.__mro__[1:] if base.__module__.startswith("reef.")}
+    members: list[object] = [cls]
+    for member in vars(cls).values():
+        if isinstance(member, staticmethod | classmethod):
+            member = member.__func__
+        if isinstance(member, property):
+            member = member.fget
+        if inspect.isfunction(member):
+            members.append(member)
+    for member in members:
+        try:
+            hints = typing.get_type_hints(member)
+        except (NameError, TypeError):  # a name that only a type checker imports
+            continue
+        for annotation in hints.values():
+            _reef_classes(annotation, found)
+    return {named for named in found if not named.__name__.startswith("_")}
+
+
+def test_code_outside_reef_can_import_each_class_that_a_listed_base_class_names() -> None:
+    # Code outside Reef subclasses the abstract classes of an interface. It must be able to import each class
+    # that their methods take or return, and each class that those name in turn, from an interface or the protocol.
+    listed: set[int] = set()
+    bases: list[type] = []
+    for path in INTERFACES:
+        module = importlib.import_module(_module_name(path))
+        for name in module.__all__:
+            value = getattr(module, name)
+            listed.add(id(value))
+            if inspect.isclass(value) and inspect.isabstract(value):
+                bases.append(value)
+    for info in pkgutil.walk_packages(reef.protocol.__path__, "reef.protocol."):
+        listed.update(id(value) for value in vars(importlib.import_module(info.name)).values())
+
+    missing: set[str] = set()
+    seen: set[type] = set()
+    while bases:
+        cls = bases.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        for named in _classes_named_by(cls):
+            if id(named) not in listed:
+                missing.add(f"{named.__module__}.{named.__name__} (named by {cls.__name__})")
+            bases.append(named)
+    assert sorted(missing) == []
