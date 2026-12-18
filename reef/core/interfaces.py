@@ -76,7 +76,14 @@ from reef.core.trajectory.rendering import (
 )
 from reef.core.values import deep_merge
 from reef.core.weight_layout import ArtifactFormat, WeightFiles
-from reef.core.work.data import DATA_QUEUE, ItemCount, check_owner
+from reef.core.work.data import (
+    DATA_EXPORT_KIND,
+    DATA_EXPORT_KIND_CONTRACT,
+    DATA_QUEUE,
+    DataExportRequest,
+    ItemCount,
+    check_owner,
+)
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_CONTRACT,
@@ -96,6 +103,8 @@ from reef.core.work.samples import SampleWork, SetToMake
 __all__ = [
     "CONTEXT_WINDOW_ENV",
     "CONVERSATION_FIELDS",
+    "DATA_EXPORT_KIND",
+    "DATA_EXPORT_KIND_CONTRACT",
     "DATA_QUEUE",
     "EVALUATIONS_CONTRACT",
     "EVALUATIONS_QUEUE",
@@ -116,6 +125,7 @@ __all__ = [
     "ConfigError",
     "ConfiguredFactory",
     "ConfiguredPlugin",
+    "DataExportRequest",
     "DeployConfigError",
     "EvaluationCall",
     "EvaluationCallSummary",

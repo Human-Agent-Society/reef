@@ -168,8 +168,8 @@ class DataExportRequest(Message):
 
     JSON keys:
 
-    - ``owner`` (string): the non-empty name of the owner whose items the export writes; the item's scenario holds it
-      too.
+    - ``owner`` (string): the name of the owner whose items the export writes, a name that ``check_owner`` takes;
+      the item's scenario holds it too.
     - ``uri`` (string): where the archive goes, such as ``s3://bucket/key`` or ``file:///path``; it holds ``://``.
     - ``ids`` (list of string or null): the IDs of the items to write, 1 to ``MAX_QUERY_LIMIT`` non-empty IDs. Left
       out when null, except that a null that the request gave stays.
@@ -190,7 +190,11 @@ class DataExportRequest(Message):
     null_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        read_text({"owner": self.owner}, "owner")
+        # An owner is a name that ``check_owner`` takes, also for an item that code outside the data routes makes.
+        try:
+            check_owner(self.owner)
+        except ValueError as error:
+            raise MessageError(str(error), key="owner") from error
         if not isinstance(self.uri, str) or "://" not in self.uri:
             raise MessageError(URI_ERROR)
         if self.null_keys != tuple(sorted(set(self.null_keys))) or not set(self.null_keys) <= set(
