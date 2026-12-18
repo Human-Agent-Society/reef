@@ -50,7 +50,7 @@ GEPA needs no recipe class of its own. Its recipe file
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
+     implementation: reef.control.interfaces:HarnessEvolutionRecipe
 
 Its ``evolution`` section names the built-in method ``gepa``, with GEPA's settings under ``config``:
 
@@ -251,7 +251,7 @@ The driver, `run.py <../../recipes/gepa/examples/aime/run.py>`__, starts a Reef 
 deployment file (`serve.yaml <../../recipes/gepa/examples/aime/serve.yaml>`__) and the recipe file beside it. It is
 also the client: it runs each minibatch as pi runs through that server and reports each score. The recipe file
 (`recipe.yaml <../../recipes/gepa/examples/aime/recipe.yaml>`__) selects
-``reef.control.recipe.harness:HarnessEvolutionRecipe`` with ``recipe.config.evolution.method.module: gepa``, and sets
+``reef.control.interfaces:HarnessEvolutionRecipe`` with ``recipe.config.evolution.method.module: gepa``, and sets
 the method under ``recipe.config.evolution.method.config``:
 
 .. code:: yaml
@@ -312,12 +312,12 @@ More ways to use it
 
 Every harness recipe can also learn from other sources of runs:
 
-- Unscored traffic: set ``pipeline.samples.module: reef.samples.traces:InferenceSamples`` in the recipe file and
+- Unscored traffic: set ``pipeline.samples.module: reef.samples.interfaces:InferenceSamples`` in the recipe file and
   mount it again. Each model call becomes one trace without a score. To give explicit instructions, send a
   `manual training request <../reference/http-api-training.rst#post-reef-train>`__.
 - Uploaded tasks: set ``recipe.config.evolution.evaluation.imported_tasks: true``,
-  ``recipe.config.evolution.evaluation.scorer: reef.evaluation.harness:VerifierRewardScorer`` and
-  ``pipeline.jobs.module: reef.train.jobs.traces:TrainTaskJobData``. Then
+  ``recipe.config.evolution.evaluation.scorer: reef.evaluation.interfaces:VerifierRewardScorer`` and
+  ``pipeline.jobs.module: reef.train.interfaces:TrainTaskJobData``. Then
   `upload the task directories <../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-tasks>`__ with
   a ``train`` or ``eval`` assignment, evaluation tasks first. They need Docker and ``sandbox.harness-runs.provider: none``.
 

@@ -142,7 +142,7 @@ def test_the_spade_example_selects_the_generated_task_recipe_and_the_spade_gener
     assert [service["name"] for service in resolved["processes"]] == ["generator", "reef"]
     # The scenario that trains mounts the recipe file beside the deployment file.
     settings = mounted_recipe_settings(recipe_object(example.with_name("recipe.yaml")))
-    assert settings.recipe == "reef.control.recipe:WeightTrainingRecipe"
+    assert settings.recipe == "reef.control.interfaces:WeightTrainingRecipe"
     pipeline = settings.pipeline_settings
     assert pipeline is not None
     assert pipeline["jobs"]["config"]["buffer-size"] == 2

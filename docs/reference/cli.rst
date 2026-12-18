@@ -139,11 +139,11 @@ On success, the command prints the scenario and the stored recipe as JSON, and e
    {
      "scenario": "my-scenario",
      "recipe": {
-       "implementation": "reef.control.recipe:WeightTrainingRecipe",
-       "report": "reef.core.reports:TeacherContextReport",
+       "implementation": "reef.control.interfaces:WeightTrainingRecipe",
+       "report": "reef.core.interfaces:TeacherContextReport",
        "config": {"job-parameter-kinds": ["trajectory"], "job-parameters": {"objective": "sft"}},
        "jobs": {"job-samples": 64},
-       "pipeline": {"jobs": {"module": "reef.train.jobs.sft:SFTJobData"}}
+       "pipeline": {"jobs": {"module": "reef.train.interfaces:SFTJobData"}}
      }
    }
 

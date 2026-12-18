@@ -43,7 +43,7 @@ a checkpoint or a published tree; the Pi runs authenticate to the local service 
 ## How it maps to GEPA
 
 GEPA is Reef's built-in harness method `gepa` (`reef/train/harness_backend/methods/gepa/`), which `recipe.yaml`
-names in `evolution.method` of Reef's harness recipe, `reef.control.recipe.harness:HarnessEvolutionRecipe`. The archive
+names in `evolution.method` of Reef's harness recipe, `reef.control.interfaces:HarnessEvolutionRecipe`. The archive
 is the method's `state/archive.json`, which Reef commits with each step.
 
 | GEPA | Reef |

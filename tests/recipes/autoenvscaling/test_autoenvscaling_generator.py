@@ -951,7 +951,7 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
         monkeypatch.setenv(name, value)
     # The deployment with its recipe file mounted, as reef scenario mount mounts it.
     recipe = recipe_settings_from_mapping(mounted_deployment(EXAMPLES / "recorded_sessions/serve-tinker.yaml"))
-    assert recipe.recipe == "reef.control.recipe:WeightTrainingRecipe"
+    assert recipe.recipe == "reef.control.interfaces:WeightTrainingRecipe"
     section = recipe.pipeline_settings["samples"]["config"]["generator"]
     assert section["module"] == "recipes.beta.autoenvscaling:AutoEnvScalingGenerator"
     # The generator process of the deployment's generator section, at its default host and port.
@@ -972,7 +972,7 @@ def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(na
     assert config["generator"]["agent"] == rollout_agent
     kwargs = rollout_agent["kwargs"]
     # A training rollout that fills the context ends and is scored.
-    assert rollout_agent["import_path"] == "reef.samples.generator.terminus:VerifiedTerminus2"
+    assert rollout_agent["import_path"] == "reef.samples.interfaces:VerifiedTerminus2"
     # Each rollout's advantage is its reward minus its task's mean reward.
     algorithm = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"])
     assert isinstance(algorithm, AutoEnvScalingAlgorithm)

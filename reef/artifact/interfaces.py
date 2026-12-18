@@ -24,6 +24,7 @@ from reef.artifact.artifact import (
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.components import ArtifactLayout, ComponentSpec, FileTree
 from reef.artifact.files import ArtifactFiles, DirectoryFiles
+from reef.artifact.git_lfs import GitLFSRepositoryBackendFactory
 from reef.artifact.repository import (
     CachedRepositoryBackendFactory,
     ConfigurableRepositoryBackendFactory,
@@ -44,6 +45,7 @@ from reef.artifact.sources import (
     ArtifactSources,
     DirectorySource,
     HuggingFaceRevision,
+    S3Reader,
     SourceFiles,
     read_reference,
 )
@@ -76,12 +78,14 @@ __all__ = [
     "EnumerableRepositoryBackendFactory",
     "FileDownload",
     "FileTree",
+    "GitLFSRepositoryBackendFactory",
     "HuggingFaceRevision",
     "RegistrationAwareRepositoryBackendFactory",
     "Repository",
     "RepositoryBackend",
     "RepositoryBackendContext",
     "RepositoryBackendFactory",
+    "S3Reader",
     "SourceFiles",
     "StagedSnapshotRepositoryBackend",
     "StoredFiles",

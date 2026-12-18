@@ -55,7 +55,7 @@ def test_the_example_names_the_method_the_samples_stage_and_the_policy() -> None
     assert recipe_class_for(file["recipe"]["implementation"]) is HarnessEvolutionRecipe
     evolution = file["recipe"]["config"]["evolution"]
     assert evolution["method"]["module"] == "reasoning_bank" and evolution["evaluation"] == {"policy": "none"}
-    assert file["pipeline"] == {"samples": {"module": "reef.samples.traces:FinishedRunSamples"}}
+    assert file["pipeline"] == {"samples": {"module": "reef.samples.interfaces:FinishedRunSamples"}}
     assert "jobs" not in file["recipe"]
     recipe = load_recipe(HarnessEvolutionRecipe, recipe_config_from_file_layout(file), {})
     # control and samples: a report with a score, one sample for each recorded run, and one run for each job.
@@ -74,7 +74,7 @@ def test_the_example_names_the_method_the_samples_stage_and_the_policy() -> None
 
 def test_a_deployment_may_name_the_stage_of_reported_runs_and_the_method_by_its_class() -> None:
     reported = recipe_config_from_file_layout(
-        {**example_file(), "pipeline": {"samples": {"module": "reef.samples.reports:ReportSamples"}}}
+        {**example_file(), "pipeline": {"samples": {"module": "reef.samples.interfaces:ReportSamples"}}}
     )
     assert load_recipe(HarnessEvolutionRecipe, reported, {}).stages().samples.plugin_class is ReportSamples
     # The method's class, by its reference, is the same method as its built-in name.

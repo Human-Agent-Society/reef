@@ -41,10 +41,10 @@ sibling has weight 0, but stays in the step's mean.
 
 SDPO has no recipe class. The recipe file names Reef's `WeightTrainingRecipe` with these parts, which ship with Reef:
 
-- `report: reef.core.reports:GridRolloutReport`: a report holds an attempt's score and its place in the grid.
-- `pipeline.samples.module: reef.samples.grid:GridSamples`: the reports of one step wait for the complete grid, and
+- `report: reef.core.interfaces:GridRolloutReport`: a report holds an attempt's score and its place in the grid.
+- `pipeline.samples.module: reef.samples.interfaces:GridSamples`: the reports of one step wait for the complete grid, and
   each attempt becomes one sample.
-- `pipeline.jobs.module: reef.train.jobs.grid:SiblingDemonstrationJobData`: one grid is one job, and a correct
+- `pipeline.jobs.module: reef.train.interfaces:SiblingDemonstrationJobData`: one grid is one job, and a correct
   sibling's response goes into each teacher's request.
 - `recipe.config.job-parameters.objective: sdpo`: Slime's built-in `sdpo` algorithm trains each job.
 

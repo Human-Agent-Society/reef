@@ -113,7 +113,7 @@ def test_configuration_fills_the_tasks_and_isolates_campaigns(driver, monkeypatc
     full = driver.configuration(tuple(driver.benchmark.MANIFEST["tasks"]), None)
     tasks = full["evolution"]["evaluation"]["tasks"]
     assert len(tasks) == len(set(tasks)) == 89
-    assert full["implementation"] == "reef.control.recipe.harness:HarnessEvolutionRecipe"
+    assert full["implementation"] == "reef.control.interfaces:HarnessEvolutionRecipe"
     assert full["evolution"]["evaluation"]["repeats"] == 2
     short = driver.configuration(("task",), 1)
     assert short["evolution"]["evaluation"]["repeats"] == 1

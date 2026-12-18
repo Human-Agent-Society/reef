@@ -43,6 +43,7 @@ from reef.core.http.wire import HeaderError, RequestHeaders
 from reef.core.messages import Message
 from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference, PluginSettings
 from reef.core.records_types import RecordLoss
+from reef.core.reports.grid_rollout import GridRolloutReport
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.serving import ServedArtifact
@@ -121,6 +122,7 @@ __all__ = [
     "EvaluationCallTotals",
     "EvaluationCollection",
     "EvaluationRollout",
+    "GridRolloutReport",
     "HarborTask",
     "HarborTaskConflictError",
     "HarborTaskError",

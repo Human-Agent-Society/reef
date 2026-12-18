@@ -369,7 +369,7 @@ with an unversioned generic blob reference.
      "payload": {
        "component": "weights",
        "trainer": "",
-       "samples": "reef.samples.traces:InferenceSamples",
+       "samples": "reef.samples.interfaces:InferenceSamples",
        "samples_config": {},
        "report_type": null,
        "sets": [

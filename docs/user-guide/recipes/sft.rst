@@ -27,8 +27,8 @@ The recipe file, ``recipe.yaml``, makes SFT and sets Slime's training hyperparam
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe:WeightTrainingRecipe
-     report: reef.core.reports:TeacherContextReport
+     implementation: reef.control.interfaces:WeightTrainingRecipe
+     report: reef.core.interfaces:TeacherContextReport
      config:
        job-parameter-kinds: [trajectory]
        job-parameters:
@@ -45,9 +45,9 @@ The recipe file, ``recipe.yaml``, makes SFT and sets Slime's training hyperparam
        job-samples: 64
    pipeline:
      samples:
-       module: reef.samples.sft:SFTSamples
+       module: reef.samples.interfaces:SFTSamples
      jobs:
-       module: reef.train.jobs.sft:SFTJobData
+       module: reef.train.interfaces:SFTJobData
 
 What each part of SFT does:
 

@@ -150,8 +150,8 @@ Set the job parameters in the recipe file (``recipe.yaml``) that the scenario mo
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe:WeightTrainingRecipe
-     report: reef.core.reports:ScoredRolloutReport
+     implementation: reef.control.interfaces:WeightTrainingRecipe
+     report: reef.core.interfaces:ScoredRolloutReport
      config:
        job-parameters:
          objective: slime_dataset
@@ -169,9 +169,9 @@ Set the job parameters in the recipe file (``recipe.yaml``) that the scenario mo
            rollout-max-response-len: 2048
    pipeline:
      samples:
-       module: reef.samples.generated_tasks:GeneratedTaskSamples
+       module: reef.samples.interfaces:GeneratedTaskSamples
      jobs:
-       module: reef.train.jobs.generated_tasks:GeneratedTaskJobData
+       module: reef.train.interfaces:GeneratedTaskJobData
 
 Name the built-in algorithm ``slime_dataset`` as the ``objective``. It accepts task and dataset jobs. Set the
 optimizer and learning-rate flags in ``options``. Leave task generation and scoring to Reef: custom data sources and
@@ -243,7 +243,7 @@ is ``DatasetJobData``, with the objective ``slime_dataset``. The recipe makes no
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe:WeightTrainingRecipe
+     implementation: reef.control.interfaces:WeightTrainingRecipe
      config:
        training-mode: manual
        job-parameters:
@@ -256,7 +256,7 @@ is ``DatasetJobData``, with the objective ``slime_dataset``. The recipe makes no
            global-batch-size: 256
    pipeline:
      jobs:
-       module: reef.train.jobs.dataset:DatasetJobData
+       module: reef.train.interfaces:DatasetJobData
 
 ``DatasetJobData`` implements only ``manual``, so the recipe sets ``training-mode: manual``. Reef refuses the
 recipe with ``auto``.

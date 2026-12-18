@@ -5,9 +5,9 @@
 # training host.
 model: ${OPD_MODEL_PATH:?}
 recipe:
-  implementation: reef.control.recipe:WeightTrainingRecipe
+  implementation: reef.control.interfaces:WeightTrainingRecipe
   # A report holds one model call, with an empty metadata.teacher_context.
-  report: reef.core.reports:TeacherContextReport
+  report: reef.core.interfaces:TeacherContextReport
   config:
     job-parameters:
       # Slime's built-in opd algorithm trains each job.
@@ -47,4 +47,4 @@ recipe:
 pipeline:
   # Each report becomes one sample; the teacher scores the student's own sequence.
   samples:
-    module: reef.samples.distill:StudentSequenceSamples
+    module: reef.samples.interfaces:StudentSequenceSamples

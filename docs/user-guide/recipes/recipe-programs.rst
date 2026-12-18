@@ -163,7 +163,7 @@ a supported harness and a training set.
    recipes:
      research:
        protocol: reef.recipe/v1
-       entrypoint: reef.control.recipe.research:AutoResearcher.run
+       entrypoint: reef.control.interfaces:AutoResearcher.run
        config:
          candidates: [small, large]
          sets: [{name: examples}]
@@ -174,12 +174,12 @@ a supported harness and a training set.
            rollouts_per_task: 2
      small:
        protocol: reef.recipe/v1
-       entrypoint: reef.control.recipe:WeightTrainingRecipe.run
+       entrypoint: reef.control.interfaces:WeightTrainingRecipe.run
        config:
          job-parameters: {objective: sft, learning_rate: 0.00001}
      large:
        protocol: reef.recipe/v1
-       entrypoint: reef.control.recipe:WeightTrainingRecipe.run
+       entrypoint: reef.control.interfaces:WeightTrainingRecipe.run
        config:
          job-parameters: {objective: sft, learning_rate: 0.00002}
    run_policy:
@@ -204,14 +204,14 @@ Every requested rollout must have a score. The first run returns the best ``arti
 A null ``recipe`` means the baseline won. The comparison reports the winner and leaves selection to you.
 
 To supply sets at start, move ``sets`` from ``research.config`` to the run inputs. To vary data by
-candidate, omit the shared sets and use ``reef.control.recipe.research:TrainAndScore.run`` with each
+candidate, omit the shared sets and use ``reef.control.interfaces:TrainAndScore.run`` with each
 candidate's ``config.sets`` and optional ``config.parameters``. This child trains and scores its own artifact.
 The parent supplies the same ``start`` and ``evaluation`` to each child and uses its returned score.
 
 Combine built-in recipes
 ------------------------
 
-``reef.control.recipe.program:Sequence.run`` calls named recipes in order. Each receives the original inputs.
+``reef.control.interfaces:Sequence.run`` calls named recipes in order. Each receives the original inputs.
 The sequence returns the last result. A step can also specify ``kind: evaluate``, ``process`` or ``train``
 and a fixed ``request``. To use an earlier result in a later request, write a ``run`` method as above.
 
@@ -224,18 +224,18 @@ to improve. Use two different task names from the scenario's evaluation split.
    recipes:
      study:
        protocol: reef.recipe/v1
-       entrypoint: reef.control.recipe.program:Sequence.run
+       entrypoint: reef.control.interfaces:Sequence.run
        config:
          steps:
            - {kind: recipe, name: review}
            - {kind: recipe, name: improve}
      review:
        protocol: reef.recipe/v1
-       entrypoint: reef.control.recipe.directed:Directed.run
+       entrypoint: reef.control.interfaces:Directed.run
        config: {max_steps: 3, kinds: [evaluate]}
      improve:
        protocol: reef.recipe/v1
-       entrypoint: reef.control.recipe.rounds:Rounds.run
+       entrypoint: reef.control.interfaces:Rounds.run
        config:
          start_artifact_id: M0
          harness: {name: terminus-2}
@@ -245,7 +245,7 @@ to improve. Use two different task names from the scenario's evaluation split.
          max_rounds: 2
      fit:
        protocol: reef.recipe/v1
-       entrypoint: reef.control.recipe:WeightTrainingRecipe.run
+       entrypoint: reef.control.interfaces:WeightTrainingRecipe.run
        config:
          job-parameters: {objective: sft}
    run_policy:
@@ -260,7 +260,7 @@ training round. To end the entire study, send ``stop``.
 Rounds
 ------
 
-``reef.control.recipe.rounds:Rounds.run`` improves an artifact in rounds. It uses the configured
+``reef.control.interfaces:Rounds.run`` improves an artifact in rounds. It uses the configured
 ``start_artifact_id``. If you pass ``inputs.start``, the two IDs must agree.
 
 #. Round 0 scores the start artifact on the scoring tasks.
@@ -346,7 +346,7 @@ round's artifact. A final evaluation scores the last artifact. These scores meas
 Directed
 --------
 
-``reef.control.recipe.directed:Directed.run`` waits for a client to choose each step. It can be a child
+``reef.control.interfaces:Directed.run`` waits for a client to choose each step. It can be a child
 such as ``review`` above or a separate entrypoint. For a client that also processes trajectories and
 trains, use these sections on the same SFT trainer.
 
@@ -355,7 +355,7 @@ trains, use these sections on the same SFT trainer.
    recipes:
      guide:
        protocol: reef.recipe/v1
-       entrypoint: reef.control.recipe.directed:Directed.run
+       entrypoint: reef.control.interfaces:Directed.run
        config: {max_steps: 4, max_iterations: 1}
    run_policy:
      entrypoints: [guide]

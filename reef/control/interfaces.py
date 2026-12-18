@@ -68,7 +68,7 @@ from reef.control.recipe.interface.decisions import (
     WriteTaskDocuments,
 )
 from reef.control.recipe.interface.events import RecipeEvent
-from reef.control.recipe.program import advance
+from reef.control.recipe.program import Sequence, advance
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.research import AutoResearcher, TrainAndScore
 from reef.control.recipe.rounds import Rounds
@@ -150,6 +150,7 @@ __all__ = [
     "ScenarioAdmission",
     "ScenarioCandidates",
     "ScenarioLimits",
+    "Sequence",
     "SkipRecords",
     "SocketConnection",
     "StartEvaluation",

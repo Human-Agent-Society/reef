@@ -50,8 +50,8 @@ A reported score does not enter the loss.
 
 OPD has no recipe class. The recipe file names Reef's `WeightTrainingRecipe` with these parts, which ship with Reef:
 
-- `report: reef.core.reports:TeacherContextReport`: a report names one model call.
-- `pipeline.samples.module: reef.samples.distill:StudentSequenceSamples`: each report becomes one sample, and the
+- `report: reef.core.interfaces:TeacherContextReport`: a report names one model call.
+- `pipeline.samples.module: reef.samples.interfaces:StudentSequenceSamples`: each report becomes one sample, and the
   teacher reads the student's own sequence.
 - `recipe.config.job-parameters.objective: opd`: Slime's built-in `opd` algorithm trains each job.
 

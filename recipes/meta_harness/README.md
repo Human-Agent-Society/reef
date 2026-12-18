@@ -55,7 +55,7 @@ To learn from live sessions, use [ACE](../ace/README.md) or [ReasoningBank](../r
 
 ## Configuration
 
-`recipe.implementation: reef.control.recipe.harness:HarnessEvolutionRecipe` selects Reef's harness recipe. The report,
+`recipe.implementation: reef.control.interfaces:HarnessEvolutionRecipe` selects Reef's harness recipe. The report,
 the samples and the jobs are its defaults, and the recipe file sets three settings:
 
 - `recipe.config.evolution.method.module: meta_harness`, the built-in method;
