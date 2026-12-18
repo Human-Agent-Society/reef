@@ -4,9 +4,7 @@ Code outside Reef imports from this module and from ``reef.protocol`` only. Each
 that the import below names. Reef's own code imports from there, not from here.
 """
 
-from reef.control.candidates import ScenarioCandidates
 from reef.control.dispatcher import Dispatcher
-from reef.control.ingest import resolve_selection
 from reef.control.operations.data import KINDS, MAX_ITEMS_PER_CREATE, DataAccess, DataStoreUnavailableError
 from reef.control.operations.data_transfer import (
     ArchiveWriter,
@@ -82,8 +80,6 @@ from reef.control.recipe.sources import (
 )
 from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
-from reef.control.scenario.live_objects import close_runtimes
-from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import AnswerPendingError, DeletedScenarioFollower
 
 __all__ = [
@@ -144,7 +140,6 @@ __all__ = [
     "SampleSummary",
     "SaveTaskResults",
     "ScenarioAdmission",
-    "ScenarioCandidates",
     "ScenarioLimits",
     "Sequence",
     "SkipRecords",
@@ -153,7 +148,6 @@ __all__ = [
     "StartJob",
     "StorePublishedTasks",
     "TrainAndScore",
-    "TrainingPipeline",
     "TrajectoryProcessor",
     "WeightTrainingRecipe",
     "WithdrawSamples",
@@ -161,10 +155,8 @@ __all__ = [
     "artifact_directory",
     "check_source",
     "check_source_digest",
-    "close_runtimes",
     "recipe_host",
     "recipe_sources",
-    "resolve_selection",
     "source_digest",
     "start_transfer",
     "transfer_json",
