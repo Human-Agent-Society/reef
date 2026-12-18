@@ -194,7 +194,7 @@ class DataExportRequest(Message):
         try:
             check_owner(self.owner)
         except ValueError as error:
-            raise MessageError(str(error)) from error
+            raise MessageError(str(error), key="owner") from error
         if not isinstance(self.uri, str) or "://" not in self.uri:
             raise MessageError(URI_ERROR)
         if self.null_keys != tuple(sorted(set(self.null_keys))) or not set(self.null_keys) <= set(

@@ -197,5 +197,6 @@ def test_direct_exports_refuse_values_that_cannot_be_read_back() -> None:
 @pytest.mark.parametrize("owner", ["", "a/b", ".", "..", 7])
 def test_an_export_request_refuses_an_owner_that_is_no_owner_name(owner: object) -> None:
     # Code outside the data routes can make the item through the contract, so the message checks the owner itself.
-    with pytest.raises(MessageError, match="owner"):
+    with pytest.raises(MessageError, match="owner") as raised:
         DataExportRequest(owner, URI)  # type: ignore[arg-type]
+    assert raised.value.key == "owner"
