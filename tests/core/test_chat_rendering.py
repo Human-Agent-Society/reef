@@ -201,6 +201,20 @@ def test_a_malformed_step_only_excludes_its_own_sample_when_using_token_ids(inde
     assert kept.training["tokens"] == kept.training["teacher_tokens"] == [1, 2]
 
 
+@pytest.mark.parametrize("record", [None, {"payload": None}])
+def test_a_malformed_captured_record_only_excludes_its_own_sample(record: object) -> None:
+    metrics = {"prompt_token_ids": [1], "completion_token_ids": [2]}
+    sample = teacher_sample(TeacherRequest(), step("user", "q"), step("agent", "a", metrics=metrics))
+    bad = sample.with_metadata(records=[record])
+    good = sample.with_metadata(records=[{"payload": {"return_token_ids": True}}])
+
+    data, left_out = rendered_job_data(JobData("d", (bad, good)), CharTemplate())
+
+    assert left_out == (0,)
+    (kept,) = data.samples
+    assert kept.training["tokens"] == kept.training["teacher_tokens"] == [1, 2]
+
+
 def test_a_single_record_needs_one_final_agent_reply_to_train_on_sampled_ids() -> None:
     metrics = {"prompt_token_ids": [1], "completion_token_ids": [2]}
     steps = (step("user", "q"), step("agent", "a"), step("user", "r"), step("agent", "b", metrics=metrics))

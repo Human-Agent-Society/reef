@@ -400,13 +400,14 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[T
     sample_template = template.with_arguments(arguments) if arguments else template
     teacher = TeacherRequest.of_sample(sample)
     records = sample.metadata.get("records")
-    if (
-        teacher is not None
-        and teacher.messages is None
-        and isinstance(records, list)
-        and len(records) == 1
-        and recorded_payloads(sample)[0].get("return_token_ids") is True
-    ):
+    use_sampled_ids = False
+    if teacher is not None and teacher.messages is None and isinstance(records, list) and len(records) == 1:
+        try:
+            payload = recorded_payloads(sample)[0]
+        except ValueError:
+            return None
+        use_sampled_ids = payload.get("return_token_ids") is True
+    if use_sampled_ids:
         sequence = sampled_student_sequence(sample.trajectory)
         if sequence is None:
             return None
