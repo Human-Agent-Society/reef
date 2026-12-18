@@ -242,7 +242,7 @@ Import from ``reef.plugins.harness``.
 
 **Other classes and values**
 
-``AdapterDescriptor``, ``AgentGateway``, ``CallWriters``, ``HarnessTree``, ``ModelBinding``, ``RunCalls``, ``TaskRolloutRunner``.
+``AdapterDescriptor``, ``AgentGateway``, ``CallWriters``, ``HarnessTree``, ``ModelBinding``, ``RolloutRow``, ``RunCalls``, ``TaskRolloutRunner``.
 
 **Constants**
 
@@ -250,7 +250,7 @@ Import from ``reef.plugins.harness``.
 
 **Errors**
 
-``DescriptorError``.
+``DescriptorError``, ``ModelBindingError``, ``RenderError``, ``TaskRunError``, ``TrajectoryKeepError``, ``TreeLayoutError``.
 
 inference_runtime
 -----------------

@@ -9,14 +9,19 @@ The base classes of this kind: ``TaskLab``, ``ModelCalls``.
 """
 
 from reef.harness.adapters import get_adapter
-from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
-from reef.harness.adapters.parts import PLACEHOLDER
+from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError, RenderError
+from reef.harness.adapters.parts import PLACEHOLDER, TreeLayoutError
 from reef.harness.gateway import AgentGateway, ModelCalls
 from reef.harness.harbor.agent import trial_directory
-from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
+from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.harness.run_calls import CallWriters, RunCalls
-from reef.harness.runs.model_binding import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, ModelBinding
-from reef.harness.runs.run import headless_argv, headless_env, write_rendered
+from reef.harness.runs.model_binding import (
+    DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    ModelBinding,
+    ModelBindingError,
+)
+from reef.harness.runs.run import TaskRunError, TrajectoryKeepError, headless_argv, headless_env, write_rendered
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
@@ -31,10 +36,16 @@ __all__ = [
     "DescriptorError",
     "HarnessTree",
     "ModelBinding",
+    "ModelBindingError",
     "ModelCalls",
+    "RenderError",
+    "RolloutRow",
     "RunCalls",
     "TaskLab",
     "TaskRolloutRunner",
+    "TaskRunError",
+    "TrajectoryKeepError",
+    "TreeLayoutError",
     "get_adapter",
     "headless_argv",
     "headless_env",
