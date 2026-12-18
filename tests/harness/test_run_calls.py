@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 from reef_client.serve import CapturedTurn
 
 from reef.core.trajectory.index import RecordLink
-from reef.harness.run_calls import RunCalls
+from reef.harness.run_calls import CallWriters, RunCalls
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import RunCallStore
@@ -101,3 +104,61 @@ def test_a_call_after_the_end_of_a_generation_goes_to_the_current_one(tmp_path):
     calls.close()
     assert session.generation != ended
     assert [item.item_id for item in store.query("acme", kind="record")] == ["coding/generation:r1:s1:0"]
+
+
+class SlowStore:
+    """A session's store that counts the writes at one time and keeps the order of the calls it got."""
+
+    def __init__(self, session: str, state: dict) -> None:
+        self.session, self.state, self.kept = session, state, []
+
+    def item_id(self, index: int) -> str:
+        return f"{self.session}:{index}"
+
+    def append(self, summary, payload) -> None:
+        state = self.state
+        with state["lock"]:
+            state["now"] += 1
+            state["most"] = max(state["most"], state["now"])
+        assert state["release"].wait(30)
+        self.kept.append(summary.index)
+        with state["lock"]:
+            state["now"] -= 1
+
+
+def test_the_sessions_of_a_run_share_its_writers_and_keep_their_calls_in_order():
+    state = {"lock": threading.Lock(), "now": 0, "most": 0, "release": threading.Event()}
+    writers = CallWriters(2)
+    stores = [SlowStore(f"s{number}", state) for number in range(5)]
+    sessions = [RunCalls(store, writers=writers) for store in stores]
+    for _ in range(4):
+        for session in sessions:
+            session.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
+    # The store is slow: the agents of the five sessions went on, and no session is kept yet.
+    assert not any(session.kept.is_set() for session in sessions)
+    # Both writers are in the store before it answers.
+    for _ in range(300):
+        if state["now"] == 2:
+            break
+        time.sleep(0.01)
+    state["release"].set()
+    for session in sessions:
+        session.close()
+    # At most two writes ran at a time, and each session's calls reached the store in call order.
+    assert state["most"] == 2 and [store.kept for store in stores] == [[0, 1, 2, 3]] * 5
+    # A session's close leaves the writers of the run open for the others.
+    late = RunCalls(stores[0], writers=writers)
+    late.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
+    late.close()
+    assert stores[0].kept[-1] == 0
+    writers.close()
+
+
+def test_a_session_whose_writers_ended_keeps_no_call_and_closes(caplog):
+    writers = CallWriters(1)
+    writers.close()
+    state = {"lock": threading.Lock(), "now": 0, "most": 0, "release": threading.Event()}
+    calls = RunCalls(SlowStore("s1", state), writers=writers)
+    calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
+    calls.close()
+    assert "the writers ended before session s1; 1 calls not kept" in caplog.text
