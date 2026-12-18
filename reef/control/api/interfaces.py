@@ -5,8 +5,10 @@ that the import below names. Reef's own code imports from there, not from here.
 """
 
 from reef.control.api.app import get_dispatcher, get_recipe_calls, own_dispatcher
+from reef.control.api.routes.data import download_seconds
 
 __all__ = [
+    "download_seconds",
     "get_dispatcher",
     "get_recipe_calls",
     "own_dispatcher",

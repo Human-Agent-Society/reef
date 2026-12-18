@@ -5,11 +5,14 @@ that the import below names. Reef's own code imports from there, not from here.
 """
 
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations.data import KINDS, MAX_ITEMS_PER_CREATE, DataStoreUnavailableError
 from reef.control.operations.data_transfer import ArchiveWriter, ArchiveWriters, FileWriter, S3Writer, transfer_json
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.recipe_calls import TrajectoryProcessor
+from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.host import (
+    FRAME_TIMEOUT_SECONDS,
     ProcessHost,
     RecipeChannel,
     RecipeConnection,
@@ -50,6 +53,7 @@ from reef.control.recipe.interface.decisions import (
 )
 from reef.control.recipe.interface.events import RecipeEvent
 from reef.control.recipe.sources import (
+    MAX_SOURCE_BYTES,
     RecipeSourceError,
     RecipeSourceNotFoundError,
     RecipeSources,
@@ -59,13 +63,21 @@ from reef.control.recipe.sources import (
 )
 from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
+from reef.control.workers.scenario_deletes import AnswerPendingError, DeletedScenarioFollower
 
 __all__ = [
+    "FRAME_TIMEOUT_SECONDS",
+    "KINDS",
+    "MAX_ITEMS_PER_CREATE",
+    "MAX_SOURCE_BYTES",
     "Activate",
+    "AnswerPendingError",
     "ArchiveWriter",
     "ArchiveWriters",
     "CallModel",
     "ControlQueries",
+    "DataStoreUnavailableError",
+    "DeletedScenarioFollower",
     "Dispatcher",
     "EvaluationReads",
     "EvaluationResults",
@@ -113,6 +125,7 @@ __all__ = [
     "TrajectoryProcessor",
     "WithdrawSamples",
     "WriteTaskDocuments",
+    "artifact_directory",
     "check_source",
     "check_source_digest",
     "recipe_sources",

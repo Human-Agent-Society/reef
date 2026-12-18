@@ -13,6 +13,7 @@ import inspect
 import pkgutil
 import typing
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -35,6 +36,16 @@ def _source_path(module: str) -> Path:
     return path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
 
 
+def _interface(path: Path) -> ModuleType | None:
+    """The interface at *path*, or None when it needs an install extra that this environment lacks."""
+    try:
+        return importlib.import_module(_module_name(path))
+    except ModuleNotFoundError as error:
+        if error.name is None or error.name.split(".")[0] == "reef":
+            raise
+        return None
+
+
 def _imported_names(tree: ast.Module) -> set[str]:
     """Names that module-level import statements of *tree* bind."""
     names: set[str] = set()
@@ -51,16 +62,19 @@ def test_the_packages_with_an_interface_are_the_expected_ones() -> None:
         "control/api",
         "control",
         "core",
+        "data",
         "deploy",
         "evaluation",
         "execution",
         "harness",
+        "inference/api",
         "inference",
         "integration/tinker",
         "observability",
         "samples",
         "storage",
         "train",
+        "train/slime_backend",
     ]
 
 
@@ -92,7 +106,9 @@ def test_an_interface_lists_names_that_its_own_package_defines(path: Path) -> No
 
 @pytest.mark.parametrize("path", INTERFACES, ids=_module_name)
 def test_an_interface_imports_and_has_each_name(path: Path) -> None:
-    module = importlib.import_module(_module_name(path))
+    module = _interface(path)
+    if module is None:
+        pytest.skip("needs an install extra")
     assert [name for name in module.__all__ if not hasattr(module, name)] == []
 
 
@@ -149,7 +165,9 @@ def test_code_outside_reef_can_import_each_class_that_a_listed_base_class_names(
     listed: set[int] = set()
     bases: list[type] = []
     for path in INTERFACES:
-        module = importlib.import_module(_module_name(path))
+        module = _interface(path)
+        if module is None:
+            continue
         for name in module.__all__:
             value = getattr(module, name)
             listed.add(id(value))
@@ -176,7 +194,9 @@ def test_code_outside_reef_can_import_each_class_that_a_listed_base_class_names(
 def test_an_interface_lists_each_error_of_the_modules_that_it_lists(path: Path) -> None:
     # Code outside Reef must raise or catch the exact error class that Reef handles. So when an interface lists a
     # name of a module, it lists each public error class that the module defines.
-    module = importlib.import_module(_module_name(path))
+    module = _interface(path)
+    if module is None:
+        pytest.skip("needs an install extra")
     tree = ast.parse(path.read_text(encoding="utf-8"))
     missing = []
     for node in tree.body:

@@ -82,6 +82,8 @@ from reef.storage.scenario.samples import (
     TrainingState,
 )
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore, ScenarioStoreConflictError
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.setup import postgres_url
 
 __all__ = [
     "JOB_DATA_PREFIX",
@@ -117,6 +119,7 @@ __all__ = [
     "RecordConflictError",
     "RecordStore",
     "RunCallStore",
+    "SQLiteDataStore",
     "SampleBatches",
     "SampleListing",
     "SampleStore",
@@ -165,6 +168,7 @@ __all__ = [
     "instance_id",
     "job_data_samples",
     "job_task_files",
+    "postgres_url",
     "read_job_data",
     "run_session_trajectories",
     "task_file_order",
