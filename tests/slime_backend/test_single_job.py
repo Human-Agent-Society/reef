@@ -98,8 +98,12 @@ def test_a_test_records_a_saved_rollout_and_asks_whether_a_job_continues_it(tmp_
 
     save = SaveRoot.of_options(str(tmp_path / "hf" / "{rollout_id}"), str(tmp_path / "megatron"))
     save.megatron_root.mkdir()
+    # A save root with no saved rollout starts from the startup weights, with no optimizer state.
+    assert continues_rollout(save, None, None) is False
     with pytest.raises(CheckpointStorageError, match="missing"):
         complete_rollout(save, 3, "a-job")
+    # A refused record writes nothing, so the save root still starts from the startup weights.
+    assert not save.megatron_tracker.exists() and continues_rollout(save, None, None) is False
     save.megatron_checkpoint(3).mkdir()
     (save.megatron_checkpoint(3) / "weights.distcp").write_bytes(b"weights")
     (save.root / "hf" / "3").mkdir(parents=True)
@@ -116,3 +120,16 @@ def test_a_test_records_a_saved_rollout_and_asks_whether_a_job_continues_it(tmp_
         continues_rollout(save, 4, None)
     with pytest.raises(ValueError, match="startup weights"):
         continues_rollout(save, None, None)
+
+
+@pytest.mark.unit
+def test_the_tools_take_the_export_template_of_the_process(tmp_path: Path) -> None:
+    from reef.testing.slime import complete_rollout, continues_rollout
+
+    template = str(tmp_path / "hf" / "checkpoint-{rollout_id}")
+    save = SaveRoot.of_options(template, str(tmp_path / "megatron"))
+    save.megatron_checkpoint(3).mkdir(parents=True)
+    (save.megatron_checkpoint(3) / "weights.distcp").write_bytes(b"weights")
+    (tmp_path / "hf" / "checkpoint-3").mkdir(parents=True)
+    complete_rollout(save, 3, "a-job", export_template=template)
+    assert continues_rollout(save, 3, None, export_template=template) is True

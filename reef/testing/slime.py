@@ -18,38 +18,45 @@ from reef.train.slime_backend.single_job import SaveRoot
 EMPTY_DISK = SimpleNamespace(total=10**12, used=0, free=10**12)
 
 
-def checkpoint_storage(save: SaveRoot) -> CheckpointStorage:
+def checkpoint_storage(save: SaveRoot, export_template: str | None) -> CheckpointStorage:
     return CheckpointStorage(
         RetentionSettings(),
-        hf_template=str(save.root / "hf" / "{rollout_id}"),
+        hf_template=export_template or str(save.root / "hf" / "{rollout_id}"),
         megatron_root=save.megatron_root,
         disk_usage=lambda path: EMPTY_DISK,
     )
 
 
-def complete_rollout(save: SaveRoot, rollout_id: int, job_id: str) -> None:
+def complete_rollout(save: SaveRoot, rollout_id: int, job_id: str, *, export_template: str | None = None) -> None:
     """Record in ``save`` that the job ``job_id`` saved the rollout ``rollout_id`` with its optimizer state.
 
     The test writes the two directories of the rollout first, with any content: the Megatron checkpoint
-    (``SaveRoot.megatron_checkpoint``) and the export ``<root>/hf/<rollout_id>``. This function then writes what the
-    backend writes when a save is complete: Megatron's tracker, which names the rollout as the latest, the backend's
-    checkpoint record, and the start that continues the rollout (``SaveRoot.rollout_start``).
-    ``CheckpointStorageError``: one of the two directories is missing.
+    (``SaveRoot.megatron_checkpoint``) and the export. The export is ``<root>/hf/<rollout_id>``, or the path of
+    ``export_template``, the Slime option ``save-hf`` of the process, when the process gives another template.
+    This function then writes what the backend writes when a save is complete: the backend's checkpoint record,
+    the start that continues the rollout (``SaveRoot.rollout_start``), and Megatron's tracker, which names the
+    rollout as the latest. ``CheckpointStorageError``: one of the two directories is missing. Nothing is written
+    then.
     """
-    save.megatron_tracker.write_text(str(rollout_id), encoding="utf-8")
-    checkpoint_storage(save).complete(job_id, rollout_id, reward=0.0)
+    checkpoint_storage(save, export_template).complete(job_id, rollout_id, reward=0.0)
     SlimeStart(rollout_id, None, {}, None).write(save.rollout_start(rollout_id))
+    save.megatron_tracker.write_text(str(rollout_id), encoding="utf-8")
 
 
-def continues_rollout(save: SaveRoot, rollout_id: int | None, load_optimizer_state: bool | None) -> bool:
+def continues_rollout(
+    save: SaveRoot, rollout_id: int | None, load_optimizer_state: bool | None, *, export_template: str | None = None
+) -> bool:
     """Whether the workers of a job on ``save`` load the optimizer state when the job continues ``rollout_id``.
 
     The answer is the backend's own, as it gives it at the start of a job (``check_start_checkpoint``).
-    ``rollout_id`` None is the startup weights. ``load_optimizer_state`` is the job's parameter. ``ValueError``: the
-    workers cannot continue the rollout from ``save``, or the backend's storage check refuses ``save`` on an empty
-    disk, which shows that the files of ``save`` are not the ones that the backend keeps.
+    ``rollout_id`` None is the startup weights. ``load_optimizer_state`` is the job's parameter.
+    ``export_template`` is as in ``complete_rollout``. ``ValueError``: the workers cannot continue the rollout from
+    ``save``, or the backend's storage check refuses ``save`` on an empty disk, which shows that the files of
+    ``save`` are not the ones that the backend keeps. The storage check runs for a saved rollout only: a save root
+    with no saved rollout has no checkpoint to measure.
     """
-    reasons = checkpoint_storage(save).validate_capacity()["reasons"]
-    if reasons:
-        raise ValueError(f"the backend's storage check refuses the save root: {reasons}")
+    if rollout_id is not None:
+        reasons = checkpoint_storage(save, export_template).validate_capacity()["reasons"]
+        if reasons:
+            raise ValueError(f"the backend's storage check refuses the save root: {reasons}")
     return check_start_in_save_root(save.megatron_root, rollout_id, load_optimizer_state)
