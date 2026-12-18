@@ -27,6 +27,7 @@ from reef.harness.runs.model_binding import (
 from reef.harness.runs.run import TaskRunError, TrajectoryKeepError, headless_argv, headless_env, write_rendered
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 
 __all__ = [
     "DEFAULT_CONTEXT_WINDOW",
@@ -55,5 +56,6 @@ __all__ = [
     "render_tree",
     "trial_directory",
     "trial_exception_type",
+    "validate_tree",
     "write_rendered",
 ]
