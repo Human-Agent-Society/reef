@@ -10,7 +10,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from reef.train.slime_backend.checkpoints import SlimeStart
-from reef.train.slime_backend.reef_adapters.startup import check_start_checkpoint
+from reef.train.slime_backend.reef_adapters.startup import check_start_in_save_root
 from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
 from reef.train.slime_backend.single_job import SaveRoot
 
@@ -52,4 +52,4 @@ def continues_rollout(save: SaveRoot, rollout_id: int | None, load_optimizer_sta
     reasons = checkpoint_storage(save).validate_capacity()["reasons"]
     if reasons:
         raise ValueError(f"the backend's storage check refuses the save root: {reasons}")
-    return check_start_checkpoint(SimpleNamespace(save=str(save.megatron_root)), rollout_id, load_optimizer_state)
+    return check_start_in_save_root(save.megatron_root, rollout_id, load_optimizer_state)

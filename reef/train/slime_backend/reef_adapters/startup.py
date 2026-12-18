@@ -231,7 +231,11 @@ def check_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_op
     job asks for an optimizer state that the checkpoint does not hold, or the save root holds a checkpoint, after
     which only Slime's first start loads the startup weights.
     """
-    save = Path(args.save)
+    return check_start_in_save_root(Path(args.save), rollout_id, load_optimizer_state)
+
+
+def check_start_in_save_root(save: Path, rollout_id: int | None, load_optimizer_state: bool | None) -> bool:
+    """``check_start_checkpoint`` for the directory of the Megatron checkpoints, ``save``, with no Slime arguments."""
     if rollout_id is None:
         if load_optimizer_state:
             raise ValueError("the startup weights hold no optimizer state; set load_optimizer_state to false or null")
