@@ -199,8 +199,9 @@ def checked_reward_map(value: Mapping[object, object], label: str) -> dict[str, 
 
 
 def rollout_document(rollout: TaskRollout) -> dict[str, object]:
-    """One rollout as JSON: what the verifier said and what reached Reef."""
-    return {
+    """One rollout as JSON: what the verifier said and what reached Reef. It has ``extra_instructions`` only when
+    the rollout added text after the task's instruction."""
+    document: dict[str, object] = {
         "task_path": str(rollout.task_path),
         "name": rollout.name,
         "rollout_id": rollout.rollout_id,
@@ -213,8 +214,10 @@ def rollout_document(rollout: TaskRollout) -> dict[str, object]:
         "report_agent_record_ids": list(rollout.report_agent_record_ids),
         "trial_uri": rollout.trial_uri,
         "turns": [{"request": dict(turn.request), "response": dict(turn.response)} for turn in rollout.turns],
-        "extra_instructions": list(rollout.extra_instructions),
     }
+    if rollout.extra_instructions:
+        document["extra_instructions"] = list(rollout.extra_instructions)
+    return document
 
 
 def rollout_from_document(document: object) -> TaskRollout:

@@ -835,6 +835,7 @@ def test_the_wire_forms_round_trip(tmp_path: Path) -> None:
         rollout_from_document({**rollout_document(rollout), "aborted_calls": -1})
     hinted = replace(rollout, extra_instructions=("Read the lock file first.",))
     assert rollout_from_document(rollout_document(hinted)) == hinted
+    assert "extra_instructions" not in rollout_document(rollout)
     with pytest.raises(WireError, match="extra_instructions"):
         rollout_from_document({**rollout_document(rollout), "extra_instructions": [""]})
     with pytest.raises(ValueError, match="failed_calls"):
