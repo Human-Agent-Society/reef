@@ -1,0 +1,68 @@
+"""One generation of the generated-task stage, for a test of a task generator (``TaskGenerator``).
+
+The stage gives a generator a state in the task store of its scenario, and runs each generation with a worker that
+calls ``generate`` and ``validate`` and publishes the tasks that pass. A test of a generator of a deployment needs
+the same three things. These tools make them on files in a directory, with no service and no queue.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from reef.core.records_types import AgentRecord
+from reef.samples.generated_tasks.generation import GenerationJob, GenerationOutcome, GenerationRunner
+from reef.samples.generated_tasks.generator import GeneratorState, TaskGenerator
+from reef.samples.generated_tasks.samples import DEFAULT_GENERATION_FAILURE_LIMIT, StoredGeneratorState
+from reef.samples.generated_tasks.training import TASK_STORE_NAME
+from reef.storage.data.tasks import TaskStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+
+
+def generated_task_store(directory: str | Path, scenario: str) -> TaskStore:
+    """The task store of the generated-task stage of ``scenario``, in a SQLite scenario store under ``directory``.
+
+    The stage keeps its generations and its published tasks in it, and the state of the generator is in the same
+    store (``generator_state``). A test reads the published tasks with ``TaskStore.tasks``.
+    """
+    return SQLiteScenarioStorage(Path(directory)).open(scenario).tasks.open(TASK_STORE_NAME)
+
+
+def generator_state(store: TaskStore) -> GeneratorState:
+    """The state that the stage gives the generator of the scenario of ``store`` (``TaskGenerator.from_config``)."""
+    return StoredGeneratorState(store)
+
+
+async def run_generation(
+    scenario: str,
+    store: TaskStore,
+    generator: TaskGenerator,
+    source_records: Sequence[AgentRecord] = (),
+    *,
+    generation: int = 0,
+    description: str = "",
+    deadline_seconds: float = 60.0,
+) -> GenerationOutcome:
+    """Run generation ``generation`` of ``scenario`` with ``generator``, once, as the stage's worker runs it.
+
+    ``source_records`` are the records of the source sessions of the round; none is a generation from the
+    ``description`` alone. The worker asks the generator for tasks, validates each one, and publishes the tasks
+    that pass as train tasks in ``store``. One attempt runs, within ``deadline_seconds``. The result says whether
+    the generation is complete, with its tasks or the error of the attempt.
+    """
+    runner = GenerationRunner(
+        scenario,
+        store,
+        generator,
+        description=description,
+        generation_attempts=1,
+        generation_failure_limit=DEFAULT_GENERATION_FAILURE_LIMIT,
+        generation_deadline_seconds=deadline_seconds,
+        eval_fraction=0.0,
+        split_seed=0,
+        validation_concurrency=1,
+    )
+    job = GenerationJob(
+        receipt=f"generation-{generation:05d}", generation=generation, source_records=tuple(source_records)
+    )
+    return await runner.run_generation(job)
