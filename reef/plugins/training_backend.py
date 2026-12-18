@@ -72,6 +72,7 @@ from reef.train.component import (
 )
 from reef.train.deployment import EngineWeights, InProcessTrainingDeployment, TrainingDeployment
 from reef.train.slime_backend.parameters import SlimeJobParameters
+from reef.train.slime_backend.reef_adapters.startup import job_runtime_env
 from reef.train.slime_backend.single_job import (
     SaveRoot,
     objective_family,
@@ -139,6 +140,7 @@ __all__ = [
     "job_data_key",
     "job_data_kind",
     "job_data_samples",
+    "job_runtime_env",
     "job_task_files",
     "make_trajectory",
     "normalize_tool_call",

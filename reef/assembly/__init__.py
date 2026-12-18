@@ -52,16 +52,16 @@ from reef.storage.sql.setup import postgres_url
 from reef.train.component import build_training_component, training_backend_facts
 
 __all__ = [
-    "EVALUATION_ROUTES",
-    "PAGE_ROUTES",
-    "RESERVED_CONFIG_KEYS",
-    "SERVICE_NAMES",
     "DataExport",
     "DataWorker",
     "Dispatcher",
+    "EVALUATION_ROUTES",
     "LoadedScenario",
+    "PAGE_ROUTES",
     "PluginSettings",
+    "RESERVED_CONFIG_KEYS",
     "RuntimeRegistry",
+    "SERVICE_NAMES",
     "ServiceSet",
     "ServiceSettings",
     "ServiceWorkers",
