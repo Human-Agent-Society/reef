@@ -24,7 +24,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import RLock
 from typing import Any, Self
 
@@ -206,6 +206,9 @@ class DataStore(Plugin, JobDataReader, JobLoader[TrainingJob], ABC):
       content. An unknown ID is an ``ItemNotFoundError``; an item of another kind, or a directory of another name, is
       a ``ValueError``; a reference that the partition does not hold is a ``TaskFilesNotFoundError``. Nothing changes
       then. The files of the old digest stay, so a reader that opened them can go on.
+    * ``derive_task(owner, source_item_id, item_id, files, metadata)`` creates the task item ``item_id`` with the
+      files of the task item ``source_item_id`` and the text files ``files``, which add to them or take their place.
+      It is a ``create`` of the new directory, so the source does not change.
     * ``replace_trajectory(owner, item_id, content)`` gives the trajectory item ``item_id`` the content ``content``,
       checked as ``create`` checks a trajectory's content, and its digest (RFC #1455). The item keeps its ID,
       sequence, metadata, sets and holds. When the digest changes, each use of the item gets a new use sequence, as
@@ -509,6 +512,45 @@ class DataStore(Plugin, JobDataReader, JobLoader[TrainingJob], ABC):
 
     @abstractmethod
     def task_path(self, item: StoredItem) -> Path: ...
+
+    def derive_task(
+        self,
+        owner: str,
+        source_item_id: str,
+        item_id: str,
+        files: Mapping[str, str],
+        metadata: Mapping[str, Any],
+    ) -> StoredItem:
+        """Create the task item ``item_id`` of ``owner`` from the files of its task item ``source_item_id``.
+
+        The new task has each file of the source, and each file of ``files``: a path relative to the task
+        directory, written as a plain posix path, to its UTF-8 text. A path of ``files`` that the source has gets
+        the new text. ``files`` is not empty, and no path is absolute or has a ``..`` part. ``metadata`` is the
+        metadata of the new item, as for ``create``. The source item does not change.
+
+        The result is the item that ``create`` gives: an item ``item_id`` that the owner holds with the same files
+        stays as it is, and one with other files is an ``ItemConflictError``. ``ItemNotFoundError`` when the owner
+        has no item ``source_item_id``, and ``ValueError`` when that item is not a task or ``files`` breaks its
+        rule.
+        """
+        source = self.read(owner, source_item_id)
+        if source is None:
+            raise ItemNotFoundError(f"{owner!r} has no item {source_item_id!r}")
+        if not files:
+            raise ValueError("a derived task adds or replaces at least one file")
+        for name in files:
+            path = PurePosixPath(name)
+            if not name or path.is_absolute() or ".." in path.parts or path.as_posix() != name:
+                raise ValueError(f"{name!r} is not a plain relative path of a task file")
+        with tempfile.TemporaryDirectory(prefix="reef-derived-task-") as work:
+            directory = Path(work) / item_id
+            shutil.copytree(self.task_path(source), directory, symlinks=True)
+            for name, text in files.items():
+                target = directory / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            (created,) = self.create(owner, [NewItem(item_id, directory, metadata)])
+        return created
 
     @abstractmethod
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]: ...
