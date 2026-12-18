@@ -366,9 +366,11 @@ def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajector
 
     A token limit leaves a genuine sampled prefix. Using its IDs avoids adding a closing tag or a stop token.
     """
-    steps = trajectory.get("steps") or []
+    steps = trajectory.get("steps")
     if (
-        len(steps) < 2
+        not isinstance(steps, list)
+        or len(steps) < 2
+        or any(not isinstance(step, Mapping) or not isinstance(step.get("source"), str) for step in steps)
         or steps[-1]["source"] != "agent"
         or steps[-1].get("is_copied_context", False) is not False
         or any(step["source"] == "agent" and step.get("is_copied_context") is not True for step in steps[:-1])

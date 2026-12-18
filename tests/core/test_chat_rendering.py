@@ -184,6 +184,23 @@ def test_requested_token_ids_cannot_silently_fall_back_to_text(field: str, ids: 
     assert left_out == (0,) and len(data.samples) == 1
 
 
+@pytest.mark.parametrize(("index", "bad_step"), [(0, {}), (1, {}), (0, None), (0, {"source": 42})])
+def test_a_malformed_step_only_excludes_its_own_sample_when_using_token_ids(index: int, bad_step: object) -> None:
+    metrics = {"prompt_token_ids": [1], "completion_token_ids": [2]}
+    steps = [step("user", "q"), step("agent", "a", metrics=metrics)]
+    requested = [{"payload": {"return_token_ids": True}}]
+    good = teacher_sample(TeacherRequest(), *steps).with_metadata(records=requested)
+    malformed = trajectory(*steps)
+    malformed["steps"][index] = bad_step
+    bad = TrajectorySample(malformed).with_metadata(teacher=TeacherRequest().as_json(), records=requested)
+
+    data, left_out = rendered_job_data(JobData("d", (bad, good)), CharTemplate())
+
+    assert left_out == (0,)
+    (kept,) = data.samples
+    assert kept.training["tokens"] == kept.training["teacher_tokens"] == [1, 2]
+
+
 def test_a_single_record_needs_one_final_agent_reply_to_train_on_sampled_ids() -> None:
     metrics = {"prompt_token_ids": [1], "completion_token_ids": [2]}
     steps = (step("user", "q"), step("agent", "a"), step("user", "r"), step("agent", "b", metrics=metrics))

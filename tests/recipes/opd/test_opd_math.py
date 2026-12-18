@@ -2,10 +2,12 @@
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 from argparse import Namespace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from tests.support.config_helpers import offline_pipeline
@@ -182,7 +184,7 @@ class CampaignService:
                 self.pending = []
         # The service accepted the report even when the HTTP response is lost.
         self.fail_once(f"report-{len(self.reports)}")
-        return {}
+        return {"agent_record_id": identifier}
 
 
 @pytest.fixture
@@ -489,6 +491,21 @@ def test_the_recipe_file_names_the_opd_algorithm_and_its_stages(monkeypatch) -> 
         "top-k": "1",
         "importance-sampling-cap": "0",
     }
+
+
+@pytest.mark.unit
+def test_routing_tutorial_matches_the_scenario_sample_ids_in_the_submission(monkeypatch) -> None:
+    monkeypatch.setenv("OPD_ROUTING_SCENARIO", "routing-test")
+    monkeypatch.syspath_prepend(str(ROUTING_TUTORIAL))
+    with patch.dict(sys.modules):
+        sys.modules.pop("bridge", None)
+        driver = runpy.run_path(str(ROUTING_TUTORIAL / "run_steps.py"))
+    service = CampaignService()
+    consumed = set()
+    for receipt in ("receipt-1", "receipt-2"):
+        consumed.update(driver["report_student"](service, receipt))
+
+    assert consumed == set(service.commits[0]["consumed_ids"])
 
 
 @pytest.mark.unit
