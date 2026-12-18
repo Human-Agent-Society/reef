@@ -146,6 +146,7 @@ from reef.train.slime_backend.rollouts import (
     read_task_rollout_results,
     task_job_metrics,
 )
+from reef.train.slime_backend.single_job import BASE_START, JOBS_DIRECTORY, STARTS_DIRECTORY
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import HarborSettings, task_name
 
@@ -245,12 +246,12 @@ class SlimeJobs(LocalJobComponent):
         self.lora = lora
         root = self.root_of(args)
         self.root = root
-        self.starts_root = root / "reef-starts"
+        self.starts_root = root / STARTS_DIRECTORY
         # The start of the startup weights, which the workers make from the model when they start.
-        self.base_start_dir = self.starts_root / "base"
+        self.base_start_dir = self.starts_root / BASE_START
         if not (self.base_start_dir / START_STATE).exists():
             SlimeStart(None, None, {}, None).write(self.base_start_dir)
-        super().__init__(root / "reef-jobs")
+        super().__init__(root / JOBS_DIRECTORY)
 
     @staticmethod
     def root_of(args: SlimeArguments) -> Path:
@@ -1117,7 +1118,7 @@ class SlimeTrainingComponent(SlimeJobs):
         start = Path(job.start)
         root = self.save_root_of(job)
         own = root == self.root or root.parent == self.root / SCENARIO_ROOTS
-        if not self.is_base_start(start) and (not own or start.parent != root / "reef-starts"):
+        if not self.is_base_start(start) and (not own or start.parent != root / STARTS_DIRECTORY):
             raise ValueError(
                 f"the start {job.start} is in no save root of {self.root}: the workers train only from the "
                 "checkpoints of the component's own save roots"
