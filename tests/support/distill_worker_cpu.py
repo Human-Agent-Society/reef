@@ -184,8 +184,9 @@ def two_step_teacher_passes(
         rollout_temperature=1.0,
         log_probs_chunk_size=1,
         score_centering=False,
-        # A worker without a model directory and without a directory of checkpoints.
+        # A worker without a model directory, without a reference model and without a directory of checkpoints.
         hf_checkpoint=None,
+        ref_load=None,
         save=None,
         # The worker loaded the startup weights, not the checkpoint of a rollout.
         ckpt_step=None,
