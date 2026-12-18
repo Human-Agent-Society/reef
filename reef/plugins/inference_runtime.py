@@ -23,19 +23,31 @@ from reef.artifact.artifact import (
 )
 from reef.core.components import ComponentEntry, SnapshotComponents
 from reef.core.config import ConfiguredFactory
+from reef.core.errors import (
+    INFERENCE_ABORT_ERROR,
+    InternalError,
+    RuntimeConfigError,
+    UpstreamLimit,
+    UpstreamStatusError,
+)
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.messages import Message
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
+from reef.core.trajectory.payloads import payload_provider
 from reef.core.weight_layout import WeightFiles
+from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV
 from reef.core.work.inference import StartupReport
+from reef.inference.api.streaming import sse_failure
 from reef.inference.contracts import (
+    REQUEST_SESSION_KEY,
     AdapterEngine,
     EngineClients,
     EngineReplica,
     EngineReplicaLoad,
     EngineReplicas,
+    EngineState,
     FixedEngineClients,
     InferenceAdmissionController,
     InferenceAdmissionHandle,
@@ -48,9 +60,11 @@ from reef.inference.contracts import (
     InferenceStream,
     ProviderConnections,
     RuntimeContractError,
+    RuntimeLoadId,
     RuntimeLoadMismatchError,
     StartupStep,
     StartupSteps,
+    new_runtime_load_id_incarnation,
 )
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import (
@@ -59,6 +73,7 @@ from reef.inference.http import (
     InferenceProxyRuntime,
     ProviderRequestHeaders,
     RequestHeadersFactory,
+    upstream_limit,
 )
 from reef.inference.registry import RuntimeFactory
 from reef.inference.startup import (
@@ -74,6 +89,10 @@ from reef.inference.startup import (
 )
 
 __all__ = [
+    "CONTEXT_WINDOW_ENV",
+    "INFERENCE_ABORT_ERROR",
+    "MAX_OUTPUT_TOKENS_ENV",
+    "REQUEST_SESSION_KEY",
     "AdapterEngine",
     "Artifact",
     "ArtifactConflictError",
@@ -90,6 +109,7 @@ __all__ = [
     "EngineReplica",
     "EngineReplicaLoad",
     "EngineReplicas",
+    "EngineState",
     "FixedEngineClients",
     "HttpInferenceHandler",
     "InferenceAdmissionController",
@@ -102,6 +122,7 @@ __all__ = [
     "InferenceProxyRuntime",
     "InferenceRuntime",
     "InferenceStream",
+    "InternalError",
     "Message",
     "Plugin",
     "PluginConfigError",
@@ -110,8 +131,10 @@ __all__ = [
     "ProviderConnections",
     "ProviderRequestHeaders",
     "RequestHeadersFactory",
+    "RuntimeConfigError",
     "RuntimeContractError",
     "RuntimeFactory",
+    "RuntimeLoadId",
     "RuntimeLoadMismatchError",
     "SGLangInferenceHandler",
     "ServedArtifact",
@@ -123,11 +146,17 @@ __all__ = [
     "StartupStep",
     "StartupSteps",
     "StartupStoppedError",
+    "UpstreamLimit",
+    "UpstreamStatusError",
     "WeightFiles",
+    "new_runtime_load_id_incarnation",
+    "payload_provider",
     "redeploying",
     "report_startup",
     "reporting_startup",
     "serving_evaluation",
     "serving_work",
+    "sse_failure",
     "stopping",
+    "upstream_limit",
 ]

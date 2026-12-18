@@ -70,8 +70,17 @@ def roles(module: ModuleType) -> dict[str, list[str]]:
         if name not in bases and name not in errors and inspect.isclass(value) and issubclass(value, base_classes)
     ]
     functions = [name for name, value in values.items() if inspect.isfunction(value)]
-    others = [name for name in values if name not in (*bases, *errors, *builtins, *functions)]
-    return {"bases": bases, "builtins": builtins, "errors": errors, "functions": functions, "values": others}
+    classes = [name for name, value in values.items() if inspect.isclass(value)]
+    others = [name for name in classes if name not in (*bases, *errors, *builtins)]
+    constants = [name for name in values if name not in (*classes, *functions)]
+    return {
+        "bases": bases,
+        "builtins": builtins,
+        "constants": constants,
+        "errors": errors,
+        "functions": functions,
+        "values": others,
+    }
 
 
 def title(text: str, mark: str) -> list[str]:
@@ -122,8 +131,9 @@ def render() -> str:
         lines.append("")
         for heading, role in (
             ("Built-in classes to build on or to select", "builtins"),
-            ("Functions that a plugin calls", "functions"),
-            ("Classes that the signatures name", "values"),
+            ("Functions", "functions"),
+            ("Other classes and values", "values"),
+            ("Constants", "constants"),
             ("Errors", "errors"),
         ):
             if by_role[role]:

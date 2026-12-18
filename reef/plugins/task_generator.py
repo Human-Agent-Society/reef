@@ -8,9 +8,17 @@ The base classes of this kind: ``TaskGenerator``, ``GeneratorState``.
 """
 
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
-from reef.core.tasks.harbor import HarborTask, HarborTaskConflictError, HarborTaskError
+from reef.core.tasks.harbor import (
+    HarborTask,
+    HarborTaskConflictError,
+    HarborTaskError,
+    read_harbor_task,
+    task_instruction,
+    write_harbor_task,
+)
 from reef.samples.generated_tasks.generator import (
     FailedTask,
+    GeneratedTaskResult,
     GeneratorState,
     HeldOutTask,
     RejectedTask,
@@ -18,14 +26,17 @@ from reef.samples.generated_tasks.generator import (
     TaskGenerator,
     TaskValidationResult,
 )
+from reef.samples.generator.harbor import OracleUnavailableError, oracle_check
 
 __all__ = [
     "FailedTask",
+    "GeneratedTaskResult",
     "GeneratorState",
     "HarborTask",
     "HarborTaskConflictError",
     "HarborTaskError",
     "HeldOutTask",
+    "OracleUnavailableError",
     "Plugin",
     "PluginConfigError",
     "PluginReference",
@@ -33,4 +44,8 @@ __all__ = [
     "RolledOutTask",
     "TaskGenerator",
     "TaskValidationResult",
+    "oracle_check",
+    "read_harbor_task",
+    "task_instruction",
+    "write_harbor_task",
 ]

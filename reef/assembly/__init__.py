@@ -25,12 +25,14 @@ own builds them the same way. A plugin does not need this module: it needs the m
 
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
-from reef.control.api.app import get_dispatcher, own_dispatcher
+from reef.control.api.app import get_dispatcher, get_recipe_calls, own_dispatcher
+from reef.control.api.routes.data import download_seconds
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.host import recipe_host
 from reef.control.recipe.sources import recipe_sources
 from reef.control.scenario.admission import LoadedScenario
 from reef.core.config import config_metadata, config_option
+from reef.core.http.auth import EVALUATION_ROUTES, PAGE_ROUTES
 from reef.core.http.web import service_application
 from reef.core.plugins import PluginSettings
 from reef.core.tasks.harbor import RESERVED_CONFIG_KEYS
@@ -50,6 +52,8 @@ from reef.storage.sql.setup import postgres_url
 from reef.train.component import build_training_component, training_backend_facts
 
 __all__ = [
+    "EVALUATION_ROUTES",
+    "PAGE_ROUTES",
     "RESERVED_CONFIG_KEYS",
     "SERVICE_NAMES",
     "DataExport",
@@ -69,7 +73,9 @@ __all__ = [
     "build_training_component",
     "config_metadata",
     "config_option",
+    "download_seconds",
     "get_dispatcher",
+    "get_recipe_calls",
     "load_service_settings",
     "open_coordination",
     "open_scenario_storage",

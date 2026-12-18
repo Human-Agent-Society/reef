@@ -5,27 +5,57 @@ The evaluation service prepares the sandbox templates of each task with a ``Task
 a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's
 directory. ``ModelCalls`` is the budget and the record of the model calls of one run.
 
-The base classes of this kind: ``TaskTemplateBuilder``, ``TrialObserver``, ``TaskLab``, ``ModelCalls``.
+The base classes of this kind: ``TaskTemplateBuilder``, ``TrialObserver``.
 """
 
+from reef.control.operations.evaluation_reads import EvaluationReads
+from reef.control.operations.evaluation_results import EvaluationResults
+from reef.core.errors import ScenarioLimitReachedError
 from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference
+from reef.core.work.images import PreparedImage
+from reef.deploy.server.startup import TEMPLATE_BUILD_SLOTS
+from reef.evaluation.activation import AlwaysActivate, NeverActivate
+from reef.evaluation.service.calls import SERVICE_FAILURE_SHARE
+from reef.evaluation.service.endpoints import LocalCandidateEndpoints
+from reef.evaluation.service.harnesses import TreeHarness
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
+from reef.evaluation.service.worker import run_while_held
+from reef.execution.sandbox.e2b import build_task_template, ensure_template
+from reef.execution.sandbox.e2b.trial import TemplateNotPreparedError
+from reef.execution.sandbox.prepared_images import TaskImages
+from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
 from reef.harness.gateway import ModelCalls
 from reef.harness.harbor.rollouts import ReefEvalLab, RolloutRow, TaskLab, TaskRolloutError
 
 __all__ = [
+    "HARBOR_E2B_ENVIRONMENT",
+    "SERVICE_FAILURE_SHARE",
+    "TEMPLATE_BUILD_SLOTS",
+    "AlwaysActivate",
     "ConfiguredPlugin",
     "DockerfileTemplateBuilder",
+    "EvaluationReads",
+    "EvaluationResults",
     "EvaluationTrial",
+    "LocalCandidateEndpoints",
     "ModelCalls",
+    "NeverActivate",
     "Plugin",
     "PluginConfigError",
     "PluginReference",
+    "PreparedImage",
     "ReefEvalLab",
     "RolloutRow",
+    "ScenarioLimitReachedError",
+    "TaskImages",
     "TaskLab",
     "TaskRolloutError",
     "TaskTemplateBuilder",
+    "TemplateNotPreparedError",
+    "TreeHarness",
     "TrialObserver",
+    "build_task_template",
+    "ensure_template",
+    "run_while_held",
 ]

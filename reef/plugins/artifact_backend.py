@@ -12,6 +12,8 @@ The base classes of this kind: ``RepositoryBackend``, ``RepositoryBackendFactory
 """
 
 from reef.artifact.artifact import (
+    ARTIFACT_ID_METADATA_KEY,
+    REPOSITORY_FILES,
     Artifact,
     ArtifactConflictError,
     ArtifactError,
@@ -21,7 +23,12 @@ from reef.artifact.artifact import (
     ArtifactRepository,
     ArtifactSourceError,
     ArtifactValidator,
+    artifact_components,
+    content_metadata,
+    training_starts_of,
+    with_training_starts,
 )
+from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.components import ArtifactLayout, FileTree
 from reef.artifact.files import ArtifactFiles, DirectoryFiles
 from reef.artifact.git_lfs import GitLFSRepositoryBackendFactory
@@ -38,16 +45,35 @@ from reef.artifact.repository import (
     StagedSnapshotRepositoryBackend,
     StoredFiles,
 )
-from reef.artifact.sources import ArtifactSourceReader, DirectorySource, S3Reader, SourceFiles
+from reef.artifact.sources import (
+    REFERENCE_FILE,
+    ArtifactSourceReader,
+    ArtifactSources,
+    DirectorySource,
+    HuggingFaceRevision,
+    S3Reader,
+    SourceFiles,
+    read_reference,
+)
+from reef.control.operations.scenario_files import artifact_directory
 from reef.core.components import ComponentEntry, SnapshotComponents
+from reef.core.evaluation.policy import ArtifactKind
+from reef.core.http.auth import add_signed_download, is_signed_download, signed_download_url
 from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference
-from reef.core.snapshot import SnapshotRef
+from reef.core.snapshot import SCENARIO_METADATA_KEY, SnapshotRef
+from reef.storage.scenario.commits import scenario_metadata_for
 
 __all__ = [
+    "ARTIFACT_ID_METADATA_KEY",
+    "BASE_FILE",
+    "REFERENCE_FILE",
+    "REPOSITORY_FILES",
+    "SCENARIO_METADATA_KEY",
     "Artifact",
     "ArtifactConflictError",
     "ArtifactError",
     "ArtifactFiles",
+    "ArtifactKind",
     "ArtifactLayout",
     "ArtifactMaterializationError",
     "ArtifactNotFoundError",
@@ -55,7 +81,9 @@ __all__ = [
     "ArtifactRepository",
     "ArtifactSourceError",
     "ArtifactSourceReader",
+    "ArtifactSources",
     "ArtifactValidator",
+    "BaseRoot",
     "CachedRepositoryBackendFactory",
     "ComponentEntry",
     "ConfigurableRepositoryBackendFactory",
@@ -66,6 +94,7 @@ __all__ = [
     "FileDownload",
     "FileTree",
     "GitLFSRepositoryBackendFactory",
+    "HuggingFaceRevision",
     "Plugin",
     "PluginConfigError",
     "PluginReference",
@@ -80,4 +109,14 @@ __all__ = [
     "SourceFiles",
     "StagedSnapshotRepositoryBackend",
     "StoredFiles",
+    "add_signed_download",
+    "artifact_components",
+    "artifact_directory",
+    "content_metadata",
+    "is_signed_download",
+    "read_reference",
+    "scenario_metadata_for",
+    "signed_download_url",
+    "training_starts_of",
+    "with_training_starts",
 ]
