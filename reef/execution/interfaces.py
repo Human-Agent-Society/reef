@@ -37,7 +37,6 @@ from reef.execution.sandbox.agentenv.images import (
     ColdSandbox,
     ColdSandboxError,
     PreparedImageHost,
-    SandboxCreateError,
     create_sandbox,
     is_capacity_refusal,
     is_missing_snapshot,
@@ -59,6 +58,7 @@ from reef.execution.sandbox.process import (
     ProgramLaunchError,
     ProgramTimeoutError,
     SandboxCapacityError,
+    SandboxCreateError,
     SandboxRequestError,
     SandboxUnavailableError,
 )

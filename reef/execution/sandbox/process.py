@@ -83,6 +83,27 @@ class SandboxRequestError(ReefError):
     holds the service's reason."""
 
 
+class SandboxCreateError(InternalError):
+    """A create call to a sandbox service gave its caller no sandbox that it holds.
+
+    Values: the message names the call and the answer. ``status`` is the HTTP status of AgentENV's answer, or None when
+    no answer was read: none came by the deadline, the connection was lost, or the body could not be read. ``detail``
+    is the string ``message`` of the answer's JSON object, or empty when the body has none.
+    Purpose: ``create_sandbox`` raises it for each answer that is neither a sandbox, a refusal for want of capacity,
+    nor a bad request; the trial raises it when it cannot connect to the sandbox of a 201. After such an answer,
+    AgentENV can still hold a sandbox, which it deletes at the end of the sandbox's lifetime. So no caller sends the
+    call again after this error, and it is no refusal for want of capacity: a rollout does not wait in the queue for
+    it. ``create_sandbox`` also sets one, which it does not raise, as the cause of the ``SandboxRequestError`` of an
+    HTTP 400, to keep that answer's status and detail. The trial's start reads ``status`` and ``detail`` to tell
+    AgentENV's answer of a missing snapshot (``is_missing_snapshot``).
+    """
+
+    def __init__(self, message: str, status: int | None = None, detail: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.detail = detail
+
+
 #: The class names of the errors that say that a sandbox service has no capacity now: ``SandboxCapacityError`` and
 #: its subclasses. A trial keeps only the class name of the error that ended it, so an evaluation reads these.
 SANDBOX_CAPACITY_ERRORS = frozenset({"SandboxCapacityError", "TransientStartError"})

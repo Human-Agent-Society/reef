@@ -136,6 +136,7 @@ def stopped_clock(monkeypatch: pytest.MonkeyPatch, environment: object) -> list[
     """A clock of the trial module and of ``reef.execution.sandbox.agentenv.images`` that moves only when the trial
     sleeps, from 1000 s, when ``environment`` started. Return the clock's time, as its only item."""
     from reef.execution.sandbox.agentenv import images as agentenv_images
+    from reef.execution.sandbox.agentenv import trial as agentenv_trial
     from reef.execution.sandbox.e2b import trial as reef_trial
 
     clock = [1000.0]
@@ -144,7 +145,9 @@ def stopped_clock(monkeypatch: pytest.MonkeyPatch, environment: object) -> list[
         clock[0] += seconds
 
     monotonic = SimpleNamespace(monotonic=lambda: clock[0])
-    monkeypatch.setattr(reef_trial, "time", monotonic)
+    # The AgentENV class and its base read the clock, each in its own module.
+    for module in (reef_trial, agentenv_trial):
+        monkeypatch.setattr(module, "time", monotonic)
     monkeypatch.setattr(agentenv_images, "time", monotonic)
     monkeypatch.setattr(reef_trial, "asyncio", SimpleNamespace(sleep=sleep))
     environment.started_at = clock[0]
@@ -491,6 +494,7 @@ def test_a_cold_start_that_fails_after_its_sandbox_exists_deletes_it_and_starts_
 ) -> None:
     e2b = pytest.importorskip("e2b")
     from reef.execution.sandbox.agentenv import images as agentenv_images
+    from reef.execution.sandbox.agentenv import trial as agentenv_trial
     from reef.execution.sandbox.e2b import trial as reef_trial
 
     image = prepared_image(template_id=None, start="/usr/local/bin/serve", ready="test -f /ready")
@@ -503,7 +507,8 @@ def test_a_cold_start_that_fails_after_its_sandbox_exists_deletes_it_and_starts_
         guest.ready_seconds = timeouts[failure][1]
         # One clock for the trial's create deadline and the image's readiness, whatever the host's uptime.
         clock = SimpleNamespace(monotonic=lambda: guest.clock)
-        monkeypatch.setattr(reef_trial, "time", clock)
+        for module in (reef_trial, agentenv_trial):
+            monkeypatch.setattr(module, "time", clock)
         monkeypatch.setattr(agentenv_images, "time", clock)
         environment.started_at = guest.clock
         if failure == "ready-limit":

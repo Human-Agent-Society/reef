@@ -21,7 +21,8 @@ from reef.evaluation.service.harnesses import TreeHarness
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.evaluation.service.worker import run_while_held
-from reef.execution.sandbox.e2b import build_task_template, ensure_template
+from reef.execution.sandbox.agentenv.trial import build_task_template
+from reef.execution.sandbox.e2b import ensure_template
 from reef.execution.sandbox.e2b.trial import TemplateNotPreparedError
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT

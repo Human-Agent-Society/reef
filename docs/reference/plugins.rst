@@ -389,7 +389,7 @@ Import from ``reef.plugins.samples``.
 sandbox
 -------
 
-A rollout runs its agent and its task in sandboxes of a provider. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone.
+A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an ``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that its docstring names. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone.
 
 Import from ``reef.plugins.sandbox``.
 
@@ -408,11 +408,11 @@ Import from ``reef.plugins.sandbox``.
 
 **Functions**
 
-``is_capacity_refusal``, ``is_missing_snapshot``, ``remote_executor``, ``remote_root``.
+``build_task_templates``, ``dockerfile_with_copy_modes``, ``is_capacity_refusal``, ``is_missing_snapshot``, ``remote_executor``, ``remote_root``, ``task_environments``, ``task_template_alias``.
 
 **Other classes and values**
 
-``AgentEnvTemplates``, ``ColdSandbox``, ``E2BExecutor``, ``E2BSession``, ``ProcessScope``, ``TemplateState``.
+``AgentEnvTemplates``, ``ColdSandbox``, ``E2BExecutor``, ``E2BSession``, ``E2BTrialEnvironment``, ``ProcessScope``, ``TemplateState``.
 
 **Constants**
 
@@ -420,7 +420,7 @@ Import from ``reef.plugins.sandbox``.
 
 **Errors**
 
-``AgentEnvBuildError``, ``AliasConflictError``, ``ColdSandboxError``, ``HandoffRecordError``, ``ProgramLaunchError``, ``SandboxCapacityError``, ``SandboxCreateError``, ``SandboxRequestError``, ``SandboxUnavailableError``, ``TemplateBuildDeferredError``, ``TransientBuildError``.
+``AgentEnvBuildError``, ``AliasConflictError``, ``ColdSandboxError``, ``HandoffRecordError``, ``ProgramLaunchError``, ``SandboxCapacityError``, ``SandboxCreateError``, ``SandboxRequestError``, ``SandboxUnavailableError``, ``TemplateBuildDeferredError``, ``TemplateNotPreparedError``, ``TransientBuildError``.
 
 scenario_storage
 ----------------
