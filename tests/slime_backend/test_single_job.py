@@ -89,3 +89,47 @@ def test_the_runner_of_a_job_starts_engines_only_for_a_job_that_rolls_out(
         "namespace": "reef",
         "train_timeout_s": 60.0,
     }
+
+
+@pytest.mark.unit
+def test_a_test_records_a_saved_rollout_and_asks_whether_a_job_continues_it(tmp_path: Path) -> None:
+    from reef.testing.slime import complete_rollout, continues_rollout
+    from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorageError
+
+    save = SaveRoot.of_options(str(tmp_path / "hf" / "{rollout_id}"), str(tmp_path / "megatron"))
+    save.megatron_root.mkdir()
+    # A save root with no saved rollout starts from the startup weights, with no optimizer state.
+    assert continues_rollout(save, None, None) is False
+    with pytest.raises(CheckpointStorageError, match="missing"):
+        complete_rollout(save, 3, "a-job")
+    # A refused record writes nothing, so the save root still starts from the startup weights.
+    assert not save.megatron_tracker.exists() and continues_rollout(save, None, None) is False
+    save.megatron_checkpoint(3).mkdir()
+    (save.megatron_checkpoint(3) / "weights.distcp").write_bytes(b"weights")
+    (save.root / "hf" / "3").mkdir(parents=True)
+    (save.root / "hf" / "3" / "config.json").write_text("{}", encoding="utf-8")
+    complete_rollout(save, 3, "a-job")
+    assert save.megatron_tracker.read_text(encoding="utf-8") == "3"
+    assert save.checkpoint_record(3).is_file()
+    assert single_job.saved_rollout_id(save.rollout_start(3)) == 3
+    # The job continues the rollout with its optimizer state, unless it asks for none.
+    assert continues_rollout(save, 3, None) is True
+    assert continues_rollout(save, 3, False) is False
+    # A rollout that the save root does not hold, and the startup weights after a saved rollout, are refused.
+    with pytest.raises(ValueError, match="no longer in"):
+        continues_rollout(save, 4, None)
+    with pytest.raises(ValueError, match="startup weights"):
+        continues_rollout(save, None, None)
+
+
+@pytest.mark.unit
+def test_the_tools_take_the_export_template_of_the_process(tmp_path: Path) -> None:
+    from reef.testing.slime import complete_rollout, continues_rollout
+
+    template = str(tmp_path / "hf" / "checkpoint-{rollout_id}")
+    save = SaveRoot.of_options(template, str(tmp_path / "megatron"))
+    save.megatron_checkpoint(3).mkdir(parents=True)
+    (save.megatron_checkpoint(3) / "weights.distcp").write_bytes(b"weights")
+    (tmp_path / "hf" / "checkpoint-3").mkdir(parents=True)
+    complete_rollout(save, 3, "a-job", export_template=template)
+    assert continues_rollout(save, 3, None, export_template=template) is True
