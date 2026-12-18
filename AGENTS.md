@@ -94,6 +94,11 @@ package, to find the owner of a change.
   recipes and the workflows. List a built-in class that a user selects by
   reference in the interface of its package.
   `tests/contributing/test_class_references.py` checks the references.
+- `reef.testing` holds what a test of code outside Reef needs and production
+  code does not, such as the context that a Reef worker gives a plugin. A
+  part of one of Reef's own services belongs in neither `reef.testing` nor
+  an `interfaces.py`: give the test a function in `reef.testing` that hides
+  the part.
 - A package imports only from its own layer and from the layers below, at any
   scope. Fix an import that goes up by moving the shared code down, not by
   moving the import into a function.
