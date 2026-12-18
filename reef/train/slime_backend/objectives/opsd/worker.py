@@ -130,12 +130,16 @@ def process_anchor_weights(checkpoint: str) -> StartingWeights:
 
 
 def anchor_checkpoint(args: Namespace) -> str:
-    """The checkpoint of the anchor: the one that ``anchor-checkpoint`` names, else the model of the scenario.
+    """The checkpoint of the anchor: the one that ``anchor-checkpoint`` names, else the first start of the scenario.
 
-    The model of the scenario (``--hf-checkpoint``) holds the weights before any job, and every job's workers can
-    load it. Empty, without either: the anchor is the weights that the worker starts with.
+    The first start holds the weights before any job, and every job's workers can load it. It is the reference
+    model (``--ref-load``) when the arguments name one, else the model of the scenario (``--hf-checkpoint``):
+    the same order as the first load of a Megatron Bridge start (``use_megatron_bridge_first_start_load``). A
+    process that runs one job outside a Reef service can set ``--hf-checkpoint`` to the start of that job, and it
+    then names the first start as the reference model. Empty, without any of the three: the anchor is the weights
+    that the worker starts with.
     """
-    return args.distill_anchor_checkpoint.strip() or args.hf_checkpoint or ""
+    return args.distill_anchor_checkpoint.strip() or args.ref_load or args.hf_checkpoint or ""
 
 
 class KeptCopy(TeacherWeights):
@@ -372,7 +376,7 @@ def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
     if not settings.exact and not bool(actor.args.score_centering) and not settings.importance_sampling_cap > 0:
         keep_logits_dtype(actor)
 
-    # 1. The anchor is the checkpoint that ``anchor-checkpoint`` names, else the model of the scenario. Without
+    # 1. The anchor is the checkpoint that ``anchor-checkpoint`` names, else the first start of the scenario. Without
     #    either it is a copy of the weights that the worker starts with, taken before its first optimizer step.
     anchor = process_anchor_weights(anchor_checkpoint(actor.args))
     anchor.keep(actor)
