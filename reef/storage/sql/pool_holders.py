@@ -43,7 +43,7 @@ class PoolHolders:
             yield
         finally:
             with self.lock:
-                del self.held[token]
+                self.held.pop(token)
 
     def report(self) -> bool:
         """Log the holders, longest first. Return whether a report was due."""

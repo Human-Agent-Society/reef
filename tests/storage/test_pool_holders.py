@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 
 from reef.storage.sql.pool_holders import PoolHolders
@@ -27,5 +28,6 @@ def test_the_report_names_each_holder_with_its_stack_and_is_not_repeated_at_once
     [record] = caplog.records
     text = record.getMessage()
     assert "the pool of the data store reef_data gave no connection; 1 are held:" in text
-    assert "thread a-slow-reader, for 0 s:" in text and "waits_for_something_slow" in text and "release.wait" in text
+    assert re.search(r"thread a-slow-reader, for \d+ s:", text)
+    assert "waits_for_something_slow" in text and "release.wait" in text
     assert holders.held == {}

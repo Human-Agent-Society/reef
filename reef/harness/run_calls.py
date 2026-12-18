@@ -106,6 +106,8 @@ class RunCalls(CaptureObserver):
         try:
             self.writers.pool.submit(self.write_next)
         except RuntimeError:  # the writers of the run are closed
+            # The session takes no call after this: a task that the writers still hold finds nothing to write.
+            self.closed = True
             logger.warning(
                 "the writers ended before session %s; %d calls not kept", self.store.session, len(self.waiting)
             )
@@ -116,6 +118,8 @@ class RunCalls(CaptureObserver):
     def write_next(self) -> None:
         """Keep the session's oldest waiting call, then ask the writers again while a call waits."""
         with self.lock:
+            if not self.waiting:
+                return
             summary, payload = self.waiting.popleft()
         self.keep(summary, payload)
         with self.lock:

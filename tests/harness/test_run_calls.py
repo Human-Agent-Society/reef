@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 from reef_client.serve import CapturedTurn
 
@@ -135,6 +136,11 @@ def test_the_sessions_of_a_run_share_its_writers_and_keep_their_calls_in_order()
             session.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
     # The store is slow: the agents of the five sessions went on, and no session is kept yet.
     assert not any(session.kept.is_set() for session in sessions)
+    # Both writers are in the store before it answers.
+    for _ in range(300):
+        if state["now"] == 2:
+            break
+        time.sleep(0.01)
     state["release"].set()
     for session in sessions:
         session.close()
