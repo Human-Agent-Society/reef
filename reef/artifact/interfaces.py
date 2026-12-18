@@ -19,10 +19,11 @@ from reef.artifact.artifact import (
     artifact_components,
     content_metadata,
     training_starts_of,
+    with_training_starts,
 )
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.components import ArtifactLayout, ComponentSpec, FileTree
-from reef.artifact.files import ArtifactFiles
+from reef.artifact.files import ArtifactFiles, DirectoryFiles
 from reef.artifact.repository import (
     CachedRepositoryBackendFactory,
     ConfigurableRepositoryBackendFactory,
@@ -41,6 +42,7 @@ from reef.artifact.sources import (
     REFERENCE_FILE,
     ArtifactSourceReader,
     ArtifactSources,
+    DirectorySource,
     HuggingFaceRevision,
     SourceFiles,
     read_reference,
@@ -69,6 +71,8 @@ __all__ = [
     "ComponentSpec",
     "ConfigurableRepositoryBackendFactory",
     "DefaultStart",
+    "DirectoryFiles",
+    "DirectorySource",
     "EnumerableRepositoryBackendFactory",
     "FileDownload",
     "FileTree",
@@ -85,4 +89,5 @@ __all__ = [
     "content_metadata",
     "read_reference",
     "training_starts_of",
+    "with_training_starts",
 ]

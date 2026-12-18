@@ -27,6 +27,7 @@ from reef.execution.sandbox.agentenv.build import (
 from reef.execution.sandbox.agentenv.compose import (
     COMPOSE_FILE,
     COMPOSE_VARIABLE,
+    ComposeSandbox,
     ComposeStartError,
     ImageNotFoundError,
     TransientStartError,
@@ -34,15 +35,19 @@ from reef.execution.sandbox.agentenv.compose import (
     compose_project,
 )
 from reef.execution.sandbox.agentenv.images import (
+    CAPACITY_ERROR_CODE,
     ColdSandbox,
     ColdSandboxError,
     PreparedImageHost,
     SandboxCreateError,
+    create_sandbox,
+    is_capacity_refusal,
     is_missing_snapshot,
     start_prepared_image,
 )
 from reef.execution.sandbox.config import remote_executor
 from reef.execution.sandbox.e2b import (
+    AENV_TEMPLATE_SUFFIX,
     SANDBOX_MAX_TIMEOUT_S,
     E2BExecutor,
     E2BSession,
@@ -69,14 +74,18 @@ from reef.execution.workers import (
     ItemFailedError,
     ItemHandedBackError,
     QueueWorker,
+    ServiceSet,
     ServiceWorker,
+    ServiceWorkers,
     WorkerStoppedError,
 )
 
 __all__ = [
+    "AENV_TEMPLATE_SUFFIX",
     "ALIAS_CONFLICT_TEXT",
     "BUILD_OUTPUT_TAIL_CHARS",
     "BUILD_POLL_INTERVAL_S",
+    "CAPACITY_ERROR_CODE",
     "COMPOSE_FILE",
     "COMPOSE_VARIABLE",
     "CURRENT_PROCESS_SCOPE",
@@ -93,6 +102,7 @@ __all__ = [
     "AttemptSandboxes",
     "ColdSandbox",
     "ColdSandboxError",
+    "ComposeSandbox",
     "ComposeStartError",
     "DockerfileBuild",
     "E2BExecutor",
@@ -116,7 +126,9 @@ __all__ = [
     "SandboxHandoff",
     "SandboxRequestError",
     "SandboxUnavailableError",
+    "ServiceSet",
     "ServiceWorker",
+    "ServiceWorkers",
     "TaskImages",
     "TemplateBuildDeferredError",
     "TemplateNotPreparedError",
@@ -129,10 +141,12 @@ __all__ = [
     "build_task_template",
     "compose_mode",
     "compose_project",
+    "create_sandbox",
     "dockerfile_build",
     "dockerfile_sets_start_command",
     "ensure_aenv_template",
     "ensure_template",
+    "is_capacity_refusal",
     "is_missing_snapshot",
     "remote_executor",
     "remote_root",

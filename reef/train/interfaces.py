@@ -8,25 +8,42 @@ from reef.train.component import (
     JobCheckPendingError,
     JobFailedWithMetricsError,
     ScenarioRoot,
+    SnapshotStart,
+    TrainingArtifactLayout,
     TrainingBackendFacts,
     TrainingComponent,
     TrainingComponentFactory,
+    build_training_component,
+    training_backend_facts,
 )
 from reef.train.deployment import InProcessTrainingDeployment
-from reef.train.jobs.base import Jobs, JobsSettings
+from reef.train.jobs.base import Jobs, JobsSettings, NoJobData
+from reef.train.jobs.dataset import DatasetJobData
+from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 from reef.train.jobs.sft import SFTJobData
+from reef.train.service.worker import JobQueueComponent
+from reef.train.step_scheduling import rollout_ids
 
 __all__ = [
+    "DatasetJobData",
+    "DistillJobData",
     "GeneratedTaskJobData",
     "InProcessTrainingDeployment",
     "JobCheckPendingError",
     "JobFailedWithMetricsError",
+    "JobQueueComponent",
     "Jobs",
     "JobsSettings",
+    "NoJobData",
     "SFTJobData",
     "ScenarioRoot",
+    "SnapshotStart",
+    "TrainingArtifactLayout",
     "TrainingBackendFacts",
     "TrainingComponent",
     "TrainingComponentFactory",
+    "build_training_component",
+    "rollout_ids",
+    "training_backend_facts",
 ]
