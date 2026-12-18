@@ -39,7 +39,6 @@ from reef.core.http.auth import (
     signed_download_url,
 )
 from reef.core.http.web import service_application
-from reef.core.http.wire import HeaderError, RequestHeaders
 from reef.core.messages import Message
 from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference, PluginSettings
 from reef.core.records_types import RecordLoss
@@ -136,7 +135,6 @@ __all__ = [
     "HarborTask",
     "HarborTaskConflictError",
     "HarborTaskError",
-    "HeaderError",
     "InferenceUnavailableError",
     "InternalError",
     "ItemCount",
@@ -158,7 +156,6 @@ __all__ = [
     "PreparedImage",
     "RecordLink",
     "RecordLoss",
-    "RequestHeaders",
     "RequestStatusError",
     "ResourceConflictError",
     "RolloutResult",

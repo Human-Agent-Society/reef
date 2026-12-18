@@ -17,7 +17,6 @@ from reef.control.recipe.directed import Directed
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.host import (
     FRAME_TIMEOUT_SECONDS,
-    HostedSampleWorkers,
     ProcessHost,
     RecipeChannel,
     RecipeConnection,
@@ -48,7 +47,6 @@ from reef.control.recipe.interface.decisions import (
     RecipeDecision,
     RequestSamples,
     RequestTraining,
-    SampleSet,
     SaveTaskResults,
     SkipRecords,
     StartEvaluation,
@@ -97,7 +95,6 @@ __all__ = [
     "FileWriter",
     "GenerateTasks",
     "HarnessEvolutionRecipe",
-    "HostedSampleWorkers",
     "KeepInactive",
     "LoadAdmission",
     "LoadedScenario",
@@ -128,7 +125,6 @@ __all__ = [
     "RequestTraining",
     "Rounds",
     "S3Writer",
-    "SampleSet",
     "SampleSummary",
     "SaveTaskResults",
     "ScenarioAdmission",
