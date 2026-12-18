@@ -282,6 +282,11 @@ def test_a_test_runs_one_generation_of_a_generator_as_the_stage_does(tmp_path: P
     # The worker published the tasks that the generator made and that passed its validation.
     assert sorted(stored.name for stored in store.tasks(split="train")) == ["harbor-00000-000", "harbor-00000-001"]
     assert len(outcome.tasks) == 2
+    # A generation of the store is saved: the same number gives it back and does not ask the generator again.
+    again = asyncio.run(run_generation("s", store, CountedGenerator(5), description="shell tasks"))
+    assert len(again.tasks) == 2
+    following = asyncio.run(run_generation("s", store, CountedGenerator(1), generation=1, description="more"))
+    assert following.is_complete and len(following.tasks) == 1
     # The state of the generator is in the same store, beside the stage's own documents.
     state.write("note", "kept")
     assert generator_state(store).read("note") == "kept"

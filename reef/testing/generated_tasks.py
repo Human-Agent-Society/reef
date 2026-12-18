@@ -46,9 +46,17 @@ async def run_generation(
     """Run generation ``generation`` of ``scenario`` with ``generator``, once, as the stage's worker runs it.
 
     ``source_records`` are the records of the source sessions of the round; none is a generation from the
-    ``description`` alone. The worker asks the generator for tasks, validates each one, and publishes the tasks
-    that pass as train tasks in ``store``. One attempt runs, within ``deadline_seconds``. The result says whether
-    the generation is complete, with its tasks or the error of the attempt.
+    ``description`` alone. The stage refuses an empty ``description``, so the outcome of such a generation is
+    incomplete with that error.
+
+    The worker asks the generator for tasks, validates each one, and publishes the tasks that pass as train tasks
+    in ``store``. One attempt runs, within ``deadline_seconds``. Before and after it, the worker gives the
+    generator the results that it has not received (``TaskGenerator.record_results``), as for each job. The result
+    says whether the generation is complete, with its tasks or the error of the attempt.
+
+    A store keeps each generation. A second call with the same ``generation`` on the same store does not ask the
+    generator again: it returns the saved generation. Give each generation of one store its own number.
+    ``TypeError``: the worker gave another kind of result, which no generation job gives.
     """
     runner = GenerationRunner(
         scenario,
@@ -65,4 +73,7 @@ async def run_generation(
     job = GenerationJob(
         receipt=f"generation-{generation:05d}", generation=generation, source_records=tuple(source_records)
     )
-    return await runner.run_generation(job)
+    outcome = await runner.run(job)
+    if not isinstance(outcome, GenerationOutcome):
+        raise TypeError(f"a generation job gave {type(outcome).__name__}")
+    return outcome
