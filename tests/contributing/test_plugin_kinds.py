@@ -63,7 +63,9 @@ def test_a_kind_is_a_docstring_imports_and_a_list_of_its_names(path: Path) -> No
     for name, source in imported.items():
         value = getattr(module, name)
         if inspect.isclass(value) or inspect.isfunction(value):
-            assert value.__module__ == source, f"{name} is defined in {value.__module__}, not in {source}"
+            # A package that loads its modules on first use gives the names of its modules, such as the E2B package.
+            defined_there = value.__module__ == source or value.__module__.startswith(f"{source}.")
+            assert defined_there, f"{name} is defined in {value.__module__}, not in {source}"
 
 
 @pytest.mark.unit
@@ -101,3 +103,14 @@ def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
                 importers.append(name)
     assert len(listed.stdout.split("\0")) > 100
     assert importers == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "kind", ["harness", "inference_runtime", "samples", "sandbox", "task_generator", "training_backend"]
+)
+def test_a_kind_that_a_training_image_imports_needs_no_sqlalchemy(kind: str) -> None:
+    # A training image installs Reef without its dependencies and holds no SQLAlchemy. It writes a training backend,
+    # runs agents in sandboxes, and reads the formats of a job, so these kinds must import there.
+    code = f"import sys; sys.modules['sqlalchemy'] = None; import reef.plugins.{kind}"
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=120)

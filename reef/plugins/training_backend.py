@@ -26,12 +26,29 @@ from reef.artifact.repository import DefaultStart
 from reef.artifact.sources import SourceFiles
 from reef.core.components import ComponentEntry, SnapshotComponents
 from reef.core.config import ConfiguredFactory
+from reef.core.errors import DeployConfigError
 from reef.core.messages import Message
 from reef.core.snapshot import RootSource, SnapshotRef
+from reef.core.tasks.harbor import primary_reward
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.trajectory.rendering import TeacherRequest, TokenizerChatTemplate, rendered_job_data, trained_turns
+from reef.core.values import deep_merge
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import JobPayload, JobRequestSummary, JobSource
-from reef.storage.data.job_data import JobDataReader, JobDataRef
+from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
+from reef.integration.tinker.weights import TinkerSamplerWeights
+from reef.storage.data.job_data import (
+    JOB_DATA_PREFIX,
+    SAMPLES_FILE,
+    JobDataReader,
+    JobDataRef,
+    job_data_key,
+    job_data_kind,
+    job_data_samples,
+    job_task_files,
+    read_job_data,
+    write_job_data,
+)
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import (
     JobCheckPendingError,
@@ -42,8 +59,19 @@ from reef.train.component import (
     TrainingComponentFactory,
 )
 from reef.train.deployment import EngineWeights, InProcessTrainingDeployment, TrainingDeployment
+from reef.train.slime_backend.parameters import SlimeJobParameters
+from reef.train.slime_backend.single_job import (
+    SaveRoot,
+    objective_family,
+    saved_rollout_id,
+    single_job_arguments,
+    start_single_job,
+)
 
 __all__ = [
+    "JOB_DATA_PREFIX",
+    "MANIFEST",
+    "SAMPLES_FILE",
     "Artifact",
     "ArtifactConflictError",
     "ArtifactError",
@@ -60,6 +88,7 @@ __all__ = [
     "ComponentSpec",
     "ConfiguredFactory",
     "DefaultStart",
+    "DeployConfigError",
     "EngineWeights",
     "FileTree",
     "InProcessTrainingDeployment",
@@ -73,14 +102,34 @@ __all__ = [
     "JobStatus",
     "Message",
     "RootSource",
+    "SaveRoot",
     "SavedCheckpoint",
     "ScenarioRoot",
+    "SlimeJobParameters",
     "SnapshotComponents",
     "SnapshotRef",
     "SourceFiles",
+    "TeacherRequest",
+    "TinkerArtifact",
+    "TinkerSamplerWeights",
+    "TokenizerChatTemplate",
     "TrainingBackendFacts",
     "TrainingComponent",
     "TrainingComponentFactory",
     "TrainingDeployment",
     "TrainingJob",
+    "deep_merge",
+    "job_data_key",
+    "job_data_kind",
+    "job_data_samples",
+    "job_task_files",
+    "objective_family",
+    "primary_reward",
+    "read_job_data",
+    "rendered_job_data",
+    "saved_rollout_id",
+    "single_job_arguments",
+    "start_single_job",
+    "trained_turns",
+    "write_job_data",
 ]

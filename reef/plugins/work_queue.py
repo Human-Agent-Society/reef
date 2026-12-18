@@ -9,11 +9,21 @@ The base classes of this kind: ``WorkQueue``, ``QueueWorker``, ``ServiceWorker``
 ``JobLoader``.
 """
 
+from reef.control.operations.data_transfer import transfer_json
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.messages import Message
 from reef.core.training_request import TrainingRequest
-from reef.core.work.data import DataExportRequest, ItemCount
-from reef.core.work.evaluation import EvaluationRollout, RolloutResult
+from reef.core.work.data import DATA_EXPORT_KIND, DATA_EXPORT_KIND_CONTRACT, DATA_QUEUE, DataExportRequest, ItemCount
+from reef.core.work.evaluation import (
+    EVALUATION_ROLLOUT_KIND_CONTRACT,
+    EVALUATIONS_CONTRACT,
+    EVALUATIONS_QUEUE,
+    TASK_TEMPLATE_KIND,
+    EvaluationRollout,
+    RolloutResult,
+    rollout_of,
+)
 from reef.core.work.inference import StartupReport
 from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
@@ -29,15 +39,25 @@ from reef.execution.workers import (
     ServiceWorker,
     WorkerStoppedError,
 )
+from reef.storage.coordination.store import instance_id
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 
 __all__ = [
+    "DATA_EXPORT_KIND",
+    "DATA_EXPORT_KIND_CONTRACT",
+    "DATA_QUEUE",
+    "EVALUATIONS_CONTRACT",
+    "EVALUATIONS_QUEUE",
+    "EVALUATION_ROLLOUT_KIND_CONTRACT",
+    "TASK_TEMPLATE_KIND",
     "DataExportRequest",
     "DataWorker",
     "DeletedScenarioFollower",
+    "EvaluationCall",
+    "EvaluationCallSummary",
     "EvaluationRollout",
     "EvaluationRolloutWorker",
     "ItemAttemptFailedError",
@@ -69,4 +89,7 @@ __all__ = [
     "WorkLogLine",
     "WorkQueue",
     "WorkerStoppedError",
+    "instance_id",
+    "rollout_of",
+    "transfer_json",
 ]

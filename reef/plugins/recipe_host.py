@@ -10,6 +10,7 @@ The base classes of this kind: ``RecipeHost``, ``ProcessHost``, ``RecipeConnecti
 """
 
 from reef.control.recipe.host import (
+    FRAME_TIMEOUT_SECONDS,
     ProcessHost,
     RecipeChannel,
     RecipeConnection,
@@ -48,7 +49,15 @@ from reef.control.recipe.interface.decisions import (
     WriteTaskDocuments,
 )
 from reef.control.recipe.interface.events import RecipeEvent
-from reef.control.recipe.sources import RecipeSourceError, RecipeSourceNotFoundError, RecipeSources
+from reef.control.recipe.sources import (
+    MAX_SOURCE_BYTES,
+    RecipeSourceError,
+    RecipeSourceNotFoundError,
+    RecipeSources,
+    check_source,
+    check_source_digest,
+    source_digest,
+)
 from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec
 from reef.core.config import Settings
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference, PluginSettings
@@ -80,6 +89,8 @@ from reef.storage.scenario.samples import ListedSample, SampleListing
 from reef.train.jobs.base import Jobs, JobsSettings
 
 __all__ = [
+    "FRAME_TIMEOUT_SECONDS",
+    "MAX_SOURCE_BYTES",
     "Activate",
     "CallModel",
     "ControlQueries",
@@ -154,4 +165,7 @@ __all__ = [
     "TaskStoreReads",
     "WithdrawSamples",
     "WriteTaskDocuments",
+    "check_source",
+    "check_source_digest",
+    "source_digest",
 ]
