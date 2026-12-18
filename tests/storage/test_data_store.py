@@ -587,6 +587,67 @@ def test_a_task_item_keeps_its_directory_in_the_owners_partition(store, tmp_path
         store.task_path(store.create("acme", [trajectory("t1")])[0])
 
 
+def test_a_task_is_derived_from_the_files_of_another_task_with_new_files(store, tmp_path):
+    task = tmp_path / "fix-bug"
+    (task / "tests").mkdir(parents=True)
+    (task / "instruction.md").write_text("Fix the bug.\n")
+    (task / "tests" / "data.bin").write_bytes(bytes(range(256)))
+    (source,) = store.create("acme", [NewItem("fix-bug", task, {"kind": "task"})])
+
+    files = {"extra_instructions.md": "Read the lock file first.", "notes/why.md": "A hint."}
+    derived = store.derive_task("acme", "fix-bug", "fix-bug-hinted", files, {"kind": "task", "benchmarks": ["hinted"]})
+    path = store.task_path(derived)
+    assert path.name == "fix-bug-hinted" and derived.digest == files_digest(path) != source.digest
+    assert (path / "instruction.md").read_text() == "Fix the bug.\n"
+    assert (path / "tests" / "data.bin").read_bytes() == bytes(range(256))
+    assert (path / "extra_instructions.md").read_text() == "Read the lock file first."
+    assert (path / "notes" / "why.md").read_text() == "A hint."
+    assert derived.metadata["benchmarks"] == ["hinted"]
+    # The source keeps its files, and the same request again leaves the derived task as it is.
+    assert store.read("acme", "fix-bug").digest == source.digest
+    assert not (store.task_path(source) / "extra_instructions.md").exists()
+    again = store.derive_task("acme", "fix-bug", "fix-bug-hinted", files, {"kind": "task", "benchmarks": ["hinted"]})
+    assert again.sequence == derived.sequence
+
+    replaced = store.derive_task("acme", "fix-bug", "fix-bug-other", {"instruction.md": "Fix it.\n"}, {"kind": "task"})
+    assert (store.task_path(replaced) / "instruction.md").read_text() == "Fix it.\n"
+    with pytest.raises(ItemConflictError):
+        store.derive_task("acme", "fix-bug", "fix-bug-hinted", {"extra_instructions.md": "Other."}, {"kind": "task"})
+    with pytest.raises(ItemNotFoundError):
+        store.derive_task("acme", "absent", "new", files, {"kind": "task"})
+    with pytest.raises(ValueError, match="not a task"):
+        store.derive_task("acme", store.create("acme", [trajectory("t2")])[0].item_id, "new", files, {"kind": "task"})
+    with pytest.raises(ValueError, match="at least one file"):
+        store.derive_task("acme", "fix-bug", "new", {}, {"kind": "task"})
+    for name in ("/etc/passwd", "../outside.md", "a//b.md", "", "."):
+        with pytest.raises(ValueError, match="plain relative path"):
+            store.derive_task("acme", "fix-bug", "new", {name: "text"}, {"kind": "task"})
+    # The item ID names the staging directory, so it is one path component and nothing is written outside.
+    for item_id in (str(tmp_path / "escaped"), "../escaped", "a/b", "", "."):
+        with pytest.raises(ValueError, match="one path component"):
+            store.derive_task("acme", "fix-bug", item_id, files, {"kind": "task"})
+    assert not (tmp_path / "escaped").exists()
+
+
+def test_a_task_is_derived_from_a_source_with_read_only_files_and_directories(store, tmp_path):
+    task = tmp_path / "locked"
+    (task / "tests").mkdir(parents=True)
+    (task / "instruction.md").write_text("Fix the bug.\n")
+    (task / "tests" / "check.sh").write_text("exit 0\n")
+    (task / "instruction.md").chmod(0o444)
+    (task / "tests" / "check.sh").chmod(0o555)
+    (task / "tests").chmod(0o555)
+    try:
+        store.create("acme", [NewItem("locked", task, {"kind": "task"})])
+        files = {"instruction.md": "Fix it.\n", "tests/notes.md": "A note."}
+        path = store.task_path(store.derive_task("acme", "locked", "locked-derived", files, {"kind": "task"}))
+    finally:
+        (task / "tests").chmod(0o755)
+    assert (path / "instruction.md").read_text() == "Fix it.\n"
+    assert (path / "tests" / "notes.md").read_text() == "A note."
+    assert (path / "tests" / "check.sh").stat().st_mode & 0o111
+
+
 def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, tmp_path):
     def task(name: str, **metadata) -> NewItem:
         (tmp_path / name).mkdir()
