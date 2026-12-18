@@ -395,7 +395,7 @@ def test_a_recipe_whose_algorithm_has_no_class_for_the_backend_is_refused_at_mou
 #: The facts of a Slime and of a Tinker deployment, which state the built-in algorithm names of their backends.
 SLIME_FACTS = SlimeFacts("/models/base")
 TINKER_FACTS = TinkerFacts("org/base", None, 8, TinkerJobDefaults(1, 1e-4, 0.0))
-SLIME_NAMES = "opd, openclawrl, sao, sdft, sdpo, sft, slime_dataset, tttd"
+SLIME_NAMES = "opd, openclawrl, opsd, sao, sdft, sdpo, sft, slime_dataset, tttd"
 
 
 @pytest.mark.parametrize(

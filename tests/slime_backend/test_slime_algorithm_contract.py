@@ -139,6 +139,7 @@ def test_a_built_in_family_resolves_by_its_name() -> None:
         "sao",
         "sdft",
         "opd",
+        "opsd",
         "sdpo",
         "tttd",
         "openclawrl",
@@ -184,7 +185,7 @@ def test_an_unknown_family_lists_the_built_in_names() -> None:
         UnknownLossFamilyError,
         match=(
             r"unsupported Slime loss family 'missing': the built-in ones are importance_sampling, opd, openclawrl, "
-            r"sao, sdft, sdpo, sft, slime, tttd; or name a 'package\.module:SPEC' class"
+            r"opsd, sao, sdft, sdpo, sft, slime, tttd; or name a 'package\.module:SPEC' class"
         ),
     ):
         resolve_loss_family("missing")
@@ -432,7 +433,7 @@ def test_sao_config_freezes_critic_attention_only_for_moe() -> None:
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ADAPTERS_ROOT = _REPO_ROOT / "reef" / "train" / "slime_backend" / "reef_adapters"
-_BUNDLED_FAMILIES = ("opd", "openclawrl", "sao", "sdft", "sdpo", "tttd")
+_BUNDLED_FAMILIES = ("opd", "openclawrl", "opsd", "sao", "sdft", "sdpo", "tttd")
 #: Argument of a worker function -> required function name for package <pkg>.
 _OBJECTIVE_ENTRY_NAMES = {
     "custom_loss_function_path": "{pkg}_loss",
@@ -451,6 +452,7 @@ _EXPECTED_OBJECTIVE_CHANNELS = {
             "reef_actor_pre_train_hook_path",
         }
     ),
+    "opsd": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),
     "sao": frozenset({"custom_advantage_function_path", "custom_pg_loss_function_path"}),
     "sdft": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),
     "sdpo": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),

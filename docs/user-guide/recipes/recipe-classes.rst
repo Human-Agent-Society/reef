@@ -255,6 +255,11 @@ runs. ``recipe.algorithm`` of the recipe file sets its options, which each job c
   (`SDFT <../../../recipes/sdft/README.md>`__, `OPD <../../../recipes/opd/README.md>`__,
   `SDPO <../../../recipes/sdpo/README.md>`__). A recipe file names one in ``recipe.config.job-parameters.objective``
   and gives its options as ``algorithm_options`` there.
+- ``opsd`` on Slime: on-policy self-distillation of scored attempts (`arXiv:2601.18734 <https://arxiv.org/abs/2601.18734>`__).
+  A sample whose teacher request (``extra.reef.teacher``) holds a hint distils the model that reads the hint. A
+  sample without a teacher request distils the weights of the start, with the weight ``anchor-weight``, when its
+  score is ``success-reward-threshold`` or more, and has no target below it. The algorithm writes no hint: the
+  samples come with it.
 - ``tttd`` on both backends: TTT-Discover's adaptive-entropic advantages of each comparison set, with a KL penalty
   to the frozen base model (`TTT-Discover <../../../recipes/tttd/README.md>`__ and CORAL name it).
 - ``openclawrl`` on Slime: OpenClaw-RL's judged reward and distillation toward a frozen teacher that reads a hint

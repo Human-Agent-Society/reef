@@ -23,6 +23,7 @@ from reef.train.slime_backend.objectives.loss_families import (
 )
 from reef.train.slime_backend.objectives.native import SlimeNativeAlgorithm
 from reef.train.slime_backend.objectives.opd import OpdAlgorithm
+from reef.train.slime_backend.objectives.opsd import OpsdAlgorithm
 from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
 from reef.train.slime_backend.objectives.sdft import SdftAlgorithm
 from reef.train.slime_backend.objectives.sdpo import SdpoAlgorithm
@@ -59,7 +60,17 @@ def plain_preparation(batch, state):
 
 
 def test_a_built_in_name_resolves_to_its_algorithm_class():
-    assert set(BUILTIN_ALGORITHMS) == {"sft", "slime_dataset", "sao", "sdft", "opd", "sdpo", "tttd", "openclawrl"}
+    assert set(BUILTIN_ALGORITHMS) == {
+        "sft",
+        "slime_dataset",
+        "sao",
+        "sdft",
+        "opd",
+        "opsd",
+        "sdpo",
+        "tttd",
+        "openclawrl",
+    }
     sft = resolve_objective("sft")
     assert type(sft) is SftAlgorithm and sft.loss_family == "sft"
     # Each resolution builds a new instance, which prepares the job.
@@ -113,7 +124,7 @@ def test_an_unknown_name_lists_the_built_in_names():
     with pytest.raises(
         ValueError,
         match=(
-            r"unknown Slime objective 'missing': the built-in ones are opd, openclawrl, sao, sdft, sdpo, sft, slime_dataset, tttd; "
+            r"unknown Slime objective 'missing': the built-in ones are opd, openclawrl, opsd, sao, sdft, sdpo, sft, slime_dataset, tttd; "
             r"or name a 'package\.module:WeightAlgorithm' class"
         ),
     ):
@@ -144,7 +155,8 @@ def test_the_workers_import_a_class_family_by_the_reference_of_the_jobs_algorith
 
 
 @pytest.mark.parametrize(
-    ("objective", "algorithm_class"), [("sdft", SdftAlgorithm), ("opd", OpdAlgorithm), ("sdpo", SdpoAlgorithm)]
+    ("objective", "algorithm_class"),
+    [("sdft", SdftAlgorithm), ("opd", OpdAlgorithm), ("opsd", OpsdAlgorithm), ("sdpo", SdpoAlgorithm)],
 )
 def test_a_distillation_algorithm_is_a_built_in_name(objective, algorithm_class):
     # A job names the algorithm by its short name; the driver stamps the name, and the workers import its family.
@@ -159,7 +171,7 @@ def test_a_distillation_algorithm_is_a_built_in_name(objective, algorithm_class)
     assert algorithm_class.max_artifact_lag == 0
 
 
-@pytest.mark.parametrize("objective", ["sft", "slime_dataset", "sdft", "opd", "sdpo", "tttd", "openclawrl"])
+@pytest.mark.parametrize("objective", ["sft", "slime_dataset", "sdft", "opd", "opsd", "sdpo", "tttd", "openclawrl"])
 def test_a_built_in_family_stays_a_name(objective):
     family = resolve_objective(objective)
     assert loss_family_reference(family) == family.loss_family
