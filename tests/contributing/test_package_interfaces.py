@@ -11,6 +11,8 @@ import ast
 import importlib
 import inspect
 import pkgutil
+import subprocess
+import sys
 import typing
 from pathlib import Path
 
@@ -62,6 +64,7 @@ def test_the_packages_with_an_interface_are_the_expected_ones() -> None:
         "observability",
         "samples",
         "storage",
+        "storage/sql",
         "train",
         "train/slime_backend",
     ]
@@ -190,3 +193,13 @@ def test_an_interface_lists_each_error_of_the_modules_that_it_lists(path: Path) 
             if is_error and not name.startswith("_") and name not in module.__all__:
                 missing.append(f"{node.module}.{name}")
     assert missing == []
+
+
+@pytest.mark.parametrize(
+    "module", ["reef.core.interfaces", "reef.storage.interfaces", "reef.train.slime_backend.interfaces"]
+)
+def test_an_interface_that_a_training_image_imports_needs_no_sqlalchemy(module: str) -> None:
+    # A training image installs Reef without its dependencies and holds no SQLAlchemy. The SQL stores have an
+    # interface of their own, reef.storage.sql.interfaces, so the image can import the data formats.
+    code = f"import sys; sys.modules['sqlalchemy'] = None; import {module}"
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
