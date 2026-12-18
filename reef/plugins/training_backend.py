@@ -31,7 +31,19 @@ from reef.core.messages import Message
 from reef.core.snapshot import RootSource, SnapshotRef
 from reef.core.tasks.harbor import primary_reward
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
-from reef.core.trajectory.rendering import TeacherRequest, TokenizerChatTemplate, rendered_job_data, trained_turns
+from reef.core.trajectory.atif import CONVERSATION_FIELDS, atif_messages, exchange_messages, make_trajectory
+from reef.core.trajectory.index import trajectory_calls
+from reef.core.trajectory.payloads import atif_agent
+from reef.core.trajectory.rendering import (
+    TeacherRequest,
+    TokenizerChatTemplate,
+    flatten_content,
+    normalize_tool_call,
+    recorded_template_arguments,
+    rendered_job_data,
+    trained_turns,
+    trajectory_tools,
+)
 from reef.core.values import deep_merge
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import JobPayload, JobRequestSummary, JobSource
@@ -69,6 +81,7 @@ from reef.train.slime_backend.single_job import (
 )
 
 __all__ = [
+    "CONVERSATION_FIELDS",
     "JOB_DATA_PREFIX",
     "MANIFEST",
     "SAMPLES_FILE",
@@ -118,18 +131,27 @@ __all__ = [
     "TrainingComponentFactory",
     "TrainingDeployment",
     "TrainingJob",
+    "atif_agent",
+    "atif_messages",
     "deep_merge",
+    "exchange_messages",
+    "flatten_content",
     "job_data_key",
     "job_data_kind",
     "job_data_samples",
     "job_task_files",
+    "make_trajectory",
+    "normalize_tool_call",
     "objective_family",
     "primary_reward",
     "read_job_data",
+    "recorded_template_arguments",
     "rendered_job_data",
     "saved_rollout_id",
     "single_job_arguments",
     "start_single_job",
     "trained_turns",
+    "trajectory_calls",
+    "trajectory_tools",
     "write_job_data",
 ]
