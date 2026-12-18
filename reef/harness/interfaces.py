@@ -6,14 +6,32 @@ that the import below names. Reef's own code imports from there, not from here.
 
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError, RenderError
+from reef.harness.adapters.parts import PLACEHOLDER, TreeLayoutError
 from reef.harness.gateway import AgentGateway, ModelCalls
-from reef.harness.harbor.rollouts import ReefEvalLab, RolloutRow, TaskLab, TaskRolloutError, TaskRolloutRunner
+from reef.harness.harbor.agent import trial_directory
+from reef.harness.harbor.rollouts import (
+    ReefEvalLab,
+    RolloutRow,
+    TaskLab,
+    TaskRolloutError,
+    TaskRolloutRunner,
+    trial_exception_type,
+)
 from reef.harness.run_calls import RunCalls
-from reef.harness.runs.model_binding import ModelBinding, ModelBindingError
+from reef.harness.runs.model_binding import (
+    DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    ModelBinding,
+    ModelBindingError,
+)
+from reef.harness.runs.run import TaskRunError, TrajectoryKeepError, headless_argv, headless_env, write_rendered
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
 __all__ = [
+    "DEFAULT_CONTEXT_WINDOW",
+    "DEFAULT_MAX_OUTPUT_TOKENS",
+    "PLACEHOLDER",
     "AdapterDescriptor",
     "AgentGateway",
     "DescriptorError",
@@ -28,6 +46,14 @@ __all__ = [
     "TaskLab",
     "TaskRolloutError",
     "TaskRolloutRunner",
+    "TaskRunError",
+    "TrajectoryKeepError",
+    "TreeLayoutError",
     "get_adapter",
+    "headless_argv",
+    "headless_env",
     "render_tree",
+    "trial_directory",
+    "trial_exception_type",
+    "write_rendered",
 ]

@@ -7,6 +7,11 @@ that the import below names. Reef's own code imports from there, not from here.
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, attempt_scope
 from reef.execution.sandbox.agentenv.build import (
+    ALIAS_CONFLICT_TEXT,
+    BUILD_OUTPUT_TAIL_CHARS,
+    BUILD_POLL_INTERVAL_S,
+    DOCKERFILE_BUILD_VARIABLE,
+    TRANSIENT_STATUSES,
     AgentEnvBuildError,
     AgentEnvTemplates,
     AliasConflictError,
@@ -15,6 +20,7 @@ from reef.execution.sandbox.agentenv.build import (
     TemplateState,
     TransientBuildError,
     dockerfile_build,
+    dockerfile_sets_start_command,
     ensure_aenv_template,
 )
 from reef.execution.sandbox.agentenv.compose import (
@@ -35,6 +41,15 @@ from reef.execution.sandbox.agentenv.images import (
     start_prepared_image,
 )
 from reef.execution.sandbox.config import remote_executor
+from reef.execution.sandbox.e2b import (
+    SANDBOX_MAX_TIMEOUT_S,
+    E2BExecutor,
+    E2BSession,
+    KillOnTimeoutE2BEnvironment,
+    build_task_template,
+    ensure_template,
+)
+from reef.execution.sandbox.e2b.trial import TemplateNotPreparedError
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.process import (
@@ -44,6 +59,7 @@ from reef.execution.sandbox.process import (
     SandboxRequestError,
     SandboxUnavailableError,
 )
+from reef.execution.sandbox.remote import SANDBOX_MARGIN_S, TUNNEL_PORT_BASE, remote_root
 from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
 from reef.execution.workers import (
     SERVICE_NAMES,
@@ -57,11 +73,19 @@ from reef.execution.workers import (
 )
 
 __all__ = [
+    "ALIAS_CONFLICT_TEXT",
+    "BUILD_OUTPUT_TAIL_CHARS",
+    "BUILD_POLL_INTERVAL_S",
     "COMPOSE_FILE",
     "COMPOSE_VARIABLE",
     "CURRENT_PROCESS_SCOPE",
+    "DOCKERFILE_BUILD_VARIABLE",
     "HARBOR_E2B_ENVIRONMENT",
+    "SANDBOX_MARGIN_S",
+    "SANDBOX_MAX_TIMEOUT_S",
     "SERVICE_NAMES",
+    "TRANSIENT_STATUSES",
+    "TUNNEL_PORT_BASE",
     "AgentEnvBuildError",
     "AgentEnvTemplates",
     "AliasConflictError",
@@ -70,12 +94,15 @@ __all__ = [
     "ColdSandboxError",
     "ComposeStartError",
     "DockerfileBuild",
+    "E2BExecutor",
+    "E2BSession",
     "HandoffRecordError",
     "ImageNotFoundError",
     "ItemAttemptFailedError",
     "ItemDeferredError",
     "ItemFailedError",
     "ItemHandedBackError",
+    "KillOnTimeoutE2BEnvironment",
     "PreparedImageHost",
     "ProcessScope",
     "ProcessScopeClosedError",
@@ -91,16 +118,21 @@ __all__ = [
     "ServiceWorker",
     "TaskImages",
     "TemplateBuildDeferredError",
+    "TemplateNotPreparedError",
     "TemplateState",
     "TransientBuildError",
     "TransientStartError",
     "WorkerStoppedError",
     "attempt_scope",
+    "build_task_template",
     "compose_mode",
     "compose_project",
     "dockerfile_build",
+    "dockerfile_sets_start_command",
     "ensure_aenv_template",
+    "ensure_template",
     "is_missing_snapshot",
     "remote_executor",
+    "remote_root",
     "start_prepared_image",
 ]
