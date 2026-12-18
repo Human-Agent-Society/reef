@@ -88,6 +88,15 @@ package, to find the owner of a change.
   the same pull request and say so under Compatibility. To remove one, first
   move its users. `tests/contributing/test_package_interfaces.py` checks the
   shape of these modules.
+- `reef/plugins` is the catalog of the plugin kinds (RFC #2285): one module
+  for each kind, such as `data_store` or `inference_runtime`. A module lists
+  the base classes of the kind, the classes that their signatures name, the
+  errors, and the built-in classes. Its docstring says what Reef calls and
+  when, and ends with the line of its base classes. When you add a base
+  class for code outside Reef, add it to the module of its kind, or add a
+  kind, and run `.venv/bin/python .github/scripts/check_plugin_reference.py
+  --write`. `tests/contributing/test_plugin_kinds.py` checks the modules and
+  the page.
 - A file outside `reef/` names a Reef class in a `module:Class` reference
   through the interface of its package, such as
   `reef.samples.interfaces:SFTSamples`. This holds for the documents, the
