@@ -13,9 +13,6 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from reef.config.loading import DeployConfigError
-from reef.deploy.orchestrator import load_deployment
-
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TERMINAL = REPO_ROOT / "recipes" / "opsd" / "examples" / "terminal"
 PROSE = "Read the first error of the build before you change a file, then fix that one cause and build again. " * 4
@@ -203,21 +200,3 @@ def test_a_solved_task_whose_candidates_all_fail_gets_no_hint(hinter, tmp_path: 
     line = asyncio.run(hinter.hint_task("task_1", "http://engine-0", Runner([solved]), "m", arguments(tmp_path)))
     assert line["hint"] is None and line["attempts"] == 1 and line["rejected"] == ["error:OSError"] * 2
 
-
-def test_the_hinter_deployment_starts_only_the_engines_and_the_reef_server(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name, value in (
-        ("REEF_TOKEN", "test-token"),
-        ("OPSD_RUN_DIR", "/tmp/opsd-run"),
-        ("OPSD_HINTER_MODEL", "/models/hinter"),
-        ("OPSD_HINTER_GPUS", "8"),
-    ):
-        monkeypatch.setenv(name, value)
-    loaded = load_deployment(str(TERMINAL / "serve-hinter.yaml"), None)
-    names = [process["name"] for process in loaded.processes]
-    assert names == [f"hinter-{index}" for index in range(8)] + ["reef"]
-    engine = loaded.processes[3]
-    assert engine["resources"] == {"num_gpus": 1, "num_cpus": 1} and engine["endpoint"] == "http://{host}:30103"
-    assert "--tool-call-parser=qwen3_coder" in engine["command"] and "--reasoning-parser=qwen3" in engine["command"]
-    monkeypatch.delenv("OPSD_HINTER_MODEL")
-    with pytest.raises(DeployConfigError, match="OPSD_HINTER_MODEL"):
-        load_deployment(str(TERMINAL / "serve-hinter.yaml"), None)

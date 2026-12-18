@@ -645,38 +645,6 @@ The generator process, which writes, checks and runs Harbor tasks.
    ``generator.ready-timeout`` : integer : 60
        Seconds reef serve waits for the generator to answer.
 
-Hinter
-~~~~~~
-
-The hinter engines: a frozen model that a recipe's script asks for hints. No training job reads them.
-
-.. container:: config
-
-   ``hinter`` : object : unset
-       The hinter, as a JSON/YAML object. With this section, reef serve starts frozen model engines that a recipe's script asks for hints.
-
-**hinter.**
-
-.. container:: config
-
-   ``hinter.model-path`` : string : required
-       Hinter model: a Hugging Face model ID or a directory; frozen SGLang.
-
-   ``hinter.num-gpus`` : integer : 1
-       GPUs of all hinter engines together.
-
-   ``hinter.tensor-parallel-size`` : integer : 1
-       GPUs of one hinter engine. The section starts num-gpus / tensor-parallel-size engines.
-
-   ``hinter.port`` : integer : 30100
-       Port of the first hinter engine; engine N listens on port + N.
-
-   ``hinter.options`` : object : {}
-       Native SGLang options of each hinter engine.
-
-   ``hinter.ready-timeout`` : integer : 1800
-       Seconds reef serve waits for each hinter engine to load its model.
-
 Executors
 ~~~~~~~~~
 

@@ -1,6 +1,7 @@
-"""The hints of OPSD on terminal tasks: the deployment's hinter solves each task, then writes a hint from its attempt.
+"""The hints of OPSD on terminal tasks: the hinter solves each task, then writes a hint from its attempt.
 
-Run it before any training, against the engines that ``serve-hinter.yaml`` beside this file starts:
+Run it before any training, against the engines that ``serve_hinter.sh`` beside this file starts, or any other
+OpenAI-compatible endpoints of a stronger model:
 
     python recipes/opsd/examples/terminal/hint_tasks.py --tasks-root <task directories> \\
         --task-list <names, one a line> --hinter-url http://127.0.0.1:30100 http://127.0.0.1:30101 \\

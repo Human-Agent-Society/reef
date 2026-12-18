@@ -41,8 +41,6 @@ def example_paths():
         "OPSD_RUN_DIR": os.environ.get("OPSD_RUN_DIR") or "/tmp/reef-opsd",
         "OPSD_ROLLOUT_GPUS": os.environ.get("OPSD_ROLLOUT_GPUS") or "1",
         "OPSD_GPUS": os.environ.get("OPSD_GPUS") or "2",
-        "OPSD_HINTER_MODEL": os.environ.get("OPSD_HINTER_MODEL") or "/tmp/reef-hinter-model",
-        "OPSD_HINTER_GPUS": os.environ.get("OPSD_HINTER_GPUS") or "1",
     }
 
 

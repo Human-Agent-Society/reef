@@ -50,7 +50,6 @@ DEPLOYMENT_SECTIONS = frozenset(
         "execution",
         "executors",
         "generator",
-        "hinter",
         "task_import",
         "observability",
         "harness",

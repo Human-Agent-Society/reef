@@ -38,11 +38,11 @@ each task with mini-swe-agent, without a hint, and the task's own tests score th
 calls is one sample, and every reply of it trains. Each step trains 16 failed and 16 solved attempts.
 
 You bring the task directories and a file of task names. The example needs Docker for the task containers and the
-`mini-swe-agent` package, version 2. It runs in two stages, and each stage has its own deployment file, so each
-can use every GPU of the host.
+`mini-swe-agent` package, version 2. It runs in two stages, one after the other, so each can use every GPU of the host.
 
-**Stage 1: the hinter writes the hints.** The `hinter` section of `serve-hinter.yaml` starts one engine of the
-hint model on each GPU. `hint_tasks.py` lets the hinter attempt each task as the student will, and then asks it for
+**Stage 1: the hinter writes the hints.** Reef does not run in this stage. `serve_hinter.sh` starts one SGLang
+engine of the hint model on each GPU; any OpenAI-compatible endpoint of a stronger model works as well. Start
+`hint_tasks.py` when `/health` of each engine answers. `hint_tasks.py` lets the hinter attempt each task as the student will, and then asks it for
 a hint from its own solved attempt. A hint is prose: the check refuses a code block and any line of the attempt's
 commands. A task that the hinter does not solve gets no hint and does not train.
 
@@ -50,13 +50,13 @@ commands. A task that the hinter does not solve gets no hint and does not train.
 export OPSD_RUN_DIR=<a directory for the run>
 export OPSD_HINTER_MODEL=~/models/Qwen3.6-27B OPSD_HINTER_GPUS=2
 cd recipes/opsd/examples/terminal
-reef serve -c serve-hinter.yaml
+./serve_hinter.sh &
 python hint_tasks.py --tasks-root <task directories> --task-list <names> \
     --hinter-url http://127.0.0.1:30100 http://127.0.0.1:30101 \
     --work-dir $OPSD_RUN_DIR/hints --out $OPSD_RUN_DIR/hints.json
 ```
 
-Stop that deployment before the next one starts.
+Stop the engines before the deployment of stage 2 starts.
 
 **Stage 2: the student trains.** No hinter runs in this stage. `run.py` reads the hints of stage 1, and the hint of
 a task reaches only the teacher of a failed attempt at it.
@@ -69,8 +69,9 @@ python run.py --tasks-root <task directories> --task-list <names> --hints $OPSD_
     --work-dir $OPSD_RUN_DIR/run
 ```
 
-The hinter is not Reef's `teacher` section. Every distillation job of a deployment reads the teacher engine. No
-job reads a hinter: the teacher of OPSD is the student's own weights, and the hinter only writes text.
+The hinter is not Reef's `teacher` section, and no part of Reef starts or calls it. Every distillation job of a
+deployment reads the teacher engine. No job reads a hinter: the teacher of OPSD is the student's own weights, and
+the hinter only writes text.
 
 A chat template can leave the thinking of earlier turns out of a later prompt. Qwen3.5's template does so after
 each new user message, such as the agent's note about a wrong tool call. Such an attempt is not one sequence, and
@@ -190,7 +191,7 @@ opsd/
       write_hints.py     before training: a stronger model solves each task and writes its hint
       client.py          the loop: attempt, score, report with the hint, wait for the new version
     terminal/
-      serve-hinter.yaml  stage 1: the engines of the hinter, and nothing else
+      serve_hinter.sh    stage 1: the engines of the hinter, without Reef
       hint_tasks.py      stage 1: the hinter attempts each task and writes its hint
       serve.yaml         stage 2: one GPU trains, and the others serve the attempts
       recipe.yaml        whole attempts as samples, the hint after the task, jobs on request
@@ -200,8 +201,6 @@ opsd/
 
 The code ships with Reef, one file for each service that runs a part:
 
-- [`reef/deploy/hinter.py`](../../reef/deploy/hinter.py): deployment, the `hinter` section: the engines of the
-  hint model, which `reef serve` starts and stops.
 - [`reef/samples/distill.py`](../../reef/samples/distill.py): samples service, `HintSamples`.
 - [`reef/train/slime_backend/objectives/opsd/algorithm.py`](../../reef/train/slime_backend/objectives/opsd/algorithm.py):
   training service: every job trains; OPSD's settings; a sample's row holds its teacher sequence and its weight.
@@ -211,5 +210,4 @@ The code ships with Reef, one file for each service that runs a part:
 
 The tests are in [`tests/slime_backend/test_opsd_pipeline.py`](../../tests/slime_backend/test_opsd_pipeline.py),
 [`tests/slime_backend/test_opsd_worker.py`](../../tests/slime_backend/test_opsd_worker.py) and, for the example,
-[`tests/recipes/opsd/`](../../tests/recipes/opsd/). The `hinter` section's tests are in
-[`tests/deploy/test_hinter_deploy.py`](../../tests/deploy/test_hinter_deploy.py).
+[`tests/recipes/opsd/`](../../tests/recipes/opsd/).
