@@ -98,6 +98,8 @@ run:
   task:
     # "--" ends the options: an instruction that starts with "-" is the message, not an option.
     argv: ["run", "--format", "json", "--auto", "--", "{task}"]
+    # opencode run --continue goes on with the last session of its data directory.
+    resume_argv: ["run", "--continue", "--format", "json", "--auto", "--", "{task}"]
     # opencode run takes its message from stdin when the message argument is absent, and a Harbor run hands the
     # instruction that way: an instruction over 128 KiB is longer than Linux lets one argument be.
     stdin: true

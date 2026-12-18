@@ -12,10 +12,10 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from tests.support.harness_render import descriptor_data, write_descriptor
 
 from reef.core.model_metadata import ModelMetadata
+from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import BUILTIN_ADAPTERS, available_adapters, get_adapter
 from reef.harness.adapters.codex.render import bundled_model_catalog
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
@@ -23,6 +23,7 @@ from reef.harness.adapters.descriptor import AdapterDescriptor, AdapterRenderer,
 from reef.harness.adapters.hermes.render import DEFAULT_IDENTITY
 from reef.harness.adapters.opencode.render import read_frontmatter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError
+from reef.harness.runs.run import headless_argv
 from reef.harness.tree import HarnessTree, RenderError, render_tree, validate_tree
 
 GOLDENS = Path(__file__).parent / "data" / "harness_goldens"
@@ -1200,6 +1201,26 @@ def test_opencodes_install_adds_rg_from_the_static_build_of_the_containers_cpu()
     assert install.commands == {
         "rg": "lib/node_modules/@vscode/ripgrep/node_modules/@vscode/ripgrep-linux-{cpu}/bin/rg"
     }
+
+
+def test_opencode_alone_of_the_bundled_adapters_declares_how_to_continue_a_session(tmp_path) -> None:
+    assert [name for name in BUILTIN_ADAPTERS if get_adapter(name).resume_argv] == ["opencode"]
+    opencode = get_adapter("opencode")
+    first = headless_argv(opencode, "opencode", "go on", tmp_path)
+    again = headless_argv(opencode, "opencode", "go on", tmp_path, resume=True)
+    assert again == [*first[:2], "--continue", *first[2:]]
+    with pytest.raises(ProgramLaunchError, match="adapter 'claude' cannot continue a session"):
+        headless_argv(get_adapter("claude"), "claude", "go on", tmp_path, resume=True)
+
+
+def test_a_resume_invocation_of_an_agent_that_reads_stdin_has_the_task_in_tokens_of_its_own(tmp_path) -> None:
+    data = descriptor_data("opencode")
+    data["run"]["task"]["resume_argv"] = ["run", "--continue", "task: {task}"]
+    with pytest.raises(DescriptorError, match="'stdin' needs an instruction in resume_argv tokens that are"):
+        load_descriptor(write_descriptor(tmp_path, data))
+    data["run"]["task"]["resume_argv"] = "run --continue"
+    with pytest.raises(DescriptorError, match="run task 'resume_argv' must be a list of non-empty strings"):
+        load_descriptor(write_descriptor(tmp_path, data))
 
 
 def test_opencode_alone_of_the_bundled_adapters_reads_its_task_from_stdin() -> None:

@@ -133,10 +133,21 @@ def headless_env(descriptor: AdapterDescriptor, root: Path) -> dict[str, str]:
     return env
 
 
-def headless_argv(descriptor: AdapterDescriptor, binary: str, task: str, root: Path) -> list[str]:
+def headless_argv(
+    descriptor: AdapterDescriptor, binary: str, task: str, root: Path, *, resume: bool = False
+) -> list[str]:
     """The descriptor's headless invocation of ``binary``, with ``task`` in its ``{task}`` slots and ``root``,
-    the run root, in its ``{root}`` slots, such as the path of the plugin a flag loads."""
-    return [binary, *(token.replace("{root}", str(root)).replace("{task}", task) for token in descriptor.argv)]
+    the run root, in its ``{root}`` slots, such as the path of the plugin a flag loads.
+
+    With ``resume`` the invocation continues the agent's last session in ``root`` (the descriptor's
+    ``resume_argv``). ``ProgramLaunchError`` when the adapter declares no such invocation."""
+    if resume:
+        if not descriptor.resume_argv:
+            raise ProgramLaunchError(f"adapter {descriptor.name!r} cannot continue a session: it has no resume_argv")
+        template = descriptor.resume_argv
+    else:
+        template = descriptor.argv
+    return [binary, *(token.replace("{root}", str(root)).replace("{task}", task) for token in template)]
 
 
 def write_rendered(descriptor: AdapterDescriptor, files: Mapping[str, str], directory: Path, root: str) -> None:
