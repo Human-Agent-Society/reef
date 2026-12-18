@@ -5,7 +5,7 @@ that the import below names. Reef's own code imports from there, not from here.
 """
 
 from reef.storage.coordination.store import instance_id
-from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.data.item_kinds import TASK_PARTITION_PREFIX, TaskFilesReference, copied_record, task_partition
 from reef.storage.data.items import (
     DeletedItem,
@@ -14,6 +14,7 @@ from reef.storage.data.items import (
     ItemNotFoundError,
     ItemUse,
     NewItem,
+    ScenarioArchivedError,
     StoredItem,
 )
 from reef.storage.data.job_data import (
@@ -30,10 +31,10 @@ from reef.storage.data.job_data import (
 )
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, SegmentStore, directory_key
-from reef.storage.data.sets import ScenarioHold, StoredSet, held_sets
+from reef.storage.data.sets import ScenarioHold, SetNotFoundError, StoredSet, held_sets
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
-from reef.storage.data.task_collections import TaskCollection
+from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection
 from reef.storage.data.tasks import (
     MAX_TASK_FILE_BYTES,
     MAX_TASK_FILES,
@@ -41,7 +42,9 @@ from reef.storage.data.tasks import (
     LocalTaskFileStore,
     StoredTask,
     TaskCandidate,
+    TaskConflictError,
     TaskDirectoryDigest,
+    TaskFilesNotFoundError,
     TaskFileStore,
     TaskReads,
     TaskStorage,
@@ -53,7 +56,7 @@ from reef.storage.data.tasks import (
     task_limit_errors,
 )
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
+from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, CommitSnapshots
 from reef.storage.scenario.data_service import (
     DataServiceCredentials,
     DataServiceReads,
@@ -61,9 +64,15 @@ from reef.storage.scenario.data_service import (
     ServiceTaskReads,
     ServiceTaskStoreReads,
 )
-from reef.storage.scenario.evaluations import EvaluationRecipeCall, EvaluationStore, StoredEvaluation
+from reef.storage.scenario.evaluations import (
+    EvaluationRecipeCall,
+    EvaluationStartConflictError,
+    EvaluationStateConflictError,
+    EvaluationStore,
+    StoredEvaluation,
+)
 from reef.storage.scenario.record_items import RunCallStore, run_session_trajectories
-from reef.storage.scenario.records import AppendResult, RecordStore, StoredRecord
+from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 from reef.storage.scenario.samples import (
     ListedSample,
     SampleListing,
@@ -72,7 +81,7 @@ from reef.storage.scenario.samples import (
     TrainerSamples,
     TrainingState,
 )
-from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
+from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore, ScenarioStoreConflictError
 
 __all__ = [
     "JOB_DATA_PREFIX",
@@ -82,6 +91,8 @@ __all__ = [
     "SAMPLES_FILE",
     "TASK_PARTITION_PREFIX",
     "AppendResult",
+    "CollectionNotFoundError",
+    "CommitHistoryError",
     "CommitRecord",
     "CommitSnapshots",
     "DataServiceCredentials",
@@ -89,6 +100,8 @@ __all__ = [
     "DataStore",
     "DeletedItem",
     "EvaluationRecipeCall",
+    "EvaluationStartConflictError",
+    "EvaluationStateConflictError",
     "EvaluationStore",
     "GenerationState",
     "ItemConflictError",
@@ -101,15 +114,18 @@ __all__ = [
     "LocalJobData",
     "LocalTaskFileStore",
     "NewItem",
+    "RecordConflictError",
     "RecordStore",
     "RunCallStore",
     "SampleBatches",
     "SampleListing",
     "SampleStore",
+    "ScenarioArchivedError",
     "ScenarioHold",
     "ScenarioSettings",
     "ScenarioStorage",
     "ScenarioStore",
+    "ScenarioStoreConflictError",
     "ScenarioUses",
     "SegmentLine",
     "SegmentNotFoundError",
@@ -117,6 +133,7 @@ __all__ = [
     "ServiceSampleListing",
     "ServiceTaskReads",
     "ServiceTaskStoreReads",
+    "SetNotFoundError",
     "StoredEvaluation",
     "StoredItem",
     "StoredRecord",
@@ -125,8 +142,10 @@ __all__ = [
     "StoredTask",
     "TaskCandidate",
     "TaskCollection",
+    "TaskConflictError",
     "TaskDirectoryDigest",
     "TaskFileStore",
+    "TaskFilesNotFoundError",
     "TaskFilesReference",
     "TaskReads",
     "TaskStorage",
@@ -136,6 +155,7 @@ __all__ = [
     "TrainerSamples",
     "TrainingJob",
     "TrainingState",
+    "WorkConflictError",
     "WorkLeaseLostError",
     "WorkQueue",
     "copied_record",

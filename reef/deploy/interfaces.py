@@ -5,7 +5,7 @@ that the import below names. Reef's own code imports from there, not from here.
 """
 
 from reef.deploy import build_app, build_dispatcher
-from reef.deploy.orchestrator import load_service_settings
+from reef.deploy.orchestrator import DeployStartupError, load_service_settings
 from reef.deploy.server.startup import (
     build_artifact_backend,
     build_data_store,
@@ -14,6 +14,7 @@ from reef.deploy.server.startup import (
 )
 
 __all__ = [
+    "DeployStartupError",
     "build_app",
     "build_artifact_backend",
     "build_data_store",

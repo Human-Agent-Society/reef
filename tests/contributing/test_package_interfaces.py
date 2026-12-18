@@ -170,3 +170,20 @@ def test_code_outside_reef_can_import_each_class_that_a_listed_base_class_names(
                 missing.add(f"{named.__module__}.{named.__name__} (named by {cls.__name__})")
             bases.append(named)
     assert sorted(missing) == []
+
+
+@pytest.mark.parametrize("path", INTERFACES, ids=_module_name)
+def test_an_interface_lists_each_error_of_the_modules_that_it_lists(path: Path) -> None:
+    # Code outside Reef must raise or catch the exact error class that Reef handles. So when an interface lists a
+    # name of a module, it lists each public error class that the module defines.
+    module = importlib.import_module(_module_name(path))
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    missing = []
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom) or node.module is None:
+            continue
+        for name, value in vars(importlib.import_module(node.module)).items():
+            is_error = inspect.isclass(value) and issubclass(value, BaseException) and value.__module__ == node.module
+            if is_error and not name.startswith("_") and name not in module.__all__:
+                missing.append(f"{node.module}.{name}")
+    assert missing == []

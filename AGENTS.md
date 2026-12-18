@@ -81,7 +81,8 @@ package, to find the owner of a change.
   imports from these modules and from `reef.protocol` only. Define each name
   in its own module and list it in the `interfaces.py` of the same package.
   When a listed abstract class names another Reef class in a signature, list
-  that class too.
+  that class too. List each public error class of a module that has a listed
+  name.
   Reef's own code imports from the defining module, never from an
   `interfaces.py`. To move or rename a listed name, change its line there in
   the same pull request and say so under Compatibility. To remove one, first

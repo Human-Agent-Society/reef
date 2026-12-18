@@ -6,6 +6,7 @@ that the import below names. Reef's own code imports from there, not from here.
 
 from reef.train.component import (
     JobCheckPendingError,
+    JobFailedWithMetricsError,
     ScenarioRoot,
     TrainingBackendFacts,
     TrainingComponent,
@@ -17,6 +18,7 @@ from reef.train.jobs.base import Jobs, JobsSettings
 __all__ = [
     "InProcessTrainingDeployment",
     "JobCheckPendingError",
+    "JobFailedWithMetricsError",
     "Jobs",
     "JobsSettings",
     "ScenarioRoot",
