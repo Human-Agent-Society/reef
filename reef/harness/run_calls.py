@@ -28,6 +28,8 @@ class CallWriters:
     Purpose: the code that runs many sessions at once makes one, gives it to the ``RunCalls`` of each session, and
     closes it at the end of the run. The store is then used by ``threads`` threads, however many sessions run: each
     write takes a connection of the store's pool.
+    Close each session before the writers: a session keeps no call that it captures after the writers are closed,
+    and logs how many.
     """
 
     def __init__(self, threads: int = RUN_CALL_WRITERS) -> None:
