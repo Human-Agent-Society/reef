@@ -6,13 +6,11 @@ that the import below names. Reef's own code imports from there, not from here.
 
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.storage.sql.setup import postgres_url
 
 __all__ = [
     "PostgresDataStore",
     "SQLiteDataStore",
-    "SQLiteScenarioStorage",
     "memory_coordination",
     "open_coordination",
     "postgres_url",

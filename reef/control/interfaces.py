@@ -5,15 +5,8 @@ that the import below names. Reef's own code imports from there, not from here.
 """
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.data import KINDS, MAX_ITEMS_PER_CREATE, DataAccess, DataStoreUnavailableError
-from reef.control.operations.data_transfer import (
-    ArchiveWriter,
-    ArchiveWriters,
-    FileWriter,
-    S3Writer,
-    start_transfer,
-    transfer_json,
-)
+from reef.control.operations.data import KINDS, MAX_ITEMS_PER_CREATE, DataStoreUnavailableError
+from reef.control.operations.data_transfer import ArchiveWriter, ArchiveWriters, FileWriter, S3Writer, transfer_json
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.recipe_calls import TrajectoryProcessor
@@ -95,7 +88,6 @@ __all__ = [
     "CallModel",
     "CompositeRecipe",
     "ControlQueries",
-    "DataAccess",
     "DataStoreUnavailableError",
     "DeletedScenarioFollower",
     "Directed",
@@ -158,6 +150,5 @@ __all__ = [
     "recipe_host",
     "recipe_sources",
     "source_digest",
-    "start_transfer",
     "transfer_json",
 ]
