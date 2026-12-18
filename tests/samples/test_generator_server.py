@@ -589,6 +589,12 @@ def test_a_rollout_job_runs_the_arm_with_its_files_and_comes_back_as_rollouts(tm
                 extra_instruction_files=("solution/missing.txt",),
                 tags={},
             )
+        # The rollout returns the text of each file, so a caller names only files of the task.
+        for outside in ("../../outside.txt", "/etc/hosts"):
+            with pytest.raises(GeneratorError, match="must be inside the task"):
+                await generator.run_rollouts(
+                    written.path, scenario="spade", arm="hint", count=1, extra_instruction_files=(outside,), tags={}
+                )
         for tags, message in (
             ({"arm": "plain"}, "may not name 'arm'"),
             ({"task": "other"}, "rollout runner's own tag"),

@@ -248,7 +248,7 @@ def test_a_scored_rollout_is_reported_against_its_receipts(reef: StandInReef, tm
     call = lab.calls[0]
     assert call["task_path"] == task_path and call["key"] == ran.rollout_id
     assert call["tags"] == {"task": "t1", "rollout": ran.rollout_id, "arm": "hint"}
-    assert call["overrides"] == {"environment": {"type": "docker"}, "extra_instruction_paths": [str(hint)]}
+    assert call["overrides"] == {"environment": {"type": "docker"}, "extra_instructions": ["Count with ls | wc -l.\n"]}
     agent = call["agent"]
     assert agent["name"] == "terminus-2" and agent["model_name"] == "openai/qwen3.8:27b"
     assert agent["kwargs"]["api_base"].startswith("http://127.0.0.1:") and agent["kwargs"]["api_base"].endswith("/v1")
@@ -288,10 +288,9 @@ def test_a_task_gives_its_own_extra_instructions_after_those_of_the_runner(reef:
     lab = StandInLab({"reward": 1.0})
     ran = runner(reef, tmp_path, lab, extra_instruction_paths=[for_all_tasks]).run(task_path)
 
-    assert lab.calls[0]["overrides"]["extra_instruction_paths"] == [
-        str(for_all_tasks),
-        str(task_path / "extra_instructions.md"),
-    ]
+    # Harbor gets the texts that the runner read, so the rollout records what its agent received.
+    assert lab.calls[0]["overrides"]["extra_instructions"] == ["Answer in English.", "Read the lock file first."]
+    assert "extra_instruction_paths" not in lab.calls[0]["overrides"]
     assert ran.extra_instructions == ("Answer in English.", "Read the lock file first.")
 
     plain = tmp_path / "tasks" / "t2"

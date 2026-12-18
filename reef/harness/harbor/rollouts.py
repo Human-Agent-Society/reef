@@ -305,8 +305,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
 
     Each trial's agent gets the task's instruction, then the content of each file of ``extra_instruction_paths``,
     then the content of the task's own ``extra_instructions.md`` when the task directory has one, with a blank line
-    between them. The rollout holds these added texts (``TaskRollout.extra_instructions``). A file that is empty or
-    is not UTF-8 text fails the rollout's run with ``TaskRolloutError``.
+    between them. The runner reads each file once for a rollout and gives the texts to Harbor, so the rollout holds
+    the texts that its agent received (``TaskRollout.extra_instructions``). A file that is empty or is not UTF-8
+    text fails the rollout's run with ``TaskRolloutError``.
     """
 
     def __init__(
@@ -536,8 +537,10 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             # The environment config reads the agent's own time limits, so a cloud sandbox lives for them. They are
             # numbers, which bound_agent leaves as they are, so the task's build gets the same config.
             overrides: dict[str, object] = {"environment": self.trial_environment(task_path)}
-            if extra_instruction_paths:
-                overrides["extra_instruction_paths"] = [str(path) for path in extra_instruction_paths]
+            # Harbor gets the texts that this read, not the paths: the rollout records what the agent received, also
+            # when a file changes after the read.
+            if extra_instructions:
+                overrides["extra_instructions"] = list(extra_instructions)
             row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
         finally:
             turns = proxy.drain()

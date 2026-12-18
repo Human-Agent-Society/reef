@@ -672,7 +672,13 @@ class GeneratorServer:
             extra = body.get("extra_instruction_files", [])
             if not isinstance(extra, list) or any(not isinstance(item, str) or not item for item in extra):
                 raise WireError("extra_instruction_files must be a list of paths relative to the task")
-            extra_paths = tuple(task_path / item for item in extra)
+            extra_paths = tuple((task_path / item).resolve() for item in extra)
+            # The rollout returns the text of each file, so a file outside the task is not the caller's to read.
+            outside = [
+                item for item, path in zip(extra, extra_paths, strict=True) if not path.is_relative_to(task_path)
+            ]
+            if outside:
+                raise WireError(f"extra instruction files must be inside the task: {', '.join(outside)}")
             missing = [str(path) for path in extra_paths if not path.is_file()]
             if missing:
                 raise WireError(f"extra instruction files do not exist: {', '.join(missing)}")
