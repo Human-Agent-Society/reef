@@ -49,6 +49,7 @@ from reef.execution.sandbox.e2b import (
     build_task_template,
     ensure_template,
 )
+from reef.execution.sandbox.e2b.trial import TemplateNotPreparedError
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.process import (
@@ -117,6 +118,7 @@ __all__ = [
     "ServiceWorker",
     "TaskImages",
     "TemplateBuildDeferredError",
+    "TemplateNotPreparedError",
     "TemplateState",
     "TransientBuildError",
     "TransientStartError",

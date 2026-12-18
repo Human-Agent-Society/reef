@@ -4,9 +4,10 @@ Code outside Reef imports from this module and from ``reef.protocol`` only. Each
 that the import below names. Reef's own code imports from there, not from here.
 """
 
-from reef.data.worker import DataExport, DataWorker
+from reef.data.worker import DataExport, DataWorker, data_jobs
 
 __all__ = [
     "DataExport",
     "DataWorker",
+    "data_jobs",
 ]
