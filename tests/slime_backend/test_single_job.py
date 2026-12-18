@@ -1,0 +1,83 @@
+"""One Slime job in a process that no Reef service starts: the paths of its save root and the start of its runner."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+from reef.train.slime_backend import single_job
+from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    MEGATRON_TRACKER,
+    checkpoint_record_path,
+    megatron_iteration_path,
+)
+from reef.train.slime_backend.single_job import SaveRoot
+
+
+@pytest.mark.unit
+def test_a_save_root_names_the_paths_that_the_backend_writes(tmp_path: Path) -> None:
+    save = SaveRoot.of_options(str(tmp_path / "hf" / "{rollout_id}"), str(tmp_path / "megatron"))
+    assert (save.root, save.megatron_root) == (tmp_path.resolve(), tmp_path / "megatron")
+    assert save.base_start == save.root / "reef-starts" / "base"
+    assert save.rollout_start(7) == save.root / "reef-starts" / "rollout_7"
+    assert save.job_directory("a-job") == save.root / "reef-jobs" / "a-job"
+    assert save.megatron_checkpoint(7) == megatron_iteration_path(tmp_path / "megatron", 7)
+    assert save.megatron_tracker == tmp_path / "megatron" / MEGATRON_TRACKER
+    assert save.checkpoint_record(7) == checkpoint_record_path(save.root, 7)
+
+
+@pytest.mark.unit
+def test_the_base_start_continues_no_rollout(tmp_path: Path) -> None:
+    save = SaveRoot(tmp_path, tmp_path / "megatron")
+    assert save.write_base_start() == save.base_start
+    assert single_job.saved_rollout_id(save.base_start) is None
+
+
+@pytest.mark.unit
+def test_an_objective_names_its_loss_family() -> None:
+    assert single_job.objective_family("slime_dataset") != single_job.objective_family("sft")
+    with pytest.raises(ValueError):
+        single_job.objective_family("no-such-objective")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rolls_out", [True, False])
+def test_the_runner_of_a_job_starts_engines_only_for_a_job_that_rolls_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rolls_out: bool
+) -> None:
+    # The component needs Ray and Slime, so a module of its three names stands in for it.
+    component = ModuleType("reef.train.slime_backend.component")
+    component.NO_ROLLOUT_ENGINES = "--rollout-num-gpus=0"  # type: ignore[attr-defined]
+    component.SlimeSettings = lambda **settings: settings  # type: ignore[attr-defined]
+    started = {}
+
+    def start_slime_runner(settings, job, directory, *, serving):
+        started.update(settings=settings, job=job, directory=directory, serving=serving)
+        return "the runner"
+
+    component.start_slime_runner = start_slime_runner  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, component.__name__, component)
+    save = SaveRoot(tmp_path, tmp_path / "megatron")
+    job = SimpleNamespace(job_id="a-job")
+    runner = single_job.start_single_job(
+        job,  # type: ignore[arg-type]
+        ["--lr", "1e-5"],
+        save,
+        rolls_out=rolls_out,
+        ray_address="127.0.0.1:6379",
+        namespace="reef",
+        train_timeout_seconds=60.0,
+    )
+    assert runner == "the runner"
+    assert (started["job"], started["directory"], started["serving"]) == (job, save.job_directory("a-job"), rolls_out)
+    arguments = ("--lr", "1e-5") if rolls_out else ("--lr", "1e-5", "--rollout-num-gpus=0")
+    assert started["settings"] == {
+        "arguments": arguments,
+        "execution": {"execution": {"training": "ray"}},
+        "ray_address": "127.0.0.1:6379",
+        "namespace": "reef",
+        "train_timeout_s": 60.0,
+    }

@@ -1,0 +1,133 @@
+"""One job of the Slime backend in a process that no Reef service starts, such as the container of a job launcher.
+
+Such a process has no training component. It gives Slime its options, keeps the files of the job under one save
+root, and starts the job's runner itself. This module is what it needs from the backend:
+
+- ``SaveRoot`` says where the backend keeps its starts, its jobs, its Megatron checkpoints and its checkpoint
+  records, so that the process can copy and restore them.
+- ``objective_family`` names the loss family of a job's objective.
+- ``start_single_job`` starts the runner of the job.
+
+Importing this module needs neither Ray nor Slime. ``start_single_job`` imports the component, which needs both,
+when it runs.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from reef.storage.data.training_job import TrainingJob
+from reef.train.local_jobs import LocalJobComponent
+from reef.train.slime_backend.checkpoints import SlimeStart
+from reef.train.slime_backend.dataset import save_root
+from reef.train.slime_backend.launch import OptionValue, slime_arguments
+from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    MEGATRON_TRACKER,
+    checkpoint_record_path,
+    megatron_iteration_path,
+)
+
+#: The directory of the starts under a save root, and the name of the start that holds the startup weights.
+STARTS_DIRECTORY = "reef-starts"
+BASE_START = "base"
+#: The directory of the jobs under a save root.
+JOBS_DIRECTORY = "reef-jobs"
+
+
+def objective_family(objective: str) -> str:
+    """The name or reference of the loss family of the algorithm that ``objective`` names.
+
+    ``ValueError`` when ``objective`` names no algorithm.
+    """
+    return resolve_objective(objective).loss_family
+
+
+@dataclass(frozen=True)
+class SaveRoot:
+    """The directories of one save root of the Slime backend.
+
+    Values: ``root`` is the save root, the directory two levels above the Hugging Face checkpoint template
+    ``<root>/hf/{rollout_id}``. ``megatron_root`` is the directory of the Megatron checkpoints, which the Slime
+    options ``load`` and ``save`` name.
+    Purpose: a process that runs one job reads the paths from it to copy a rollout's files out of the save root and
+    to put them back before a later job. The backend's own component writes the same paths.
+    """
+
+    root: Path
+    megatron_root: Path
+
+    @classmethod
+    def of_options(cls, save_hf: str, megatron_root: str) -> SaveRoot:
+        """The save root of the Slime options ``save-hf``, a checkpoint template, and ``save``."""
+        return cls(save_root(save_hf), Path(megatron_root))
+
+    @property
+    def base_start(self) -> Path:
+        """The start of the startup weights."""
+        return self.root / STARTS_DIRECTORY / BASE_START
+
+    def rollout_start(self, rollout_id: int) -> Path:
+        """The start that continues the saved rollout ``rollout_id``."""
+        return self.root / STARTS_DIRECTORY / f"rollout_{rollout_id}"
+
+    def job_directory(self, job_id: str) -> Path:
+        """The directory of the job ``job_id``."""
+        return self.root / JOBS_DIRECTORY / job_id
+
+    def megatron_checkpoint(self, rollout_id: int) -> Path:
+        """The Megatron checkpoint of the saved rollout ``rollout_id``."""
+        return megatron_iteration_path(self.megatron_root, rollout_id)
+
+    @property
+    def megatron_tracker(self) -> Path:
+        """The file in which Megatron names its latest checkpoint, as the decimal rollout ID."""
+        return self.megatron_root / MEGATRON_TRACKER
+
+    def checkpoint_record(self, rollout_id: int) -> Path:
+        """The backend's record of the saved rollout ``rollout_id``."""
+        return checkpoint_record_path(self.root, rollout_id)
+
+    def write_base_start(self) -> Path:
+        """Write the start of the startup weights, which a first job continues, and return it."""
+        SlimeStart(None, None, {}, None).write(self.base_start)
+        return self.base_start
+
+
+def saved_rollout_id(start: Path) -> int | None:
+    """The rollout whose checkpoint the start directory ``start`` continues, or None for the startup weights."""
+    return SlimeStart.read(start).rollout_id
+
+
+def single_job_arguments(model_path: str, options: dict[str, OptionValue]) -> list[str]:
+    """The Slime arguments of a job on the model at ``model_path``, with the Slime ``options`` of the process."""
+    return slime_arguments({"model_path": model_path, "training_backend_options": options})
+
+
+def start_single_job(
+    job: TrainingJob,
+    arguments: list[str],
+    save: SaveRoot,
+    *,
+    rolls_out: bool,
+    ray_address: str,
+    namespace: str,
+    train_timeout_seconds: float,
+) -> LocalJobComponent:
+    """Start the workers of ``job`` on the Ray cluster at ``ray_address`` and return its runner.
+
+    ``arguments`` are ``single_job_arguments``. With ``rolls_out`` the job uses Slime's own rollout loop, and the
+    runner starts the rollout engines that the arguments give GPUs. Without it the job trains samples, and the
+    runner starts no engine. The caller drives the runner with ``start_jobs``, ``submit``, ``status`` and ``close``.
+    """
+    from reef.train.slime_backend.component import NO_ROLLOUT_ENGINES, SlimeSettings, start_slime_runner
+
+    settings = SlimeSettings(
+        arguments=tuple(arguments) if rolls_out else (*arguments, NO_ROLLOUT_ENGINES),
+        execution={"execution": {"training": "ray"}},
+        ray_address=ray_address,
+        namespace=namespace,
+        train_timeout_s=train_timeout_seconds,
+    )
+    return start_slime_runner(settings, job, save.job_directory(job.job_id), serving=rolls_out)
