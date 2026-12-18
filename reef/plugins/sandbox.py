@@ -1,8 +1,9 @@
 """The sandboxes of a rollout: how a deployment tracks them and takes them over when a worker stops.
 
-A rollout runs its agent and its task in sandboxes of a provider. ``SandboxHandoff`` lets a deployment follow the
-sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them when the worker that ran the
-attempt is gone.
+A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an
+``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that
+its docstring names. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout
+(``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone.
 
 The base classes of this kind: ``AttemptSandboxes``, ``SandboxHandoff``, ``PreparedImageHost``.
 """
@@ -22,17 +23,25 @@ from reef.execution.sandbox.agentenv.images import (
     ColdSandbox,
     ColdSandboxError,
     PreparedImageHost,
-    SandboxCreateError,
     is_capacity_refusal,
     is_missing_snapshot,
 )
+from reef.execution.sandbox.agentenv.trial import KillOnTimeoutE2BEnvironment
 from reef.execution.sandbox.config import remote_executor
 from reef.execution.sandbox.e2b import SANDBOX_MAX_TIMEOUT_S, E2BExecutor, E2BSession
-from reef.execution.sandbox.e2b.trial import KillOnTimeoutE2BEnvironment
+from reef.execution.sandbox.e2b.trial import (
+    E2BTrialEnvironment,
+    TemplateNotPreparedError,
+    build_task_templates,
+    dockerfile_with_copy_modes,
+    task_environments,
+    task_template_alias,
+)
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.process import (
     ProgramLaunchError,
     SandboxCapacityError,
+    SandboxCreateError,
     SandboxRequestError,
     SandboxUnavailableError,
 )
@@ -53,6 +62,7 @@ __all__ = [
     "ColdSandboxError",
     "E2BExecutor",
     "E2BSession",
+    "E2BTrialEnvironment",
     "HandoffRecordError",
     "KillOnTimeoutE2BEnvironment",
     "PreparedImageHost",
@@ -64,10 +74,15 @@ __all__ = [
     "SandboxRequestError",
     "SandboxUnavailableError",
     "TemplateBuildDeferredError",
+    "TemplateNotPreparedError",
     "TemplateState",
     "TransientBuildError",
+    "build_task_templates",
+    "dockerfile_with_copy_modes",
     "is_capacity_refusal",
     "is_missing_snapshot",
     "remote_executor",
     "remote_root",
+    "task_environments",
+    "task_template_alias",
 ]

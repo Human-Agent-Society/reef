@@ -33,7 +33,7 @@ from reef.core.errors import InternalError
 from reef.execution.sandbox.agentenv.attempts import create_headers, track_create
 from reef.execution.sandbox.agentenv.build import BUILD_OUTPUT_TAIL_CHARS, AgentEnvTemplates
 from reef.execution.sandbox.prepared_images import IMAGE_REFERENCE, PreparedImage
-from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
+from reef.execution.sandbox.process import SandboxCapacityError, SandboxCreateError, SandboxRequestError
 
 logger = logging.getLogger(__name__)
 
@@ -102,27 +102,6 @@ def network_body(network: Mapping[str, object]) -> dict[str, object]:
     if unknown:
         raise ValueError(f"AgentENV's create call cannot apply the network options {', '.join(sorted(unknown))}")
     return {NETWORK_FIELDS[name]: value for name, value in network.items()}
-
-
-class SandboxCreateError(InternalError):
-    """A create call to AgentENV (``create_sandbox``) gave its caller no sandbox that it holds.
-
-    Values: the message names the call and the answer. ``status`` is the HTTP status of AgentENV's answer, or None when
-    no answer was read: none came by the deadline, the connection was lost, or the body could not be read. ``detail``
-    is the string ``message`` of the answer's JSON object, or empty when the body has none.
-    Purpose: ``create_sandbox`` raises it for each answer that is neither a sandbox, a refusal for want of capacity,
-    nor a bad request; the trial raises it when it cannot connect to the sandbox of a 201. After such an answer,
-    AgentENV can still hold a sandbox, which it deletes at the end of the sandbox's lifetime. So no caller sends the
-    call again after this error, and it is no refusal for want of capacity: a rollout does not wait in the queue for
-    it. ``create_sandbox`` also sets one, which it does not raise, as the cause of the ``SandboxRequestError`` of an
-    HTTP 400, to keep that answer's status and detail. The trial's start reads ``status`` and ``detail`` to tell
-    AgentENV's answer of a missing snapshot (``is_missing_snapshot``).
-    """
-
-    def __init__(self, message: str, status: int | None = None, detail: str = "") -> None:
-        super().__init__(message)
-        self.status = status
-        self.detail = detail
 
 
 async def create_sandbox(templates: AgentEnvTemplates, path: str, body: Mapping[str, object], deadline: float) -> str:

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 from collections.abc import Sequence
 from http import HTTPStatus
@@ -159,11 +160,14 @@ def test_saved_e2b_trial_path_and_executor_imports() -> None:
     from harbor.utils.import_path import import_class
 
     from reef.execution.sandbox import e2b
+    from reef.execution.sandbox.agentenv import trial as agentenv_trial
     from reef.execution.sandbox.e2b import executor, trial
     from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
 
     assert HARBOR_E2B_ENVIRONMENT == "reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment"
-    assert import_class(HARBOR_E2B_ENVIRONMENT) is trial.KillOnTimeoutE2BEnvironment
+    assert import_class(HARBOR_E2B_ENVIRONMENT) is agentenv_trial.KillOnTimeoutE2BEnvironment
+    # The saved path names the class for an AgentENV deployment, which is the E2B class with more ways to start.
+    assert issubclass(agentenv_trial.KillOnTimeoutE2BEnvironment, trial.E2BTrialEnvironment)
     assert (e2b.E2BExecutor, e2b.SANDBOX_MAX_TIMEOUT_S) == (executor.E2BExecutor, 3600)
     assert callable(e2b.build_image) and callable(e2b.prepare_guest)
 
@@ -990,21 +994,22 @@ def test_the_template_of_a_separate_verifier_environment_is_built_before_the_tri
 @pytest.mark.unit
 def test_a_task_template_that_exists_is_not_built_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("e2b")
+    from reef.execution.sandbox.agentenv import trial as agentenv_trial
     from reef.execution.sandbox.e2b import trial as reef_e2b
 
     monkeypatch.delenv("REEF_E2B_DOCKERFILE_BUILD", raising=False)
     trial = harbor_e2b_environments(tmp_path)["reef"]
     built: list[str] = []
 
-    async def exists(environment: reef_e2b.KillOnTimeoutE2BEnvironment) -> bool:
+    async def exists(environment: agentenv_trial.KillOnTimeoutE2BEnvironment) -> bool:
         return True
 
-    async def create(environment: reef_e2b.KillOnTimeoutE2BEnvironment) -> None:
+    async def create(environment: agentenv_trial.KillOnTimeoutE2BEnvironment) -> None:
         built.append(environment._template_name)
 
     monkeypatch.setattr(reef_e2b.E2BEnvironment, "_does_template_exist", exists)
-    monkeypatch.setattr(reef_e2b.KillOnTimeoutE2BEnvironment, "_create_template", create)
-    assert asyncio.run(reef_e2b.build_task_template(tmp_path / "task")) == trial._template_name
+    monkeypatch.setattr(agentenv_trial.KillOnTimeoutE2BEnvironment, "_create_template", create)
+    assert asyncio.run(agentenv_trial.build_task_template(tmp_path / "task")) == trial._template_name
     assert built == []
 
 
@@ -1610,3 +1615,19 @@ def test_a_compose_task_starts_its_project_and_its_plain_verifier_starts_its_pre
     rewritten = [prepared_image(source_image="registry.example/tasks/task@sha256:" + "e" * 64), images[1]]
     with pytest.raises(TemplateNotPreparedError, match="have no image of"):
         compose_environment(tmp_path, monkeypatch, compose=None, prepared_images=rewritten)
+
+
+def test_the_e2b_trial_environment_loads_no_agentenv_module() -> None:
+    """The base class is the E2B environment alone. A deployment on another E2B-compatible service subclasses it, and
+    Reef's AgentENV class is one such subclass in a module of its own."""
+    pytest.importorskip("e2b")
+    code = (
+        "import sys\n"
+        "from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment\n"
+        "loaded = sorted(name for name in sys.modules if name.startswith('reef.execution.sandbox.agentenv'))\n"
+        "assert loaded == [], loaded\n"
+        "print(E2BTrialEnvironment.__mro__[1].__name__)\n"
+    )
+    ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=120)
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.strip() == "E2BEnvironment"
