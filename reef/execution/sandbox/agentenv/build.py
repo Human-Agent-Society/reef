@@ -75,6 +75,8 @@ ALIAS_CONFLICT_TEXT = "already points to"
 CREATED_TEMPLATE = re.compile(r"^Created template (\S+) \(build \S+\)$", re.MULTILINE)
 #: How much of ``aenv build``'s output an error keeps.
 BUILD_OUTPUT_TAIL_CHARS = 4000
+#: The start of the last error that ``aenv build`` prints for an answer of the AgentENV API, with its HTTP status.
+FINAL_STATUS = re.compile(r"HTTP ([0-9]{3}):")
 
 
 def dockerfile_build(environ: Mapping[str, str]) -> str:
@@ -105,11 +107,26 @@ def dockerfile_sets_start_command(dockerfile: str) -> bool:
 
 class AgentEnvBuildError(InternalError):
     """``aenv build`` failed. The message has the tail of its output. ``template_id`` is the template that the build
-    made before it failed, or None when it made none."""
+    made before it failed, or None when it made none.
 
-    def __init__(self, message: str, template_id: str | None = None) -> None:
+    ``build_failure`` also sets what it read from the run: ``exit_code``, the exit status of ``aenv build``;
+    ``output``, the tail of its output that the message holds; and ``status``, the HTTP status of the last error that
+    ``aenv`` printed, or None when that error names no status. An error that no run gave has None for the three."""
+
+    def __init__(
+        self,
+        message: str,
+        template_id: str | None = None,
+        *,
+        exit_code: int | None = None,
+        output: str | None = None,
+        status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.template_id = template_id
+        self.exit_code = exit_code
+        self.output = output
+        self.status = status
 
 
 class AliasConflictError(AgentEnvBuildError):
@@ -327,30 +344,45 @@ class DockerfileBuild:
                 raise
         text = output.decode(errors="replace")
         logger.debug("aenv build of %s:\n%s", self.alias, text)
-        if process.returncode == 0:
-            return
-        tail = text[-BUILD_OUTPUT_TAIL_CHARS:]
-        created = CREATED_TEMPLATE.search(text)
-        template_id = created.group(1) if created else None
-        message = f"aenv build of {self.alias} failed with exit code {process.returncode}: {tail}"
-        # aenv prints its final error after the BuildKit output, which can contain its own HTTP errors.
-        error = ("\n" + text).rpartition("\nError: ")[2]
-        if process.returncode == DEFERRED_EXIT_CODE and error.startswith("HTTP 503:"):
-            raise TemplateBuildDeferredError(
-                f"the AgentENV deployment defers new template builds: {message}", template_id
-            )
-        connect_timeout = (
-            error.startswith("error sending request for url (")
-            and "client error (Connect)" in error
-            and error.rstrip().endswith("operation timed out")
-        )
-        # aenv prints the message of the API's JSON error, and the whole body of any other answer.
-        proxy_error = error.startswith(f"HTTP {PROXY_ERROR_STATUS}: <")
-        if connect_timeout or proxy_error or any(error.startswith(f"HTTP {s}:") for s in TRANSIENT_STATUSES):
-            raise TransientBuildError(message, template_id)
-        if error.startswith("HTTP ") and ALIAS_CONFLICT_TEXT in error:
-            raise AliasConflictError(f"another build holds the alias {self.alias}: {tail}", template_id)
-        raise AgentEnvBuildError(message, template_id)
+        if process.returncode:
+            raise build_failure(self.alias, process.returncode, text)
+
+
+def build_failure(alias: str, exit_code: int, output: str) -> AgentEnvBuildError:
+    """The error of an ``aenv build`` of ``alias`` that exited with ``exit_code``, not 0, and printed ``output``.
+
+    ``DockerfileBuild.run`` raises it. A service that runs ``aenv build`` on another machine calls it with the exit
+    status and the output that the machine sent, and gets the same classes: ``AliasConflictError`` when another build
+    holds the alias, ``TemplateBuildDeferredError`` when the deployment defers new template builds,
+    ``TransientBuildError`` for a temporary API failure, and ``AgentEnvBuildError`` for any other failure. Each error
+    has its ``exit_code``, the last ``BUILD_OUTPUT_TAIL_CHARS`` characters of ``output`` and the ``status`` of the
+    last error that ``aenv`` printed."""
+    tail = output[-BUILD_OUTPUT_TAIL_CHARS:]
+    created = CREATED_TEMPLATE.search(output)
+    template_id = created.group(1) if created else None
+    message = f"aenv build of {alias} failed with exit code {exit_code}: {tail}"
+    # aenv prints its final error after the BuildKit output, which can contain its own HTTP errors.
+    error = ("\n" + output).rpartition("\nError: ")[2]
+    answered = FINAL_STATUS.match(error)
+    status = int(answered.group(1)) if answered else None
+
+    def failure(kind: type[AgentEnvBuildError], text: str) -> AgentEnvBuildError:
+        return kind(text, template_id, exit_code=exit_code, output=tail, status=status)
+
+    if exit_code == DEFERRED_EXIT_CODE and error.startswith("HTTP 503:"):
+        return failure(TemplateBuildDeferredError, f"the AgentENV deployment defers new template builds: {message}")
+    connect_timeout = (
+        error.startswith("error sending request for url (")
+        and "client error (Connect)" in error
+        and error.rstrip().endswith("operation timed out")
+    )
+    # aenv prints the message of the API's JSON error, and the whole body of any other answer.
+    proxy_error = error.startswith(f"HTTP {PROXY_ERROR_STATUS}: <")
+    if connect_timeout or proxy_error or any(error.startswith(f"HTTP {s}:") for s in TRANSIENT_STATUSES):
+        return failure(TransientBuildError, message)
+    if error.startswith("HTTP ") and ALIAS_CONFLICT_TEXT in error:
+        return failure(AliasConflictError, f"another build holds the alias {alias}: {tail}")
+    return failure(AgentEnvBuildError, message)
 
 
 def poll_interval() -> float:

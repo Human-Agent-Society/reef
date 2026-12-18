@@ -421,3 +421,41 @@ def test_a_build_that_the_deployment_defers_fails_at_once_and_another_transient_
     assert Path(f"{fake_aenv}.runs").read_text().splitlines() == expected_runs
     # A template build deletes the waiting template that its failed build made, deferred or not.
     assert fake.deleted == ([] if image else ["t1"])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("exit_code", "last", "kind", "status"),
+    [
+        (1, "HTTP 429: node concurrent build limit reached; retry later", TransientBuildError, 429),
+        (1, "HTTP 500: <html>Bad gateway</html>", TransientBuildError, 500),
+        (1, 'HTTP 500: {"message": "no space left on device"}', AgentEnvBuildError, 500),
+        (
+            1,
+            "error sending request for url (https://x/templates): client error (Connect): operation timed out",
+            TransientBuildError,
+            None,
+        ),
+        (75, "HTTP 503: template builds are deferred", build_module.TemplateBuildDeferredError, 503),
+        (1, "HTTP 503: template builds are deferred", TransientBuildError, 503),
+        (1, "HTTP 400: alias demo already points to template t1", build_module.AliasConflictError, 400),
+        (1, "BuildKit build failed", AgentEnvBuildError, None),
+    ],
+)
+def test_a_build_failure_has_the_class_and_the_values_of_the_last_error_that_aenv_printed(
+    exit_code: int, last: str, kind: type[AgentEnvBuildError], status: int | None
+) -> None:
+    # A service that runs aenv on another machine gets the same class from the exit status and the output.
+    output = f"Created template t9 (build b1)\n#5 ERROR: HTTP 429: a registry in the task's own output\nError: {last}"
+    error = build_module.build_failure("demo", exit_code, output)
+    assert type(error) is kind
+    assert (error.exit_code, error.output, error.status, error.template_id) == (exit_code, output, status, "t9")
+    assert output in str(error)
+
+
+@pytest.mark.unit
+def test_a_build_failure_keeps_only_the_end_of_a_long_output() -> None:
+    error = build_module.build_failure("demo", 1, "x" * 5000 + "\nError: HTTP 502: bad gateway")
+    assert isinstance(error, TransientBuildError)
+    assert error.output is not None and len(error.output) == build_module.BUILD_OUTPUT_TAIL_CHARS
+    assert error.output.endswith("Error: HTTP 502: bad gateway")
