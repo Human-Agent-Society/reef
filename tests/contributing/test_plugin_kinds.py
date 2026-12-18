@@ -21,10 +21,13 @@ sys.path.insert(0, str(REPO_ROOT / ".github" / "scripts"))
 import check_plugin_reference as reference
 
 KINDS = sorted(path for path in (REPO_ROOT / "reef" / "plugins").glob("*.py") if path.name != "__init__.py")
+#: The parts that build a service. The module has the shape of a kind, and no base classes of its own.
+ASSEMBLY = REPO_ROOT / "reef" / "assembly" / "__init__.py"
 
 
 def module_name(path: Path) -> str:
-    return ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
+    parts = path.relative_to(REPO_ROOT).with_suffix("").parts
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
 @pytest.mark.unit
@@ -41,7 +44,7 @@ def test_the_package_names_each_kind() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("path", KINDS, ids=lambda path: path.stem)
+@pytest.mark.parametrize("path", [*KINDS, ASSEMBLY], ids=lambda path: path.parent.name + "." + path.stem)
 def test_a_kind_is_a_docstring_imports_and_a_list_of_its_names(path: Path) -> None:
     tree = ast.parse(path.read_text(encoding="utf-8"))
     module = importlib.import_module(module_name(path))
@@ -52,7 +55,8 @@ def test_a_kind_is_a_docstring_imports_and_a_list_of_its_names(path: Path) -> No
         assert isinstance(node, ast.ImportFrom) or is_list, f"line {node.lineno} is not an import or __all__"
         if isinstance(node, ast.ImportFrom):
             assert node.level == 0 and node.module is not None and node.module.startswith("reef.")
-            assert not node.module.endswith(".interfaces") and not node.module.startswith("reef.plugins")
+            assert not node.module.endswith(".interfaces")
+            assert not node.module.startswith(("reef.plugins", "reef.assembly"))
             imported.update({alias.name: node.module for alias in node.names if alias.asname is None})
     assert sorted(imported) == sorted(module.__all__)
     # Each name comes from the module that defines it, so the kind is a list and not a second definition.
@@ -74,8 +78,8 @@ def test_a_kind_names_base_classes_that_a_plugin_implements(path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_reef_imports_no_plugin_kind() -> None:
-    # The modules of reef.plugins are for code outside Reef. Reef's own code imports from the defining module.
+def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
+    # reef.plugins and reef.assembly are for code outside Reef. Reef's own code imports from the defining module.
     listed = subprocess.run(
         ["git", "ls-files", "-z", "--", "reef/*.py", "recipes/*.py"],
         cwd=REPO_ROOT,
@@ -86,13 +90,14 @@ def test_reef_imports_no_plugin_kind() -> None:
     )
     importers = []
     for name in filter(None, listed.stdout.split("\0")):
-        if name.startswith("reef/plugins/"):
+        if name.startswith(("reef/plugins/", "reef/assembly/")):
             continue
         tree = ast.parse((REPO_ROOT / name).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             modules = [node.module or ""] if isinstance(node, ast.ImportFrom) else []
             modules += [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
-            if any(module == "reef.plugins" or module.startswith("reef.plugins.") for module in modules):
+            public = ("reef.plugins", "reef.assembly")
+            if any(module in public or module.startswith("reef.plugins.") for module in modules):
                 importers.append(name)
     assert len(listed.stdout.split("\0")) > 100
     assert importers == []
