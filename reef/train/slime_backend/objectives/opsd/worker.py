@@ -228,13 +228,12 @@ class KeptCopy(TeacherWeights):
                 }
         backuper.backup(ACTOR_TAG)
         if self.moved_at != trained_samples:
-            is_first_copy = self.moved_at is None
             mix_teacher_weights(self.weights, backuper.get(ACTOR_TAG), self.update_rate)
             self.moved_at = trained_samples
             self.trained_rollout = actor.training_rollout_id
-            # A copy that does not move is written once.
-            if self.update_rate > 0.0 or is_first_copy:
-                self.write_kept()
+            # Also a copy that does not move (update rate 0) is written at each step: the file names the rollout
+            # that the worker trains, and the worker of the next job looks for that rollout.
+            self.write_kept()
         teacher_backup = backuper.get(TEACHER_TAG)
         for name, weights in self.weights.items():
             teacher_backup[name].copy_(weights)

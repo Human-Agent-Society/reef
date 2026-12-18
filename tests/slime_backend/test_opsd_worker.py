@@ -229,6 +229,19 @@ def test_the_self_teacher_of_the_next_job_goes_on_from_the_kept_copy(tmp_path) -
 
 
 @pytest.mark.unit
+def test_a_self_teacher_that_does_not_move_keeps_the_weights_of_the_start_over_the_jobs(tmp_path) -> None:
+    path = tmp_path / "rank-0.pt"
+    # With the update rate 0 the copy stays at the weights of the start, 1.0. Each job still writes the file,
+    # which names the rollout that the job trains, so the next job finds its copy.
+    jobs = [
+        JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0),
+        JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=1),
+        JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=2),
+    ]
+    assert [teacher_weight(worker.KeptCopy(0.0, path), job) for job in jobs] == [1.0, 1.0, 1.0]
+
+
+@pytest.mark.unit
 def test_a_kept_copy_of_later_weights_is_left_out(tmp_path) -> None:
     path = tmp_path / "rank-0.pt"
     later = JobActor(weight=4.0, trained_samples=24, loaded_rollout=2, trains_rollout=3)
