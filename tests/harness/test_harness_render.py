@@ -1203,14 +1203,16 @@ def test_opencodes_install_adds_rg_from_the_static_build_of_the_containers_cpu()
     }
 
 
-def test_opencode_alone_of_the_bundled_adapters_declares_how_to_continue_a_session(tmp_path) -> None:
-    assert [name for name in BUILTIN_ADAPTERS if get_adapter(name).resume_argv] == ["opencode"]
-    opencode = get_adapter("opencode")
-    first = headless_argv(opencode, "opencode", "go on", tmp_path)
-    again = headless_argv(opencode, "opencode", "go on", tmp_path, resume=True)
-    assert again == [*first[:2], "--continue", *first[2:]]
-    with pytest.raises(ProgramLaunchError, match="adapter 'claude' cannot continue a session"):
-        headless_argv(get_adapter("claude"), "claude", "go on", tmp_path, resume=True)
+def test_claude_and_opencode_declare_how_to_continue_a_session(tmp_path) -> None:
+    assert sorted(name for name in BUILTIN_ADAPTERS if get_adapter(name).resume_argv) == ["claude", "opencode"]
+    for name in ("claude", "opencode"):
+        adapter = get_adapter(name)
+        first = headless_argv(adapter, name, "go on", tmp_path)
+        again = headless_argv(adapter, name, "go on", tmp_path, resume=True)
+        # The same run, with --continue after the first argument.
+        assert again == [*first[:2], "--continue", *first[2:]]
+    with pytest.raises(ProgramLaunchError, match="adapter 'codex' cannot continue a session"):
+        headless_argv(get_adapter("codex"), "codex", "go on", tmp_path, resume=True)
 
 
 def test_a_resume_invocation_of_an_agent_that_reads_stdin_has_the_task_in_tokens_of_its_own(tmp_path) -> None:
