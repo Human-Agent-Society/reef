@@ -94,7 +94,7 @@ from reef.core.work.evaluation import (
 )
 from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV
 from reef.core.work.images import PreparedImage
-from reef.core.work.inference import StartupReport
+from reef.core.work.inference import ScenarioModel, StartupReport
 from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
 from reef.core.work.samples import SampleWork, SetToMake
@@ -166,6 +166,7 @@ __all__ = [
     "ScenarioCapacityFullError",
     "ScenarioDeletedError",
     "ScenarioLimitReachedError",
+    "ScenarioModel",
     "ScenarioNotFoundError",
     "ScoredRolloutReport",
     "ServedArtifact",
