@@ -21,8 +21,8 @@ from reef.core.errors import DeployConfigError
 from reef.core.weight_layout import ArtifactFormat
 from reef.execution.executor.arguments import MANAGED_ENGINE_OPTIONS, native_arguments, normalize_native_options
 from reef.execution.executor.config import role_executor_settings
+from reef.inference.contracts import InferenceHandler
 from reef.inference.deployment import BUILTIN_ENGINES
-from reef.inference.interfaces import InferenceHandler
 from reef.train.deployment import NO_INFERENCE_BACKEND, TrainingDeployment
 
 #: Reef's engines on an inference component serve the snapshots.

@@ -24,7 +24,7 @@ from reef.core.http.public import ROUTES
 from reef.core.http.routes import Route, check_routes
 from reef.data.app import create_data_app
 from reef.inference.api.service import INFERENCE_PATHS, build_inference_app
-from reef.inference.interfaces import FixedEngineClients
+from reef.inference.contracts import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

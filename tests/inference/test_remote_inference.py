@@ -23,18 +23,18 @@ from reef.artifact import BASE_FILE, Artifact, BaseRoot
 from reef.core.errors import ReefError, RuntimeConfigError
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat, WeightFiles
 from reef.inference import deployment as deployment_module
-from reef.inference.deployment import InferenceConnection, InferenceService
-from reef.inference.engine_groups import AdapterGroupsRuntime, EngineGroupsRuntime, engine_group_name
-from reef.inference.engines.sglang.chat import SGLangInferenceHandler
-from reef.inference.engines.vllm.chat import VLLMInferenceHandler
-from reef.inference.http import ProviderRequestHeaders
-from reef.inference.interfaces import (
+from reef.inference.contracts import (
     FixedEngineClients,
     InferenceArtifact,
     InferenceBackend,
     RuntimeContractError,
     full_weight_name,
 )
+from reef.inference.deployment import InferenceConnection, InferenceService
+from reef.inference.engine_groups import AdapterGroupsRuntime, EngineGroupsRuntime, engine_group_name
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMInferenceHandler
+from reef.inference.http import ProviderRequestHeaders
 from reef.inference.registry import RuntimeRegistry, runtime_factory_for
 from reef.inference.remote import server as server_module
 from reef.inference.remote.config import (

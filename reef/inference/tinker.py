@@ -32,7 +32,7 @@ from reef.core.evaluation import ArtifactKind, PolicyModel
 from reef.core.reasoning import ClosingTagWarning
 from reef.core.serving import ServedArtifact
 from reef.core.values import JsonValue
-from reef.inference.interfaces import (
+from reef.inference.contracts import (
     InferenceArtifact,
     InferenceHandler,
     InferenceRuntime,

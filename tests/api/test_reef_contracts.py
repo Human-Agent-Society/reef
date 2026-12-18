@@ -32,8 +32,8 @@ from reef.core import ReefError, RequestType
 from reef.core.records_types import ROLLOUT_HEADER
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
+from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceStream, RuntimeLoadMismatchError
 from reef.inference.http import HttpInferenceHandler
-from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceStream, RuntimeLoadMismatchError
 from reef.samples import NoSamples
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.sql.coordination.store import memory_coordination

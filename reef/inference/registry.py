@@ -14,7 +14,7 @@ from typing import Any
 from reef.core.config import ConfiguredFactory
 from reef.core.errors import RuntimeConfigError
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
-from reef.inference.interfaces import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
 
 
 class RuntimeFactory(ConfiguredFactory):

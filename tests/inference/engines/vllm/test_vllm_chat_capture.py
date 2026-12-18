@@ -13,13 +13,13 @@ from reef_client.provider_protocol import fold_stream, stream_events
 from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
 
 from reef.core.errors import UpstreamStatusError, inference_aborted
+from reef.inference.contracts import InferenceArtifact, full_weight_name
 from reef.inference.engines.vllm.chat import (
     ParsedToolCall,
     VLLMGenerateClient,
     VLLMInferenceHandler,
     VLLMToolCallParser,
 )
-from reef.inference.interfaces import InferenceArtifact, full_weight_name
 
 
 class FixedParserClient(VLLMGenerateClient):

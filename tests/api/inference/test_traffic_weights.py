@@ -25,8 +25,8 @@ from reef.inference.api.service import (
     build_inference_app,
     conversation_bucket,
 )
+from reef.inference.contracts import FixedEngineClients, full_weight_name
 from reef.inference.engine_clients import DeploymentEngineClients
-from reef.inference.interfaces import FixedEngineClients, full_weight_name
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

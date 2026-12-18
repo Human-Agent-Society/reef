@@ -42,8 +42,8 @@ from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import UpstreamStatusError
 from reef.core.served_models import ScenarioModel, ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.inference.contracts import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 from reef.inference.engine_groups import AdapterGroupsRuntime
-from reef.inference.interfaces import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 from reef.inference.remote.runtime import ComponentEngines
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime

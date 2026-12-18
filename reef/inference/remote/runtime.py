@@ -21,6 +21,7 @@ from reef.core.config import config_metadata, config_option
 from reef.core.errors import ReefError, RuntimeConfigError
 from reef.core.http import remote
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights, WeightLayout
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.deployment import BUILTIN_ENGINES, InferenceConnection
 from reef.inference.engine_groups import (
     AdapterGroupsRuntime,
@@ -29,7 +30,6 @@ from reef.inference.engine_groups import (
     engine_group_model,
 )
 from reef.inference.http import ProviderRequestHeaders
-from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeFactory
 from reef.inference.remote.config import (
     DEFAULT_ENGINE_GROUP,

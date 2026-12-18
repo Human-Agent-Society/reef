@@ -16,7 +16,7 @@ from reef.control.scenario.access import ScenarioAccess
 from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
 from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
-from reef.inference.interfaces import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.record_items import evaluation_call_item, evaluation_trajectory_item

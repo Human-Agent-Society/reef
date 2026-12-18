@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 
-from reef.inference.interfaces import InferenceStream
+from reef.inference.contracts import InferenceStream
 
 
 class FakeStream(InferenceStream):

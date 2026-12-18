@@ -8,7 +8,7 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.components import ScenarioComponents
 from reef.core.activation import ActivationRule
 from reef.core.reports import Report
-from reef.inference.interfaces import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
 from reef.storage.coordination.served_models import ServedModels
 from reef.train.component import TrainingComponent
 

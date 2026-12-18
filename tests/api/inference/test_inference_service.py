@@ -23,9 +23,7 @@ from reef.inference.api.service import (
     RECORD_HEADER,
     build_inference_app,
 )
-from reef.inference.engines.sglang.chat import SGLangInferenceHandler
-from reef.inference.http import HttpInferenceHandler
-from reef.inference.interfaces import (
+from reef.inference.contracts import (
     EngineClients,
     EngineReplica,
     EngineReplicaLoad,
@@ -35,6 +33,8 @@ from reef.inference.interfaces import (
     StartupStep,
     StartupSteps,
 )
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
+from reef.inference.http import HttpInferenceHandler
 from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE, WITHDRAWAL
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination

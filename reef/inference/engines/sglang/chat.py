@@ -28,8 +28,8 @@ from reef.inference.chat import (
     sse_json_events,
     stream_ids,
 )
+from reef.inference.contracts import InferenceArtifact, InferenceStream
 from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
-from reef.inference.interfaces import InferenceArtifact, InferenceStream
 
 SGLANG_GENERATE_PATH = "/generate"
 #: ``meta_info`` entries that hold per-token tensors; a client never receives them.

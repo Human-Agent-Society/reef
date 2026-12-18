@@ -19,8 +19,8 @@ from reef.core.snapshot import RootSource
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
 from reef.harness.adapters import get_adapter
+from reef.inference.contracts import InferenceBackend, InferenceHandler, InferenceRuntime
 from reef.inference.http import HttpInferenceHandler
-from reef.inference.interfaces import InferenceBackend, InferenceHandler, InferenceRuntime
 from reef.inference.serving import OpenedEngines, ServingEngines
 from reef.storage.data.job_data import JobDataKind
 from reef.storage.data.store import DataStore

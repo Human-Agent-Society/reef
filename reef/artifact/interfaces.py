@@ -1,0 +1,68 @@
+"""The names of ``reef.artifact`` for code outside Reef that implements an artifact backend or reads published versions.
+
+Code outside Reef imports from this module and from ``reef.protocol`` only. Each name is defined in the module
+that the import below names. Reef's own code imports from there, not from here.
+"""
+
+from reef.artifact.artifact import (
+    ARTIFACT_ID_METADATA_KEY,
+    REPOSITORY_FILES,
+    Artifact,
+    ArtifactConflictError,
+    ArtifactNotFoundError,
+    ArtifactPublicationError,
+    ArtifactSourceError,
+    artifact_components,
+    content_metadata,
+    training_starts_of,
+)
+from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.files import ArtifactFiles
+from reef.artifact.repository import (
+    CachedRepositoryBackendFactory,
+    ConfigurableRepositoryBackendFactory,
+    DefaultStart,
+    FileDownload,
+    Repository,
+    RepositoryBackendContext,
+    StagedSnapshotRepositoryBackend,
+    StoredFiles,
+)
+from reef.artifact.sources import (
+    REFERENCE_FILE,
+    ArtifactSourceReader,
+    ArtifactSources,
+    HuggingFaceRevision,
+    SourceFiles,
+    read_reference,
+)
+
+__all__ = [
+    "ARTIFACT_ID_METADATA_KEY",
+    "BASE_FILE",
+    "REFERENCE_FILE",
+    "REPOSITORY_FILES",
+    "Artifact",
+    "ArtifactConflictError",
+    "ArtifactFiles",
+    "ArtifactNotFoundError",
+    "ArtifactPublicationError",
+    "ArtifactSourceError",
+    "ArtifactSourceReader",
+    "ArtifactSources",
+    "BaseRoot",
+    "CachedRepositoryBackendFactory",
+    "ConfigurableRepositoryBackendFactory",
+    "DefaultStart",
+    "FileDownload",
+    "HuggingFaceRevision",
+    "Repository",
+    "RepositoryBackendContext",
+    "SourceFiles",
+    "StagedSnapshotRepositoryBackend",
+    "StoredFiles",
+    "artifact_components",
+    "content_metadata",
+    "read_reference",
+    "training_starts_of",
+]

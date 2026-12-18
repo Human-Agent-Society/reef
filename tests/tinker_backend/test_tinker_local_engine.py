@@ -22,7 +22,7 @@ from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.serving import serving_runtime_config
 from reef.deploy.training import local_model_required
-from reef.inference.interfaces import InferenceBackend, InferenceHandler
+from reef.inference.contracts import InferenceBackend, InferenceHandler
 from reef.inference.remote.runtime import RemoteServingRuntimeFactory
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime

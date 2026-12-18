@@ -32,7 +32,7 @@ from reef.config.settings import ServiceSettings
 from reef.deploy.cli import build_parser
 from reef.deploy.orchestrator import DeployStartupError, load_service_settings, main, run_service
 from reef.execution.workers import ServiceSet
-from reef.inference.interfaces import InferenceHandler
+from reef.inference.contracts import InferenceHandler
 from reef.routing.lifecycle import LifecycleSettings
 
 

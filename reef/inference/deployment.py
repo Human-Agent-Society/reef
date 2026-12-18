@@ -22,7 +22,7 @@ from reef.execution.executor.placement import (
     ModelGpuReservation,
     reserve_model_gpus,
 )
-from reef.inference.interfaces import InferenceBackend
+from reef.inference.contracts import InferenceBackend
 
 
 class InferenceResources(DeploymentResources):

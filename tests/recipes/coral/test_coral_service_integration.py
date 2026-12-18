@@ -27,8 +27,8 @@ from recipes.beta.coral.reporter import AttemptReport
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.inference.contracts import InferenceHandler
 from reef.inference.http import InferenceProxyRuntime
-from reef.inference.interfaces import InferenceHandler
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

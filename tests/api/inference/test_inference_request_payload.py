@@ -31,7 +31,7 @@ from reef.inference.api.service import (
     ServedModelsCache,
     add_inference_routes,
 )
-from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
+from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
 from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

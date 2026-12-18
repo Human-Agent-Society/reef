@@ -99,8 +99,8 @@ from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError, ModelBindings
 from reef.harness.runs.run import TaskResult, TrajectoryKeepError
 from reef.harness.tree import HarnessTree, TreePatch
+from reef.inference.contracts import InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
-from reef.inference.interfaces import InferenceRuntime
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.storage.data.items import NewItem

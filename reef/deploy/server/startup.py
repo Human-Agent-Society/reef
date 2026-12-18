@@ -65,8 +65,8 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplate
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings
 from reef.execution.workers import SERVICE_NAMES, ServiceSet
 from reef.inference.api.routed_inference import InferenceRetryPolicy
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
-from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeRegistry
 from reef.observability import build_experiment_tracker, build_record_observer
 from reef.routing.lifecycle import LifecycleSettings

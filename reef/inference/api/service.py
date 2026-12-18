@@ -96,8 +96,7 @@ from reef.inference.api.streaming import (
     sse_failure,
     stream_record,
 )
-from reef.inference.engine_clients import DeploymentEngineClients
-from reef.inference.interfaces import (
+from reef.inference.contracts import (
     EngineClients,
     EngineReplicas,
     EngineState,
@@ -109,6 +108,7 @@ from reef.inference.interfaces import (
     RuntimeLoadMismatchError,
     StartupSteps,
 )
+from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.startup import STARTUP_FAILED_PREFIX, reported_steps
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.coordination.served_models import ServedModels

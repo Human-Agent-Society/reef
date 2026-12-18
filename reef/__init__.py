@@ -20,7 +20,7 @@ export_modules = {
     "CandidateSelector": "reef.core.evaluation.selection",
     "Dispatcher": "reef.control.dispatcher",
     "EvaluationResult": "reef.core.evaluation.selection",
-    "InferenceRuntime": "reef.inference.interfaces",
+    "InferenceRuntime": "reef.inference.contracts",
     "MadeArtifact": "reef.evaluation",
     "Recipe": "reef.control.recipe",
     "RecipeConfigError": "reef.control.recipe",

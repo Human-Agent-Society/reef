@@ -27,7 +27,7 @@ from reef.control.recipe.host import RecipeHostError
 from reef.control.scenario.registry import InstanceState, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_errors import TrainingErrors, error_text, local_error_source
-from reef.inference.interfaces import RuntimeContractError
+from reef.inference.contracts import RuntimeContractError
 
 logger = logging.getLogger(__name__)
 

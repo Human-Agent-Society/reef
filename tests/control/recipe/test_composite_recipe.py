@@ -63,8 +63,8 @@ from reef.execution.workers import ServiceSet
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HarnessFiles
 from reef.harness.tree import HarnessTree
+from reef.inference.contracts import InferenceHandler
 from reef.inference.http import resolve_proxy_runtime
-from reef.inference.interfaces import InferenceHandler
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination

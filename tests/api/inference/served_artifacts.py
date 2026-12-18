@@ -9,7 +9,7 @@ from tests.support.runtime_stubs import live_objects
 from reef.artifact import InMemoryRepositoryBackend, RepositoryBackendFactory
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
-from reef.inference.interfaces import InferenceHandler
+from reef.inference.contracts import InferenceHandler
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

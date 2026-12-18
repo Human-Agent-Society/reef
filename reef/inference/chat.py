@@ -31,8 +31,8 @@ from reef.core.errors import ReefError, UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.core.values import JsonValue, require_integer
 from reef.inference.anthropic import NATIVE_REQUEST_KEYS, anthropic_request, anthropic_response
+from reef.inference.contracts import InferenceArtifact, InferenceStream, parse_full_weight_name
 from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
-from reef.inference.interfaces import InferenceArtifact, InferenceStream, parse_full_weight_name
 
 logger = logging.getLogger(__name__)
 

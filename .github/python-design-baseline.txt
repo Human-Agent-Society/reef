@@ -2,5 +2,5 @@
 # exact AST fingerprint, so new locations or additional parameters fail the
 # design check. Delete an entry when its implementation moves to an ABC or
 # cohesive object interface.
-PYD002|reef/inference/interfaces.py|InferenceStream.__init__|close
+PYD002|reef/inference/contracts.py|InferenceStream.__init__|close
 PYD002|reef/train/slime_backend/reef_adapters/training_job/storage.py|CheckpointStorage.__init__|measure,disk_usage

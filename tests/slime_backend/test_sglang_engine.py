@@ -201,7 +201,7 @@ def test_disk_weight_update_does_not_implicitly_flush_kv_cache(monkeypatch: pyte
 
 
 def test_inference_engine_does_not_inherit_or_patch_slime(monkeypatch):
-    from reef.inference.interfaces import InferenceEngine
+    from reef.inference.contracts import InferenceEngine
 
     module = _load_sglang_engine_module(monkeypatch)
     assert module.ReefSGLangEngine.__bases__ == (InferenceEngine,)

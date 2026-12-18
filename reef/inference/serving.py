@@ -33,7 +33,7 @@ from reef.core.errors import ReefError
 from reef.core.evaluation import ArtifactKind
 from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactWeights, WeightFiles, WeightLayout
-from reef.inference.interfaces import (
+from reef.inference.contracts import (
     AdapterEngine,
     InferenceBackend,
     InferenceHandler,

@@ -37,8 +37,7 @@ from reef.artifact.artifact import Artifact
 from reef.core.errors import InferenceUnavailableError, ReefError, UpstreamLimit, UpstreamStatusError
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
 from reef.core.serving import ServedArtifact
-from reef.inference.http import upstream_limit
-from reef.inference.interfaces import (
+from reef.inference.contracts import (
     REQUEST_SESSION_KEY,
     InferenceAdmissionHandle,
     InferenceArtifact,
@@ -46,6 +45,7 @@ from reef.inference.interfaces import (
     InferenceRuntime,
     InferenceStream,
 )
+from reef.inference.http import upstream_limit
 
 logger = logging.getLogger(__name__)
 

@@ -15,8 +15,8 @@ from urllib.parse import urlencode
 
 from reef.core.http import remote
 from reef.core.weight_layout import WEIGHT_LAYOUTS, WeightFiles, WeightLayout
+from reef.inference.contracts import InferenceBackend, InferenceOwnerLostError
 from reef.inference.deployment import InferenceConnection, InferenceResources, InferenceService
-from reef.inference.interfaces import InferenceBackend, InferenceOwnerLostError
 from reef.inference.remote.config import (
     CONTROL_PATH,
     DEFAULT_ENGINE_GROUP,

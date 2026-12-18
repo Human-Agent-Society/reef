@@ -11,10 +11,10 @@ from typing import Any
 import requests
 from urllib3.exceptions import NewConnectionError
 
+from reef.inference.contracts import InferenceEngine
 from reef.inference.engines.process import check_server_owner, ports_in_use
 from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.process import launch_engine, local_gpu_id, node_address_and_port, wait_ready
-from reef.inference.interfaces import InferenceEngine
 
 logger = logging.getLogger(__name__)
 

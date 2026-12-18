@@ -1,6 +1,6 @@
 import pytest
 
-from reef.inference.interfaces import StartupStep, StartupSteps
+from reef.inference.contracts import StartupStep, StartupSteps
 from reef.inference.startup import report_startup, reported_steps
 from reef.storage.coordination.served_models import StartupReport
 

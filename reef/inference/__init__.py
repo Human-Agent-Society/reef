@@ -1,12 +1,13 @@
 """Inference: its contracts, the serving of saved weights, and the concrete backends.
 
-``interfaces`` defines engine, backend and runtime contracts for inference integrations.
+``contracts`` defines engine, backend and runtime contracts for inference integrations.
+``interfaces`` lists the names that code outside Reef imports to build a serving runtime.
 ``api`` is the HTTP entry layer. It serves model requests, selects external
 targets for routed requests and streams responses. Importing the model
 contracts and engines does not load those handlers.
 
 The modules at the package root hold the contracts and their coordination:
-``interfaces`` the request, runtime and backend contracts; ``deployment`` the
+``contracts`` the request, runtime and backend contracts; ``deployment`` the
 inference component; ``registry`` the serving runtime kinds; ``serving`` and
 ``residency`` the serving of saved weights on engines; ``engine_groups`` the
 serving of each scenario's full weights in engine groups of their own. They import no concrete
