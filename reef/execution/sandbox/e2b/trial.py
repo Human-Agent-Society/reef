@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import posixpath
 import re
 import shlex
@@ -44,6 +45,7 @@ from reef.execution.sandbox.prepared_images import (
     select_prepared_image,
 )
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxCreateError, SandboxRequestError
+from reef.execution.sandbox.task_environment import e2b_trial_environment
 
 logger = logging.getLogger(__package__)
 
@@ -540,10 +542,25 @@ async def build_task_templates(environment_class: type[E2BTrialEnvironment], tas
     return aliases[0]
 
 
+async def build_task_template(task_path: Path) -> str:
+    """Build each template of the ``e2b`` trials of the task directory ``task_path`` that does not exist, and return
+    the alias of the template of the task's environment (``build_task_templates``).
+
+    The environment class is the one of the process's trials (``e2b_trial_environment``), so a trial after this call
+    finds the templates under its own aliases and does not build them. A caller that builds each task's templates
+    before its trials keeps the builds out of the trials' environment start limits. Raise what a build raises.
+    """
+    # Keep the optional Harbor import, and the import of the class, inside the call.
+    from harbor.utils.import_path import import_class
+
+    return await build_task_templates(import_class(e2b_trial_environment(os.environ)), task_path)
+
+
 __all__ = [
     "COPY_MODES_TEMPLATE_SUFFIX",
     "E2BTrialEnvironment",
     "TemplateNotPreparedError",
+    "build_task_template",
     "build_task_templates",
     "dockerfile_with_copy_modes",
     "task_environments",

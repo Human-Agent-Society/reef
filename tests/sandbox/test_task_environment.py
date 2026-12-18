@@ -1009,8 +1009,31 @@ def test_a_task_template_that_exists_is_not_built_again(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(reef_e2b.E2BEnvironment, "_does_template_exist", exists)
     monkeypatch.setattr(agentenv_trial.KillOnTimeoutE2BEnvironment, "_create_template", create)
-    assert asyncio.run(agentenv_trial.build_task_template(tmp_path / "task")) == trial._template_name
+    assert asyncio.run(reef_e2b.build_task_template(tmp_path / "task")) == trial._template_name
     assert built == []
+
+
+class OtherE2BEnvironment:
+    """An environment class that a deployment names for its ``e2b`` trials."""
+
+
+@pytest.mark.unit
+def test_a_task_template_is_built_with_the_environment_class_of_the_deployment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("e2b")
+    from reef.execution.sandbox.e2b import trial as reef_e2b
+
+    classes: list[type] = []
+
+    async def build(environment_class: type, task_path: Path) -> str:
+        classes.append(environment_class)
+        return "alias"
+
+    monkeypatch.setattr(reef_e2b, "build_task_templates", build)
+    monkeypatch.setenv("REEF_E2B_TRIAL_ENVIRONMENT", f"{__name__}:OtherE2BEnvironment")
+    assert asyncio.run(reef_e2b.build_task_template(tmp_path / "task")) == "alias"
+    assert [environment_class.__name__ for environment_class in classes] == ["OtherE2BEnvironment"]
 
 
 @pytest.mark.unit
@@ -1631,3 +1654,29 @@ def test_the_e2b_trial_environment_loads_no_agentenv_module() -> None:
     ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=120)
     assert ran.returncode == 0, ran.stderr
     assert ran.stdout.strip() == "E2BEnvironment"
+
+
+def test_a_process_names_the_e2b_trial_environment_of_its_deployment(tmp_path: Path, monkeypatch) -> None:
+    from reef.execution.sandbox.task_environment import (
+        E2B_TRIAL_ENVIRONMENT_VARIABLE,
+        HARBOR_E2B_ENVIRONMENT,
+        e2b_trial_environment,
+        environment_config,
+    )
+
+    assert e2b_trial_environment({}) == HARBOR_E2B_ENVIRONMENT
+    assert e2b_trial_environment({E2B_TRIAL_ENVIRONMENT_VARIABLE: "  "}) == HARBOR_E2B_ENVIRONMENT
+    named = "deployment.sandbox.trial:OwnEnvironment"
+    assert e2b_trial_environment({E2B_TRIAL_ENVIRONMENT_VARIABLE: named}) == named
+    for value in ("deployment.sandbox.trial", "deployment.trial:Own Environment", ":Own", "a..b:Own"):
+        with pytest.raises(ValueError, match=E2B_TRIAL_ENVIRONMENT_VARIABLE):
+            e2b_trial_environment({E2B_TRIAL_ENVIRONMENT_VARIABLE: value})
+    # A trial config of the process names that class, and a process without the variable names Reef's class.
+    task = tmp_path / "task"
+    task.mkdir()
+    (task / "task.toml").write_text('version = "1.0"\n', encoding="utf-8")
+    monkeypatch.delenv(E2B_TRIAL_ENVIRONMENT_VARIABLE, raising=False)
+    assert environment_config("e2b", task)["import_path"] == HARBOR_E2B_ENVIRONMENT
+    monkeypatch.setenv(E2B_TRIAL_ENVIRONMENT_VARIABLE, named)
+    assert environment_config("e2b", task)["import_path"] == named
+    assert environment_config("modal", task)["import_path"] != named

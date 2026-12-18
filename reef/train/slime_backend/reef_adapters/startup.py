@@ -23,7 +23,11 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from reef.execution.sandbox.task_environment import LEGACY_TASK_IMAGES_VARIABLE, TASK_IMAGES_VARIABLE
+from reef.execution.sandbox.task_environment import (
+    E2B_TRIAL_ENVIRONMENT_VARIABLE,
+    LEGACY_TASK_IMAGES_VARIABLE,
+    TASK_IMAGES_VARIABLE,
+)
 from reef.train.slime_backend.facts import option_values
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, loss_family_reference
@@ -296,11 +300,13 @@ def stamp_loss_family_reference(args: SlimeArguments, reference: str) -> None:
 #: The credentials of Harbor's cloud task environments, which Ray's actors do not inherit from this process.
 TASK_ENVIRONMENT_CREDENTIALS = ("E2B_API_KEY", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")
 #: The endpoints of a self-hosted service for the ``e2b`` task environment, which Ray's actors do not inherit either,
-#: and the manifest of the prepared images of the job's tasks (``TASK_IMAGES_VARIABLE``).
+#: the class of its trial environment (``E2B_TRIAL_ENVIRONMENT_VARIABLE``), and the manifest of the prepared images of
+#: the job's tasks (``TASK_IMAGES_VARIABLE``).
 TASK_ENVIRONMENT_ENDPOINTS = (
     "E2B_API_URL",
     "E2B_SANDBOX_URL",
     "E2B_DOMAIN",
+    E2B_TRIAL_ENVIRONMENT_VARIABLE,
     TASK_IMAGES_VARIABLE,
     LEGACY_TASK_IMAGES_VARIABLE,
 )
