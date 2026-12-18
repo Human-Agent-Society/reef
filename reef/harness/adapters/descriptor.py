@@ -398,6 +398,9 @@ class AdapterDescriptor:
     #: run then hands the instruction through stdin: Linux refuses a command argument over 128 KiB, and an
     #: instruction can be longer.
     task_on_stdin: bool = False
+    #: The arguments of a headless run that continues the agent's last session in the same run root, with the same
+    #: slots as ``argv``; empty when the agent cannot continue a session.
+    resume_argv: tuple[str, ...] = ()
     #: The directory under the run root where the agent reads the skills that a Harbor task gives it
     #: (``environment.skills_dir``), each as ``<name>/SKILL.md``; ``None`` when the agent reads no such directory.
     task_skills_path: str | None = None
@@ -489,8 +492,9 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
     if not isinstance(run, Mapping) or not set(run) <= {"task", "layer"}:
         raise DescriptorError(f"{where} requires 'run': its task command, and optionally its layer")
     task_run = run.get("task")
-    if not isinstance(task_run, Mapping) or not set(task_run) <= {"argv", "env", "stdin", "skills", "mcp"}:
-        raise DescriptorError(f"{where} run 'task' must be an object of argv, env, stdin, skills and mcp")
+    task_keys = {"argv", "resume_argv", "env", "stdin", "skills", "mcp"}
+    if not isinstance(task_run, Mapping) or not set(task_run) <= task_keys:
+        raise DescriptorError(f"{where} run 'task' must be an object of argv, resume_argv, env, stdin, skills and mcp")
     task_skills_path = None
     if task_run.get("skills") is not None:
         (task_skills_path,) = relative_paths([task_run["skills"]], f"{where} run task 'skills'")
@@ -529,6 +533,11 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         raise DescriptorError(
             f"{where} run task 'stdin' needs an instruction in argv tokens that are '{{task}}' alone"
         )
+    resume_argv = str_list(task_run.get("resume_argv", []), f"{where} run task 'resume_argv'")
+    if task_on_stdin and any("{task}" in token and token != "{task}" for token in resume_argv):
+        raise DescriptorError(
+            f"{where} run task 'stdin' needs an instruction in resume_argv tokens that are '{{task}}' alone"
+        )
     renderer = AdapterRenderer
     if data.get("renderer") is not None:
         renderer = AdapterRenderer.referenced_class(
@@ -558,6 +567,7 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         install=parse_install(data.get("install"), where),
         self_isolating=self_isolating,
         takes_task_directory=takes_task_directory,
+        resume_argv=resume_argv,
         task_on_stdin=task_on_stdin,
         task_skills_path=task_skills_path,
         task_mcp=parse_task_mcp(task_run.get("mcp"), config_targets, where),

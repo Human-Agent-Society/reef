@@ -308,7 +308,8 @@ places: an evaluation run in Reef, a Harbor task in its container, and a person'
 
 The file answers four questions about the agent. ``evolve`` says which kinds of file Reef may change, and where the
 agent reads each one. ``run.task`` says how to run one task headless: ``{task}`` is the text of the task, and
-``{root}`` the directory of the run. ``model`` says, for each provider API, how to point the agent at the model, with
+``{root}`` the directory of the run. Its optional ``resume_argv`` gives the arguments of a run that continues the
+agent's last session in the same directory. ``model`` says, for each provider API, how to point the agent at the model, with
 ``{base_url}``, ``{api_key}`` and ``{model}``. ``sessions`` says where the agent writes its session log and which
 reader parses it. ``config`` holds the agent's config files and their defaults, and needs at least the target
 ``primary``. The rest is optional: ``install`` pins the agent's version, ``dirs`` moves the agent's directories into
