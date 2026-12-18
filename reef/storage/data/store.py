@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import logging
 import shutil
+import stat
 import tempfile
 import time
 import uuid
@@ -531,23 +532,32 @@ class DataStore(Plugin, JobDataReader, JobLoader[TrainingJob], ABC):
         The result is the item that ``create`` gives: an item ``item_id`` that the owner holds with the same files
         stays as it is, and one with other files is an ``ItemConflictError``. ``ItemNotFoundError`` when the owner
         has no item ``source_item_id``, and ``ValueError`` when that item is not a task or ``files`` breaks its
-        rule.
+        rule, or ``item_id`` is not one path component. A file of ``files`` keeps no mode of a file that it takes
+        the place of, and each directory above it becomes writable for its owner in the new task.
         """
         source = self.read(owner, source_item_id)
         if source is None:
             raise ItemNotFoundError(f"{owner!r} has no item {source_item_id!r}")
         if not files:
             raise ValueError("a derived task adds or replaces at least one file")
+        if not isinstance(item_id, str) or item_id in ("", ".", "..") or PurePosixPath(item_id).name != item_id:
+            raise ValueError(f"the item ID {item_id!r} of a task is the name of its directory, one path component")
         for name in files:
             path = PurePosixPath(name)
-            if not name or path.is_absolute() or ".." in path.parts or path.as_posix() != name:
+            if name in ("", ".") or path.is_absolute() or ".." in path.parts or path.as_posix() != name:
                 raise ValueError(f"{name!r} is not a plain relative path of a task file")
         with tempfile.TemporaryDirectory(prefix="reef-derived-task-") as work:
             directory = Path(work) / item_id
             shutil.copytree(self.task_path(source), directory, symlinks=True)
             for name, text in files.items():
                 target = directory / name
-                target.parent.mkdir(parents=True, exist_ok=True)
+                # The copy keeps the modes of the source, which can be read-only. The new file needs each directory
+                # above it, and the file that it takes the place of, to be writable.
+                for above in (directory, *(directory / part for part in reversed(PurePosixPath(name).parents[:-1]))):
+                    above.mkdir(exist_ok=True)
+                    above.chmod(above.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
                 target.write_text(text, encoding="utf-8")
             (created,) = self.create(owner, [NewItem(item_id, directory, metadata)])
         return created

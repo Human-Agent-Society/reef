@@ -619,9 +619,33 @@ def test_a_task_is_derived_from_the_files_of_another_task_with_new_files(store, 
         store.derive_task("acme", store.create("acme", [trajectory("t2")])[0].item_id, "new", files, {"kind": "task"})
     with pytest.raises(ValueError, match="at least one file"):
         store.derive_task("acme", "fix-bug", "new", {}, {"kind": "task"})
-    for name in ("/etc/passwd", "../outside.md", "a//b.md", ""):
+    for name in ("/etc/passwd", "../outside.md", "a//b.md", "", "."):
         with pytest.raises(ValueError, match="plain relative path"):
             store.derive_task("acme", "fix-bug", "new", {name: "text"}, {"kind": "task"})
+    # The item ID names the staging directory, so it is one path component and nothing is written outside.
+    for item_id in (str(tmp_path / "escaped"), "../escaped", "a/b", "", "."):
+        with pytest.raises(ValueError, match="one path component"):
+            store.derive_task("acme", "fix-bug", item_id, files, {"kind": "task"})
+    assert not (tmp_path / "escaped").exists()
+
+
+def test_a_task_is_derived_from_a_source_with_read_only_files_and_directories(store, tmp_path):
+    task = tmp_path / "locked"
+    (task / "tests").mkdir(parents=True)
+    (task / "instruction.md").write_text("Fix the bug.\n")
+    (task / "tests" / "check.sh").write_text("exit 0\n")
+    (task / "instruction.md").chmod(0o444)
+    (task / "tests" / "check.sh").chmod(0o555)
+    (task / "tests").chmod(0o555)
+    try:
+        store.create("acme", [NewItem("locked", task, {"kind": "task"})])
+        files = {"instruction.md": "Fix it.\n", "tests/notes.md": "A note."}
+        path = store.task_path(store.derive_task("acme", "locked", "locked-derived", files, {"kind": "task"}))
+    finally:
+        (task / "tests").chmod(0o755)
+    assert (path / "instruction.md").read_text() == "Fix it.\n"
+    assert (path / "tests" / "notes.md").read_text() == "A note."
+    assert (path / "tests" / "check.sh").stat().st_mode & 0o111
 
 
 def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, tmp_path):
