@@ -23,6 +23,7 @@ class RemoteExecutors(Mapping[str, type[RemoteExecutor]]):
     references: ClassVar[Mapping[str, str]] = {
         "e2b": "reef.execution.sandbox.e2b.executor:E2BExecutor",
         "modal": "reef.execution.sandbox.modal.executor:ModalExecutor",
+        "boxd": "reef.execution.sandbox.boxd:BoxdExecutor",
     }
 
     def __iter__(self) -> Iterator[str]:
@@ -107,7 +108,7 @@ def build_executor(
     """Build the run sandbox that ``sandbox``, the deployment's ``sandbox.harness-runs``, selects.
 
     ``provider`` is ``none`` (default: on the Reef host, without isolation), ``host`` (the host's sandbox,
-    ``host_sandbox``: bubblewrap on Linux, Seatbelt on macOS), or a cloud sandbox: ``e2b``, ``modal``, or the
+    ``host_sandbox``: bubblewrap on Linux, Seatbelt on macOS), or a cloud sandbox: ``e2b``, ``modal``, ``boxd``, or the
     ``package.module:ClassName`` reference of another ``RemoteExecutor`` subclass (``remote_executor_class``). The
     provider reads its options, the other keys of ``sandbox``, with its ``from_config``. Raise ``PluginConfigError``
     for a reference that names no usable class, and ``ReefError`` for another unknown provider. The executor is
