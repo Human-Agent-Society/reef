@@ -37,7 +37,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.evaluation import CandidateEvaluationPlugin
 from reef.core.snapshot import RootSource
 from reef.evaluation.harness import ComparePolicy
-from reef.inference.interfaces import InferenceHandler
+from reef.inference.contracts import InferenceHandler
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.backend import HarnessBackend

@@ -25,7 +25,7 @@ from reef.inference.api.routed_inference import (
     RoutedRecords,
     RoutedScenario,
 )
-from reef.inference.interfaces import ProviderConnections
+from reef.inference.contracts import ProviderConnections
 from reef.protocol.records import AgentRecord, RequestType
 from reef.routing.lifecycle import PendingWrites
 from reef.routing.manifest import RoutingAdapter

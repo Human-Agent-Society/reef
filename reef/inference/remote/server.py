@@ -18,9 +18,9 @@ from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
 from reef.core.http import remote
 from reef.core.weight_layout import WeightFiles
+from reef.inference.contracts import InferenceBackend
 from reef.inference.deployment import InferenceResources, InferenceService, inference_service_for
 from reef.inference.http import HOP_BY_HOP_HEADERS, SERVED_MODEL_HEADER
-from reef.inference.interfaces import InferenceBackend
 from reef.inference.remote.config import (
     ENGINE_GROUP_NAME,
     ENGINE_GROUPS_PATH,

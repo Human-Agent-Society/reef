@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from functools import wraps
 from typing import Any
 
-from reef.inference.interfaces import RuntimeLoadId
+from reef.inference.contracts import RuntimeLoadId
 
 REEF_SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
 

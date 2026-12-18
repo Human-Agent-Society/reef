@@ -18,7 +18,7 @@ from aiohttp import web
 
 from reef.control.api.app import create_app
 from reef.control.dispatcher import build_default_dispatcher
-from reef.inference.interfaces import InferenceHandler
+from reef.inference.contracts import InferenceHandler
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

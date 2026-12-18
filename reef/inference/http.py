@@ -27,7 +27,7 @@ from reef.core.config import config_option
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.core.http.wire import ARTIFACT_HEADER, SERVED_MODEL_HEADER
 from reef.core.serving import ServedArtifact
-from reef.inference.interfaces import (
+from reef.inference.contracts import (
     FULL_WEIGHT_NAME_PREFIX,
     ConnectionUse,
     InferenceArtifact,

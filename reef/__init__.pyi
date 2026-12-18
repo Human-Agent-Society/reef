@@ -16,7 +16,7 @@ from reef.core.evaluation.selection import (
 from reef.core.http.wire import ReportPayload, RequestHeaders, parse_request_headers
 from reef.core.version import __version__
 from reef.evaluation import ActivationRule, MadeArtifact
-from reef.inference.interfaces import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report, ReportValidationError

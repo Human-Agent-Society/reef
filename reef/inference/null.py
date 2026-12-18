@@ -16,7 +16,7 @@ from typing import Any
 from reef.artifact.artifact import Artifact
 from reef.core.errors import InferenceUnavailableError
 from reef.core.serving import ServedArtifact
-from reef.inference.interfaces import InferenceAdmissionHandle, InferenceArtifact, InferenceHandler, InferenceRuntime
+from reef.inference.contracts import InferenceAdmissionHandle, InferenceArtifact, InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeFactory
 
 #: The response body of every inference request.

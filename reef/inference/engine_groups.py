@@ -30,7 +30,7 @@ from reef.core.errors import ReefError
 from reef.core.evaluation import ArtifactKind
 from reef.core.serving import ServedArtifact
 from reef.core.values import JsonValue
-from reef.inference.interfaces import InferenceHandler, InferenceRuntime, full_weight_name
+from reef.inference.contracts import InferenceHandler, InferenceRuntime, full_weight_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, SavedWeightServingRuntime
 
 logger = logging.getLogger(__name__)

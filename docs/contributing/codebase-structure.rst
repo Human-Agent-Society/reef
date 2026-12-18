@@ -8,6 +8,9 @@ Each package's ``__init__.py`` explains how to use and extend the package. Put a
 Extending Reef
 --------------
 
+Code outside Reef imports from ``reef.protocol`` and from the ``interfaces.py`` of a package. When such code needs
+a new name, define it in its module and add it to the ``interfaces.py`` of the same package.
+
 - `Python protocols <../reference/python-protocols.rst>`__ for values that recipe and algorithm authors use directly.
   Show how an author uses each new type in an example or contract test. Keep HTTP and queue formats with
   `their services <../reference/services.rst>`__.

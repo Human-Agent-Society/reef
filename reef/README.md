@@ -123,6 +123,10 @@ Shared building blocks that the layers above use.
 ## Other files and folders
 
 - `reef/cli.py` is the `reef` command. `reef/__init__.py` exports the public names.
+- `interfaces.py`, in a package or a subpackage, lists the names that code outside Reef may import from it: a
+  deployment's own stores, runtimes and backends, and the service that hosts them. That code imports from these
+  modules and from `protocol/` only. Reef's own code imports each name from the module that defines it.
+  [`tests/contributing/test_package_interfaces.py`](../tests/contributing/test_package_interfaces.py) checks them.
 - `recipes/` holds the recipes and the examples of the built-in training algorithms, and `tutorials/` holds runnable
   examples. Both are separate from the `reef` package. The training algorithms are in `train/`.
 - `tests/` holds the tests ([`tests/AGENTS.md`](../tests/AGENTS.md) lists the suites), `docs/` the documentation, and

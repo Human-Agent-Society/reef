@@ -30,7 +30,7 @@ from reef.core.errors import ConfigError, ReefError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
-from reef.inference.interfaces import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore

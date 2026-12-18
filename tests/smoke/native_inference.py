@@ -86,12 +86,7 @@ from reef.inference.api.service import (
     build_inference_app,
     conversation_bucket,
 )
-from reef.inference.deployment import BUILTIN_ENGINES
-from reef.inference.engine_clients import DeploymentEngineClients
-from reef.inference.engine_groups import EngineGroupsRuntime
-from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
-from reef.inference.http import InferenceProxyRuntime, ProviderRequestHeaders
-from reef.inference.interfaces import (
+from reef.inference.contracts import (
     InferenceHandler,
     InferenceRuntime,
     RuntimeLoadId,
@@ -99,6 +94,11 @@ from reef.inference.interfaces import (
     new_runtime_load_id_incarnation,
     parse_full_weight_name,
 )
+from reef.inference.deployment import BUILTIN_ENGINES
+from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.engine_groups import EngineGroupsRuntime
+from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
+from reef.inference.http import InferenceProxyRuntime, ProviderRequestHeaders
 from reef.inference.registry import RuntimeRegistry
 from reef.inference.remote.config import (
     DEFAULT_CONTROL_TOKEN_ENV,

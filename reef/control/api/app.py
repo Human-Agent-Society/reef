@@ -30,7 +30,7 @@ from reef.core.http.cors import configure_browser_access
 from reef.core.http.web import service_application
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.service import deployment_replica
-from reef.inference.interfaces import InferenceHandler
+from reef.inference.contracts import InferenceHandler
 from reef.routing.lifecycle import (
     ADMITTED_ROUTING,
     LifecycleSettings,

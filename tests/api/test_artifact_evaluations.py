@@ -95,7 +95,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import TreeAgent
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.tree import HarnessTree
-from reef.inference.interfaces import InferenceHandler, InferenceRuntime
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.startup import serving_evaluation
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
 from reef.storage.data.items import NewItem

@@ -75,6 +75,19 @@ package, to find the owner of a change.
   show the author task in an example or contract test. Keep this package
   importable with the standard library alone. HTTP, storage, work queues
   and runtime implementations belong in their owning packages.
+- A package's `interfaces.py` lists the names that code outside Reef may
+  import from it: the base classes of a store, a runtime or a backend, their
+  values and errors, and the functions that assemble a service. Such code
+  imports from these modules and from `reef.protocol` only. Define each name
+  in its own module and list it in the `interfaces.py` of the same package.
+  When a listed abstract class names another Reef class in a signature, list
+  that class too. List each public error class of a module that has a listed
+  name.
+  Reef's own code imports from the defining module, never from an
+  `interfaces.py`. To move or rename a listed name, change its line there in
+  the same pull request and say so under Compatibility. To remove one, first
+  move its users. `tests/contributing/test_package_interfaces.py` checks the
+  shape of these modules.
 - A package imports only from its own layer and from the layers below, at any
   scope. Fix an import that goes up by moving the shared code down, not by
   moving the import into a function.

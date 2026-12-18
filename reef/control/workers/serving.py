@@ -39,7 +39,7 @@ from reef.core.work.inference import (
     StartupReport,
 )
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
-from reef.inference.interfaces import InferenceOwnerLostError, InferenceRuntime
+from reef.inference.contracts import InferenceOwnerLostError, InferenceRuntime
 from reef.inference.startup import (
     STARTUP_FAILED_PREFIX,
     RequestingAttempt,

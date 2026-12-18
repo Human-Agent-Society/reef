@@ -19,7 +19,7 @@ from reef.control.api.app import get_dispatcher
 from reef.control.scenario.factory import ModelStart
 from reef.deploy import build_app
 from reef.deploy.server import startup as assembly
-from reef.inference.interfaces import InferenceHandler
+from reef.inference.contracts import InferenceHandler
 from reef.storage.scenario.observer import RecordObserver
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

@@ -67,6 +67,18 @@ Each section below has the same five parts, in this order:
 - **Minimal example:** the smallest class of your own, and the setting that names it.
 - **Guarantees and limits:** what Reef checks and tests, and what it does not do.
 
+Import from a package's interface
+---------------------------------
+
+Each Reef package lists the names for code outside Reef in its ``interfaces.py``. Import the base classes, their
+values and their errors from there, and the values of a recipe or an algorithm from ``reef.protocol``. For example,
+``reef.inference.interfaces`` has ``InferenceRuntime`` and ``RuntimeFactory``, ``reef.storage.interfaces`` has
+``DataStore`` and ``TaskFileStore``, and ``reef.protocol.samples`` has ``TaskFiles``.
+
+A package without ``interfaces.py`` has no such names. Each section below links the file that defines a class, so
+you can read its docstrings. Do not import from that file: Reef can move or rename a module that no interface
+lists. When your code needs a name that no interface lists, open an issue.
+
 Name a class in a setting
 -------------------------
 
@@ -250,7 +262,7 @@ process, the engine owner, calls ``activate_checkpoint`` before traffic goes to 
 answers requests through the runtime's handler.
 
 **Base class.** ``RuntimeFactory`` (`reef/inference/registry.py <../../reef/inference/registry.py>`__). Its call
-builds an ``InferenceRuntime`` (`reef/inference/interfaces.py <../../reef/inference/interfaces.py>`__), the contract
+builds an ``InferenceRuntime`` (`reef/inference/contracts.py <../../reef/inference/contracts.py>`__), the contract
 of the serving itself.
 
 .. list-table::
@@ -300,7 +312,7 @@ of the serving itself.
    * - ``open``, ``adopt``, ``handler_for``, ``stop_serving``, ``release_unreferenced_artifacts``, ``shutdown``
      - No
      - The engine owner starts, takes over after a restart, releases what no route uses, and stops
-     - See the docstring of each in ``interfaces.py``
+     - See the docstring of each in ``contracts.py``
 
 **Setting.** The ``inference`` section of the deployment file, ``serve.yaml``, selects the runtime
 (`local-sglang.yaml <../../recipes/basic/local-sglang.yaml>`__):
@@ -1220,12 +1232,10 @@ hosts must all reach the same ones.
      - ``config`` and ``directory``, the value of ``storage.task-file-dir``
      - ``LocalTaskFileStore``, in the same file
 
-A ``DataStore`` of your own imports its base from ``reef.storage.data.store``. The values and checks that
-``store`` held before now live beside it: the item values and ``ITEM_KINDS`` in ``reef.storage.data.items``,
+A ``DataStore`` of your own imports its base, the item values and their errors from ``reef.storage.interfaces``.
+The definitions live beside the base: the item values and ``ITEM_KINDS`` in ``reef.storage.data.items``,
 the sets and their errors in ``reef.storage.data.sets``, the metadata rules in ``reef.storage.data.metadata``,
-and the checks of a read's arguments in ``reef.storage.data.queries``. Import each name from its module:
-``store`` binds some of them for its own use, so an old import can still work by chance, but no name is
-defined there any longer.
+and the checks of a read's arguments in ``reef.storage.data.queries``.
 
 The artifact backend is the store that an object store such as S3 or GCS replaces. Its members:
 

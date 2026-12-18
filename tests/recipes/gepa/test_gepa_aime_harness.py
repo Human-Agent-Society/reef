@@ -391,7 +391,7 @@ def test_run_files_render_the_served_tree_with_the_transient_binding(load):
 
 
 def stub_backend():
-    from reef.inference.interfaces import InferenceHandler
+    from reef.inference.contracts import InferenceHandler
 
     class StubModel(InferenceHandler):
         async def inference(self, artifact, path, payload):

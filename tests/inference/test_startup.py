@@ -44,15 +44,15 @@ from reef.evaluation.service.messages import (
     rollout_item_id,
 )
 from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
-from reef.inference.engine_clients import DeploymentEngineClients
-from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime, GroupBinding, engine_group_name
-from reef.inference.http import InferenceProxyRuntime
-from reef.inference.interfaces import (
+from reef.inference.contracts import (
     FixedEngineClients,
     InferenceHandler,
     InferenceOwnerLostError,
     RuntimeContractError,
 )
+from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime, GroupBinding, engine_group_name
+from reef.inference.http import InferenceProxyRuntime
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.serving import FullWeightServingRuntime, OpenedEngines
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, report_startup, stopping

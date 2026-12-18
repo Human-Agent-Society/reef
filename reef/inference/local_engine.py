@@ -21,8 +21,8 @@ from typing import Any
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.sources import model_directory
 from reef.core.config import config_option
+from reef.inference.contracts import InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime
-from reef.inference.interfaces import InferenceRuntime
 from reef.inference.registry import RuntimeFactory, config_string
 from reef.inference.startup import StartupFailedError
 

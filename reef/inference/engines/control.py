@@ -19,9 +19,9 @@ from reef.execution.executor.config import ExecutorSettings, select_executor
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
+from reef.inference.contracts import InferenceBackend
 from reef.inference.deployment import InferenceConnection, InferenceResources, InferenceService
 from reef.inference.engines.process import RayHealthProbe
-from reef.inference.interfaces import InferenceBackend
 
 #: Bound on one control RPC or engine launch; a weight update legitimately takes hours.
 CONTROL_TIMEOUT_S = 14_400

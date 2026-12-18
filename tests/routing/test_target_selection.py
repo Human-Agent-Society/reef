@@ -10,7 +10,7 @@ from tests.routing.routing_fakes import routing_adapter
 
 from reef.core.records_types import AgentRecord
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
-from reef.inference.interfaces import ProviderConnections
+from reef.inference.contracts import ProviderConnections
 from reef.routing.manifest import DEFAULT_RULE, RoutingAdapter, RoutingDecision, RoutingScenario
 from reef.routing.selection import READINESS_TEXT, TargetSelector
 

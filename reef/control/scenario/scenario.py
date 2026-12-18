@@ -27,7 +27,7 @@ from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity, RootSource
 from reef.core.values import JsonValue
 from reef.core.work.samples import ProducedSamples
-from reef.inference.interfaces import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
 from reef.observability.commits import CommitExperimentObserver
 from reef.observability.operations import OperationMetrics
 from reef.samples.service import Selection

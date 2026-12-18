@@ -20,8 +20,8 @@ from reef.harness.capture import call_answered
 from reef.inference.api.service import build_inference_app
 from reef.inference.api.streaming import stream_record
 from reef.inference.chat import ChatStreamRelay, _AnthropicEventWriter, remaining_tool_arguments, sse_json_events
+from reef.inference.contracts import FixedEngineClients, InferenceArtifact, full_weight_name
 from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
-from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, full_weight_name
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

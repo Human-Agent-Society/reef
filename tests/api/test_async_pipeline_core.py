@@ -20,7 +20,7 @@ from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, ReefError, RequestType
 from reef.core.trajectory.atif import source_record_id
-from reef.inference.interfaces import InferenceHandler
+from reef.inference.contracts import InferenceHandler
 from reef.observability import ExperimentLogger, ExperimentTracker
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.staleness import ServedArtifacts
