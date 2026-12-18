@@ -2,9 +2,11 @@
 
 The training service gives each job to the ``TrainingComponent`` of the deployment's backend, and reads the checkpoints
 that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts, from its configuration alone, so that
-control can check a job before a GPU starts. A deployment names its backend in ``training.backend``.
+control can check a job before a GPU starts. A deployment names a ``TrainingDeployment`` in ``training.backend``: it
+reads the options of the backend and says which component and which serving the deployment gets.
 
-The base classes of this kind: ``TrainingComponent``, ``TrainingComponentFactory``, ``TrainingBackendFacts``.
+The base classes of this kind: ``TrainingComponent``, ``TrainingComponentFactory``, ``TrainingBackendFacts``,
+``TrainingDeployment``.
 """
 
 from reef.artifact.artifact import (
@@ -39,6 +41,7 @@ from reef.train.component import (
     TrainingComponent,
     TrainingComponentFactory,
 )
+from reef.train.deployment import EngineWeights, InProcessTrainingDeployment, TrainingDeployment
 
 __all__ = [
     "Artifact",
@@ -57,7 +60,9 @@ __all__ = [
     "ComponentSpec",
     "ConfiguredFactory",
     "DefaultStart",
+    "EngineWeights",
     "FileTree",
+    "InProcessTrainingDeployment",
     "JobCheckPendingError",
     "JobDataReader",
     "JobDataRef",
@@ -76,5 +81,6 @@ __all__ = [
     "TrainingBackendFacts",
     "TrainingComponent",
     "TrainingComponentFactory",
+    "TrainingDeployment",
     "TrainingJob",
 ]

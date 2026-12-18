@@ -44,7 +44,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 2
    * - `training_backend`_
      - A training backend: what turns a job of samples into a new artifact.
-     - 3
+     - 4
    * - `work_queue`_
      - The work queues between the services, their messages, and the workers that take their items.
      - 6
@@ -194,7 +194,7 @@ Import from ``reef.plugins.evaluation``.
 inference_runtime
 -----------------
 
-The inference service asks the deployment's ``InferenceRuntime`` to serve an artifact, and sends each model call through an ``InferenceHandler`` to the engine that serves it. A deployment names a ``RuntimeFactory`` in ``inference.serving``. A runtime reads the context of its serving work with ``stopping``, ``redeploying`` and ``report_startup``.
+The inference service asks the deployment's ``InferenceRuntime`` to serve an artifact, and sends each model call through an ``InferenceHandler`` to the engine that serves it. A deployment names a ``RuntimeFactory`` in ``inference.serving``. A runtime reads the context of its serving work with ``stopping``, ``redeploying`` and ``serving_evaluation``, and reports its progress with ``report_startup``. A serving worker of a deployment, or a test of a runtime, gives that context with ``serving_work`` and ``reporting_startup``.
 
 Import from ``reef.plugins.inference_runtime``.
 
@@ -222,6 +222,10 @@ Import from ``reef.plugins.inference_runtime``.
 **Built-in classes to build on or to select**
 
 ``ArtifactRequestHeaders``, ``FixedEngineClients``, ``HttpInferenceHandler``, ``InferenceProxyRuntime``, ``ProviderRequestHeaders``, ``SGLangInferenceHandler``.
+
+**Functions that a plugin calls**
+
+``redeploying``, ``report_startup``, ``reporting_startup``, ``serving_evaluation``, ``serving_work``, ``stopping``.
 
 **Classes that the signatures name**
 
@@ -404,7 +408,7 @@ Import from ``reef.plugins.task_generator``.
 training_backend
 ----------------
 
-The training service gives each job to the ``TrainingComponent`` of the deployment's backend, and reads the checkpoints that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts, from its configuration alone, so that control can check a job before a GPU starts. A deployment names its backend in ``training.backend``.
+The training service gives each job to the ``TrainingComponent`` of the deployment's backend, and reads the checkpoints that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts, from its configuration alone, so that control can check a job before a GPU starts. A deployment names a ``TrainingDeployment`` in ``training.backend``: it reads the options of the backend and says which component and which serving the deployment gets.
 
 Import from ``reef.plugins.training_backend``.
 
@@ -416,10 +420,16 @@ Import from ``reef.plugins.training_backend``.
   Abstract: ``__call__``, ``facts``.
 - ``TrainingBackendFacts``: What a training backend states about itself from its configuration alone, without a training component.
   Abstract: ``artifact_format``, ``builtin_algorithms``, ``check_import_start``, ``check_root_start``, ``concurrent_jobs``, ``default_start``, ``default_start_inputs``, ``name``, ``parameters_schema``, ``shares_scenarios``, ``start_files``.
+- ``TrainingDeployment``: Lightweight integration definition; preparation never allocates model resources.
+  Abstract: ``component_config``, ``prepare``.
+
+**Built-in classes to build on or to select**
+
+``InProcessTrainingDeployment``.
 
 **Classes that the signatures name**
 
-``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DefaultStart``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``JobStatus``, ``Message``, ``RootSource``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TrainingJob``.
+``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``JobStatus``, ``Message``, ``RootSource``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TrainingJob``.
 
 **Errors**
 

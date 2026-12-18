@@ -3,7 +3,8 @@
 The inference service asks the deployment's ``InferenceRuntime`` to serve an artifact, and sends each model call
 through an ``InferenceHandler`` to the engine that serves it. A deployment names a ``RuntimeFactory`` in
 ``inference.serving``. A runtime reads the context of its serving work with ``stopping``, ``redeploying`` and
-``report_startup``.
+``serving_evaluation``, and reports its progress with ``report_startup``. A serving worker of a deployment, or a
+test of a runtime, gives that context with ``serving_work`` and ``reporting_startup``.
 
 The base classes of this kind: ``InferenceRuntime``, ``RuntimeFactory``, ``InferenceHandler``,
 ``RequestHeadersFactory``, ``EngineClients``, ``InferenceEngine``, ``AdapterEngine``, ``InferenceBackend``,
@@ -60,7 +61,17 @@ from reef.inference.http import (
     RequestHeadersFactory,
 )
 from reef.inference.registry import RuntimeFactory
-from reef.inference.startup import StartupFailedError, StartupReporter, StartupStoppedError
+from reef.inference.startup import (
+    StartupFailedError,
+    StartupReporter,
+    StartupStoppedError,
+    redeploying,
+    report_startup,
+    reporting_startup,
+    serving_evaluation,
+    serving_work,
+    stopping,
+)
 
 __all__ = [
     "AdapterEngine",
@@ -113,4 +124,10 @@ __all__ = [
     "StartupSteps",
     "StartupStoppedError",
     "WeightFiles",
+    "redeploying",
+    "report_startup",
+    "reporting_startup",
+    "serving_evaluation",
+    "serving_work",
+    "stopping",
 ]
