@@ -420,7 +420,7 @@ Import from ``reef.plugins.sandbox``.
 
 **Errors**
 
-``AgentEnvBuildError``, ``AliasConflictError``, ``ColdSandboxError``, ``HandoffRecordError``, ``ProgramLaunchError``, ``SandboxCapacityError``, ``SandboxCreateError``, ``SandboxRequestError``, ``SandboxUnavailableError``, ``TemplateBuildDeferredError``, ``TemplateNotPreparedError``, ``TransientBuildError``.
+``AgentEnvBuildError``, ``AliasConflictError``, ``ColdSandboxError``, ``HandoffRecordError``, ``InternalError``, ``ProgramLaunchError``, ``SandboxCapacityError``, ``SandboxCreateError``, ``SandboxRequestError``, ``SandboxUnavailableError``, ``TemplateBuildDeferredError``, ``TemplateNotPreparedError``, ``TransientBuildError``.
 
 scenario_storage
 ----------------

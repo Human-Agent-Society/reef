@@ -8,6 +8,7 @@ its docstring names. ``SandboxHandoff`` lets a deployment follow the sandboxes o
 The base classes of this kind: ``AttemptSandboxes``, ``SandboxHandoff``, ``PreparedImageHost``.
 """
 
+from reef.core.errors import InternalError
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.agentenv.build import (
     TRANSIENT_STATUSES,
@@ -68,6 +69,7 @@ __all__ = [
     "E2BSession",
     "E2BTrialEnvironment",
     "HandoffRecordError",
+    "InternalError",
     "KillOnTimeoutE2BEnvironment",
     "PreparedImageHost",
     "ProcessScope",
