@@ -7,7 +7,8 @@ the same three things. These tools make them on files in a directory, with no se
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from reef.core.records_types import AgentRecord
@@ -19,13 +20,21 @@ from reef.storage.data.tasks import TaskStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
-def generated_task_store(directory: str | Path, scenario: str) -> TaskStore:
-    """The task store of the generated-task stage of ``scenario``, in a SQLite scenario store under ``directory``.
+@contextmanager
+def generated_task_store(directory: str | Path, scenario: str) -> Iterator[TaskStore]:
+    """In the block, the task store of the generated-task stage of ``scenario``, in a SQLite scenario store under
+    ``directory``. The end of the block closes the scenario store and its database.
 
     The stage keeps its generations and its published tasks in it, and the state of the generator is in the same
     store (``generator_state``). A test reads the published tasks with ``TaskStore.tasks``.
     """
-    return SQLiteScenarioStorage(Path(directory)).open(scenario).tasks.open(TASK_STORE_NAME)
+    storage = SQLiteScenarioStorage(Path(directory))
+    session = storage.open(scenario)
+    try:
+        yield session.tasks.open(TASK_STORE_NAME)
+    finally:
+        session.close()
+        storage.close()
 
 
 def generator_state(store: TaskStore) -> GeneratorState:
@@ -56,7 +65,8 @@ async def run_generation(
 
     A store keeps each generation. A second call with the same ``generation`` on the same store continues the saved
     generation: a complete one comes back and the generator is not asked again, and one whose attempt failed is
-    tried again from what the store holds. Give each generation of one store its own number.
+    tried again from what the store holds. Give each generation of one store its own number, and give a second
+    try of a failed generation the same ``source_records``: the stage does so, and the tool does not check it.
     ``TypeError``: the worker gave another kind of result, which no generation job gives.
     """
     runner = GenerationRunner(

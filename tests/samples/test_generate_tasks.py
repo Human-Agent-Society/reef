@@ -274,19 +274,19 @@ def test_a_test_runs_one_generation_of_a_generator_as_the_stage_does(tmp_path: P
 
     from reef.testing.generated_tasks import generated_task_store, generator_state, run_generation
 
-    store = generated_task_store(tmp_path / "scenario", "s")
-    state = generator_state(store)
-    assert isinstance(state, GeneratorState)
-    outcome = asyncio.run(run_generation("s", store, CountedGenerator(2), description="shell tasks"))
-    assert outcome.is_complete and outcome.error == ""
-    # The worker published the tasks that the generator made and that passed its validation.
-    assert sorted(stored.name for stored in store.tasks(split="train")) == ["harbor-00000-000", "harbor-00000-001"]
-    assert len(outcome.tasks) == 2
-    # A generation of the store is saved: the same number gives it back and does not ask the generator again.
-    again = asyncio.run(run_generation("s", store, CountedGenerator(5), description="shell tasks"))
-    assert len(again.tasks) == 2
-    following = asyncio.run(run_generation("s", store, CountedGenerator(1), generation=1, description="more"))
-    assert following.is_complete and len(following.tasks) == 1
-    # The state of the generator is in the same store, beside the stage's own documents.
-    state.write("note", "kept")
-    assert generator_state(store).read("note") == "kept"
+    with generated_task_store(tmp_path / "scenario", "s") as store:
+        state = generator_state(store)
+        assert isinstance(state, GeneratorState)
+        outcome = asyncio.run(run_generation("s", store, CountedGenerator(2), description="shell tasks"))
+        assert outcome.is_complete and outcome.error == ""
+        # The worker published the tasks that the generator made and that passed its validation.
+        assert sorted(stored.name for stored in store.tasks(split="train")) == ["harbor-00000-000", "harbor-00000-001"]
+        assert len(outcome.tasks) == 2
+        # A generation of the store is saved: the same number gives it back and does not ask the generator again.
+        again = asyncio.run(run_generation("s", store, CountedGenerator(5), description="shell tasks"))
+        assert len(again.tasks) == 2
+        following = asyncio.run(run_generation("s", store, CountedGenerator(1), generation=1, description="more"))
+        assert following.is_complete and len(following.tasks) == 1
+        # The state of the generator is in the same store, beside the stage's own documents.
+        state.write("note", "kept")
+        assert generator_state(store).read("note") == "kept"
