@@ -7,6 +7,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from tests.support.objectives import SLIME_ALGORITHMS
 
 from reef.train.slime_backend import single_job
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
@@ -20,12 +21,15 @@ from reef.train.slime_backend.single_job import SaveRoot
 @pytest.mark.unit
 def test_a_save_root_names_the_paths_that_the_backend_writes(tmp_path: Path) -> None:
     save = SaveRoot.of_options(str(tmp_path / "hf" / "{rollout_id}"), str(tmp_path / "megatron"))
-    assert (save.root, save.megatron_root) == (tmp_path.resolve(), tmp_path / "megatron")
+    assert (save.root, save.megatron_root) == (tmp_path.resolve(), (tmp_path / "megatron").resolve())
+    # The backend's checkpoint storage expands the home directory of the root, so the same paths name its files.
+    home = SaveRoot.of_options(str(tmp_path / "hf" / "{rollout_id}"), "~/checkpoints/megatron")
+    assert home.megatron_root == (Path.home() / "checkpoints" / "megatron").resolve()
     assert save.base_start == save.root / "reef-starts" / "base"
     assert save.rollout_start(7) == save.root / "reef-starts" / "rollout_7"
     assert save.job_directory("a-job") == save.root / "reef-jobs" / "a-job"
-    assert save.megatron_checkpoint(7) == megatron_iteration_path(tmp_path / "megatron", 7)
-    assert save.megatron_tracker == tmp_path / "megatron" / MEGATRON_TRACKER
+    assert save.megatron_checkpoint(7) == megatron_iteration_path(save.megatron_root, 7)
+    assert save.megatron_tracker == save.megatron_root / MEGATRON_TRACKER
     assert save.checkpoint_record(7) == checkpoint_record_path(save.root, 7)
 
 
@@ -39,6 +43,10 @@ def test_the_base_start_continues_no_rollout(tmp_path: Path) -> None:
 @pytest.mark.unit
 def test_an_objective_names_its_loss_family() -> None:
     assert single_job.objective_family("slime_dataset") != single_job.objective_family("sft")
+    # The name says which kind of loss an objective trains with: an algorithm class of another package has the
+    # name of its family, not the reference that the workers import it by.
+    assert single_job.objective_family("slime_dataset") == "slime"
+    assert single_job.objective_family(SLIME_ALGORITHMS["pg"]) == "pg"
     with pytest.raises(ValueError):
         single_job.objective_family("no-such-objective")
 

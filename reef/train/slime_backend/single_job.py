@@ -37,8 +37,11 @@ JOBS_DIRECTORY = "reef-jobs"
 
 
 def objective_family(objective: str) -> str:
-    """The name or reference of the loss family of the algorithm that ``objective`` names.
+    """The name of the loss family of the algorithm that ``objective`` names (``SlimeAlgorithm.loss_family``).
 
+    Two objectives train with the same kind of loss exactly when their names are equal: a subclass under another
+    name keeps the family name of its base. The name is for that comparison. It is not the reference that the
+    workers import a family by (``loss_family_reference``), which differs for a class of another package.
     ``ValueError`` when ``objective`` names no algorithm.
     """
     return resolve_objective(objective).loss_family
@@ -50,7 +53,8 @@ class SaveRoot:
 
     Values: ``root`` is the save root, the directory two levels above the Hugging Face checkpoint template
     ``<root>/hf/{rollout_id}``. ``megatron_root`` is the directory of the Megatron checkpoints, which the Slime
-    options ``load`` and ``save`` name.
+    options ``load`` and ``save`` name. ``of_options`` gives both as absolute paths with the home directory
+    expanded, as the backend's checkpoint storage reads them.
     Purpose: a process that runs one job reads the paths from it to copy a rollout's files out of the save root and
     to put them back before a later job. The backend's own component writes the same paths.
     """
@@ -61,7 +65,7 @@ class SaveRoot:
     @classmethod
     def of_options(cls, save_hf: str, megatron_root: str) -> SaveRoot:
         """The save root of the Slime options ``save-hf``, a checkpoint template, and ``save``."""
-        return cls(save_root(save_hf), Path(megatron_root))
+        return cls(save_root(save_hf), Path(megatron_root).expanduser().resolve())
 
     @property
     def base_start(self) -> Path:
