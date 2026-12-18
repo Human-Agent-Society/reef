@@ -158,6 +158,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     files: [
       "contributing/codebase-structure.rst",
       "reference/services.rst",
+      "reference/plugins.rst",
       "contributing/development.rst",
     ],
   },
