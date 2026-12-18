@@ -24,7 +24,7 @@ from reef.samples.generated_tasks.samples import (
     GenerationSettings,
     StoredGeneratorState,
 )
-from reef.samples.generated_tasks.training import TASK_STORE_NAME, published_train_tasks
+from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.generator.harbor import OracleUnavailableError, oracle_check
 from reef.samples.generator.inputs import record_document
 from reef.samples.generator.terminus import VerifiedTerminus2
@@ -76,7 +76,6 @@ __all__ = [
     "TaskValidationResult",
     "VerifiedTerminus2",
     "oracle_check",
-    "published_train_tasks",
     "record_document",
     "report_score",
 ]
