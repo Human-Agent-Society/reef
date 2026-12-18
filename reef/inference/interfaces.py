@@ -5,16 +5,12 @@ that the import below names. Reef's own code imports from there, not from here.
 """
 
 from reef.inference.contracts import (
-    FULL_WEIGHT_NAME_PREFIX,
-    PROVIDER_KEEPALIVE_SECONDS,
     REQUEST_SESSION_KEY,
     AdapterEngine,
-    ConnectionUse,
     EngineClients,
     EngineReplica,
     EngineReplicaLoad,
     EngineReplicas,
-    EngineReplicaState,
     EngineState,
     FixedEngineClients,
     InferenceAdmissionController,
@@ -32,11 +28,7 @@ from reef.inference.contracts import (
     RuntimeLoadMismatchError,
     StartupStep,
     StartupSteps,
-    full_weight_name,
-    mark_connection_reused,
-    mark_request_redirected,
     new_runtime_load_id_incarnation,
-    parse_full_weight_name,
 )
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import (
@@ -61,16 +53,12 @@ from reef.inference.startup import (
 )
 
 __all__ = [
-    "FULL_WEIGHT_NAME_PREFIX",
-    "PROVIDER_KEEPALIVE_SECONDS",
     "REQUEST_SESSION_KEY",
     "AdapterEngine",
     "ArtifactRequestHeaders",
-    "ConnectionUse",
     "EngineClients",
     "EngineReplica",
     "EngineReplicaLoad",
-    "EngineReplicaState",
     "EngineReplicas",
     "EngineState",
     "FixedEngineClients",
@@ -99,11 +87,7 @@ __all__ = [
     "StartupStep",
     "StartupSteps",
     "StartupStoppedError",
-    "full_weight_name",
-    "mark_connection_reused",
-    "mark_request_redirected",
     "new_runtime_load_id_incarnation",
-    "parse_full_weight_name",
     "redeploying",
     "report_startup",
     "reporting_startup",

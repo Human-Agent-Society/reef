@@ -7,7 +7,6 @@ that the import below names. Reef's own code imports from there, not from here.
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, attempt_scope
 from reef.execution.sandbox.agentenv.build import (
-    ALIAS_CONFLICT_TEXT,
     BUILD_OUTPUT_TAIL_CHARS,
     BUILD_POLL_INTERVAL_S,
     DOCKERFILE_BUILD_VARIABLE,
@@ -27,7 +26,6 @@ from reef.execution.sandbox.agentenv.build import (
 from reef.execution.sandbox.agentenv.compose import (
     COMPOSE_FILE,
     COMPOSE_VARIABLE,
-    ComposeSandbox,
     ComposeStartError,
     ImageNotFoundError,
     TransientStartError,
@@ -80,7 +78,6 @@ from reef.execution.workers import (
 )
 
 __all__ = [
-    "ALIAS_CONFLICT_TEXT",
     "BUILD_OUTPUT_TAIL_CHARS",
     "BUILD_POLL_INTERVAL_S",
     "CAPACITY_ERROR_CODE",
@@ -100,7 +97,6 @@ __all__ = [
     "AttemptSandboxes",
     "ColdSandbox",
     "ColdSandboxError",
-    "ComposeSandbox",
     "ComposeStartError",
     "DockerfileBuild",
     "E2BExecutor",

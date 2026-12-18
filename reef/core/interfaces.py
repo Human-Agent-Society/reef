@@ -39,7 +39,6 @@ from reef.core.http.auth import (
     signed_download_url,
 )
 from reef.core.http.web import service_application
-from reef.core.http.wire import HeaderError, RequestHeaders
 from reef.core.messages import Message
 from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference, PluginSettings
 from reef.core.records_types import RecordLoss
@@ -95,7 +94,7 @@ from reef.core.work.evaluation import (
 )
 from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV
 from reef.core.work.images import PreparedImage
-from reef.core.work.inference import ScenarioModel, StartupReport
+from reef.core.work.inference import StartupReport
 from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
 from reef.core.work.samples import SampleWork, SetToMake
@@ -136,7 +135,6 @@ __all__ = [
     "HarborTask",
     "HarborTaskConflictError",
     "HarborTaskError",
-    "HeaderError",
     "InferenceUnavailableError",
     "InternalError",
     "ItemCount",
@@ -158,7 +156,6 @@ __all__ = [
     "PreparedImage",
     "RecordLink",
     "RecordLoss",
-    "RequestHeaders",
     "RequestStatusError",
     "ResourceConflictError",
     "RolloutResult",
@@ -169,7 +166,6 @@ __all__ = [
     "ScenarioCapacityFullError",
     "ScenarioDeletedError",
     "ScenarioLimitReachedError",
-    "ScenarioModel",
     "ScenarioNotFoundError",
     "ScoredRolloutReport",
     "ServedArtifact",

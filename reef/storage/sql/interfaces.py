@@ -4,14 +4,13 @@ Code outside Reef imports from this module and from ``reef.protocol`` only. Each
 that the import below names. Reef's own code imports from there, not from here.
 """
 
-from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.setup import postgres_url
 
 __all__ = [
     "PostgresDataStore",
     "SQLiteDataStore",
-    "memory_coordination",
     "open_coordination",
     "postgres_url",
 ]
