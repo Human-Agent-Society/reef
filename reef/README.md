@@ -32,7 +32,7 @@ protocol definitions within Reef.
 - **`data/`**: the Data Service. Start at `app.py` for the HTTP application and `routes.py`
   for internal REST endpoints. Data registers the collections in `core/http/resources.py`. `worker.py` executes transfers.
   Data also serves recipe snapshots and queues commands for Control.
-- **`testing/`**: tools for the tests of code on Reef, with no server or GPU: a recipe's pipeline in memory, and a recipe file loaded as control loads it.
+- **`testing/`**: tools for the tests of code on Reef, with no server or GPU: a recipe's pipeline in memory, a recipe file loaded as control loads it, and a Slime save root with a saved rollout.
 
 ### Control
 
