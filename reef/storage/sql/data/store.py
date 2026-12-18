@@ -43,6 +43,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema
 from sqlalchemy.sql.elements import ColumnElement
@@ -79,6 +80,7 @@ from reef.storage.sql.data.schema import (
 from reef.storage.sql.data.sets import ItemSets
 from reef.storage.sql.data.uses import ItemUses
 from reef.storage.sql.data.writes import ItemWrites
+from reef.storage.sql.pool_holders import PoolHolders
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema
 from reef.storage.sql.tables import IN_LIST_SIZE, batches
@@ -545,6 +547,8 @@ class PostgresDataStore(SQLDataStore):
             raise ReefError("the PostgreSQL data store requires the reef-infra[postgres] extra") from None
         key = int.from_bytes(hashlib.sha256(f"reef-data-schema:{schema}".encode()).digest()[:8], "big", signed=True)
         self.schema = schema
+        #: The threads in a transaction, for the report of a pool with no free connection.
+        self.holders = PoolHolders(f"the data store {schema}")
         with self.engine.begin() as connection:
             # Serialize the check-then-create of the schema across deployments that start together.
             connection.execute(select(func.pg_advisory_xact_lock(key)))
@@ -583,7 +587,17 @@ class PostgresDataStore(SQLDataStore):
         if self.engine is None:
             raise ReefError("the data store is closed")
         isolation = "REPEATABLE READ" if read_only else "READ COMMITTED"
-        with self.engine.connect().execution_options(isolation_level=isolation) as connection, connection.begin():
+        try:
+            pooled = self.engine.connect()
+        except PoolTimeoutError:
+            # This caller waited in vain: the log names the threads that hold the connections.
+            self.holders.report()
+            raise
+        with (
+            self.holders.holding(),
+            pooled.execution_options(isolation_level=isolation) as connection,
+            connection.begin(),
+        ):
             if self.segments is not None and segment_access is not None:
                 # LOCK precedes the first snapshot. Readers and publishers can overlap. Only reclamation waits.
                 mode = "EXCLUSIVE" if segment_access == "reclaim" else "ROW SHARE"

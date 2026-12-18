@@ -17,7 +17,7 @@ from reef.harness.harbor.rollouts import (
     TaskRolloutRunner,
     trial_exception_type,
 )
-from reef.harness.run_calls import RunCalls
+from reef.harness.run_calls import CallWriters, RunCalls
 from reef.harness.runs.model_binding import (
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_OUTPUT_TOKENS,
@@ -35,6 +35,7 @@ __all__ = [
     "PLACEHOLDER",
     "AdapterDescriptor",
     "AgentGateway",
+    "CallWriters",
     "DescriptorError",
     "HarnessTree",
     "ModelBinding",
