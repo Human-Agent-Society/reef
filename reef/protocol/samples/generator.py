@@ -167,6 +167,9 @@ class TaskRollout:
     ``aborted_calls`` counts the captured calls whose response reports an engine abort (``call_aborted``), an int
     of at least 0. Such a call is not answered, so it is not in ``turns``; training reads the count because an
     abort anywhere in the rollout, not only in its final call, means the engine stopped the rollout's policy.
+
+    ``extra_instructions`` holds the texts that the runner added after the task's instruction, in the order the
+    agent received them: a tuple of non-empty strings, empty when the runner added none.
     """
 
     task_path: Path
@@ -183,8 +186,13 @@ class TaskRollout:
     model_call_statuses: tuple[int, ...] = ()
     model_calls_answered: tuple[bool, ...] = ()
     aborted_calls: int = 0
+    extra_instructions: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.extra_instructions, tuple) or any(
+            not isinstance(text, str) or not text for text in self.extra_instructions
+        ):
+            raise ValueError("the extra instructions must be a tuple of non-empty strings")
         if isinstance(self.aborted_calls, bool) or not isinstance(self.aborted_calls, int) or self.aborted_calls < 0:
             raise ValueError("the count of aborted model calls must be an integer of at least 0")
         if not isinstance(self.model_call_statuses, tuple) or any(

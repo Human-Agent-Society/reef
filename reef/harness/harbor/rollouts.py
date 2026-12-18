@@ -52,6 +52,8 @@ DEFAULT_AGENT: Mapping[str, object] = {
 }
 #: What the agent presents as its key: the proxy replaces it with Reef's bearer, so no trial directory holds the token.
 PLACEHOLDER_API_KEY = "reef"
+#: The file of a task directory that holds the task's own extra instructions.
+TASK_EXTRA_INSTRUCTIONS_FILE = "extra_instructions.md"
 #: A label rides every call as an ``x-reef-tag-<name>`` header; the service keeps the name in lower case.
 LABEL_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 RESERVED_LABELS = ("task", "rollout")
@@ -300,6 +302,12 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
     templates that exist (``environment_config``); a runner on another environment refuses it. ``task_images`` gives
     each trial of an ``e2b`` runner the prepared images of its task (``TaskImages.for_task``), which only a trusted
     caller gives; a runner on another environment refuses it.
+
+    Each trial's agent gets the task's instruction, then the content of each file of ``extra_instruction_paths``,
+    then the content of the task's own ``extra_instructions.md`` when the task directory has one, with a blank line
+    between them. The runner reads each file once for a rollout and gives the texts to Harbor, so the rollout holds
+    the texts that its agent received (``TaskRollout.extra_instructions``). A file that is empty or is not UTF-8
+    text fails the rollout's run with ``TaskRolloutError``.
     """
 
     def __init__(
@@ -500,6 +508,15 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         task_path = Path(task_path)
         if not (task_path / "task.toml").is_file():
             raise TaskRolloutError(f"{task_path} is not a Harbor task directory: no task.toml")
+        extra_instruction_paths = list(self.extra_instruction_paths)
+        if (task_path / TASK_EXTRA_INSTRUCTIONS_FILE).is_file():
+            extra_instruction_paths.append(task_path / TASK_EXTRA_INSTRUCTIONS_FILE)
+        try:
+            extra_instructions = tuple(path.read_text(encoding="utf-8") for path in extra_instruction_paths)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise TaskRolloutError(f"cannot read the extra instructions of {task_path.name}: {exc}") from exc
+        if not all(extra_instructions):
+            raise TaskRolloutError(f"an extra instruction file of {task_path.name} is empty")
         rollout_id = uuid.uuid4().hex
         tags = {**self.labels, "task": task_path.name, "rollout": rollout_id}
         listen_host = "0.0.0.0" if self.agent_host else "127.0.0.1"
@@ -520,8 +537,10 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             # The environment config reads the agent's own time limits, so a cloud sandbox lives for them. They are
             # numbers, which bound_agent leaves as they are, so the task's build gets the same config.
             overrides: dict[str, object] = {"environment": self.trial_environment(task_path)}
-            if self.extra_instruction_paths:
-                overrides["extra_instruction_paths"] = [str(path) for path in self.extra_instruction_paths]
+            # Harbor gets the texts that this read, not the paths: the rollout records what the agent received, also
+            # when a file changes after the read.
+            if extra_instructions:
+                overrides["extra_instructions"] = list(extra_instructions)
             row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
         finally:
             turns = proxy.drain()
@@ -558,7 +577,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         report_ids: tuple[str, ...] = ()
         if self.is_reporting and reward is not None and receipts:
             try:
-                report_ids = self.report(task_path, rollout_id, reward, row, receipts)
+                report_ids = self.report(task_path, rollout_id, reward, row, receipts, extra_instructions)
             except TaskRolloutError as exc:
                 # A refused report is this rollout's failure, not the caller's: the rollout comes back unreported
                 # with the reason, and the other rollouts in flight go on.
@@ -591,24 +610,35 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             model_call_statuses=statuses,
             model_calls_answered=calls_answered,
             aborted_calls=aborted_calls,
+            extra_instructions=extra_instructions,
         )
 
     def report(
-        self, task_path: Path, rollout_id: str, reward: float, row: RolloutRow, receipts: Sequence[str]
+        self,
+        task_path: Path,
+        rollout_id: str,
+        reward: float,
+        row: RolloutRow,
+        receipts: Sequence[str],
+        extra_instructions: Sequence[str] = (),
     ) -> tuple[str, ...]:
-        """Post the rollout's reward in one report against its last receipt, which ends its trajectory; the record id."""
+        """Post the rollout's reward in one report against its last receipt, which ends its trajectory; the record id.
+        ``metadata.rollout.extra_instructions`` holds ``extra_instructions`` when the rollout added any."""
+        rollout: dict[str, object] = {
+            "id": rollout_id,
+            "agent": self.agent_name,
+            "labels": dict(self.labels),
+            "rewards": dict(row.rewards),
+            "trial_uri": row.trial_uri,
+        }
+        if extra_instructions:
+            rollout["extra_instructions"] = list(extra_instructions)
         payload: dict[str, object] = {
             "score": reward,
             "feedback": f"verifier reward {reward} on {task_path.name}",
             "metadata": {
                 "task": task_identity(task_path),
-                "rollout": {
-                    "id": rollout_id,
-                    "agent": self.agent_name,
-                    "labels": dict(self.labels),
-                    "rewards": dict(row.rewards),
-                    "trial_uri": row.trial_uri,
-                },
+                "rollout": rollout,
             },
         }
         # The rollout's last call ends its trajectory; Reef expands it to the rollout's calls (RFC #1054).

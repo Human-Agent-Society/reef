@@ -248,7 +248,7 @@ def test_a_scored_rollout_is_reported_against_its_receipts(reef: StandInReef, tm
     call = lab.calls[0]
     assert call["task_path"] == task_path and call["key"] == ran.rollout_id
     assert call["tags"] == {"task": "t1", "rollout": ran.rollout_id, "arm": "hint"}
-    assert call["overrides"] == {"environment": {"type": "docker"}, "extra_instruction_paths": [str(hint)]}
+    assert call["overrides"] == {"environment": {"type": "docker"}, "extra_instructions": ["Count with ls | wc -l.\n"]}
     agent = call["agent"]
     assert agent["name"] == "terminus-2" and agent["model_name"] == "openai/qwen3.8:27b"
     assert agent["kwargs"]["api_base"].startswith("http://127.0.0.1:") and agent["kwargs"]["api_base"].endswith("/v1")
@@ -259,6 +259,7 @@ def test_a_scored_rollout_is_reported_against_its_receipts(reef: StandInReef, tm
     assert headers["x-reef-scenario"] == "guess" and headers["authorization"] == "Bearer tok"
     assert headers["x-reef-tag-task"] == "t1" and headers["x-reef-tag-arm"] == "hint"
     assert headers["x-reef-tag-rollout"] == ran.rollout_id
+    assert ran.extra_instructions == ("Count with ls | wc -l.\n",)
 
     report = reef.reports[0]
     assert report["headers"]["x-reef-scenario"] == "guess" and report["headers"]["authorization"] == "Bearer tok"
@@ -273,7 +274,37 @@ def test_a_scored_rollout_is_reported_against_its_receipts(reef: StandInReef, tm
         "labels": {"arm": "hint"},
         "rewards": {"reward": 1.0},
         "trial_uri": "trials/t1",
+        "extra_instructions": ["Count with ls | wc -l.\n"],
     }
+
+
+def test_a_task_gives_its_own_extra_instructions_after_those_of_the_runner(reef: StandInReef, tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "t1"
+    task_path.mkdir(parents=True)
+    (task_path / "task.toml").write_text('version = "1.0"\n')
+    (task_path / "extra_instructions.md").write_text("Read the lock file first.")
+    for_all_tasks = tmp_path / "all.md"
+    for_all_tasks.write_text("Answer in English.")
+    lab = StandInLab({"reward": 1.0})
+    ran = runner(reef, tmp_path, lab, extra_instruction_paths=[for_all_tasks]).run(task_path)
+
+    # Harbor gets the texts that the runner read, so the rollout records what its agent received.
+    assert lab.calls[0]["overrides"]["extra_instructions"] == ["Answer in English.", "Read the lock file first."]
+    assert "extra_instruction_paths" not in lab.calls[0]["overrides"]
+    assert ran.extra_instructions == ("Answer in English.", "Read the lock file first.")
+
+    plain = tmp_path / "tasks" / "t2"
+    plain.mkdir()
+    (plain / "task.toml").write_text('version = "1.0"\n')
+    without = runner(reef, tmp_path, StandInLab({"reward": 1.0})).run(plain)
+    assert (
+        without.extra_instructions == ()
+        and "extra_instructions" not in reef.reports[-1]["body"]["metadata"]["rollout"]
+    )
+
+    (plain / "extra_instructions.md").write_text("")
+    with pytest.raises(TaskRolloutError, match="is empty"):
+        runner(reef, tmp_path, StandInLab({"reward": 1.0})).run(plain)
 
 
 def test_an_unrecorded_rollout_keeps_its_calls_and_reports_nothing(reef: StandInReef, tmp_path: Path) -> None:

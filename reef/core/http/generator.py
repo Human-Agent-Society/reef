@@ -199,8 +199,9 @@ def checked_reward_map(value: Mapping[object, object], label: str) -> dict[str, 
 
 
 def rollout_document(rollout: TaskRollout) -> dict[str, object]:
-    """One rollout as JSON: what the verifier said and what reached Reef."""
-    return {
+    """One rollout as JSON: what the verifier said and what reached Reef. It has ``extra_instructions`` only when
+    the rollout added text after the task's instruction."""
+    document: dict[str, object] = {
         "task_path": str(rollout.task_path),
         "name": rollout.name,
         "rollout_id": rollout.rollout_id,
@@ -214,6 +215,9 @@ def rollout_document(rollout: TaskRollout) -> dict[str, object]:
         "trial_uri": rollout.trial_uri,
         "turns": [{"request": dict(turn.request), "response": dict(turn.response)} for turn in rollout.turns],
     }
+    if rollout.extra_instructions:
+        document["extra_instructions"] = list(rollout.extra_instructions)
+    return document
 
 
 def rollout_from_document(document: object) -> TaskRollout:
@@ -229,6 +233,9 @@ def rollout_from_document(document: object) -> TaskRollout:
     aborted_calls = fields.get("aborted_calls", 0)
     if isinstance(aborted_calls, bool) or not isinstance(aborted_calls, int) or aborted_calls < 0:
         raise WireError("a rollout's aborted_calls must be an integer of at least 0")
+    extra_instructions = checked_string_list(fields, "extra_instructions", label="a rollout")
+    if not all(extra_instructions):
+        raise WireError("a rollout's extra_instructions must be non-empty strings")
     trial_uri = fields.get("trial_uri")
     error = fields.get("error", "")
     if (trial_uri is not None and not isinstance(trial_uri, str)) or not isinstance(error, str):
@@ -254,6 +261,7 @@ def rollout_from_document(document: object) -> TaskRollout:
         trial_uri=trial_uri,
         turns=tuple(RolloutTurn(turn["request"], turn["response"]) for turn in turns),
         aborted_calls=aborted_calls,
+        extra_instructions=tuple(extra_instructions),
     )
 
 

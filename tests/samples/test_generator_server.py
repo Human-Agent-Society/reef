@@ -589,6 +589,12 @@ def test_a_rollout_job_runs_the_arm_with_its_files_and_comes_back_as_rollouts(tm
                 extra_instruction_files=("solution/missing.txt",),
                 tags={},
             )
+        # The rollout returns the text of each file, so a caller names only files of the task.
+        for outside in ("../../outside.txt", "/etc/hosts"):
+            with pytest.raises(GeneratorError, match="must be inside the task"):
+                await generator.run_rollouts(
+                    written.path, scenario="spade", arm="hint", count=1, extra_instruction_files=(outside,), tags={}
+                )
         for tags, message in (
             ({"arm": "plain"}, "may not name 'arm'"),
             ({"task": "other"}, "rollout runner's own tag"),
@@ -833,6 +839,11 @@ def test_the_wire_forms_round_trip(tmp_path: Path) -> None:
     assert rollout_from_document(rollout_document(rollout)) == rollout
     with pytest.raises(WireError, match="aborted_calls"):
         rollout_from_document({**rollout_document(rollout), "aborted_calls": -1})
+    hinted = replace(rollout, extra_instructions=("Read the lock file first.",))
+    assert rollout_from_document(rollout_document(hinted)) == hinted
+    assert "extra_instructions" not in rollout_document(rollout)
+    with pytest.raises(WireError, match="extra_instructions"):
+        rollout_from_document({**rollout_document(rollout), "extra_instructions": [""]})
     with pytest.raises(ValueError, match="failed_calls"):
         rollout_from_document({**rollout_document(rollout), "failed_calls": "2"})
     with pytest.raises(WireError, match="rewards must map names to numbers"):

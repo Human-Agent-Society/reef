@@ -664,10 +664,19 @@ class EvaluationRolloutWorker(QueueWorker):
                 score = runner.rollout_score(result)
                 if score.is_failed:
                     # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.
-                    return RolloutResult(score, None, result.error, exception_type, calls.truncated)
+                    return RolloutResult(
+                        score, None, result.error, exception_type, calls.truncated, result.extra_instructions
+                    )
                 # A trial that ended with an error can still have a score: the verifier scores what an agent left when
                 # it ran out of time. The class of the error stays with the score, so a reader can count such rollouts.
-                return RolloutResult(score, verifier_rewards(result.rewards), None, exception_type, calls.truncated)
+                return RolloutResult(
+                    score,
+                    verifier_rewards(result.rewards),
+                    None,
+                    exception_type,
+                    calls.truncated,
+                    result.extra_instructions,
+                )
 
     def write_agent_calls(self, rollout: EvaluationRollout, attempt: int, count: int) -> None:
         """Write that attempt ``attempt`` of ``rollout`` captured ``count`` agent calls (``AGENT_CALLS_METADATA``),

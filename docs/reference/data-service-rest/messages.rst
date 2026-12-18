@@ -509,7 +509,9 @@ another attempt starts.
 The result contains ``score``, ``rewards``, ``error``, ``trial_exception`` and
 ``truncated_calls``. A score of ``"failed"`` is a completed rollout without a
 score. It differs from infrastructure failure of the task. A nonnull
-``trial_exception`` requires nonnull ``truncated_calls``. Evaluation progress
+``trial_exception`` requires nonnull ``truncated_calls``. A rollout that added
+text after the task's instruction also has ``extra_instructions``, the list of
+these texts. Evaluation progress
 entries are currently empty; these fields are result or attempt metadata.
 
 .. code-block:: json
