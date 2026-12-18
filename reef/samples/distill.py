@@ -3,10 +3,10 @@
 The distillation algorithms make a teacher score the student's own reply. What the teacher reads beyond the student's
 request is the samples class's policy (:meth:`DistillSamples.teacher_request`: a demonstration, environment feedback,
 nothing). A sample is the student's call as an ATIF trajectory with the teacher's request in its metadata
-(``reef.core.trajectory.rendering.TeacherRequest``); the training component renders both with the model's chat template:
-the teacher sequence is the teacher's request followed by the student's reply tokens verbatim. When the teacher
-context comes from other samples of the same job data, as a correct sibling's reply does
-(``reef.train.jobs.grid``), the jobs class writes the request in ``make_job_data``.
+(``reef.core.trajectory.rendering.TeacherRequest``); the teacher reads its request followed by the
+student's reply tokens verbatim. When the teacher reads the student's own sequence, the training component can
+use the token IDs recorded at inference. When the teacher context comes from other samples of the same job data,
+as a correct sibling's reply does (``reef.train.jobs.grid``), the jobs class writes the request in ``make_job_data``.
 
 Two samples classes of this module make one sample of each report:
 
@@ -248,7 +248,7 @@ class StudentSequenceSamples(DistillSamples):
         sample = student_sample(self.assembly, context, 0.0)
 
         # 2. The teacher's request names no messages: the training service then gives the teacher the student's
-        #    rendered sequence, token for token. A sequence longer than ``max_teacher_tokens`` does not train.
+        #    sequence, token for token. A sequence longer than ``max_teacher_tokens`` does not train.
         teacher = TeacherRequest(max_tokens=self.settings.max_teacher_tokens)
         return sample.with_metadata(teacher=teacher.as_json())
 

@@ -2,10 +2,12 @@
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 from argparse import Namespace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from tests.support.config_helpers import offline_pipeline
@@ -15,6 +17,7 @@ from recipes.opd.examples.math.run import Campaign, boxed_answer
 from reef.core.reports import TeacherContextReport
 from reef.deploy.scenario_cli import read_recipe_file
 from reef.samples.distill import StudentSequenceSamples
+from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.train.jobs import DistillJobData
 
 EXAMPLE_CONFIG = Path(__file__).resolve().parents[3] / "recipes" / "opd" / "examples" / "math" / "serve.yaml"
@@ -90,6 +93,7 @@ class CampaignService:
         self.reports = {}
         self.pending = []
         self.commits = []
+        self.updates = 0
         self.inference_calls = 0
 
     def fail_once(self, point):
@@ -107,11 +111,15 @@ class CampaignService:
         if scenario not in self.created_scenarios:
             raise ReefClientError(404, "No scenario")
         evaluation = payload["max_tokens"] == 4
-        if evaluation and len(self.commits) == 1:
+        if evaluation:
+            assert "return_token_ids" not in payload
+        else:
+            assert payload["return_token_ids"] is True
+        if evaluation and self.updates == 1:
             self.fail_once("eval-1")
         self.inference_calls += 1
         receipt = f"receipt-{self.inference_calls}"
-        self.records[receipt] = {"agent_record_id": receipt, "artifact_id": f"r{len(self.commits)}"}
+        self.records[receipt] = {"agent_record_id": receipt, "artifact_id": f"r{self.updates}"}
         return {
             "choices": [{"message": {"content": r"\boxed{42}"}, "finish_reason": "stop"}],
             "usage": {"completion_tokens": 3},
@@ -129,9 +137,9 @@ class CampaignService:
                 {
                     "artifact_id": f"r{i}",
                     "operation": "training" if i else "creation",
-                    "active": i == len(self.commits),
+                    "active": i == self.updates,
                 }
-                for i in range(len(self.commits) + 1)
+                for i in range(self.updates + 1)
             ]
             return {"artifacts": list(reversed(rows))}
         if "/records/" in path:
@@ -139,7 +147,9 @@ class CampaignService:
         if "/commits?" in path:
             self.fail_once("verify-1")
             after = int(parse_qs(urlsplit(path).query)["after_commit_number"][0])
-            return {"commits": self.commits[after : after + 1]}
+            # Force the submission and its checkpoint onto separate pages.
+            page = self.commits[after : after + 1]
+            return {"commits": page, "next_after_commit_number": after + 1 if after + 1 < len(self.commits) else None}
         assert path == "/reef/status"
         return {}
 
@@ -150,22 +160,31 @@ class CampaignService:
             assert self.reports[identifier] == saved
         else:
             self.reports[identifier] = saved
-            self.pending.extend([identifier, *references])
-            if len(self.pending) == 4:
-                step = len(self.commits) + 1
-                self.commits.append(
-                    {
-                        "commit_number": step,
-                        "operation": "training",
-                        "activated": True,
-                        "components": {"weights": f"r{step}"},
-                        "consumed_ids": self.pending,
-                    }
-                )
+            sample = consumed_sample_id(stage_item_id(scenario, f"{identifier}:0"))
+            self.pending.extend([identifier, *references, sample])
+            if len(self.pending) == 6:
+                step = self.updates + 1
+                for event, version, consumed in (
+                    ("submitted", self.updates, self.pending),
+                    ("checkpoint", step, []),
+                    ("finished", step, []),
+                ):
+                    self.commits.append(
+                        {
+                            "commit_number": len(self.commits) + 1,
+                            "operation": "training",
+                            "operation_verified": True,
+                            "activated": event == "checkpoint",
+                            "components": {"weights": f"r{version}"},
+                            "consumed_ids": consumed,
+                            "metrics": {"training_job": {"event": event, "job_id": f"job-{step}"}},
+                        }
+                    )
+                self.updates = step
                 self.pending = []
         # The service accepted the report even when the HTTP response is lost.
         self.fail_once(f"report-{len(self.reports)}")
-        return {}
+        return {"agent_record_id": identifier}
 
 
 @pytest.fixture
@@ -219,7 +238,11 @@ def test_campaign_resumes_without_retraining_or_resampling_finished_batches(monk
         Campaign(campaign_args).run()
     campaign_args.resume = True
     Campaign(campaign_args).run()
-    assert len(service.commits) == 2
+    assert service.updates == 2
+    for step in (1, 2):
+        saved = json.loads((campaign_args.output / f"commit-{step:04d}.json").read_text())
+        offset = 3 * (step - 1)
+        assert saved == {"consumed": service.commits[offset], "activated": service.commits[offset + 1]}
     assert len(service.reports) == 4
     assert service.inference_calls == 10
     metrics = [json.loads(line) for line in (campaign_args.output / "metrics.jsonl").read_text().splitlines()]
@@ -230,7 +253,7 @@ def test_campaign_resumes_without_retraining_or_resampling_finished_batches(monk
     # Repeating a completed resume is read-only with respect to the service.
     Campaign(campaign_args).run()
     assert service.inference_calls == 10
-    assert len(service.commits) == 2
+    assert service.updates == 2
     assert len((campaign_args.output / "metrics.jsonl").read_text().splitlines()) == 3
     assert all(path.read_bytes() == contents for path, contents in snapshots.items())
 
@@ -279,22 +302,80 @@ def test_resume_rejects_incomplete_historical_evaluation(monkeypatch, campaign_a
     campaign_args.resume = True
     with pytest.raises(RuntimeError, match="historical snapshot"):
         Campaign(campaign_args).run()
-    assert len(service.commits) == 1
+    assert service.updates == 1
     assert service.inference_calls == 4
 
 
-def test_resume_rejects_unrelated_committed_reports(monkeypatch, campaign_args):
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        "record",
+        "foreign_sample",
+        "missing_sample",
+        "reuse_record",
+        "reuse_sample",
+        "job",
+        "missing_job",
+        "previous_weights",
+        "weights",
+        "no_activation",
+    ],
+)
+def test_resume_rejects_a_different_batch_or_checkpoint(monkeypatch, campaign_args, mismatch):
     from recipes.opd.examples.math import run
 
     service = CampaignService("report-2")
     monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
     with pytest.raises(ConnectionError):
         Campaign(campaign_args).run()
-    service.commits[0]["consumed_ids"][-1] = "unrelated-receipt"
+    submission, checkpoint, finished = service.commits
+    ids = submission["consumed_ids"]
+    if mismatch == "record":
+        ids[1] = "unrelated-receipt"
+    elif mismatch == "foreign_sample":
+        ids[2] = consumed_sample_id(stage_item_id("other", f"{ids[0]}:0"))
+    elif mismatch == "missing_sample":
+        ids.pop()
+    elif mismatch == "reuse_record":
+        finished["consumed_ids"] = [ids[1]]
+    elif mismatch == "reuse_sample":
+        finished["consumed_ids"] = [ids[2]]
+    elif mismatch == "job":
+        checkpoint["metrics"]["training_job"]["job_id"] = "different-job"
+    elif mismatch == "missing_job":
+        checkpoint["metrics"] = {}
+    elif mismatch == "previous_weights":
+        submission["components"]["weights"] = "wrong-weights"
+    elif mismatch == "weights":
+        checkpoint["components"]["weights"] = "wrong-weights"
+    else:
+        checkpoint["activated"] = False
     campaign_args.resume = True
     with pytest.raises(RuntimeError, match="exact batch"):
         Campaign(campaign_args).run()
-    assert len(service.commits) == 1
+    assert service.updates == 1
+
+
+def test_an_older_commit_can_publish_the_batch_it_consumed(campaign_args):
+    from recipes.opd.examples.math.run import report_id
+
+    campaign = Campaign(campaign_args)
+    service = CampaignService()
+    campaign.client = service
+    commit = {
+        "commit_number": 1,
+        "operation": "training",
+        "activated": True,
+        "components": {"weights": "r1"},
+        "consumed_ids": ["receipt", report_id(campaign_args.scenario, "receipt")],
+    }
+    service.commits.append(commit)
+    history = [{"artifact_id": "r0"}, {"artifact_id": "r1"}]
+    with pytest.raises(RuntimeError, match="exact batch"):
+        campaign.verify_update(1, [{"receipt": "receipt"}] * 2, history)
+    campaign.verify_update(1, [{"receipt": "receipt"}], history)
+    saved = json.loads((campaign_args.output / "commit-0001.json").read_text())
+    assert saved == {"consumed": commit, "activated": commit}
 
 
 def test_campaign_prevents_two_drivers_for_one_output(monkeypatch, campaign_args):
@@ -359,7 +440,7 @@ def test_baseline_eval_reuses_an_earlier_evaluation_and_samples_only_for_trainin
     # Two training samples and the step-1 evaluation; nothing for step 0.
     assert service.created_scenarios == ["test"]
     assert service.inference_calls == 4
-    assert len(service.commits) == 1
+    assert service.updates == 1
     metrics = [json.loads(line) for line in (campaign_args.output / "metrics.jsonl").read_text().splitlines()]
     assert [(row["step"], row["artifact_id"], row["accuracy"]) for row in metrics] == [
         (0, "old-r0", 0.5),
@@ -410,6 +491,21 @@ def test_the_recipe_file_names_the_opd_algorithm_and_its_stages(monkeypatch) -> 
         "top-k": "1",
         "importance-sampling-cap": "0",
     }
+
+
+@pytest.mark.unit
+def test_routing_tutorial_matches_the_scenario_sample_ids_in_the_submission(monkeypatch) -> None:
+    monkeypatch.setenv("OPD_ROUTING_SCENARIO", "routing-test")
+    monkeypatch.syspath_prepend(str(ROUTING_TUTORIAL))
+    with patch.dict(sys.modules):
+        sys.modules.pop("bridge", None)
+        driver = runpy.run_path(str(ROUTING_TUTORIAL / "run_steps.py"))
+    service = CampaignService()
+    consumed = set()
+    for receipt in ("receipt-1", "receipt-2"):
+        consumed.update(driver["report_student"](service, receipt))
+
+    assert consumed == set(service.commits[0]["consumed_ids"])
 
 
 @pytest.mark.unit

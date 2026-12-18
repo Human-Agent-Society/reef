@@ -40,8 +40,13 @@ The student's weights. Each report references one receipt with an empty `teacher
 {"references": ["<inference receipt>"], "metadata": {"teacher_context": ""}}
 ```
 
-The teacher scores the student's exact prompt and response token ids. The `opd` loss is the sampled-token reverse
-KL between student and teacher, with one optimizer step per batch. A reported score does not enter the loss.
+Set `return_token_ids: true` on the student's training requests, as the math example does. The teacher then scores
+the exact prompt and reply IDs, including any sampled stop token. A reply cut short by the token limit trains on
+the sampled prefix. Reef skips samples with missing or invalid IDs and counts them in `unrenderable_samples`.
+Calls that omit this option still use the model's chat template.
+
+The `opd` loss is the sampled-token reverse KL between student and teacher, with one optimizer step per batch.
+A reported score does not enter the loss.
 
 OPD has no recipe class. The recipe file names Reef's `WeightTrainingRecipe` with these parts, which ship with Reef:
 
@@ -101,7 +106,7 @@ opd/
 The code ships with Reef, one file for each service that runs a part:
 
 - [`reef/samples/distill.py`](../../reef/samples/distill.py): samples service, `StudentSequenceSamples`: the
-  student's call, whose rendered sequence the teacher scores.
+  student's call, whose sequence the teacher scores.
 - [`reef/train/slime_backend/objectives/opd/algorithm.py`](../../reef/train/slime_backend/objectives/opd/algorithm.py):
   training service: OPD's settings; a teacher engine scores the batch here.
 - [`reef/train/slime_backend/objectives/opd/worker.py`](../../reef/train/slime_backend/objectives/opd/worker.py):

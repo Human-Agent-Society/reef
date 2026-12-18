@@ -16,7 +16,7 @@ from reef_client import ReefClient, ReefClientError
 from recipes.opd.examples.math.run import Question, load_questions, report_id, write_json
 from reef.deploy.scenario_cli import RecipeFile, mount, read_recipe_file
 from reef.storage.scenario.records import RecordStore
-from reef.storage.scenario.samples import consumed_sample_id
+from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SCENARIO_PATH = f"/reef/scenarios/{quote(SCENARIO, safe='')}"
@@ -33,6 +33,7 @@ def sample(
     artifact_id: str,
     *,
     selector: str = "auto",
+    train: bool = False,
 ) -> dict:
     """Run one completion and match the routed record to the native receipt for the expected student weights."""
     body = {
@@ -43,6 +44,8 @@ def sample(
         "top_p": 1.0,
         "max_tokens": tokens,
     }
+    if train:
+        body["return_token_ids"] = True
     started = time.monotonic()
     reply, headers = outer.post("/v1/chat/completions", SCENARIO, body)
     elapsed = time.monotonic() - started
@@ -112,6 +115,18 @@ def weights(native: ReefClient) -> list[dict]:
     if not rows or [row["active"] for row in rows] != [True] + [False] * (len(rows) - 1):
         raise RuntimeError("Expected the newest native weight artifact to be active")
     return rows
+
+
+def report_student(native: ReefClient, receipt: str) -> set[str]:
+    """Report a student reply and return the IDs its training submission must consume."""
+    report = report_id(SCENARIO, receipt)
+    result = native.report(
+        SCENARIO, {"agent_record_id": report, "metadata": {"teacher_context": ""}}, references=[receipt]
+    )
+    if result["agent_record_id"] != report:
+        raise RuntimeError(f"Unexpected report acknowledgement for {receipt}")
+    sample = stage_item_id(SCENARIO, f"{report}:0")
+    return {receipt, report, consumed_sample_id(sample)}
 
 
 def await_update(
@@ -237,7 +252,7 @@ def run(
         rollout_start = time.monotonic()
         with ThreadPoolExecutor(max_workers=4) as pool:
             tasks = [
-                pool.submit(infer, q.prompt, step * 2 + repeat, args.train_tokens, "student", current)
+                pool.submit(infer, q.prompt, step * 2 + repeat, args.train_tokens, "student", current, train=True)
                 for q in questions[(step - 1) * 2 : step * 2]
                 for repeat in range(2)
             ]
@@ -248,14 +263,7 @@ def run(
             raise RuntimeError("Expected four unique student generations")
         consumed = set()
         for row in students:
-            receipt = row["native_receipt"]
-            report = report_id(SCENARIO, receipt)
-            result = native.report(
-                SCENARIO, {"agent_record_id": report, "metadata": {"teacher_context": ""}}, references=[receipt]
-            )
-            if result["agent_record_id"] != report:
-                raise RuntimeError(f"Unexpected report acknowledgement for {receipt}")
-            consumed.update((receipt, report, consumed_sample_id(f"{report}:0")))
+            consumed.update(report_student(native, row["native_receipt"]))
         wait_start = time.monotonic()
         history, job = await_update(native, history, consumed, args.update_timeout)
         timing = {
