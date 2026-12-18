@@ -4,8 +4,15 @@ Code outside Reef imports from this module and from ``reef.protocol`` only. Each
 that the import below names. Reef's own code imports from there, not from here.
 """
 
+from reef.train.slime_backend.checkpoints import SlimeStart
 from reef.train.slime_backend.parameters import SlimeJobParameters
-from reef.train.slime_backend.reef_adapters.startup import job_runtime_env
+from reef.train.slime_backend.reef_adapters.startup import check_start_checkpoint, job_runtime_env
+from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    MEGATRON_TRACKER,
+    CheckpointStorage,
+    CheckpointStorageError,
+    RetentionSettings,
+)
 from reef.train.slime_backend.single_job import (
     SaveRoot,
     objective_family,
@@ -15,8 +22,14 @@ from reef.train.slime_backend.single_job import (
 )
 
 __all__ = [
+    "MEGATRON_TRACKER",
+    "CheckpointStorage",
+    "CheckpointStorageError",
+    "RetentionSettings",
     "SaveRoot",
     "SlimeJobParameters",
+    "SlimeStart",
+    "check_start_checkpoint",
     "job_runtime_env",
     "objective_family",
     "saved_rollout_id",

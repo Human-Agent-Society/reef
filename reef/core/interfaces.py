@@ -27,7 +27,7 @@ from reef.core.errors import (
     UpstreamLimit,
     UpstreamStatusError,
 )
-from reef.core.evaluation.calls import EvaluationCallTotals
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import ArtifactKind, PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -39,6 +39,7 @@ from reef.core.http.auth import (
     signed_download_url,
 )
 from reef.core.http.web import service_application
+from reef.core.http.wire import HeaderError, RequestHeaders
 from reef.core.messages import Message
 from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference, PluginSettings
 from reef.core.records_types import RecordLoss
@@ -58,36 +59,53 @@ from reef.core.tasks.harbor import (
     write_harbor_task,
 )
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import CONVERSATION_FIELDS, atif_messages, exchange_messages, make_trajectory
 from reef.core.trajectory.index import RecordLink, trajectory_calls
 from reef.core.trajectory.payloads import atif_agent, payload_provider
 from reef.core.trajectory.rendering import (
     TeacherRequest,
+    TokenizerChatTemplate,
     flatten_content,
     normalize_tool_call,
     recorded_template_arguments,
+    rendered_job_data,
     trained_turns,
     trajectory_tools,
 )
+from reef.core.values import deep_merge
 from reef.core.weight_layout import ArtifactFormat, WeightFiles
-from reef.core.work.data import check_owner
-from reef.core.work.evaluation import EVALUATIONS_CONTRACT, EVALUATIONS_QUEUE, EvaluationRollout, RolloutResult
+from reef.core.work.data import DATA_QUEUE, ItemCount, check_owner
+from reef.core.work.evaluation import (
+    EVALUATION_ROLLOUT_KIND_CONTRACT,
+    EVALUATIONS_CONTRACT,
+    EVALUATIONS_QUEUE,
+    TASK_TEMPLATE_KIND,
+    EvaluationRollout,
+    RolloutResult,
+    rollout_of,
+)
 from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV
 from reef.core.work.images import PreparedImage
+from reef.core.work.inference import ScenarioModel, StartupReport
 from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
+from reef.core.work.samples import SampleWork, SetToMake
 
 __all__ = [
     "CONTEXT_WINDOW_ENV",
     "CONVERSATION_FIELDS",
+    "DATA_QUEUE",
     "EVALUATIONS_CONTRACT",
     "EVALUATIONS_QUEUE",
+    "EVALUATION_ROLLOUT_KIND_CONTRACT",
     "EVALUATION_ROUTES",
     "INFERENCE_ABORT_ERROR",
     "MAX_OUTPUT_TOKENS_ENV",
     "PAGE_ROUTES",
     "RESERVED_CONFIG_KEYS",
     "SCENARIO_METADATA_KEY",
+    "TASK_TEMPLATE_KIND",
     "ArtifactEvaluationRequest",
     "ArtifactFormat",
     "ArtifactKind",
@@ -98,14 +116,18 @@ __all__ = [
     "ConfiguredFactory",
     "ConfiguredPlugin",
     "DeployConfigError",
+    "EvaluationCall",
+    "EvaluationCallSummary",
     "EvaluationCallTotals",
     "EvaluationCollection",
     "EvaluationRollout",
     "HarborTask",
     "HarborTaskConflictError",
     "HarborTaskError",
+    "HeaderError",
     "InferenceUnavailableError",
     "InternalError",
+    "ItemCount",
     "JobLoader",
     "JobPayload",
     "JobRequestSummary",
@@ -124,25 +146,32 @@ __all__ = [
     "PreparedImage",
     "RecordLink",
     "RecordLoss",
+    "RequestHeaders",
     "RequestStatusError",
     "ResourceConflictError",
     "RolloutResult",
     "RootSource",
     "RuntimeConfigError",
+    "SampleWork",
     "SavedCheckpoint",
     "ScenarioCapacityFullError",
     "ScenarioDeletedError",
     "ScenarioLimitReachedError",
+    "ScenarioModel",
     "ScenarioNotFoundError",
     "ScoredRolloutReport",
     "ServedArtifact",
     "ServiceUnavailableError",
     "ServingConfig",
+    "SetToMake",
     "Settings",
     "SnapshotComponents",
     "SnapshotRef",
+    "StartupReport",
     "TeacherContextReport",
     "TeacherRequest",
+    "TokenizerChatTemplate",
+    "TrainingRequest",
     "TrainingStartRefusedError",
     "UpstreamLimit",
     "UpstreamStatusError",
@@ -155,6 +184,7 @@ __all__ = [
     "check_owner",
     "config_metadata",
     "config_option",
+    "deep_merge",
     "exchange_messages",
     "flatten_content",
     "is_signed_download",
@@ -164,6 +194,8 @@ __all__ = [
     "primary_reward",
     "read_harbor_task",
     "recorded_template_arguments",
+    "rendered_job_data",
+    "rollout_of",
     "service_application",
     "signed_download_url",
     "task_instruction",

@@ -24,20 +24,24 @@ from reef.storage.data.job_data import (
     JobDataRef,
     LocalJobData,
     SampleBatches,
+    job_data_key,
+    job_data_kind,
     job_data_samples,
     job_task_files,
     read_job_data,
     write_job_data,
 )
+from reef.storage.data.metadata import created_metadata, patched_metadata
 from reef.storage.data.queries import MAX_QUERY_LIMIT
-from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, SegmentStore, directory_key
+from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, SegmentStore, directory_key, segment_lines
 from reef.storage.data.sets import ScenarioHold, SetNotFoundError, StoredSet, held_sets
-from reef.storage.data.store import DataStore
+from reef.storage.data.store import DataStore, MemoryDataStore
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection
 from reef.storage.data.tasks import (
     MAX_TASK_FILE_BYTES,
     MAX_TASK_FILES,
+    FilesDigest,
     GenerationState,
     LocalTaskFileStore,
     StoredTask,
@@ -52,11 +56,12 @@ from reef.storage.data.tasks import (
     TaskStoreError,
     TaskStoreReads,
     files_digest,
+    task_directory_digest,
     task_file_order,
     task_limit_errors,
 )
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, CommitSnapshots
+from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, CommitSnapshots, scenario_metadata_for
 from reef.storage.scenario.data_service import (
     DataServiceCredentials,
     DataServiceReads,
@@ -71,10 +76,17 @@ from reef.storage.scenario.evaluations import (
     EvaluationStore,
     StoredEvaluation,
 )
-from reef.storage.scenario.record_items import RunCallStore, run_session_trajectories
+from reef.storage.scenario.record_items import (
+    RunCallStore,
+    evaluation_call_item,
+    record_item,
+    run_call_summary,
+    run_session_trajectories,
+)
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 from reef.storage.scenario.samples import (
     ListedSample,
+    MemoryTrainingState,
     SampleListing,
     SampleStore,
     StoredSample,
@@ -103,6 +115,7 @@ __all__ = [
     "EvaluationStartConflictError",
     "EvaluationStateConflictError",
     "EvaluationStore",
+    "FilesDigest",
     "GenerationState",
     "ItemConflictError",
     "ItemGroup",
@@ -113,6 +126,8 @@ __all__ = [
     "ListedSample",
     "LocalJobData",
     "LocalTaskFileStore",
+    "MemoryDataStore",
+    "MemoryTrainingState",
     "NewItem",
     "RecordConflictError",
     "RecordStore",
@@ -159,14 +174,24 @@ __all__ = [
     "WorkLeaseLostError",
     "WorkQueue",
     "copied_record",
+    "created_metadata",
     "directory_key",
+    "evaluation_call_item",
     "files_digest",
     "held_sets",
     "instance_id",
+    "job_data_key",
+    "job_data_kind",
     "job_data_samples",
     "job_task_files",
+    "patched_metadata",
     "read_job_data",
+    "record_item",
+    "run_call_summary",
     "run_session_trajectories",
+    "scenario_metadata_for",
+    "segment_lines",
+    "task_directory_digest",
     "task_file_order",
     "task_limit_errors",
     "task_partition",
