@@ -47,7 +47,6 @@ from reef.execution.sandbox.agentenv.images import (
 )
 from reef.execution.sandbox.config import remote_executor
 from reef.execution.sandbox.e2b import (
-    AENV_TEMPLATE_SUFFIX,
     SANDBOX_MAX_TIMEOUT_S,
     E2BExecutor,
     E2BSession,
@@ -81,7 +80,6 @@ from reef.execution.workers import (
 )
 
 __all__ = [
-    "AENV_TEMPLATE_SUFFIX",
     "ALIAS_CONFLICT_TEXT",
     "BUILD_OUTPUT_TAIL_CHARS",
     "BUILD_POLL_INTERVAL_S",

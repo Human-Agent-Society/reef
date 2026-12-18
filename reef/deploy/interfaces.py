@@ -6,8 +6,6 @@ that the import below names. Reef's own code imports from there, not from here.
 
 from reef.deploy import build_app, build_dispatcher
 from reef.deploy.orchestrator import DeployStartupError, load_service_settings
-from reef.deploy.scenario_cli import recipe_object
-from reef.deploy.server.serving import configured_engine_settings
 from reef.deploy.server.startup import (
     TEMPLATE_BUILD_SLOTS,
     build_artifact_backend,
@@ -24,8 +22,6 @@ __all__ = [
     "build_data_store",
     "build_dispatcher",
     "build_task_files",
-    "configured_engine_settings",
     "load_service_settings",
     "open_scenario_storage",
-    "recipe_object",
 ]
