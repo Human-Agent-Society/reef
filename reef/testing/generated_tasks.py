@@ -29,11 +29,13 @@ def generated_task_store(directory: str | Path, scenario: str) -> Iterator[TaskS
     store (``generator_state``). A test reads the published tasks with ``TaskStore.tasks``.
     """
     storage = SQLiteScenarioStorage(Path(directory))
-    session = storage.open(scenario)
     try:
-        yield session.tasks.open(TASK_STORE_NAME)
+        session = storage.open(scenario)
+        try:
+            yield session.tasks.open(TASK_STORE_NAME)
+        finally:
+            session.close()
     finally:
-        session.close()
         storage.close()
 
 
