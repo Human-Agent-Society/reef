@@ -13,9 +13,11 @@
 <rect x="374" y="56" width="157" height="74" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
 <text x="388" y="78" font-size="14" font-weight="600" fill="#1f2328">data</text>
 <rect x="543" y="56" width="157" height="74" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
-<text x="557" y="78" font-size="14" font-weight="600" fill="#1f2328">plugins</text>
-<rect x="289" y="142" width="157" height="32" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
-<text x="303" y="164" font-size="14" font-weight="600" fill="#1f2328">testing</text>
+<text x="557" y="78" font-size="14" font-weight="600" fill="#1f2328">assembly</text>
+<rect x="205" y="142" width="157" height="32" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="219" y="164" font-size="14" font-weight="600" fill="#1f2328">plugins</text>
+<rect x="374" y="142" width="157" height="32" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="388" y="164" font-size="14" font-weight="600" fill="#1f2328">testing</text>
 <path d="M368 196 V216 M363 211 L368 217 L373 211" fill="none" stroke="#818b98" stroke-width="1.5"/>
 <text x="380" y="211" font-size="12" fill="#818b98">imports</text>
 <rect x="20" y="224" width="696" height="198" rx="8" fill="none" stroke="#1a7f37" stroke-width="1.5"/>

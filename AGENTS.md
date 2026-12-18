@@ -97,6 +97,10 @@ package, to find the owner of a change.
   kind, and run `.venv/bin/python .github/scripts/check_plugin_reference.py
   --write`. `tests/contributing/test_plugin_kinds.py` checks the modules and
   the page.
+- `reef/assembly` lists the parts that build a Reef service, for a deployment
+  that hosts Reef in its own process: reading the settings, opening the
+  stores, and building the application. A plugin does not use it. It has the
+  shape of a module of `reef/plugins`, and the same test checks it.
 - A file outside `reef/` names a Reef class in a `module:Class` reference
   through the interface of its package, such as
   `reef.samples.interfaces:SFTSamples`. This holds for the documents, the
