@@ -30,6 +30,7 @@ from reef.execution.sandbox.agentenv.trial import KillOnTimeoutE2BEnvironment
 from reef.execution.sandbox.config import remote_executor
 from reef.execution.sandbox.e2b import SANDBOX_MAX_TIMEOUT_S, E2BExecutor, E2BSession
 from reef.execution.sandbox.e2b.trial import (
+    CAPACITY_WAIT_SHARE,
     E2BTrialEnvironment,
     TemplateNotPreparedError,
     build_task_templates,
@@ -38,6 +39,7 @@ from reef.execution.sandbox.e2b.trial import (
     task_template_alias,
 )
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
+from reef.execution.sandbox.prepared_images import IMAGE_REFERENCE
 from reef.execution.sandbox.process import (
     ProgramLaunchError,
     SandboxCapacityError,
@@ -49,7 +51,9 @@ from reef.execution.sandbox.remote import SANDBOX_MARGIN_S, TUNNEL_PORT_BASE, re
 
 __all__ = [
     "CAPACITY_ERROR_CODE",
+    "CAPACITY_WAIT_SHARE",
     "CURRENT_PROCESS_SCOPE",
+    "IMAGE_REFERENCE",
     "SANDBOX_MARGIN_S",
     "SANDBOX_MAX_TIMEOUT_S",
     "TRANSIENT_STATUSES",
