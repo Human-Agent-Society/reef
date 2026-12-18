@@ -346,6 +346,35 @@ def test_external_checkpoint_clears_student_adapter_only_for_frozen_roles(monkey
     assert calls == expected
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_frozen_checkpoint_loads_with_its_own_step_and_without_the_trained_adapters(monkeypatch, enabled):
+    module = _load_train_actor(monkeypatch)
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    # The actor resumed rollout 7 of its own checkpoint.
+    actor.args = types.SimpleNamespace(ckpt_step=7)
+    actor.model = object()
+    calls = []
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(
+        base,
+        "load_other_checkpoint",
+        lambda self, role, path: calls.append(("load", role, path, self.args.ckpt_step)),
+        raising=False,
+    )
+    monkeypatch.setattr(module, "megatron_lora_enabled", lambda args: enabled)
+    monkeypatch.setattr(module, "zero_megatron_lora_adapters", lambda model: calls.append(("zero", model)))
+    actor.weights_backuper = types.SimpleNamespace(backup=lambda role: calls.append(("backup", role)))
+
+    actor.load_frozen_checkpoint("opsd_anchor", "/models/base")
+
+    # The adapters are zero before the load, so a base model stays without them and a checkpoint with adapters
+    # loads its own. The load names no step, and the actor keeps the step that it resumed.
+    zeroed = [("zero", actor.model)] if enabled else []
+    assert calls == [*zeroed, ("load", "opsd_anchor", "/models/base", None)]
+    assert actor.args.ckpt_step == 7
+
+
 def load_on_rank_zero(monkeypatch, module, reduced_groups, *, other_rank_mask: list[int], raw_reward_count: int = 2):
     """Load one rollout on DP rank 0 of 2: one optimizer step of 2 rollouts, one sample on each rank.
 

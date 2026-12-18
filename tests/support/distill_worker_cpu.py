@@ -127,7 +127,8 @@ def two_step_teacher_passes(
 
     The plain forward pass scales its logits by the model's weight, so the kept values show which weights a pass
     ran on. The result holds the two batches after their hook (``first``, ``second``), the model's weights after
-    the second hook (``weights``), the checkpoints that the actor loaded (``loaded``), the names of the timed
+    the second hook (``weights``), the checkpoints that the actor loaded (``loaded``) and how many of them as frozen weights
+    (``frozen_loads``), the names of the timed
     blocks (``timed``), and the number of forward passes (``passes``).
     """
     mpu = SimpleNamespace(
@@ -186,6 +187,8 @@ def two_step_teacher_passes(
         # A worker without a model directory and without a directory of checkpoints.
         hf_checkpoint=None,
         save=None,
+        # The worker loaded the startup weights, not the checkpoint of a rollout.
+        ckpt_step=None,
     )
     algorithm.apply_driver_options(actor.args, settings)
 
@@ -198,6 +201,7 @@ def two_step_teacher_passes(
         second=second,
         weights=actor.model["w"].tolist(),
         loaded=actor.loaded,
+        frozen_loads=len(actor.frozen_load_steps),
         timed=timed,
         passes=passes,
     )

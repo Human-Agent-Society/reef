@@ -78,9 +78,12 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
 
     ``optimizer_updates`` counts this rollout's successful actor updates under a recipe schedule.
     It is None before an actor reports a count or after ``pop_metrics`` consumes it.
+    ``training_rollout_id`` is the rollout that the rank trains, None before its first ``train_actor``. An
+    algorithm's function that runs before the step reads it.
     """
 
     optimizer_updates: int | None = None
+    training_rollout_id: int | None = None
 
     _get_current_node_ip_and_free_port = staticmethod(reef_node_ip_and_free_port)
 
@@ -152,6 +155,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
 
     def train_actor(self, rollout_id, rollout_data, external_data=None):
         self.optimizer_updates = None
+        self.training_rollout_id = rollout_id
         pre_train_hook = _loss_family_hook(self.args, "reef_actor_pre_train_hook_path")
         if pre_train_hook is not None:
             pre_train_hook(self, rollout_data)
@@ -268,6 +272,25 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         if model_tag in ("ref", TEACHER_TAG) and megatron_lora_enabled(self.args):
             zero_megatron_lora_adapters(self.model)
             self.weights_backuper.backup(model_tag)
+
+    def load_frozen_checkpoint(self, model_tag: str, path: str) -> None:
+        """Load the checkpoint ``path`` into the backups under ``model_tag``, as weights that the job does not train.
+
+        The caller has backed up the actor's weights: the load writes into the model.
+
+        - The checkpoint's own tracker selects its iteration. The step that the actor resumed (``--ckpt-step``)
+          names an iteration of the actor's checkpoint, not of this one.
+        - With LoRA, the adapters are zero before the load. A checkpoint that holds adapters loads its own. A
+          base model, whose load leaves the adapter tensors out, stays without the adapters that the job trained.
+        """
+        resume_step = self.args.ckpt_step
+        self.args.ckpt_step = None
+        if megatron_lora_enabled(self.args):
+            zero_megatron_lora_adapters(self.model)
+        try:
+            self.load_other_checkpoint(model_tag, path)
+        finally:
+            self.args.ckpt_step = resume_step
 
 
 __all__ = ["DROPPED_SAMPLES_KEY", "ReefMegatronTrainRayActor"]

@@ -9,6 +9,7 @@ and Slime functions that cut a batch into samples. A consumer skips without torc
 from __future__ import annotations
 
 import sys
+from argparse import Namespace
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -57,8 +58,12 @@ class FakeActor:
         self.weights_backuper = FakeBackuper(self.model)
         self.active = ACTOR_TAG
         self.loaded: list[tuple[str, str]] = []
+        self.frozen_load_steps: list[int | None] = []
         # Megatron's scheduler counts the trained samples; a checkpoint restores the count.
         self.opt_param_scheduler = SimpleNamespace(num_steps=0)
+        # The rollout whose checkpoint the worker loaded (``--ckpt-step``), and the rollout that it trains.
+        self.args = Namespace(ckpt_step=None)
+        self.training_rollout_id: int | None = None
 
     def _switch_model(self, tag: str) -> None:
         self.weights_backuper.restore(tag)
@@ -69,6 +74,10 @@ class FakeActor:
         self.model["w"].fill_(7.0)
         self.weights_backuper.backup(tag)
         self.active = tag
+
+    def load_frozen_checkpoint(self, tag: str, path: str) -> None:
+        self.frozen_load_steps.append(self.args.ckpt_step)
+        self.load_other_checkpoint(tag, path)
 
     def train_step(self, delta: float) -> None:
         self.model["w"].add_(delta)

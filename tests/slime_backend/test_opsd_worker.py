@@ -66,10 +66,14 @@ class JobActor(FakeActor):
     """The actor of one job's worker: it starts from the weights and the count of trained samples of a checkpoint,
     as a worker that Reef starts for a job does."""
 
-    def __init__(self, weight: float, trained_samples: int) -> None:
+    def __init__(
+        self, weight: float, trained_samples: int, *, loaded_rollout: int | None = None, trains_rollout: int = 0
+    ) -> None:
         super().__init__()
         self.model["w"].fill_(weight)
         self.opt_param_scheduler.num_steps = trained_samples
+        self.args.ckpt_step = loaded_rollout
+        self.training_rollout_id = trains_rollout
 
 
 def teacher_weight(copy: worker.KeptCopy, actor: FakeActor) -> float:
@@ -178,8 +182,10 @@ def test_a_named_checkpoint_is_the_anchor(monkeypatch: pytest.MonkeyPatch) -> No
         monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, two_mixed_batches()
     )
 
-    # The worker loads the checkpoint once, for the first anchor pass, and keeps it for the later steps.
+    # The worker loads the checkpoint once, for the first anchor pass, and keeps it for the later steps. It loads
+    # it as weights that the job does not train (``load_frozen_checkpoint``).
     assert run.loaded == [("opsd_anchor", "/models/base")]
+    assert run.frozen_loads == 1
     assert torch.equal(
         run.first["distill_teacher_sampled_log_probs"][1], run.second["distill_teacher_sampled_log_probs"][1]
     )
@@ -202,28 +208,50 @@ def test_the_model_of_the_scenario_is_the_anchor_when_no_checkpoint_is_named(mon
 def test_the_self_teacher_of_the_next_job_goes_on_from_the_kept_copy(tmp_path) -> None:
     path = tmp_path / "opsd-self-teacher" / "rank-0.pt"
     # The first job: the copy starts from the weights of the start, 1.0, and the job trains them to 2.0.
-    first_job = JobActor(weight=1.0, trained_samples=0)
+    # It loads the startup weights and trains rollout 0.
+    first_job = JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0)
     assert teacher_weight(worker.KeptCopy(0.5, path), first_job) == 1.0
 
-    # The second job has a new worker, which starts from the trained weights. The copy moves from the kept 1.0
-    # half of the way to 2.0. A copy that only the worker's memory holds would be 2.0.
-    second_job = JobActor(weight=2.0, trained_samples=8)
+    # The second job has a new worker, which starts from the checkpoint of rollout 0. The copy moves from the
+    # kept 1.0 half of the way to 2.0. A copy that only the worker's memory holds would be 2.0.
+    second_job = JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=1)
     assert teacher_weight(worker.KeptCopy(0.5, path), second_job) == 1.5
     assert float(second_job.model["w"][0]) == 2.0
-    assert teacher_weight(worker.KeptCopy(0.5, None), JobActor(weight=2.0, trained_samples=8)) == 2.0
+    memory_only = JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=1)
+    assert teacher_weight(worker.KeptCopy(0.5, None), memory_only) == 2.0
 
     # The second job runs again, from the same checkpoint: the copy does not move a second time.
-    assert teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=2.0, trained_samples=8)) == 1.5
+    again = JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=1)
+    assert teacher_weight(worker.KeptCopy(0.5, path), again) == 1.5
     # The third job moves it again.
-    assert teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=3.0, trained_samples=16)) == 2.25
+    third_job = JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=2)
+    assert teacher_weight(worker.KeptCopy(0.5, path), third_job) == 2.25
 
 
 @pytest.mark.unit
 def test_a_kept_copy_of_later_weights_is_left_out(tmp_path) -> None:
     path = tmp_path / "rank-0.pt"
-    assert teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=4.0, trained_samples=24)) == 4.0
+    later = JobActor(weight=4.0, trained_samples=24, loaded_rollout=2, trains_rollout=3)
+    assert teacher_weight(worker.KeptCopy(0.5, path), later) == 4.0
     # The scenario went back to an earlier checkpoint: the kept copy followed weights that this run does not have.
-    assert teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=2.0, trained_samples=8)) == 2.0
+    earlier = JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=4)
+    assert teacher_weight(worker.KeptCopy(0.5, path), earlier) == 2.0
+
+
+@pytest.mark.unit
+def test_a_kept_copy_of_another_branch_is_left_out(tmp_path) -> None:
+    path = tmp_path / "rank-0.pt"
+    # A job of another branch loaded the checkpoint of rollout 3 at 400 trained samples and trained rollout 9.
+    branch = JobActor(weight=5.0, trained_samples=400, loaded_rollout=3, trains_rollout=9)
+    assert teacher_weight(worker.KeptCopy(0.5, path), branch) == 5.0
+    # This job goes on from rollout 7, at 800 trained samples. The copy moved at fewer samples, but it follows
+    # the weights of the other branch: it loaded neither rollout 7 nor the checkpoint of this job.
+    resumed = JobActor(weight=2.0, trained_samples=800, loaded_rollout=7, trains_rollout=10)
+    assert teacher_weight(worker.KeptCopy(0.5, path), resumed) == 2.0
+    # A file of the earlier format names no rollout, and belongs to no checkpoint.
+    torch.save({"moved_at": 0, "weights": {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}}, path)
+    old_file = JobActor(weight=3.0, trained_samples=8, loaded_rollout=0, trains_rollout=1)
+    assert teacher_weight(worker.KeptCopy(0.5, path), old_file) == 3.0
 
 
 @pytest.mark.unit
@@ -433,3 +461,17 @@ def test_the_pass_before_a_step_sets_the_weight_of_each_sample(monkeypatch: pyte
     )
     assert run.first["distill_sample_weights"] == [1.0, 0.2, 1.0]
     assert run.second["distill_sample_weights"] == [0.0, 0.2, 0.0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("cap", "kept"), [(0.0, True), (2.0, False)])
+def test_the_logits_stay_float32_for_the_importance_weights(
+    monkeypatch: pytest.MonkeyPatch, cap: float, kept: bool
+) -> None:
+    # Slime's function of the importance weights reads the whole tensor of the logits and needs float32.
+    calls: list[object] = []
+    monkeypatch.setattr(worker, "keep_logits_dtype", calls.append)
+    fresh_worker(monkeypatch)
+    settings = OpsdSettings(top_k=2, importance_sampling_cap=cap)
+    two_step_teacher_passes(monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, two_mixed_batches())
+    assert bool(calls) == kept

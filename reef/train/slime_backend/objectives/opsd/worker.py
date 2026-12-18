@@ -86,7 +86,9 @@ class StartingWeights(TeacherWeights):
     ``keep``, which are the weights of the start only in the first job of a scenario.
     Purpose: ``opsd_actor_pre_train`` calls ``keep`` before each step and switches the weights in for the anchor's
     pass. The weights live in the actor's backups under ``ANCHOR_TAG`` and never move. A named checkpoint must
-    fit the actor's model and parallel layout, as the checkpoint of a separate teacher must.
+    fit the actor's model and parallel layout, as the checkpoint of a separate teacher must. Its own tracker
+    selects its iteration. With LoRA, a base model is the anchor without the adapters that the job trained, and
+    a checkpoint that holds adapters keeps its own (``load_frozen_checkpoint`` of the actor).
     """
 
     def __init__(self, checkpoint: str) -> None:
@@ -108,7 +110,7 @@ class StartingWeights(TeacherWeights):
         if ANCHOR_TAG not in backuper.backup_tags:
             if not self.checkpoint:
                 raise RuntimeError("the anchor's weights are not kept: call keep before the first optimizer step")
-            actor.load_other_checkpoint(ANCHOR_TAG, self.checkpoint)
+            actor.load_frozen_checkpoint(ANCHOR_TAG, self.checkpoint)
         else:
             actor._switch_model(ANCHOR_TAG)
 
@@ -146,6 +148,14 @@ class KeptCopy(TeacherWeights):
     runs again does not move it twice. The copy is a float32 accumulator, so a small move does not vanish in
     bfloat16 rounding. The worker writes it to ``path`` after each move, and the worker of the next job reads it
     there. Without a kept copy, the copy starts from the model's weights at the first pass.
+
+    The jobs of a save root share the file, and a job can start from any checkpoint that the root kept. So the
+    file names the checkpoints that its copy belongs to: ``loaded_rollout``, the rollout whose checkpoint the
+    writing worker loaded (None for the startup weights), and ``trained_rollout``, the rollout that it trained
+    when the copy last moved. A worker takes the copy in two cases only (``read_kept``): it loaded the checkpoint
+    of ``trained_rollout``, so it goes on after the writer; or it loaded the same checkpoint as the writer and
+    holds no fewer trained samples than the copy, so it runs the writer's job again. A copy of another branch
+    of the root's history matches neither, and the copy starts again from the model's weights.
     """
 
     def __init__(self, update_rate: float, path: Path | None) -> None:
@@ -156,18 +166,33 @@ class KeptCopy(TeacherWeights):
         self.weights: dict[str, torch.Tensor] = {}
         #: The count of trained samples of the model's weights that the copy last moved toward.
         self.moved_at: int | None = None
+        #: The rollout whose checkpoint this worker loaded, None for the startup weights; and the rollout that the
+        #: worker trained when the copy last moved.
+        self.loaded_rollout: int | None = None
+        self.trained_rollout: int | None = None
 
     def read_kept(self, trained_samples: int) -> bool:
-        """Load the kept copy when it belongs to this run: a copy of weights that trained no more samples."""
+        """Load the kept copy when it belongs to the checkpoint that this worker loaded (the class docstring)."""
         if self.path is None or not self.path.is_file():
             return False
         kept = torch.load(self.path, map_location="cpu", weights_only=True)
-        if kept["moved_at"] > trained_samples:
+        # A file of an earlier format names no rollout, and belongs to no checkpoint.
+        goes_on = self.loaded_rollout is not None and kept.get("trained_rollout") == self.loaded_rollout
+        runs_again = (
+            "loaded_rollout" in kept
+            and kept["loaded_rollout"] == self.loaded_rollout
+            and kept["moved_at"] <= trained_samples
+        )
+        if not goes_on and not runs_again:
             logger.warning(
-                "opsd: the kept self-teacher at %s moved at %d trained samples, and the model holds %d: "
-                "the copy starts again from the model's weights",
+                "opsd: the kept self-teacher at %s belongs to another checkpoint (it loaded rollout %s, trained "
+                "rollout %s and moved at %d trained samples; this worker loaded rollout %s with %d trained "
+                "samples): the copy starts again from the model's weights",
                 self.path,
+                kept.get("loaded_rollout"),
+                kept.get("trained_rollout"),
                 kept["moved_at"],
+                self.loaded_rollout,
                 trained_samples,
             )
             return False
@@ -181,7 +206,13 @@ class KeptCopy(TeacherWeights):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # The file appears whole or not at all: a worker that dies while it writes leaves the copy of the job before.
         partial = self.path.with_name(self.path.name + ".partial")
-        torch.save({"moved_at": self.moved_at, "weights": self.weights}, partial)
+        kept = {
+            "moved_at": self.moved_at,
+            "loaded_rollout": self.loaded_rollout,
+            "trained_rollout": self.trained_rollout,
+            "weights": self.weights,
+        }
+        torch.save(kept, partial)
         os.replace(partial, self.path)
 
     def switch_in(self, actor: Any) -> None:
@@ -189,6 +220,7 @@ class KeptCopy(TeacherWeights):
         trained_samples = int(actor.opt_param_scheduler.num_steps)
         if TEACHER_TAG not in backuper.backup_tags:
             backuper.backup(TEACHER_TAG)
+            self.loaded_rollout = actor.args.ckpt_step
             if not self.read_kept(trained_samples):
                 self.weights = {
                     name: tensor.float() if tensor.is_floating_point() else tensor.clone()
@@ -199,6 +231,7 @@ class KeptCopy(TeacherWeights):
             is_first_copy = self.moved_at is None
             mix_teacher_weights(self.weights, backuper.get(ACTOR_TAG), self.update_rate)
             self.moved_at = trained_samples
+            self.trained_rollout = actor.training_rollout_id
             # A copy that does not move is written once.
             if self.update_rate > 0.0 or is_first_copy:
                 self.write_kept()
@@ -336,7 +369,8 @@ def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
 
     settings = settings_from_args(actor.args)
     # The top-K passes and the top-K loss read the logits in blocks, so the whole tensor stays half precision.
-    if not settings.exact and not bool(actor.args.score_centering):
+    # Score centering and the importance weights read the whole tensor with Slime's functions, which need float32.
+    if not settings.exact and not bool(actor.args.score_centering) and not settings.importance_sampling_cap > 0:
         keep_logits_dtype(actor)
 
     # 1. The anchor is the checkpoint that ``anchor-checkpoint`` names, else the model of the scenario. Without
@@ -551,8 +585,8 @@ def opsd_loss(
         args, batch, settings.skip_response_tokens, sum_of_sample_mean
     )
 
-    # 4. The weight of each sample, from its row: 1 for a failed attempt whose teacher read a hint, the anchor
-    #    weight for a solved attempt, and 0 for a failed attempt without a hint (``reef.samples.distill``).
+    # 4. The weight of each sample, as ``opsd_actor_pre_train`` set it: the weight of its row for a sample with a
+    #    hint, the anchor weight for a solved attempt, and 0 for a failed attempt without a hint.
     sample_weights = batch_sample_weights(batch)
 
     # 5. Truncated importance weights, which OPSD turns off by default (``importance_sampling_cap`` 0).
