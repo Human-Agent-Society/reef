@@ -193,15 +193,19 @@ def test_a_named_checkpoint_is_the_anchor(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.unit
-def test_the_model_of_the_scenario_is_the_anchor_when_no_checkpoint_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_first_start_of_the_scenario_is_the_anchor_when_no_checkpoint_is_named() -> None:
     # A job's worker starts from the checkpoint of the job before: its own weights are not the weights of the start.
-    assert worker.anchor_checkpoint(Namespace(distill_anchor_checkpoint="", hf_checkpoint="/models/base")) == (
-        "/models/base"
-    )
-    assert worker.anchor_checkpoint(Namespace(distill_anchor_checkpoint=" /models/other ", hf_checkpoint="/m")) == (
-        "/models/other"
-    )
-    assert worker.anchor_checkpoint(Namespace(distill_anchor_checkpoint="", hf_checkpoint=None)) == ""
+    def anchor(named: str, reference: str | None, model: str | None) -> str:
+        return worker.anchor_checkpoint(
+            Namespace(distill_anchor_checkpoint=named, ref_load=reference, hf_checkpoint=model)
+        )
+
+    assert anchor("", None, "/models/base") == "/models/base"
+    # A process that runs one job sets --hf-checkpoint to the start of that job, and names the first start as the
+    # reference model.
+    assert anchor("", "/models/first", "/jobs/3/start") == "/models/first"
+    assert anchor(" /models/other ", "/models/first", "/m") == "/models/other"
+    assert anchor("", None, None) == ""
 
 
 @pytest.mark.unit
