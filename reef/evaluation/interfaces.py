@@ -4,7 +4,7 @@ Code outside Reef imports from this module and from ``reef.protocol`` only. Each
 that the import below names. Reef's own code imports from there, not from here.
 """
 
-from reef.evaluation.activation import AlwaysActivate, NeverActivate, activation_reference, build_activation_rule
+from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness.scoring import VerifierRewardScorer
 from reef.evaluation.service.calls import SERVICE_FAILURE_SHARE
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
@@ -26,7 +26,5 @@ __all__ = [
     "TreeHarness",
     "TrialObserver",
     "VerifierRewardScorer",
-    "activation_reference",
-    "build_activation_rule",
     "run_while_held",
 ]
