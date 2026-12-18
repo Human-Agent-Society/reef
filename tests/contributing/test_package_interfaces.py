@@ -74,7 +74,6 @@ def test_the_packages_with_an_interface_are_the_expected_ones() -> None:
         "samples",
         "storage",
         "train",
-        "train/slime_backend",
     ]
 
 
