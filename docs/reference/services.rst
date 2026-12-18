@@ -752,7 +752,7 @@ Write items of one owner, by ID or by kind and scenario, to a tar.gz archive at 
 .. container:: config
 
    ``owner`` : string
-       the non-empty name of the owner whose items the export writes; the item's scenario holds it too.
+       the name of the owner whose items the export writes, a name that ``check_owner`` takes; the item's scenario holds it too.
    ``uri`` : string
        where the archive goes, such as ``s3://bucket/key`` or ``file:///path``; it holds ``://``.
    ``ids`` : list of string or null
