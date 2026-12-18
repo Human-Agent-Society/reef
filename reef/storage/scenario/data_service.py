@@ -5,23 +5,67 @@ the data service's task store routes (``GET /reef/scenarios/{scenario}/task-stor
 ``.../state-documents``), and ``ServiceSampleListing`` lists the scenario's samples (``GET
 /reef/scenarios/{scenario}/samples``). Recipe code in control reads a scenario's task stores this way, so the reads load the data
 service, not control, and no recipe opens a store.
+
+Each read sends the credential that the deployment's ``DataServiceCredentials`` gives for the read's scenario: the
+deployment's service token by default (``StaticDataServiceCredentials``), or a plugin's (``data.credentials``), such
+as a short credential for that scenario alone.
 """
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote
 
 import httpx
 
 from reef.core.job_data import SampleKind
+from reef.core.plugins import Plugin
 from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskReads, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.samples import ListedSample, SampleListing
 
 #: The seconds that one read waits for the data service.
 READ_TIMEOUT_SECONDS = 30.0
+
+
+class DataServiceCredentials(Plugin, ABC):
+    """Where a data service read of recipe code takes its bearer token.
+
+    Operations: ``credential(scenario)`` gives the bearer token of a read of ``scenario``'s data, or None to send no
+    token. A source that cannot give one now raises ``TaskStoreError``, and the read fails with it. The data service
+    checks the credential: a source should give one that reads ``scenario`` only, and briefly.
+    Purpose: the service assembly builds the deployment's source (``data.credentials``, or
+    ``StaticDataServiceCredentials``) and gives it to ``DataServiceReads``; each read asks it for its scenario's
+    credential, so a source can keep and renew short credentials.
+    """
+
+    @classmethod
+    @abstractmethod
+    def from_config(cls, config: Mapping[str, Any], *, environ: Mapping[str, str]) -> Self:
+        """The source of ``config``, the ``config`` of ``data.credentials``, in the environment ``environ``."""
+
+    @abstractmethod
+    def credential(self, scenario: str) -> str | None:
+        """The bearer token of a read of ``scenario``'s data, or None for none."""
+
+
+class StaticDataServiceCredentials(DataServiceCredentials):
+    """Gives every read the same ``token``: the deployment's first service token (``reef.tokens``), or None.
+
+    Purpose: the default source of a deployment that sets ``data.url`` and no ``data.credentials``.
+    """
+
+    def __init__(self, token: str | None) -> None:
+        self.token = token
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any], *, environ: Mapping[str, str]) -> Self:
+        return cls(config.get("token"))
+
+    def credential(self, scenario: str) -> str | None:
+        return self.token
 
 
 def read_json(
@@ -44,24 +88,25 @@ def read_json(
 class ServiceTaskStoreReads(TaskStoreReads):
     """The reads of the task store ``name`` of ``scenario``, which the data service at ``url`` answers.
 
-    Values: ``url`` is the data service's base URL without a trailing slash, ``token`` a bearer token that it
-    accepts or None, and ``scenario`` and ``name`` non-empty strings. Each read sends one request; an answer other
-    than 200, or a request that fails, raises ``TaskStoreError``.
+    Values: ``url`` is the data service's base URL without a trailing slash, ``credentials`` the source of each
+    read's bearer token, and ``scenario`` and ``name`` non-empty strings. Each read sends one request with the
+    credential of ``scenario``; an answer other than 200, a request that fails, or a source that gives no credential
+    raises ``TaskStoreError``.
     Purpose: ``ServiceTaskReads.open`` makes one.
     """
 
-    def __init__(self, url: str, token: str | None, scenario: str, name: str) -> None:
+    def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str, name: str) -> None:
         if not url or not scenario or not name:
             raise ValueError("a task store read names the data service, the scenario and the store")
         self.url = url.rstrip("/")
-        self.token = token
+        self.credentials = credentials
         self.scenario = scenario
         self.name = name
 
     def read(self, route: str, **query: str) -> Mapping[str, Any]:
         """The JSON answer of ``GET /reef/scenarios/{scenario}/task-store{route}`` with ``name`` and ``query``."""
         path = f"/reef/scenarios/{quote(self.scenario, safe='')}/task-store{route}"
-        return read_json(self.url, self.token, path, {"name": self.name, **query})
+        return read_json(self.url, self.credentials.credential(self.scenario), path, {"name": self.name, **query})
 
     def generation(self, generation: int) -> GenerationState | None:
         return next((state for state in self.generations() if state.generation == generation), None)
@@ -89,7 +134,7 @@ class DataServiceReads:
     """Where recipe code in control reads a scenario's stores: the data service.
 
     Values: ``url`` is the service's base URL, a non-empty string kept without surrounding spaces and without a
-    trailing slash. ``token`` is a bearer token that the service accepts, or ``None`` for none.
+    trailing slash. ``credentials`` gives the bearer token of each read (``DataServiceCredentials``).
 
     Operations: ``task_reads(scenario)`` opens the data service's reads of the task stores of ``scenario``.
     Purpose: the service assembly makes one for a deployment that sets ``data.url`` and puts it in the process's
@@ -97,7 +142,7 @@ class DataServiceReads:
     """
 
     url: str
-    token: str | None = None
+    credentials: DataServiceCredentials
 
     def __post_init__(self) -> None:
         if not isinstance(self.url, str) or not self.url.strip():
@@ -106,41 +151,43 @@ class DataServiceReads:
 
     def task_reads(self, scenario: str) -> ServiceTaskReads:
         """The data service's reads of the task stores of ``scenario``."""
-        return ServiceTaskReads(self.url, self.token, scenario)
+        return ServiceTaskReads(self.url, self.credentials, scenario)
 
     def sample_listing(self, scenario: str) -> ServiceSampleListing:
         """The data service's listing of the samples of ``scenario``."""
-        return ServiceSampleListing(self.url, self.token, scenario)
+        return ServiceSampleListing(self.url, self.credentials, scenario)
 
 
 class ServiceTaskReads(TaskReads):
-    """Opens the reads of the task stores of ``scenario`` that the data service at ``url`` answers, with ``token``.
+    """Opens the reads of the task stores of ``scenario`` that the data service at ``url`` answers, with the
+    credentials of ``credentials``.
 
     Purpose: ``DataServiceReads.task_reads`` makes one for the trainers of a scenario when the deployment names the
     data service (``data.url``).
     """
 
-    def __init__(self, url: str, token: str | None, scenario: str) -> None:
+    def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str) -> None:
         self.url = url
-        self.token = token
+        self.credentials = credentials
         self.scenario = scenario
 
     def open(self, name: str) -> ServiceTaskStoreReads:
-        return ServiceTaskStoreReads(self.url, self.token, self.scenario, name)
+        return ServiceTaskStoreReads(self.url, self.credentials, self.scenario, name)
 
 
 class ServiceSampleListing(SampleListing):
-    """The listing of the samples of ``scenario`` that the data service at ``url`` answers, with ``token``.
+    """The listing of the samples of ``scenario`` that the data service at ``url`` answers, with the credentials of
+    ``credentials``.
 
     Values: as ``ServiceTaskStoreReads``. A request that fails, or an answer other than 200, raises
     ``TaskStoreError``. Purpose: ``DataServiceReads.sample_listing`` makes one for the trainers of a scenario.
     """
 
-    def __init__(self, url: str, token: str | None, scenario: str) -> None:
+    def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str) -> None:
         if not url or not scenario:
             raise ValueError("a sample listing names the data service and the scenario")
         self.url = url.rstrip("/")
-        self.token = token
+        self.credentials = credentials
         self.scenario = scenario
 
     def listing(
@@ -149,15 +196,18 @@ class ServiceSampleListing(SampleListing):
         query: dict[str, str | int] = {"after": after_sequence, "limit": limit}
         if kind is not None:
             query["kind"] = kind
-        page = read_json(self.url, self.token, f"/reef/scenarios/{quote(self.scenario, safe='')}/samples", query)
+        path = f"/reef/scenarios/{quote(self.scenario, safe='')}/samples"
+        page = read_json(self.url, self.credentials.credential(self.scenario), path, query)
         return tuple(ListedSample.from_json(sample) for sample in page["samples"])
 
 
 __all__ = [
     "READ_TIMEOUT_SECONDS",
+    "DataServiceCredentials",
     "DataServiceReads",
     "ServiceSampleListing",
     "ServiceTaskReads",
     "ServiceTaskStoreReads",
+    "StaticDataServiceCredentials",
     "read_json",
 ]

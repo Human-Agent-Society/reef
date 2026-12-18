@@ -11,52 +11,16 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
-from enum import Enum
 from typing import Any, Self
 
 from reef.core.errors import inference_incomplete
-from reef.core.job_data import JobOutcome, Sample, TrajectorySample
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.index import RecordLink
+from reef.protocol.samples import Sample, SampleResult, SampleStatus, TrajectorySample
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit, SingleSetUnit
-
-
-class SampleStatus(Enum):
-    """What the stage made of a record set. The status settles all records of the set together."""
-
-    #: The set has one or more samples. Its records wait in one record set unit until the pipeline stores them.
-    READY = "ready"
-    #: The set has no sample and cannot train. The stage ends its records.
-    SKIPPED = "skipped"
-
-
-@dataclass(frozen=True)
-class SampleResult:
-    """The samples made from one record set, and what the stage does with the set.
-
-    Values: a ``READY`` result holds one or more samples. A ``SKIPPED`` result holds no sample. The constructor
-    checks both.
-    Purpose: ``Samples.make_samples`` returns it, and ``SampleStage.form`` reads it.
-    """
-
-    status: SampleStatus
-    samples: tuple[Sample, ...] = ()
-
-    def __post_init__(self) -> None:
-        if (self.status is SampleStatus.READY) != bool(self.samples):
-            raise ValueError("a READY result holds one or more samples, and a SKIPPED result holds no sample")
-
-    @classmethod
-    def ready(cls, samples: tuple[Sample, ...]) -> SampleResult:
-        """The set trains as ``samples``."""
-        return cls(SampleStatus.READY, samples)
-
-    @classmethod
-    def skipped(cls) -> SampleResult:
-        """The set cannot train. The stage ends its records."""
-        return cls(SampleStatus.SKIPPED)
 
 
 class Samples(ABC, Plugin):
@@ -82,8 +46,8 @@ class Samples(ABC, Plugin):
 
     A deployment names a samples class in ``pipeline.samples`` and gives its config. The class parses the config
     into its settings dataclass and builds itself in ``from_config``. It keeps no state that a replay of the
-    retained records does not rebuild, and no directory of its own: durable state goes in the scenario's stores
-    (``PipelineContext.task_storage``).
+    retained records does not rebuild, and no directory of its own: durable state goes in the scenario's stores,
+    which control writes for its decisions (``reef.control.recipe.interface``).
     """
 
     #: The sets whose samples the samples service makes at once, when ``make_samples`` calls a model; 0, the

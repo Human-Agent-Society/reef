@@ -27,6 +27,12 @@ Starts an evaluation.
    ``component`` : string
        Its component, when more than one component has an artifact kind.
 
+   ``serving_config`` : object
+       Optional serving fields of the loaded component for this evaluation. A field replaces the saved field
+       of the same name. The runtime checks the values before control queues work. Each rollout and retry uses
+       the settings that control accepted, even if the scenario serves no traffic or its settings change later.
+       The evaluation does not change the saved settings or the live routes.
+
    ``harness`` : object : required
        The agent: ``{"name": "terminus-2"}``; a Harbor agent configuration with ``{model}``, ``{base_url}`` and
        ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>", "env", "config"}``, a
@@ -68,7 +74,7 @@ Starts an evaluation.
        restart.
 
 **Response:** 202 with ``{evaluation_id, state, request, created_at, finished_at, policy_evaluation, mean_score,
-benchmark_scores, error}``; a repeated ``start_id`` returns it in its current state.
+benchmark_scores, error, recipe_call}``; a repeated ``start_id`` returns it in its current state.
 
 **Errors:**
 
@@ -168,6 +174,12 @@ Reads one evaluation.
    ``error`` : string or null
        Why it failed.
 
+   ``recipe_call`` : object or null
+       ``{trainer, call_id}`` when a recipe started the evaluation (``StartEvaluation``): ``trainer`` is the key of
+       the trainer whose recipe asked for it (empty for the only trainer of a scenario), and ``call_id`` is the
+       decision's ``call_id``. Null for an evaluation that a client or the automatic evaluation started. A client
+       cannot set it.
+
    ``progress`` : object or null
        ``total``, ``ended`` (without cancelled), ``scored``, ``failed``, ``cancelled``, ``running``,
        ``trial_end_known``, ``timed_out``, ``truncated``, ``mean_score``, ``eta_seconds`` and ``benchmarks``.
@@ -177,6 +189,10 @@ Reads one evaluation.
        counts. Progress that an older Reef kept reads ``0`` for all three. With
        ``score_levels=true``, ``score_levels`` counts ``full`` (≥ 1), ``part``, ``zero`` (≤ 0), ``failed`` and
        ``pending``. It stays after the queue deletes the rollouts.
+
+       ``failed_by_cause`` counts the failed rollouts by `failure cause <#failure-causes>`__; its counts add up to
+       ``failed``. ``scored_share`` is ``scored`` divided by ``total``, or null when ``total`` is 0. Each benchmark
+       has both. In progress that an older Reef kept, ``failed_by_cause`` is null: that Reef did not count causes.
 
 List rollouts
 -------------
@@ -196,13 +212,20 @@ first).
 **Response:** 200 with ``{scenario, evaluation_id, rollouts}``, plus ``total`` and ``offset`` with ``limit``, and
 ``task_means`` of a filtered or score-sorted page. A rollout has its task, index, repeat, ``state`` (also
 ``waiting``), attempt counts, times, ``score`` (null until it ends, ``"failed"`` when scoring failed), ``rewards``,
-``error``, ``trial_exception`` (the class of the error that ended the trial, such as ``AgentTimeoutError``),
-``truncated_calls`` (null for an older result or a rollout with no result), and ``calls`` and ``verifier_calls``
-as ``{count, failed, prompt_tokens, completion_tokens}``.
+``error``, ``cause`` (the `failure cause <#failure-causes>`__ of a rollout that ended with no score, else null; also
+null for a rollout that a cancel or a failure stop ended),
+``trial_exception`` (the class of the error that ended the trial, such as ``AgentTimeoutError``),
+``truncated_calls`` (null for an older result or a rollout with no result), and three call totals.
+Each total is ``{count, failed, prompt_tokens, completion_tokens}`` or null if Reef kept no matching call.
+
+- ``calls`` counts agent calls across all attempts.
+- ``verifier_calls`` counts verifier calls across all attempts.
+- ``latest_calls`` counts agent calls for ``attempt_count`` only. It stays null until that attempt has a call.
+  It is also null if the queue no longer holds the rollout.
 
 ``truncated_calls`` counts the agent calls of the attempt that gave the result whose finish reason shows that a token
-limit cut the reply short. ``calls.count`` adds the calls of every attempt, so after a retry it can count truncated
-calls of an earlier attempt that ``truncated_calls`` leaves out. The finish reasons are ``length`` (Chat
+limit cut the reply short. After a retry, ``calls.count`` can include truncated calls from an earlier attempt
+that ``truncated_calls`` leaves out. The finish reasons are ``length`` (Chat
 Completions), ``max_output_tokens`` (Responses), and ``max_tokens`` or ``model_context_window_exceeded`` (Messages). A Chat Completions ``length`` can also be a stop at the context window,
 which the reply does not tell apart; it counts. A Responses call that would pass the context window gets an error, not
 a reply, so it does not count.
@@ -229,6 +252,37 @@ tools, only calls with tools count; a refused last call without tools also fails
 The endpoint answers a 401, and a 403 that names no spending cap and no flagged input, with the code
 ``access_denied``. A 403 spending cap is a payment refusal. An OpenRouter 403 for flagged input fails only the
 attempt.
+
+Failure causes
+~~~~~~~~~~~~~~
+
+A rollout that ended with no score has one cause from a closed list. A client can group and count by it, and does
+not need to read ``error``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Cause
+     - The rollout has no score because
+   * - ``provider_credit``
+     - the provider refused a call for payment.
+   * - ``provider_access``
+     - the provider refused a call for access, such as a revoked key.
+   * - ``provider_throttled``
+     - a rate-limit refusal reached the agent.
+   * - ``provider_unavailable``
+     - the inference service failed the last call, or failed calls took 5% of the time of the calls.
+   * - ``sandbox_start_failed``
+     - the sandbox service refused the sandbox request, or the sandbox did not start.
+   * - ``verifier_failed``
+     - the verifier ran out of time or wrote no reward.
+   * - ``harness_error``
+     - of any other failure. A rollout that an older Reef ended also has this cause.
+
+The list also holds ``invalid_answer``, ``sandbox_capacity``, ``sandbox_lost``, ``storage_unavailable`` and
+``worker_lost``. Reef does not assign them yet; such a failure reads as ``harness_error``. A rollout that waits for
+sandbox capacity has not failed and has no cause.
 
 List a rollout's calls
 ----------------------

@@ -2,6 +2,7 @@
 
 import contextlib
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,6 +53,17 @@ def test_a_commit_that_publishes_a_checkpoint_reports_a_new_artifact(tmp_path: P
         session.append_commit(expected_commit_number=2, commit=activation)
         session.append_commit(expected_commit_number=3, commit=start)
         assert new_artifacts.queue.empty(), "an activation or a new training start reports no artifact"
+        candidate = replace(
+            published,
+            commit_number=5,
+            snapshot=SnapshotRef("a3", "a1"),
+            selection=ArtifactSelection({"model": "a3"}),
+            isolated=True,
+            train_from="a1",
+        )
+        session.append_commit(expected_commit_number=4, commit=candidate)
+        assert session.history()[-1].isolated and not candidate.sets_training_start
+        assert new_artifacts.queue.empty(), "a recipe evaluates its candidate explicitly"
         session.close()
     finally:
         storage.close()

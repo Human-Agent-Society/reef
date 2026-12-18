@@ -8,10 +8,12 @@ from the sample store.
 
 from __future__ import annotations
 
+from reef.control.recipe.host import RecipeHostError
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.training import LocalTrainingWorkers
+from reef.core.work.samples import ProducedSamples
 from reef.execution.workers import ItemFailedError
-from reef.samples.service import ProducedSamples, SampleProducers, Selection
+from reef.samples.service import SampleProducers, Selection
 from reef.train.service.worker import SCENARIO_DELETED_ERROR
 
 
@@ -67,7 +69,15 @@ class LocalSampleProducers(SampleProducers):
         produced = ProducedSamples(changed=False, background=False)
         for component_trainer in current.trainers:
             if component_trainer.component == component and component_trainer.trainer.trains:
-                produced = current.produce_samples(component, UndeletedSelection(selection, self.registry, scenario))
+                try:
+                    produced = current.produce_samples(
+                        component, UndeletedSelection(selection, self.registry, scenario)
+                    )
+                except Exception as error:
+                    # The next selection must restore a failed host or an uncertain commit from storage.
+                    if isinstance(error, RecipeHostError) or component_trainer.trainer.pipeline.needs_reload:
+                        self.local_workers.reload_after_local_failure(current)
+                    raise
         # Only new input gives the trainer's worker something to build; a selection that brought none leaves it.
         if produced.changed:
             self.local_workers.wake(current)

@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from reef.core.weight_layout import ArtifactFormat
 from reef.inference.engines.sglang import config as sglang_config
 from reef.inference.engines.sglang.launch import engine_environment

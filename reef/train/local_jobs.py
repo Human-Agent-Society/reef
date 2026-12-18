@@ -24,7 +24,7 @@ from typing import Any
 
 from reef.storage.data.job_data import JobDataRef, LocalJobData
 from reef.storage.durable_files import fsync_dir, read_json, write_json
-from reef.train.component import JobStatus, SavedCheckpoint, TrainingComponent, TrainingJob
+from reef.train.component import JobFailedWithMetricsError, JobStatus, SavedCheckpoint, TrainingComponent, TrainingJob
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +146,8 @@ class LocalJobComponent(TrainingComponent):
         """Train ``job`` to its end and return its metrics; record each checkpoint with :meth:`save_checkpoint`.
 
         A resumed job finds the checkpoints it saved before in :meth:`saved`
-        and continues after them. Raising ends the job as failed.
+        and continues after them. Raising ends the job as failed: with the metrics of a
+        ``JobFailedWithMetricsError``, else with none.
         """
 
     def close_resources(self) -> None:
@@ -286,7 +287,8 @@ class LocalJobComponent(TrainingComponent):
                 result = {"state": "finished", "metrics": dict(self.run(job, directory))}
             except Exception as exc:
                 logger.exception("%s training job %s failed", self.name, job_id)
-                result = {"state": "failed", "metrics": {}, "error": f"{type(exc).__name__}: {exc}"}
+                metrics = exc.metrics if isinstance(exc, JobFailedWithMetricsError) else {}
+                result = {"state": "failed", "metrics": metrics, "error": f"{type(exc).__name__}: {exc}"}
         with self.jobs_lock:
             # A job of a closed component did not end: a restart resumes it.
             if not self.closed and result is not None and not (directory / RESULT_FILE).exists():

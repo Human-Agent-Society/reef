@@ -35,6 +35,7 @@ from reef_client.provider_protocol import fold_stream, provider_headers, stream_
 
 from reef.core.errors import ReefError
 from reef.core.model_metadata import ModelMetadata
+from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV, token_limits
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.inference.interfaces import InferenceRuntime
 
@@ -65,11 +66,6 @@ DEFAULT_MAX_OUTPUT_TOKENS = 128_000
 #: budget together pass its window, and opencode compacts once the history passes the window less the budget. A
 #: window of 128k tokens keeps a budget of 32k.
 DEFAULT_OUTPUT_SHARE = 4
-
-#: The variables of a run's environment that set the binding's token limits for the harness: ``REEF_CONTEXT_WINDOW``
-#: the context window and ``REEF_MAX_OUTPUT_TOKENS`` the reply budget, each a positive number of tokens.
-CONTEXT_WINDOW_ENV = "REEF_CONTEXT_WINDOW"
-MAX_OUTPUT_TOKENS_ENV = "REEF_MAX_OUTPUT_TOKENS"
 
 
 class ModelBindingError(ReefError):
@@ -448,22 +444,6 @@ def writes_model_metadata(descriptor: AdapterDescriptor) -> bool:
         for templates in descriptor.model_binding.values()
         for template in templates
     )
-
-
-def token_limits(env: Mapping[str, str]) -> tuple[int | None, int | None]:
-    """The ``(context window, reply budget)`` in tokens that ``env`` sets with ``CONTEXT_WINDOW_ENV`` and
-    ``MAX_OUTPUT_TOKENS_ENV``, None for a variable it does not set. ``ValueError`` for a value that is not a positive
-    integer."""
-    limits: list[int | None] = []
-    for name in (CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV):
-        value = env.get(name)
-        if value is None:
-            limits.append(None)
-            continue
-        if not value.strip().isdecimal() or int(value) <= 0:
-            raise ValueError(f"{name} must be a positive number of tokens, not {value!r}")
-        limits.append(int(value))
-    return limits[0], limits[1]
 
 
 @dataclass(frozen=True)

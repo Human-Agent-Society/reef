@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 import json
+import time
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import and_, delete, exists, func, insert, literal, select
+from sqlalchemy import and_, delete, exists, func, insert, literal, or_, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.values import canonical_json
-from reef.storage.data.store import (
+from reef.storage.data.items import ItemGroup
+from reef.storage.data.metadata import check_owner
+from reef.storage.data.queries import MAX_QUERY_LIMIT, check_sets
+from reef.storage.data.sets import (
     HOLD_ITEM_KINDS,
-    MAX_QUERY_LIMIT,
-    ItemGroup,
     ScenarioHold,
+    StoredSet,
     check_hold,
-    check_owner,
-    check_sets,
+    check_set_attributes,
+    check_set_key,
+    existing_set,
     held_sets,
 )
 from reef.storage.data.task_collections import TaskCollection
@@ -33,8 +38,9 @@ class ItemSets:
 
     Values: ``database`` is the data store's database. ``data_item_set`` has one row for each set of each item
     (``held_sets``), ``data_scenario_hold`` one row for each hold of a set by a scenario in a split, and
-    ``data_collection`` one row for each ``TaskCollection`` of an owner. A write of a hold, or of the sets of an item,
-    holds ``HOLDS_LOCK`` of the owner (``SQLDataDatabase.lock_scenarios``).
+    ``data_collection`` one row for each ``TaskCollection`` of an owner. ``data_set`` has one row for each
+    ``StoredSet``. A write of a hold, of the sets of an item, or of a stored set holds ``HOLDS_LOCK`` of the owner
+    (``SQLDataDatabase.lock_scenarios``).
 
     Purpose: ``SQLDataStore`` delegates the operations of ``DataStore`` on sets, holds and collections to it. The item
     writes write the rows of the sets of their items with ``insert_sets``, and read the holds with ``holds_of``.
@@ -50,9 +56,10 @@ class ItemSets:
         *,
         scenario: str | None = None,
         before: int | None = None,
+        before_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
     ) -> tuple[ItemGroup, ...]:
-        check_sets(owner, kind, scenario, before, limit)
+        check_sets(owner, kind, scenario, before, before_name, limit)
         item_sets, uses = self.database.item_sets_table, self.database.uses_table
         first = func.min(item_sets.c.sequence)
         statement = (
@@ -66,10 +73,14 @@ class ItemSets:
                 uses.c.owner == owner, uses.c.item_id == item_sets.c.item_id, uses.c.scenario == scenario
             )
             statement = statement.where(used)
-        if before is not None:
-            statement = statement.having(first < before)
         with self.database.transaction(read_only=True) as connection:
-            found = connection.execute(statement.order_by(first.desc()).limit(limit)).all()
+            # Code point order, as the reference store sorts: SQLite compares bytes, PostgreSQL only under "C".
+            name = item_sets.c.name if connection.dialect.name == "sqlite" else item_sets.c.name.collate("C")
+            if before is not None and before_name is not None:
+                statement = statement.having(or_(first < before, and_(first == before, name > before_name)))
+            elif before is not None:
+                statement = statement.having(first < before)
+            found = connection.execute(statement.order_by(first.desc(), name).limit(limit)).all()
             metadata = self.database.metadata_of(connection, owner, [int(row[2]) for row in found])
         return tuple(
             ItemGroup(name, int(count), int(low), int(high), metadata[int(low)]) for name, count, low, high in found
@@ -270,3 +281,75 @@ class ItemSets:
         with self.database.transaction(read_only=True) as connection:
             holds = self.holds_of(connection, owner, {kind: names})
         return tuple(sorted({scenario for held in holds.values() for scenario, _ in held}))
+
+    def stored_set_rows(
+        self, connection: Connection, owner: str, kind: str, *, names: Sequence[str] | None, source_key: str | None
+    ) -> tuple[StoredSet, ...]:
+        """The stored sets of ``kind`` of ``owner`` in name order, as ``DataStore.stored_sets`` filters them."""
+        table = self.database.stored_sets_table
+        statement = select(table.c.name, table.c.source_key, table.c.attributes_json, table.c.created_at).where(
+            table.c.owner == owner, table.c.kind == kind
+        )
+        if names is not None:
+            statement = statement.where(table.c.name.in_(sorted(set(names))))
+        if source_key is not None:
+            statement = statement.where(table.c.source_key == source_key)
+        return tuple(
+            StoredSet(kind, row.name, row.source_key, json.loads(row.attributes_json), float(row.created_at))
+            for row in connection.execute(statement.order_by(table.c.name))
+        )
+
+    def create_set(
+        self, owner: str, kind: str, *, name: str | None, source_key: str | None, attributes: Mapping[str, Any] | None
+    ) -> tuple[StoredSet, bool]:
+        check_owner(owner)
+        check_set_key(kind, name, source_key)
+        checked = check_set_attributes({} if attributes is None else attributes)
+        with self.database.transaction() as connection:
+            # The creates of an owner run one at a time, so two writers of one source make one set.
+            self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
+            named = (
+                () if name is None else self.stored_set_rows(connection, owner, kind, names=[name], source_key=None)
+            )
+            keyed = (
+                ()
+                if source_key is None
+                else self.stored_set_rows(connection, owner, kind, names=None, source_key=source_key)
+            )
+            found = existing_set(named[0] if named else None, keyed[0] if keyed else None)
+            if found is not None:
+                return found, False
+            made = StoredSet(kind, name or str(uuid.uuid4()), source_key, checked, time.time())
+            connection.execute(
+                insert(self.database.stored_sets_table).values(
+                    owner=owner,
+                    kind=kind,
+                    name=made.name,
+                    source_key=source_key,
+                    attributes_json=canonical_json(checked),
+                    created_at=made.created_at,
+                )
+            )
+            return made, True
+
+    def stored_sets(
+        self, owner: str, kind: str, *, names: Sequence[str] | None, source_key: str | None
+    ) -> tuple[StoredSet, ...]:
+        check_owner(owner)
+        check_set_key(kind, None, source_key)
+        with self.database.transaction(read_only=True) as connection:
+            return self.stored_set_rows(connection, owner, kind, names=names, source_key=source_key)
+
+    def update_set(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None:
+        check_owner(owner)
+        check_set_key(kind, name, None)
+        checked = check_set_attributes(attributes)
+        table = self.database.stored_sets_table
+        with self.database.transaction() as connection:
+            connection.execute(
+                update(table)
+                .where(table.c.owner == owner, table.c.kind == kind, table.c.name == name)
+                .values(attributes_json=canonical_json(checked))
+            )
+            found = self.stored_set_rows(connection, owner, kind, names=[name], source_key=None)
+        return found[0] if found else None

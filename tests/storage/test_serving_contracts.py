@@ -6,9 +6,11 @@ from dataclasses import replace
 
 import pytest
 
+from reef.core import serving as runtime
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.messages import EmptyMessage, MessageError
 from reef.core.served_models import ScheduledStop, ServedArtifact, ServedBesideArtifact
+from reef.core.work import inference
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.coordination.served_models import (
     INFERENCE_OWNER_CONTRACT,
@@ -93,6 +95,10 @@ def test_a_stop_and_a_candidate_keep_their_json() -> None:
     candidate = ServeArtifactRequest(SELECTION, "weights")
     old_candidate = {"selection": {"weights": "artifact-1", "records": "records-1"}, "component": "weights"}
     assert candidate.to_json() == old_candidate
+    for fields in [{}, {"replicas": 2}]:
+        pinned = ServeArtifactRequest(SELECTION, "weights", fields, "eval-1")
+        assert ServeArtifactRequest.from_json(pinned.to_json()) == pinned
+        assert pinned.to_json()["serving_config"] == fields
     finished = item(SERVE_ARTIFACT_KIND, old_candidate, result={"served": SERVED.to_json()})
     assert SERVE_ARTIFACT_KIND_CONTRACT.payload_of(finished) == candidate
     assert SERVE_ARTIFACT_KIND_CONTRACT.result_of(finished) == ServeArtifactResult(SERVED)
@@ -142,3 +148,17 @@ def test_the_contracts_name_each_kind_and_real_services() -> None:
     assert owner.payload is EmptyMessage and owner.result is EmptyMessage
     for contract in (SERVING_CONTRACT, INFERENCE_OWNER_CONTRACT):
         assert set(contract.producers) | set(contract.consumers) <= set(SERVICE_NAMES)
+
+
+@pytest.mark.unit
+def test_serving_and_owner_imports_share_the_protocol_objects() -> None:
+    assert ArtifactSelection is inference.ArtifactSelection
+    assert ScheduledStop is inference.ScheduledStop
+    assert ServedArtifact is runtime.ServedArtifact
+    assert ServedBesideArtifact is inference.ServedBesideArtifact
+    assert SERVING_CONTRACT is inference.SERVING_CONTRACT
+    assert INFERENCE_OWNER_CONTRACT is inference.INFERENCE_OWNER_CONTRACT
+    assert ServePayload is inference.ServePayload
+    assert StartupReport is inference.StartupReport
+    assert WITHDRAWAL is inference.WITHDRAWAL
+    assert inference.INFERENCE_OWNER_CONTRACT.work_kind("inference-owner").payload is EmptyMessage

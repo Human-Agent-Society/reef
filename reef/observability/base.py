@@ -8,6 +8,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.core.artifact_selection import ArtifactSelection
+from reef.core.work.training import ExperimentRun
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,58 +87,6 @@ class TrainFromExperimentEvent:
     def __post_init__(self) -> None:
         if not isinstance(self.start_artifacts, ArtifactSelection):
             raise TypeError("start_artifacts must be an ArtifactSelection")
-
-
-@dataclass(frozen=True, slots=True)
-class ExperimentRun:
-    """The run of an experiment tracker that records the training of one scenario segment.
-
-    Values: ``tracker`` names the tracker, such as ``"wandb"``; ``project`` and ``run_id`` name the run in it.
-    These three are non-empty strings. ``entity`` is the tracker's account or team, and ``url`` the run's web page;
-    each is None or a non-empty string, None when the tracker does not know it.
-
-    Purpose: ``ExperimentTracker.experiment_run`` makes it. Control writes ``to_dict()`` into the work item of
-    each training job that the run records (``reef.train.service.worker.JobExperimentRecorder``), and the job listing
-    reads it back with ``from_dict``.
-    """
-
-    tracker: str
-    project: str
-    run_id: str
-    entity: str | None = None
-    url: str | None = None
-
-    def __post_init__(self) -> None:
-        for value, name in ((self.tracker, "tracker"), (self.project, "project"), (self.run_id, "run_id")):
-            if not isinstance(value, str) or not value:
-                raise ValueError(f"an experiment run's {name} is a non-empty string")
-        for optional, name in ((self.entity, "entity"), (self.url, "url")):
-            if optional is not None and (not isinstance(optional, str) or not optional):
-                raise ValueError(f"an experiment run's {name} is a non-empty string or None")
-
-    def to_dict(self) -> dict[str, str | None]:
-        """The run as ``{tracker, project, entity, run_id, url}``; ``from_dict`` of the result is an equal value."""
-        return {
-            "tracker": self.tracker,
-            "project": self.project,
-            "entity": self.entity,
-            "run_id": self.run_id,
-            "url": self.url,
-        }
-
-    @classmethod
-    def from_dict(cls, value: Mapping[str, object]) -> ExperimentRun:
-        """Read the object that ``to_dict`` wrote; ``ValueError`` for another key set or a malformed value."""
-        keys = {"tracker", "project", "entity", "run_id", "url"}
-        if set(value) != keys:
-            raise ValueError(f"an experiment run has the keys {sorted(keys)}, not {sorted(value)}")
-        tracker, project, run_id = value["tracker"], value["project"], value["run_id"]
-        entity, url = value["entity"], value["url"]
-        if not isinstance(tracker, str) or not isinstance(project, str) or not isinstance(run_id, str):
-            raise ValueError("an experiment run's tracker, project and run_id are strings")
-        if (entity is not None and not isinstance(entity, str)) or (url is not None and not isinstance(url, str)):
-            raise ValueError("an experiment run's entity and url are strings or None")
-        return cls(tracker, project, run_id, entity, url)
 
 
 class ExperimentLogger:

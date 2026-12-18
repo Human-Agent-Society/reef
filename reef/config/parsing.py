@@ -9,9 +9,8 @@ from __future__ import annotations
 import copy
 import dataclasses
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Any
-from urllib.parse import urlsplit
 
 from reef.config.layout import (
     component_config_arguments,
@@ -30,35 +29,9 @@ from reef.config.settings import (
     service_config_arguments,
 )
 from reef.core.config import ConfigArgument, parse_config_values
+from reef.core.http.origins import console_origins
 from reef.routing.managed.settings import routing_deployment_settings
-
-
-def console_origins(values: Iterable[str]) -> tuple[str, ...]:
-    """Validate exact HTTP(S) origins; wildcards and URL paths are not origins."""
-    if isinstance(values, str):
-        raise ValueError("reef.console_origins must be a list of origins")
-    origins: list[str] = []
-    for value in values:
-        if not isinstance(value, str):
-            raise ValueError("reef.console_origins must contain only origins")
-        parsed = urlsplit(value)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.path
-            or parsed.query
-            or parsed.fragment
-            or "*" in value
-            or any(character.isspace() for character in value)
-            or value != f"{parsed.scheme}://{parsed.netloc}"
-        ):
-            raise ValueError("reef.console_origins must contain exact HTTP(S) origins without paths or wildcards")
-        # Force validation of an explicitly supplied port.
-        _ = parsed.port
-        origins.append(value)
-    return tuple(dict.fromkeys(origins))
+from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
 
 
 def _reef_section(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -178,21 +151,17 @@ def recipe_settings_from_mapping(config: Mapping[str, Any]) -> RecipeSettings:
 def mounted_recipe_settings(recipe: Mapping[str, Any]) -> RecipeSettings:
     """The settings of ``recipe``, the recipe object that a scenario mounts (``ScenarioSettings.recipe``).
 
-    ``recipe`` holds a recipe object: the keys of a ``recipe`` section, and the ``activation`` and ``pipeline``
-    sections under their names. It goes through the layout translation of a recipe (``translate_layout`` with
-    ``recipe``), the check of the values that the recipe class declares, and the naming of its stage classes, report
-    type and activation rule (``name_recipe_classes``). It has no references and no environment variables to expand.
-    ``reef.api.assembly.server.recipe_of`` builds the recipe of the result with the deployment's settings, such as
+    ``recipe`` holds the keys of a ``recipe`` section and the other recipe file sections under their names.
+    The loader translates this layout (``translate_layout`` with ``recipe``), checks the recipe's values and names
+    its stage classes, report type and activation rule (``name_recipe_classes``). It expands no references or
+    environment variables.
+    ``reef.deploy.server.startup.recipe_of`` builds the recipe of the result with the deployment's settings, such as
     the model path. Raise ``ValueError`` for a section that the translation or the checks refuse, and for a null
     value of a setting that takes none.
     """
-    public: dict[str, Any] = {
-        "recipe": {key: value for key, value in recipe.items() if key not in ("activation", "pipeline")}
-    }
-    for section in ("activation", "pipeline"):
-        if section in recipe:
-            public[section] = recipe[section]
-    config = translate_layout(public, recipe=True)
+    section = {key: value for key, value in recipe.items() if key not in RECIPE_FILE_SECTIONS}
+    public = {key: recipe[key] for key in RECIPE_FILE_SECTIONS if key in recipe}
+    config = translate_layout({"recipe": section, **public}, recipe=True)
     arguments = component_config_arguments(config)
     config = normalize_component_layout(config, arguments)
     reject_null_settings(config, arguments)

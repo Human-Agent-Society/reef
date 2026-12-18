@@ -1180,6 +1180,8 @@ def test_a_listed_job_carries_its_parameters_request_data_and_times(tmp_path):
             NewWork(JOBS_QUEUE, value.job_id, "s", job_kind("steps"), JobPayload.of(value).to_json(), serial_key="s")
         )
     listed = {listed_job["id"]: listed_job for listed_job in scenario_jobs(queue, "s")}
+    assert "sources" not in listed["j2"]
+    assert "sources" not in queued
     assert (listed["j2"]["request"], listed["j2"]["sample_kind"], listed["j2"]["parameters"]) == (None, "task", {})
     assert (listed["j3"]["sample_count"], listed["j3"]["sample_kind"]) == (0, None)
 

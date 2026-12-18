@@ -5,7 +5,7 @@ artifacts holding a ``tinker-checkpoint.json`` manifest that names the
 immutable remote sampler; this module serves whatever sampler a frozen
 artifact names, through Tinker's SDK, as an OpenAI text chat endpoint. The
 service returns and records no training tensors (``provider_response`` of
-``reef.api.inference.service``). The sampling itself is
+``reef.inference.api.service``). The sampling itself is
 ``reef.integration.tinker.sampling``, which the trainer's rollouts use too, with their
 training tensors;
 the manifest in the artifact is the whole contract about which sampler
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import RLock
 from typing import Any
@@ -29,7 +30,7 @@ from reef.core.config import config_option
 from reef.core.errors import UpstreamStatusError
 from reef.core.evaluation import ArtifactKind, PolicyModel
 from reef.core.reasoning import ClosingTagWarning
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.core.values import JsonValue
 from reef.inference.interfaces import (
     InferenceArtifact,
@@ -121,7 +122,7 @@ class TinkerInferenceRuntime(InferenceRuntime):
     deployment names none. ``models`` maps each scenario that names a model to that model (``set_scenario_model``);
     any other scenario's model is ``base_model`` (``model_of``). ``active`` maps each activated scenario, None for an
     activation without a scenario, to its ``ActiveSampler``. ``names`` maps each served name, a sampler path or a
-    base model, to its base model.
+    base model, to its base model. ``sample_threads`` waits for at most ``max_concurrent_samples`` samples at once.
 
     ``served_weight_kind`` is ``model_adapter`` for a LoRA's snapshots, and ``model`` for the snapshots of
     Spindle's full-parameter training, whose base serves the base model (``checkpoint_sampler``). Each snapshot
@@ -143,8 +144,13 @@ class TinkerInferenceRuntime(InferenceRuntime):
         service: str | None = None,
         inference_timeout_s: float = 300.0,
         weight_kind: ArtifactKind = "model_adapter",
+        max_concurrent_samples: int = 64,
     ) -> None:
         super().__init__(base_url=service or TINKER_URL, inference_timeout_s=inference_timeout_s)
+        if isinstance(max_concurrent_samples, bool) or not isinstance(max_concurrent_samples, int):
+            raise ValueError("a Tinker runtime's max_concurrent_samples is an integer")
+        if max_concurrent_samples < 1:
+            raise ValueError("a Tinker runtime's max_concurrent_samples is at least 1")
         if weight_kind not in ("model", "model_adapter"):
             raise ValueError(f"a Tinker sampler serves a model or a model_adapter, not {weight_kind!r}")
         if base_model is not None and (not isinstance(base_model, str) or not base_model):
@@ -154,6 +160,11 @@ class TinkerInferenceRuntime(InferenceRuntime):
         self._service = service
         self._kind = weight_kind
         self._handler = TinkerInferenceHandler(self)
+        #: The threads that wait for Tinker samples. A sample holds its thread until Tinker answers, so these are
+        #: apart from the default executor, which the service's routing reads also use.
+        self.sample_threads = ThreadPoolExecutor(
+            max_workers=max_concurrent_samples, thread_name_prefix="tinker-sample"
+        )
         self.lock = RLock()
         self._incarnation = new_runtime_load_id_incarnation()
         self._load_count = 0
@@ -321,6 +332,7 @@ class TinkerInferenceRuntime(InferenceRuntime):
             if self._closed:
                 return
             self._closed = True
+        self.sample_threads.shutdown(wait=False, cancel_futures=True)
         self.samplers.close()
 
 
@@ -337,7 +349,7 @@ class TinkerInferenceHandler(InferenceHandler):
         """Sample from the sampler that the request's ``model`` names (``address_model``)."""
         if path != "/v1/chat/completions":
             raise UpstreamStatusError("Tinker supports /v1/chat/completions", status=400)
-        return await asyncio.to_thread(self.sample, payload)
+        return await asyncio.get_running_loop().run_in_executor(self._runtime.sample_threads, self.sample, payload)
 
     def sample(self, payload: dict[str, Any]) -> dict[str, Any]:
         name = payload.get("model") or self._runtime.model_path
@@ -394,6 +406,9 @@ class TinkerInferenceSettings:
         None, help="Base URL of the Tinker-compatible service; unset is Thinking Machines' hosted Tinker."
     )
     timeout_s: float = config_option(300.0, help="Sampling request timeout in seconds.")
+    max_concurrent_samples: int = config_option(
+        64, help="Most Tinker samples that one inference process waits for at once; a further request waits."
+    )
     parameterization: str = config_option(
         "lora", help="lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots."
     )
@@ -401,6 +416,8 @@ class TinkerInferenceSettings:
     def __post_init__(self) -> None:
         if self.timeout_s <= 0:
             raise ValueError("runtime.timeout_s must be positive")
+        if self.max_concurrent_samples < 1:
+            raise ValueError("runtime.max_concurrent_samples must be at least 1")
         if self.parameterization not in ("lora", "full"):
             raise ValueError("runtime.parameterization must be lora or full")
         if self.base_url is not None and not self.base_url.startswith(("https://", "http://")):
@@ -438,6 +455,7 @@ class TinkerInferenceRuntimeFactory(RuntimeFactory):
                 service=config.get("base_url"),
                 inference_timeout_s=config["timeout_s"],
                 weight_kind="model" if config.get("parameterization") == "full" else "model_adapter",
+                max_concurrent_samples=config["max_concurrent_samples"],
             )
         except BaseException:
             samplers.close()

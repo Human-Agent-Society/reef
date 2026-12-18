@@ -11,11 +11,18 @@ from reef.artifact.repository import RepositoryBackendFactory
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup
 from reef.core.errors import ScenarioNotFoundError
-from reef.evaluation.service.messages import EVALUATION_ROLLOUT_KIND, TASK_TEMPLATE_KIND, item_position
-from reef.evaluation.service.worker import EVALUATIONS_QUEUE
+from reef.core.work.evaluation import (
+    EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_QUEUE,
+    PREPARATION_PREFIX,
+    TASK_TEMPLATE_KIND,
+    item_position,
+)
+from reef.core.work.inference import SERVING_QUEUE
+from reef.core.work.training import JOBS_QUEUE
 from reef.execution.workers import ServiceWorker
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.train.service.worker import JOBS_QUEUE, discard_ended_content
+from reef.train.service.worker import discard_ended_content
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +126,7 @@ class EndedWorkSweeper(ServiceWorker):
                 ended_before=ended_before,
                 give_up_before=ended_before - self.retention_seconds,
             )
-            keep = {JOBS_QUEUE: kept, EVALUATIONS_QUEUE: self.kept_evaluation_items(ended_before)}
+            keep = {JOBS_QUEUE: kept, **self.kept_evaluation_items(ended_before)}
             deleted = self.queue.delete_final(finished_before=ended_before, keep=keep)
         except Exception:
             logger.exception("could not delete the ended work items")
@@ -130,14 +137,14 @@ class EndedWorkSweeper(ServiceWorker):
             logger.exception("could not free the storage of discarded content")
         return deleted
 
-    def kept_evaluation_items(self, ended_before: float) -> list[str]:
-        """The IDs of the rollout and template items that must stay: those of each evaluation that has an item that
+    def kept_evaluation_items(self, ended_before: float) -> dict[str, list[str]]:
+        """The rollout, template and dedicated serving items that must stay, by queue: those of each evaluation that has an item that
         ended before ``ended_before`` and that is queued or running, or that ended at or after ``ended_before``.
 
         The items of an evaluation that its scenario no longer holds, or of a deleted scenario, go. An evaluation
         whose scenario cannot be read keeps its items for the next sweep."""
         if self.scenarios is None:
-            return []
+            return {}
         # The items of each evaluation, by scenario, and the evaluations that have an item to delete.
         evaluation_items: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
         expired: set[tuple[str, str]] = set()
@@ -147,6 +154,12 @@ class EndedWorkSweeper(ServiceWorker):
             evaluation_id = item_position(item.id)[0]
             evaluation_items[item.scenario][evaluation_id].append(item.id)
             if item.final and item.ended_at is not None and item.ended_at < ended_before:
+                expired.add((item.scenario, evaluation_id))
+        # A ready endpoint can outlive the retention window while its evaluation still needs it.
+        for item in self.queue.items(SERVING_QUEUE, id_prefix=PREPARATION_PREFIX, payload=False):
+            if item.final and item.ended_at is not None and item.ended_at < ended_before:
+                evaluation_id = item.id.removeprefix(PREPARATION_PREFIX)
+                evaluation_items[item.scenario][evaluation_id].append(item.id)
                 expired.add((item.scenario, evaluation_id))
         kept: list[str] = []
         for scenario, items_by_evaluation in evaluation_items.items():
@@ -171,7 +184,10 @@ class EndedWorkSweeper(ServiceWorker):
                     evaluation.finished_at is None or evaluation.finished_at >= ended_before
                 ):
                     kept.extend(items_by_evaluation[evaluation.evaluation_id])
-        return kept
+        return {
+            EVALUATIONS_QUEUE: [item_id for item_id in kept if not item_id.startswith(PREPARATION_PREFIX)],
+            SERVING_QUEUE: [item_id for item_id in kept if item_id.startswith(PREPARATION_PREFIX)],
+        }
 
 
 __all__ = ["SWEEP_INTERVAL_SECONDS", "EndedWorkSweeper"]

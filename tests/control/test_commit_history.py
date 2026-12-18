@@ -9,6 +9,7 @@ the crash windows around the commit point and assert each is recoverable.
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -38,8 +39,9 @@ from reef.control.workers import training as training_workers
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import ReefError
 from reef.core.trajectory.atif import source_record_id
+from reef.storage.scenario import commits
 from reef.storage.scenario.commit_history import CommitHistoryError, CommitHistoryScenarioStore
-from reef.storage.scenario.commits import CommitRecord, active_snapshot
+from reef.storage.scenario.commits import CommitRecord, active_snapshot, encode_commit
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
@@ -1224,3 +1226,25 @@ def test_no_artifact_commit_appends_a_record_and_survives_a_restart(tmp_path) ->
     assert second.build_training_status()["scenarios"]["skills"]["last_training_commit"] == committed
     first.close()
     second.close()
+
+
+def test_durable_commit_and_registration_formats() -> None:
+    from reef.core.snapshot import RootSource
+
+    assert CommitHistoryError is commits.CommitHistoryError
+    encoded = (
+        '{"algorithm_state":{"steps":1},"checkpoint":false,"commit_number":1,'
+        '"record":"reef-commit/9","record_progress":{"consumed_ids":["i1"],'
+        '"high_water_offset":2,"high_water_sequence":2},"recorded_at":1001.0,"scenario":"math",'
+        '"snapshot":{"kind":"snapshot","parent_revision":"base","revision":"snapshot:w1:1"}}'
+    )
+    assert encode_commit(sample_record()) == encoded
+    assert commits.CommitRecord.from_dict(json.loads(encoded)) == sample_record()
+    source = RootSource("default", inputs={"model": "tiny"})
+    assert commits.scenario_metadata_for(name="math", source=source) == {
+        "format": "reef-scenario/8",
+        "scenario": "math",
+        "commit_number": 0,
+        "operation": "training",
+        "source": {"kind": "default", "inputs": {"model": "tiny"}},
+    }

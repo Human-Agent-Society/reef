@@ -22,7 +22,7 @@ from reef.storage.coordination.work_queue import WorkQueue
 class CoordinationResource(ABC):
     """What holds the coordination tables and must be released: a database connection pool, or nothing.
 
-    Purpose: ``Coordination.close`` releases it; ``reef.storage.sql.coordination.store.CoordinationDatabase`` is one.
+    Purpose: ``Coordination.close`` releases it; ``reef.storage.sql.coordination.database.CoordinationDatabase`` is one.
     """
 
     @abstractmethod

@@ -3,27 +3,31 @@
 
 The page says, for each service, what it does, its HTTP routes, its stores, the queues it takes work from and adds
 work to, what a recipe adds to it, and how it scales. For each work queue it lists the kinds of items and the fields
-of their payload, result and progress messages. It is written from ``reef.api.contracts`` (``SERVICES`` and
-``QUEUES``) and from the docstrings of the message types, so the page cannot differ from the code.
+of their payload, result and progress messages. It uses ``reef.data.contracts.SERVICES``, ``reef.core.work.catalog.QUEUES``
+and the docstrings of the message types.
 
 Run ``python .github/scripts/check_service_reference.py --write`` after you change a service or a queue contract.
-Without ``--write``, the script fails when the page is stale.
+The docs site reads http-routes.json to check public endpoints. Without ``--write`` the script checks both files.
 """
 
 from __future__ import annotations
 
 import argparse
 import inspect
+import json
 import re
 import sys
 from pathlib import Path
 
-from reef.api.contracts import QUEUES, SERVICES, ServiceContract
-from reef.core.messages import EmptyMessage, Message
-from reef.storage.coordination.contracts import AnyWorkKind, QueueContract
+from reef.core.http.public import ROUTES
+from reef.core.messages import Message
+from reef.core.work.catalog import QUEUES
+from reef.core.work.queue import AnyWorkKind, EmptyMessage, QueueContract
+from reef.data.contracts import SERVICES, ServiceContract
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "reference" / "services.rst"
+HTTP_ROUTES = PAGE.with_name("http-routes.json")
 COMMAND = "python .github/scripts/check_service_reference.py --write"
 
 #: A key line of the ``JSON keys:`` block of a message docstring: ``- ``key`` (type): text``.
@@ -119,20 +123,23 @@ def render() -> str:
         "",
         "A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and "
         "``reef serve --service NAME`` runs one (`Split the services "
-        "<../user-guide/production.rst#split-the-services>`__). The services never call each other. They share one store, and a "
-        "service asks another for work by adding an item to a work queue in that store. The other service runs the "
-        "item and stores a result.",
+        "<../user-guide/production.rst#split-the-services>`__). A service asks another for work by adding an item "
+        "to a queue. The other service runs the item and stores a result. Services use SQL directly by default. "
+        "Split deployments can try the `internal domain APIs "
+        "<data-service-rest/overview.rst#running-the-domain-apis>`__ on the data service.",
         "",
         ".. figure:: ../assets/services-light.svg",
         "   :alt: The seven services around the shared store and the queues between them. Clients call inference, "
         "which forwards each call to the engine and appends its record. Control runs the trainers, commits versions "
         "and adds the work of the other services to their queues. Samples, training and evaluation take work from "
-        "their queues; data and harness answer their routes and ask control to commit. No service calls another.",
+        "their queues. Data and harness answer their routes and ask control to commit.",
         "",
         "``reef serve`` also starts processes that are not services: a local inference engine, the processes of a "
         "training backend, and the generator of a ``generator`` section. They have no contract here.",
         "",
-        "This page is generated from ``reef/api/contracts.py`` (``" + COMMAND + "``). Each queue's messages are "
+        "This page is generated from ``reef/data/contracts.py`` and ``reef/core/work/catalog.py`` (``"
+        + COMMAND
+        + "``). Each queue's messages are "
         "typed in the code (``reef.core.messages``), so a producer and a reader of a queue use the same fields.",
         "",
         ".. list-table::",
@@ -176,15 +183,26 @@ def undocumented() -> list[str]:
     return sorted(f"{message.__module__}.{message.__name__}" for message in messages if not json_keys(message))
 
 
+def http_routes() -> str:
+    """List every Reef-owned operation in the notation used by the HTTP documentation."""
+    endpoints = [
+        {"operation": name, "method": route.method, "path": path}
+        for name, route in ROUTES.items()
+        for path in route.paths()
+    ]
+    return json.dumps(endpoints, indent=2) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--write", action="store_true", help="write the page from the contracts")
-    page = render()
-    if parser.parse_args().write:
-        PAGE.write_text(page, encoding="utf-8")
-    elif not PAGE.exists() or PAGE.read_text(encoding="utf-8") != page:
-        print(f"{PAGE.relative_to(ROOT)} is stale; run: {COMMAND}", file=sys.stderr)
-        return 1
+    write = parser.parse_args().write
+    for path, content in ((PAGE, render()), (HTTP_ROUTES, http_routes())):
+        if write:
+            path.write_text(content, encoding="utf-8")
+        elif not path.exists() or path.read_text(encoding="utf-8") != content:
+            print(f"{path.relative_to(ROOT)} is stale; run: {COMMAND}", file=sys.stderr)
+            return 1
     missing = undocumented()
     for name in missing:
         print(f"{name} has no 'JSON keys:' block in its docstring", file=sys.stderr)

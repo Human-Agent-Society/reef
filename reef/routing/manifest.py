@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from reef.core.errors import ReefError
+from reef.core.errors import REQUEST_ERROR_STATUSES, RequestStatusError
 from reef.core.records_types import SCENARIO_HEADER
 from reef.inference.http import HttpInferenceHandler, provider_request_headers
 
@@ -56,8 +56,12 @@ KEYWORD_MATCHES = ("any", "all")
 DOMAIN_CLASSIFIER_FILES = frozenset({"config.json", "tokenizer.json", "model.safetensors", "category_mapping.json"})
 #: An environment variable name that may hold a target's credential.
 ENVIRONMENT_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-#: Every status a ``RoutingRequestError`` reports; ``reef.api.errors`` translates each one.
-ROUTING_ERROR_STATUSES = frozenset({400, 403, 409, 413, 429, 502, 503, 504})
+#: Every status a ``RoutingRequestError`` reports; shared HTTP handling translates each one.
+ROUTING_ERROR_STATUSES = REQUEST_ERROR_STATUSES
+#: The router accepts a preview body of at most this many bytes. A larger one fails in its outer
+#: ``http.MaxBytesReader`` (apiserver/middleware.go:36), which the pinned native router reports as 400
+#: INVALID_INPUT rather than 413. Reef refuses such a body locally with 413 and never sends it.
+PREVIEW_BODY_LIMIT_BYTES = 10 * 1024 * 1024
 #: Each provider model-list check during readiness waits at most this long, or the inference timeout if shorter.
 #: The managed owner budgets an ``open`` with the same limit.
 MAX_READINESS_TIMEOUT_SECONDS = 10.0
@@ -92,7 +96,7 @@ def reserved_model_name(name: str) -> bool:
     return name.casefold().startswith(ENTRYPOINT_PREFIX)
 
 
-class RoutingRequestError(ReefError):
+class RoutingRequestError(RequestStatusError):
     """A routed request that Reef refuses or cannot serve, with the HTTP status the caller receives.
 
     Values: ``code`` is a non-empty machine-readable reason, such as ``unknown_target`` or
@@ -101,7 +105,8 @@ class RoutingRequestError(ReefError):
     429 means the router is at its preview capacity; 502 is a router reply Reef cannot use, 503 a router or
     target that is unavailable, and 504 a router that did not answer in time.
     Purpose: request checks, the routing preview and readiness raise it before any provider call;
-    ``reef.api.errors.translate_error`` turns it into the response ``"<code>: <message>"``.
+    ``reef.core.http.errors.translate_error`` turns it into the response ``"<code>: <message>"``.
+    A 413 carries ``PREVIEW_BODY_LIMIT_BYTES`` as ``max_body_bytes``; other statuses carry None.
     """
 
     def __init__(self, message: str, *, code: str = "invalid_route", status: int = 400) -> None:
@@ -109,9 +114,9 @@ class RoutingRequestError(ReefError):
             raise ValueError("routing error code must be a non-empty string")
         if type(status) is not int or status not in ROUTING_ERROR_STATUSES:
             raise ValueError(f"routing error status must be one of {sorted(ROUTING_ERROR_STATUSES)}")
-        super().__init__(message)
-        self.code = code
-        self.status = status
+        super().__init__(
+            message, code=code, status=status, max_body_bytes=PREVIEW_BODY_LIMIT_BYTES if status == 413 else None
+        )
 
 
 def manifest_mapping(value: object, name: str, allowed: set[str]) -> dict[str, object]:

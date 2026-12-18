@@ -17,16 +17,17 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 from reef_client.serve import CapturedTurn, has_tools
 
 from reef.core.errors import UpstreamLimit
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
+from reef.core.model_calls import reply_summary
 from reef.core.trajectory.payloads import TRUNCATED_FINISH_REASONS
+from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.evaluation.service.endpoints import CandidateEndpoints
-from reef.evaluation.service.messages import EvaluationRollout
 from reef.harness.capture import CaptureObserver, call_answered
 from reef.storage.coordination.work_queue import JsonValue
 
@@ -51,53 +52,6 @@ MAX_VERIFIER_BYTES = 32 * 1024 * 1024
 #: The share of a rollout's model-call time that failed calls of the inference service may take before the rollout
 #: has no score: below it, the agent lost little time to the failures, and its score still judges the model.
 SERVICE_FAILURE_SHARE = 0.05
-
-
-def reply_summary(path: str, reply: Mapping[str, Any]) -> tuple[int | None, int | None, str | None, int]:
-    """The prompt tokens, the completion tokens, the finish reason and the number of tool calls of ``reply``, the
-    200 answer to a call to ``path``.
-
-    The fields come from an OpenAI chat completion, an OpenAI response or an Anthropic message, by ``path``. The
-    prompt tokens of an Anthropic message add its cache tokens. The finish reason of an OpenAI response is the reason
-    in its ``incomplete_details``, else its ``status``. A field that the reply does not hold is None, and its tool
-    calls are 0; so is each field of a reply to another path.
-    """
-    usage = reply.get("usage")
-
-    def tokens(*names: str) -> int | None:
-        counts = [usage.get(name) for name in names] if isinstance(usage, Mapping) else []
-        known = [count for count in counts if isinstance(count, int) and not isinstance(count, bool) and count >= 0]
-        return sum(known) if known else None
-
-    def reason(value: object) -> str | None:
-        return value if isinstance(value, str) and value else None
-
-    def objects(value: object) -> list[Mapping[str, Any]]:
-        return [entry for entry in value if isinstance(entry, Mapping)] if isinstance(value, list) else []
-
-    route = path.partition("?")[0]
-    if route == "/v1/chat/completions":
-        choices = objects(reply.get("choices"))
-        choice: Mapping[str, Any] = choices[0] if choices else {}
-        message = choice.get("message")
-        tool_calls = message.get("tool_calls") if isinstance(message, Mapping) else None
-        tool_call_count = len(tool_calls) if isinstance(tool_calls, list) else 0
-        return (
-            tokens("prompt_tokens"),
-            tokens("completion_tokens"),
-            reason(choice.get("finish_reason")),
-            tool_call_count,
-        )
-    if route == "/v1/responses":
-        details = reply.get("incomplete_details")
-        finish = details.get("reason") if isinstance(details, Mapping) else reply.get("status")
-        tool_call_count = sum(entry.get("type") == "function_call" for entry in objects(reply.get("output")))
-        return tokens("input_tokens"), tokens("output_tokens"), reason(finish), tool_call_count
-    if route == "/v1/messages":
-        tool_call_count = sum(entry.get("type") == "tool_use" for entry in objects(reply.get("content")))
-        prompt = tokens("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-        return prompt, tokens("output_tokens"), reason(reply.get("stop_reason")), tool_call_count
-    return None, None, None, 0
 
 
 def evaluation_call(turn: CapturedTurn, rollout: EvaluationRollout, attempt: int, index: int) -> EvaluationCall:
@@ -276,6 +230,14 @@ class ModelCallRefusal:
         return text
 
 
+#: The failure cause of a rollout that a provider's limit left with no score (``ROLLOUT_FAILURE_CAUSES``).
+REFUSAL_CAUSES = {
+    UpstreamLimit.PAYMENT: "provider_credit",
+    UpstreamLimit.ACCESS: "provider_access",
+    UpstreamLimit.RATE: "provider_throttled",
+}
+
+
 class CallRefusals:
     """The refusals of one kind of a rollout's calls that leave the rollout with no score.
 
@@ -286,11 +248,12 @@ class CallRefusals:
     last refusal that counts: the last ``RATE`` refusal while ``rate`` is above 0, else ``last_lasting``.
 
     Operations: ``add(answered, refusal)`` counts one call. A ``RATE`` refusal adds 1 to ``rate``; another refusal adds
-    1 to ``lasting``; an answered call sets ``rate`` to 0; any other call changes nothing. ``error()`` is None when
-    ``last`` is None, else the ``ModelCallRefusal.reason`` of ``last`` for ``lasting + rate`` refused calls.
+    1 to ``lasting``; an answered call sets ``rate`` to 0; any other call changes nothing. ``refusal()`` is None when
+    ``last`` is None, else the ``ModelCallRefusal.reason`` of ``last`` for ``lasting + rate`` refused calls, with the
+    failure cause of the limit of ``last`` (``REFUSAL_CAUSES``).
 
     Purpose: ``RolloutCalls`` keeps one for all calls and one for tool-bearing calls, under its lock, and
-    ``RolloutCalls.refusal`` reads its ``error``.
+    ``RolloutCalls.refusal_and_cause`` reads its ``refusal``.
     """
 
     def __init__(self) -> None:
@@ -311,9 +274,11 @@ class CallRefusals:
             self.lasting += 1
             self.last_lasting = self.last = refusal
 
-    def error(self) -> str | None:
-        """The error of a rollout that these refusals leave with no score, or None."""
-        return None if self.last is None else self.last.reason(self.lasting + self.rate)
+    def refusal(self) -> tuple[str, str] | None:
+        """The error and the failure cause of a rollout that these refusals leave with no score, or None."""
+        if self.last is None:
+            return None
+        return self.last.reason(self.lasting + self.rate), REFUSAL_CAUSES[self.last.limit]
 
 
 class PendingCalls:
@@ -409,11 +374,18 @@ class RolloutCalls(CaptureObserver):
         refusal reached the agent. A payment or access refusal counts whatever calls came after it; a rate limit
         counts only when no later call answered (``CallRefusals``). When the rollout made a tool-bearing call, only
         tool-bearing calls count. When none counts and ``trial_failed`` is True, a refusal of the last call counts."""
+        refusal = self.refusal_and_cause(trial_failed)
+        return None if refusal is None else refusal[0]
+
+    def refusal_and_cause(self, trial_failed: bool) -> tuple[str, str] | None:
+        """The error that ``refusal`` reports and its failure cause, a name of ``ROLLOUT_FAILURE_CAUSES``
+        (``REFUSAL_CAUSES``), or None when ``refusal`` is None. The two come from one read of the calls, so they
+        name the same refusal."""
         with self.lock:
-            error = (self.tool_refusals if self.tool_calls_seen else self.all_refusals).error()
-            if error is None and trial_failed and self.last_call_refusal is not None:
-                error = self.last_call_refusal.reason(1)
-        return error
+            refusal = (self.tool_refusals if self.tool_calls_seen else self.all_refusals).refusal()
+            if refusal is None and trial_failed and self.last_call_refusal is not None:
+                refusal = self.last_call_refusal.reason(1), REFUSAL_CAUSES[self.last_call_refusal.limit]
+        return refusal
 
     def call_captured(self, turn: CapturedTurn) -> None:
         # The proxy keeps whatever JSON the endpoint answered; only an object can name a refusal.
@@ -501,7 +473,6 @@ __all__ = [
     "PendingCalls",
     "RolloutCalls",
     "evaluation_call",
-    "reply_summary",
     "verifier_call",
     "verifier_output",
 ]

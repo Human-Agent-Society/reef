@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import pytest
+
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from tests.support.runtime_stubs import StubTrainingComponent
 from tests.support.slime_launch import MODEL, deployment_config, settings_of
 
-from reef.api.assembly.serving import serving_runtime_config
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat
+from reef.deploy.server.serving import serving_runtime_config
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, component_factory, slime_arguments
 

@@ -22,11 +22,12 @@ from tests.support.harness_jobs import (
     rebuilt_recipe,
 )
 from tests.support.harness_service import (
-    REPOSITORIES,
     catalog,
+    drive_job,
     drive_trainer_job,
     harness_dispatcher,
     job_backend,
+    mode_mount,
     seed_root,
 )
 from tests.support.harness_stages import harness_stages, records_pipeline, reports_pipeline
@@ -41,25 +42,30 @@ from tests.support.runtime_stubs import (
     live_objects,
 )
 from tests.support.samples_service import make_samples as produce_samples
+from tests.support.samples_service import without_samples_worker
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples, threshold_pipeline
 from tests.support.trainers import give_requests
 
-from reef.api.app import create_app
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.recipe import Recipe
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.recipe.stages import PipelineSpec
+from reef.control.recipe.interface import CallFinished, RequestTraining
+from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
-from reef.core.training_request import TrainingRequest
+from reef.core.training_request import TrainingRequest, TrainingSource
 from reef.core.trajectory.atif import source_record_id
 from reef.harness.tree import TreePatch
 from reef.samples.context import PipelineContext
@@ -73,6 +79,7 @@ from reef.train.backend import ArtifactTextFiles, ComponentArtifacts
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs import Jobs
 from reef.train.manager import MANAGER_REQUEST_PREFIX, MANAGER_SESSION, Train, TrainFrom, TrainingManager
+from reef.train.service.worker import scenario_jobs
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample
 
@@ -96,7 +103,7 @@ def inference(receipt, scenario="s"):
 
 
 def train_body(receipt, samples=()):
-    """The ``POST /reef/train`` body of the request ``receipt``, which names the sample IDs ``samples``."""
+    """An internal queue payload with already resolved members."""
     body = {"text": receipt, "session": "session-1", "artifact_id": "artifact-1"}
     return {**body, "samples": list(samples)} if samples else body
 
@@ -118,10 +125,19 @@ def make_samples(trainer):
     return produce_samples(trainer)
 
 
+def select_set(dispatcher, name, ids):
+    """Put the fixture's trajectories in a set before submitting the public command."""
+    scenario = dispatcher.get_or_create_scenario("s")
+    store = dispatcher.storage.sample_store("s", scenario.store)
+    store.data.update(store.owner, list(ids), {"trajectory_sets": [name]})
+    return {"sets": [{"name": name}]}
+
+
 def file_request(dispatcher, receipt, samples=()):
     """Queue the request ``receipt`` of scenario "s", which names ``samples``, through the dispatcher; return
     its ID."""
-    return dispatcher.accept_request("s", train_body(receipt, samples), request_id=receipt).id
+    selection = select_set(dispatcher, receipt, samples) if samples else {}
+    return dispatcher.accept_request("s", {**train_body(receipt), **selection}, request_id=receipt).id
 
 
 def report(receipt):
@@ -172,7 +188,7 @@ def training_requests():
 
 
 def file(training_requests, receipt, samples=()):
-    """Queue the request ``receipt``, which names ``samples``, as ``POST /reef/train`` does."""
+    """Queue a resolved request for a pipeline test."""
     return training_requests.file(request(receipt, samples))
 
 
@@ -424,7 +440,7 @@ def test_missing_mode_implementation_fails_at_processor_initialization():
             return JobData(data_id, samples)
 
     context = PipelineContext("s", training_mode="manual")
-    with pytest.raises(NotImplementedError, match="AutoOnlyJobData does not implement training_mode='manual'"):
+    with pytest.raises(NotImplementedError, match="does not implement training_mode='manual': it supports auto"):
         TrainingPipeline(context, jobs=AutoOnlyJobData(context, None, None))
     # The default job data trains nothing, so it is automatic only and a manual recipe has to name its own.
     with pytest.raises(NotImplementedError, match="does not implement training_mode='manual'"):
@@ -629,50 +645,51 @@ def test_a_request_trains_in_auto_before_the_waiting_samples_and_leaves_them(rec
 
 
 @pytest.mark.parametrize("takes_requests", [False, True], ids=["record-only", "harness"])
-def test_http_training_mode_updates_only_existing_supported_processors(tmp_path, open_dispatcher, takes_requests):
-    # A record-only recipe makes no job data, so it trains in auto alone; a harness recipe takes requests.
+def test_an_update_refuses_a_training_mode(tmp_path, open_dispatcher, takes_requests):
+    """The recipe is the one source of the mode (RFC #2117): an update that names one is refused, for every
+    scenario, and changes nothing."""
     recipe, live = (
-        harness_recipe(tmp_path, lambda workspace, services: None) if takes_requests else (Recipe(), LiveObjects())
+        recipe_in("manual", tmp_path, lambda workspace, services: None)
+        if takes_requests
+        else (Recipe(), LiveObjects())
     )
     dispatcher = open_dispatcher(recipe, live)
     scenario = dispatcher.get_or_create_scenario("s")
     processor = scenario.trainer.pipeline
+    mode = "manual" if takes_requests else "auto"
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             url = "/reef/scenarios/s/update"
-            response = await client.post(url, json={"training_mode": "manual"})
-            assert response.status == (200 if takes_requests else 501)
-            assert scenario.trainer.pipeline.training_mode == ("manual" if takes_requests else "auto")
-            assert scenario.trainer.pipeline is processor
-            if takes_requests:
-                # The status lists the scenarios that train; a record-only one does not.
-                assert await response.json() == {"scenario": "s", "training_mode": "manual"}
-                status = await (await client.get("/reef/status")).json()
-                assert status["scenarios"]["s"]["training_mode"] == "manual"
             for invalid in (
                 {},
+                {"training_mode": "auto"},
+                {"training_mode": "manual"},
                 {"training_mode": "hybrid"},
-                {"training_mode": "bad"},
-                {"training_mode": "either"},
                 {"training_mode": []},
-                {"training_mode": "auto", "batch_size": 2},
+                {"training_mode": "auto", "serving_config": {}},
+                {"batch_size": 2},
             ):
                 response = await client.post(url, json=invalid)
                 assert response.status == 400
-            response = await client.post("/reef/scenarios/missing/update", json={"training_mode": "manual"})
-            assert response.status == 404
-            assert not dispatcher.has_scenario("missing")
-            response = await client.get("/reef/scenarios/s/config")
-            assert response.status == 404
             response = await client.post(url, json={"training_mode": "auto"})
-            assert response.status == 200
-            assert scenario.trainer.pipeline.training_mode == "auto"
+            assert "mount a recipe with config.training_mode" in await response.text()
+            response = await client.post("/reef/scenarios/missing/update", json={"training_mode": "manual"})
+            assert response.status == 400
+            assert not dispatcher.has_scenario("missing")
+            assert dispatcher.get_or_create_scenario("s").trainer.pipeline is processor
+            assert processor.training_mode == mode
+            settings = await (await client.get("/reef/scenarios/s/settings")).json()
+            assert settings["training_mode"] == mode
+            if takes_requests:
+                # The status lists the scenarios that train; a record-only one does not.
+                status = await (await client.get("/reef/status")).json()
+                assert status["scenarios"]["s"]["training_mode"] == mode
 
     asyncio.run(run())
 
 
-def test_http_mode_change_does_not_wait_for_running_method(tmp_path, open_dispatcher):
+def test_a_mount_that_changes_the_mode_does_not_wait_for_the_running_method(tmp_path, open_dispatcher):
     entered, release = Event(), Event()
 
     def method(workspace, services):
@@ -689,51 +706,50 @@ def test_http_mode_change_does_not_wait_for_running_method(tmp_path, open_dispat
                 assert response.status == 200
                 assert await asyncio.to_thread(entered.wait, 3)
                 response = await asyncio.wait_for(
-                    client.post("/reef/scenarios/s/update", json={"training_mode": "auto"}), timeout=2
+                    client.post("/reef/scenarios/s/update", json={"recipe": mode_mount("auto")}), timeout=2
                 )
-                assert response.status == 200
+                assert response.status == 200, await response.text()
                 assert not release.is_set()
                 scenario = dispatcher.get_or_create_scenario("s")
                 assert scenario.trainer.pipeline.training_mode == "auto"
-                # The request's job still runs: the mode change neither waits for it nor stops it.
+                # The new instance holds the request's job, which still runs: the mount neither waits for it nor
+                # stops it.
                 assert scenario.trainer.job_running
             finally:
                 release.set()
+        # The job ends, and its request commits on the new instance.
+        assert became_true(lambda: committed_skip(dispatcher, "one") == UNCHANGED)
 
     asyncio.run(run())
 
 
-def test_mode_selection_survives_a_reload_and_a_restart(tmp_path, open_dispatcher, caplog):
+def test_the_recipes_mode_survives_a_reload_and_a_restart(tmp_path, open_dispatcher):
     def method(workspace, services):
         return None
 
     dispatcher = open_dispatcher(*harness_recipe(tmp_path, method))
     scenario = dispatcher.get_or_create_scenario("s")
-    assert dispatcher.set_training_mode("s", "manual") == {"scenario": "s", "training_mode": "manual"}
-    assert scenario.trainer.pipeline.training_mode == "manual"
+    assert scenario.trainer.pipeline.training_mode == "auto"
+    dispatcher.set_recipe("s", mode_mount("manual"))
+    mounted = dispatcher.get_or_create_scenario("s")
+    assert mounted is not scenario and mounted.trainer.pipeline.training_mode == "manual"
     reloaded = dispatcher.registry.reload("s")
-    assert reloaded is not scenario and reloaded.trainer.pipeline.training_mode == "manual"
-    assert dispatcher.set_training_mode("s", "auto")["training_mode"] == "auto"
-    assert dispatcher.registry.reload("s").trainer.pipeline.training_mode == "auto"
-    dispatcher.set_training_mode("s", "manual")
+    assert reloaded is not mounted and reloaded.trainer.pipeline.training_mode == "manual"
+    dispatcher.set_recipe("s", mode_mount("auto"))
+    assert dispatcher.get_or_create_scenario("s").trainer.pipeline.training_mode == "auto"
+    dispatcher.set_recipe("s", mode_mount("manual"))
     file_request(dispatcher, "one")
     assert became_true(lambda: committed_skip(dispatcher, "one") == UNCHANGED)
     # The step's job committed twice: its submission and its end.
     assert became_true(lambda: dispatcher.get_or_create_scenario("s").commit_number == 2)
     dispatcher.close()
-    # A new process loads the committed state and the stored mode.
+    # A new process loads the committed state and the mounted recipe, in its mode.
     restarted = open_dispatcher(*harness_recipe(tmp_path, method))
     loaded = restarted.get_or_create_scenario("s")
     assert loaded.commit_number == 2 and loaded.trainer.pipeline.training_mode == "manual"
+    assert restarted.scenario_settings("s")["training_mode"] == "manual"
+    assert restarted.stored_settings("s").training_mode is None
     restarted.close()
-    # The record-only recipe trains nothing: it runs its own mode, and the stored mode stays for the next recipe
-    # that trains. It is another deployment, with an artifact store of its own.
-    REPOSITORIES.pop(tmp_path)
-    without_requests = open_dispatcher(Recipe())
-    with caplog.at_level(logging.WARNING, logger="reef.control.scenario.registry"):
-        assert without_requests.get_or_create_scenario("s").trainer.pipeline.training_mode == "auto"
-    assert caplog.text == ""
-    assert without_requests.stored_settings("s").training_mode == "manual"
 
 
 def committed_row(dispatcher, text):
@@ -790,7 +806,7 @@ def raising_method(calls, *, poison="poison", error="poison method", with_traces
 def test_a_step_whose_evaluation_raised_keeps_its_candidate_and_says_where_it_failed(tmp_path, open_dispatcher):
     """The candidate reached its evaluation and the scorer raised: the skip row says the step failed during its
     evaluation, and keeps the candidate's change and the method's notes, so the pages show what was tried."""
-    from reef.api.pages.artifact import failed_words
+    from reef.control.api.pages.artifact import failed_words
 
     def method(workspace, services):
         workspace.write_tree(workspace.tree().apply(TreePatch(changed_rules("marker rules\n"))))
@@ -816,11 +832,10 @@ def test_a_queue_of_failing_requests_drains_and_keeps_the_selected_mode(tmp_path
     consumed. A failed request is not run again, and the scenario keeps the selected mode."""
     calls = []
     method, entered, release = raising_method(calls, poison=None, error="method outage")
-    dispatcher = open_dispatcher(*harness_recipe(tmp_path, method))
+    dispatcher = open_dispatcher(*recipe_in("manual", tmp_path, method))
     try:
         scenario = dispatcher.get_or_create_scenario("s")
         assert scenario.store.durable
-        dispatcher.set_training_mode("s", "manual")
         file_request(dispatcher, "p1")
         assert entered.wait(5)
         file_request(dispatcher, "p2")
@@ -1084,7 +1099,7 @@ def test_the_job_of_a_request_lists_the_requests_parameters_and_its_times(tmp_pa
         "session": "session-1",
         "artifact_id": "artifact-1",
         "parameters": {"learning_rate": 0.5},
-        "samples": list(stored_samples_of(dispatcher, "a")),
+        **select_set(dispatcher, "demo", stored_samples_of(dispatcher, "a")),
     }
 
     async def run():
@@ -1101,6 +1116,7 @@ def test_the_job_of_a_request_lists_the_requests_parameters_and_its_times(tmp_pa
     job = asyncio.run(run())
     # The recipe gives no job parameters, so the job's are the request's.
     assert job["parameters"] == {"learning_rate": 0.5}
+    assert job["sources"] == [{"kind": "set", "name": "demo", "count": 1}]
     assert job["request"] == {"id": "train-1", "text": "Prefer tests first", "parameters": {"learning_rate": 0.5}}
     assert (job["sample_count"], job["sample_kind"]) == (1, "trajectory")
     assert job["created_at"] <= job["started_at"] <= job["ended_at"]
@@ -1182,7 +1198,11 @@ def test_a_request_that_names_train_from_starts_its_job_there_and_leaves_the_tra
     assert checkpoint != creation
 
     async def file_with_train_from(receipt, sample_receipt, train_from):
-        body = {**train_body(receipt, stored_samples_of(dispatcher, sample_receipt)), "train_from": train_from}
+        body = {
+            **train_body(receipt),
+            **select_set(dispatcher, receipt, stored_samples_of(dispatcher, sample_receipt)),
+            "train_from": train_from,
+        }
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
             return response.status, await response.text()
@@ -1235,7 +1255,11 @@ def test_a_request_whose_start_the_component_refuses_fails_and_the_next_request_
         raise ValueError("these weights do not load")
 
     monkeypatch.setattr(component, "import_start", refuse)
-    refused = {**train_body("one", stored_samples_of(dispatcher, "a")), "train_from": creation}
+    refused = {
+        **train_body("one"),
+        **select_set(dispatcher, "one", stored_samples_of(dispatcher, "a")),
+        "train_from": creation,
+    }
     dispatcher.accept_request("s", refused, request_id="one")
     file_request(dispatcher, "two", stored_samples_of(dispatcher, "b"))
 
@@ -1256,7 +1280,7 @@ class GatedManager(TrainingManager):
     def actions(self, view):
         if not self.open.is_set() or not view.untrained_samples or view.waiting_requests or view.jobs:
             return ()
-        return (Train(view.untrained_samples, "train what waits"),)
+        return (Train((TrainingSource("set", "manager"),), "train what waits"),)
 
 
 def managed_dispatcher(tmp_path, component, manager, **options):
@@ -1296,6 +1320,7 @@ def test_a_training_manager_decides_the_jobs_of_a_scenario_in_auto_mode(tmp_path
         assert (view.scenario, view.job_samples, view.selection_serves, view.jobs) == ("s", 1, True, ())
         assert view.training_start is not None and component.submitted == []
 
+        select_set(dispatcher, "manager", samples[:1])
         manager.open.set()
         assert became_true(lambda: [event for _, event in job_events(dispatcher)].count("finished") >= 1)
         first = component.submitted[0]
@@ -1317,10 +1342,14 @@ def test_reef_runs_a_managers_actions_and_drops_a_request_above_its_job_limit(tm
         samples = stored_samples_of(dispatcher, "a", "b")
         assert became_true(lambda: [view.untrained_samples for view in dispatcher.manager_views()] == [samples[:1]])
         [view] = dispatcher.manager_views()
-        dispatcher.run_manager_action(view, Train(samples[:1], "first"), job_limit=1)
-        dispatcher.run_manager_action(view, Train(samples[1:], "second"), job_limit=1)
+        select_set(dispatcher, "first", samples[:1])
+        select_set(dispatcher, "second", samples[1:])
+        dispatcher.run_manager_action(view, Train((TrainingSource("set", "first"),), "first"), job_limit=1)
+        dispatcher.run_manager_action(view, Train((TrainingSource("set", "second"),), "second"), job_limit=1)
         assert [request.text for request in scenario.training_requests.queued()] == ["first"]
-        dispatcher.run_manager_action(view, Train(samples[1:], "second", train_from=view.training_start), job_limit=2)
+        dispatcher.run_manager_action(
+            view, Train((TrainingSource("set", "second"),), "second", train_from=view.training_start), job_limit=2
+        )
         second = scenario.training_requests.queued()[1]
         assert (second.text, second.train_from) == ("second", view.training_start)
         [view] = dispatcher.manager_views()
@@ -1616,7 +1645,7 @@ def test_manual_collects_the_failures_each_request_step_carries(tmp_path, open_d
             dispatcher.accept_record(inference("fails-1"))
             dispatcher.accept_record(report("fails-1"))
             samples = await asyncio.to_thread(stored_samples_of, dispatcher, "fails-1")
-            body = {"agent_record_id": "ask-1", "samples": list(samples), **train_body("do it")}
+            body = {"agent_record_id": "ask-1", **select_set(dispatcher, "fails1", samples), **train_body("do it")}
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
             assert response.status == 200, await response.text()
             assert await asyncio.to_thread(became_true, lambda: len(evaluation_rows()) == 1)
@@ -1628,7 +1657,7 @@ def test_manual_collects_the_failures_each_request_step_carries(tmp_path, open_d
                 dispatcher.accept_record(inference(receipt))
                 dispatcher.accept_record(report(receipt))
             samples = await asyncio.to_thread(stored_samples_of, dispatcher, "fails-2", "fails-3")
-            body = {"agent_record_id": "ask-2", "samples": list(samples), **train_body("again")}
+            body = {"agent_record_id": "ask-2", **select_set(dispatcher, "fails2", samples), **train_body("again")}
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
             assert response.status == 200, await response.text()
             assert await asyncio.to_thread(became_true, lambda: len(evaluation_rows()) == 2)
@@ -1696,3 +1725,210 @@ def test_a_client_cancels_a_queued_request_and_the_job_of_a_request(tmp_path, op
     ), component.submitted
     # A second cancel changes nothing.
     assert asyncio.run(cancel("two")) == (200, {"scenario": "s", "request_id": "two", "queued": False, "job": None})
+
+
+def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_path, open_dispatcher):
+    component = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
+    scenario = dispatcher.get_or_create_scenario("s")
+    dispatcher.accept_record(
+        AgentRecord.create(
+            scenario="s",
+            request_type=RequestType.INFERENCE,
+            payload={"response": {"training": {}}},
+            agent_record_id="a",
+        )
+    )
+    dispatcher.accept_record(report("a"))
+    calls = RecipeCalls()
+    runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
+    trainer = scenario.trainer.pipeline.store.trainer
+    samples = dispatcher.storage.sample_store("s", scenario.store)
+    ids = list(stored_samples_of(dispatcher, "a"))
+    samples.data.update(samples.owner, ids, {"trajectory_sets": ["round-data"]})
+    body = {"text": "round 1", "session": "", "artifact_id": "", "sets": [{"name": "round-data", "scenario": "s"}]}
+    with pytest.raises(ValueError, match="select training data with sets"):
+        RequestTraining("bad", {**body, "samples": ["t1"]})
+    call = RecipeCall("s", trainer, RequestTraining("round-1", body))
+    ends: list[tuple[str | None, str | None]] = []
+    pipeline = scenario.trainer.pipeline
+    give_end = pipeline.job_ended
+
+    def keep_end(outcome, request_id=None, artifact_id=None):
+        ends.append((request_id, artifact_id))
+        give_end(outcome, request_id, artifact_id)
+
+    pipeline.job_ended = keep_end
+
+    runner.make(call)
+    runner.make(call)
+    accepted = CallFinished("round-1", result={"request_id": call.key, "samples": len(ids)})
+    assert calls.take("s", trainer) == [accepted, accepted], "the same call again gets the answer of the first"
+    assert became_true(lambda: [job.request_id for job in component.submitted] == [call.key])
+
+    # The recipe gets the job's end with the request that the job answered and the artifact that it made.
+    assert became_true(lambda: bool(ends))
+    assert ends == [(call.key, dispatcher.list_artifacts("s")[0]["artifact_id"])]
+    [job] = scenario_jobs(dispatcher.queue, "s")
+    assert job["request"]["id"] == call.key
+    assert job["sources"] == [{"kind": "set", "name": "round-data", "scenario": "s", "count": 1}]
+
+    runner.make(RecipeCall("s", trainer, RequestTraining("round-2", {**body, "train_from": "no-such-artifact"})))
+    [refused] = calls.take("s", trainer)
+    assert refused.call_id == "round-2" and "train_from names no artifact of the scenario" in refused.error
+    runner.make(RecipeCall("none", trainer, RequestTraining("round-3", body)))
+    [unknown] = calls.take("none", trainer)
+    assert "unknown scenario" in unknown.error
+
+
+def test_replaying_a_training_call_reuses_an_old_request_only_in_its_scenario(tmp_path):
+    recipe, live = recipe_in("manual", tmp_path, lambda workspace, services: None)
+    with closing(harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)) as dispatcher:
+        first = dispatcher.get_or_create_scenario("first")
+        second = dispatcher.get_or_create_scenario("second")
+        calls = RecipeCalls()
+        runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
+        decision = RequestTraining("step-0-0", train_body("train"))
+        old_id = "recipe:0::step-0-0"
+        dispatcher.accept_request(first.name, decision.request, request_id=old_id)
+
+        for scenario in (first, second):
+            call = RecipeCall(scenario.name, "", decision)
+            runner.make(call)
+            runner.make(call)
+            request_id = old_id if scenario is first else call.key
+            accepted = CallFinished(decision.call_id, result={"request_id": request_id, "samples": 0})
+            assert calls.take(scenario.name, "") == [accepted, accepted]
+            assert [queued.id for queued in scenario.training_requests.queued()] == [request_id]
+            expired = RecipeCall(scenario.name, "", RequestTraining(decision.call_id, decision.request, deadline=0))
+            runner.make(expired)
+            runner.make(expired)
+            assert scenario.training_requests.failures() == {request_id: "cancelled by request"}
+            assert not calls.take(scenario.name, "")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("case", ["late_ack", "reload", "reject", "cancel"])
+@pytest.mark.parametrize("named", [False, True], ids=["directed", "named"])
+def test_a_procedure_observes_the_end_of_a_training_request_once(tmp_path, case, named):
+    def method(workspace, services):
+        # The harness scorer gives one point for the marker. Without it both trees score zero.
+        rules = "other rules\n" if case == "reject" else "marker rules\n"
+        workspace.write_tree(workspace.tree().apply(TreePatch(changed_rules(rules))))
+        workspace.write_output("changed rules", {})
+
+    recipe, live = recipe_in("manual", tmp_path, method, evaluation={"policy": "compare", "statistic": "mean"})
+    step = {"kind": "train", "request": train_body("train")}
+    if named:
+        program = {
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe.program:Sequence.run",
+            "config": {"steps": [step]},
+        }
+        settings = {"recipes": {"fit": program}, "run_policy": {"kinds": ["train"], "live_training": True}}
+        command, arguments, key = "run", {"name": "fit", "request_id": "one"}, "recipe_runs"
+    else:
+        procedure = {
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe.directed:Directed.run",
+            "config": {"max_steps": 2},
+        }
+        settings = {"procedure": procedure}
+        command, arguments, key = "step", step, "procedure"
+    stages = PipelineSettings.from_setting(settings, spec=recipe.pipeline_spec(), environ={})
+    recipe, live = rebuilt_recipe(recipe, live, pipeline_stages=stages)
+    calls = RecipeCalls()
+    dispatcher = harness_dispatcher(tmp_path, recipe, replace(live, recipe_calls=calls), hold_local_cycles=True)
+    with closing(without_samples_worker(dispatcher)):
+        scenario = dispatcher.get_or_create_scenario("s")
+        pipeline = scenario.trainer.pipeline
+        produce_samples(scenario)
+        dispatcher.give_recipe_command("s", command, arguments)
+        call = calls.submitted.get_nowait()
+        RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher)).make(call)
+        # For late_ack the pipeline reads the request ID only after the job ends.
+        if case != "late_ack":
+            produce_samples(scenario)
+        assert pipeline.read_state(key)["request_id"] == (None if case == "late_ack" else call.key)
+        if case == "cancel":
+            cancelled = dispatcher.cancel_request("s", call.key)
+            assert cancelled.queued and cancelled.job is None
+            scenario.commit(scenario.next_commit())
+        else:
+            drive_job(scenario)
+
+        if case == "reload":
+            # The new pipeline starts with the acknowledged step and sees no new commits.
+            scenario = dispatcher.registry.reload("s")
+            assert scenario.trainer.pipeline is not pipeline
+            pipeline = scenario.trainer.pipeline
+        produce_samples(scenario)
+        state = pipeline.read_state(key)
+        produce_samples(scenario)
+        assert pipeline.read_state(key) == state and calls.submitted.empty()
+        [entry] = state["procedure"]["runs" if named else "steps"]
+        if case == "cancel":
+            assert state["status"] == "paused" and "cancelled by request" in state["reason"]
+            assert job_events(dispatcher) == []
+            return
+        if named and case == "reject":
+            assert state["status"] == "paused" and "made no artifact" in state["reason"]
+            return
+        assert state["status"] == "waiting"
+        result = entry["result"]
+        assert result["request_id"] == call.key and result["job_id"]
+        assert job_events(dispatcher).count(("train", "submitted")) == 1
+        if case == "reject":
+            assert result["artifact_id"] is None and result["outcome"] == "rejected"
+            assert "0.0000 against 0.0000" in result["reason"]
+        else:
+            assert result["artifact_id"] == dispatcher.list_artifacts("s")[0]["artifact_id"]
+
+
+@pytest.mark.integration
+def test_early_stop_of_an_accepted_request_waits_for_the_cancel_commit(tmp_path):
+    recipe, live = recipe_in("manual", tmp_path, lambda workspace, services: None)
+    settings = {
+        "recipes": {
+            "fit": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "tests.support.run_programs:Experiment.run",
+                "config": {"max_steps": 3},
+            }
+        },
+        "run_policy": {"kinds": ["train"], "live_training": True},
+    }
+    stages = PipelineSettings.from_setting(settings, spec=recipe.pipeline_spec(), environ={})
+    recipe, live = rebuilt_recipe(recipe, live, pipeline_stages=stages)
+    calls = RecipeCalls()
+    dispatcher = harness_dispatcher(tmp_path, recipe, replace(live, recipe_calls=calls), hold_local_cycles=True)
+    with closing(without_samples_worker(dispatcher)):
+        scenario = dispatcher.get_or_create_scenario("s")
+        runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
+        produce_samples(scenario)
+        dispatcher.give_recipe_command("s", "run", {"name": "fit", "request_id": "one"})
+        dispatcher.give_recipe_command("s", "step", {"kind": "train", "request": train_body("train")})
+        call = calls.submitted.get_nowait()
+        runner.make(call)
+        produce_samples(scenario)
+        state = scenario.trainer.pipeline.recipe.status()["procedure"]
+        args = {
+            "expected_run_id": state["procedure"]["active_run_id"],
+            "expected_step": state["number"],
+            "expected_attempt": 0,
+            "reason": "Insufficient data.",
+        }
+        dispatcher.give_recipe_command("s", "early_stop", args)
+        cancel = calls.submitted.get_nowait()
+        runner.make(cancel)
+        runner.make(cancel)
+        assert scenario.trainer.pipeline.recipe.status()["procedure"]["status"] == "running"
+        scenario.commit(scenario.next_commit())
+        produce_samples(scenario)
+        state = scenario.trainer.pipeline.recipe.status()["procedure"]
+        assert state["status"] == "waiting" and not job_events(dispatcher)
+        assert state["procedure"]["steps"][0]["result"] == {
+            "outcome": "early_stopped",
+            "request_id": call.key,
+            "reason": args["reason"],
+        }

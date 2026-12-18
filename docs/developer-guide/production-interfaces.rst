@@ -1,9 +1,11 @@
 Production interfaces
 =====================
 
-This page gives the contract of each point where a deployment plugs its own infrastructure into Reef. Read it to
-write a class of your own, or to know what a built-in option guarantees.
-`Run Reef in production <../user-guide/production.rst>`__ is the task guide for the same choices.
+Use this reference to connect a model server, training backend, sandbox or store to Reef.
+For setup instructions, see `Run Reef in production <../user-guide/production.rst>`__.
+
+To define which examples train or how to score a version, start with
+`Python protocols <../reference/python-protocols.rst>`__.
 
 The deployment file, ``serve.yaml`` (`The deployment file <../reference/configuration.rst>`__), holds the setting
 of each plug point except the activation rule. The recipe file holds that one, so each scenario can have its own
@@ -1218,6 +1220,13 @@ hosts must all reach the same ones.
      - ``config`` and ``directory``, the value of ``storage.task-file-dir``
      - ``LocalTaskFileStore``, in the same file
 
+A ``DataStore`` of your own imports its base from ``reef.storage.data.store``. The values and checks that
+``store`` held before now live beside it: the item values and ``ITEM_KINDS`` in ``reef.storage.data.items``,
+the sets and their errors in ``reef.storage.data.sets``, the metadata rules in ``reef.storage.data.metadata``,
+and the checks of a read's arguments in ``reef.storage.data.queries``. Import each name from its module:
+``store`` binds some of them for its own use, so an old import can still work by chance, but no name is
+defined there any longer.
+
 The artifact backend is the store that an object store such as S3 or GCS replaces. Its members:
 
 .. list-table::
@@ -1282,6 +1291,11 @@ The segment store is the smallest of the five contracts. Its abstract methods, a
 
    @abstractmethod
    def delete_directory(self, key: str) -> None: ...
+
+The base class also has ``check_readable(partition, segment_ids)``, which is not abstract. The data store calls it
+before it publishes a reference to a segment. The default reads the first byte of each segment with ``read``. If
+your ``read`` can answer from a cache, override ``check_readable`` to read the place that keeps the segments, and
+raise ``SegmentNotFoundError`` for a segment that is not there.
 
 **Setting.** Each store has one key of the ``storage`` section of the deployment file, ``serve.yaml``. A class of your
 own takes the mapping form, with ``module`` and ``config``.

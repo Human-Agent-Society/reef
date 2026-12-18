@@ -13,8 +13,8 @@ An ``activation`` section has this shape::
 - ``never`` (``NeverActivate``) activates none; a person sets what the scenario serves
   (``served`` of ``POST /reef/scenarios/{scenario}/update``).
 - ``evaluated`` (``EvaluatedActivation``) activates an artifact once an evaluation of it finishes with a
-  ``mean_score`` of at least ``min_mean_score``. The scenario's ``artifact_evaluation`` settings evaluate each
-  new artifact.
+  ``mean_score`` of at least ``min_mean_score``. With ``min_scored_share``, at least that share of the evaluation's
+  rollouts must also have a score. The scenario's ``artifact_evaluation`` settings evaluate each new artifact.
 
 A scenario can select one of the built-in rules above for itself, in the mapping form
 (``ScenarioSettings.activation``). This rule replaces the deployment's rule for that scenario. The setting comes
@@ -29,7 +29,7 @@ from collections.abc import Mapping
 from typing import Any, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
-from reef.core.evaluation import Evaluation, PolicyEvaluation, VersionScores
+from reef.core.evaluation import Evaluation, PolicyEvaluation, RolloutScores, VersionScores
 from reef.core.plugins import PluginConfigError, PluginReference, import_plugin_class
 
 
@@ -86,30 +86,41 @@ class NeverActivate(ActivationRule):
 class EvaluatedActivation(ActivationRule):
     """Activate an artifact once an evaluation of it finishes with a ``mean_score`` of at least ``min_mean_score``.
 
-    Values: ``min_mean_score`` is a finite number. Operations: ``activates`` is false.
+    Values: ``min_mean_score`` is a finite number. ``min_scored_share`` is a number from 0 to 1; 0, the default,
+    sets no limit. Operations: ``activates`` is false.
     ``activates_evaluated(artifact_id, evaluation)`` is true exactly when ``evaluation.mean_score`` is not None
-    and at least ``min_mean_score``. An evaluation whose rollouts all failed has no mean score, so it activates
-    nothing. ``accepts(scores)`` is the same condition on ``scores.mean_score``. Purpose: the ``evaluated``
-    activation section.
+    and at least ``min_mean_score``, and ``evaluation.scores.scored_share()`` is at least ``min_scored_share``. An
+    evaluation whose rollouts all failed has no mean score, so it activates nothing. ``accepts(scores)`` is the
+    same condition on the candidate's scores. Purpose: the ``evaluated`` activation section.
     """
 
     sides = ("candidate",)
 
-    def __init__(self, min_mean_score: float) -> None:
+    def __init__(self, min_mean_score: float, min_scored_share: float = 0.0) -> None:
         if (
             isinstance(min_mean_score, bool)
             or not isinstance(min_mean_score, (int, float))
             or not math.isfinite(min_mean_score)
         ):
             raise ValueError("min_mean_score is a finite number")
+        if (
+            isinstance(min_scored_share, bool)
+            or not isinstance(min_scored_share, (int, float))
+            or not 0 <= min_scored_share <= 1
+        ):
+            raise ValueError("min_scored_share is a number from 0 to 1")
         self.min_mean_score = float(min_mean_score)
+        self.min_scored_share = float(min_scored_share)
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
-        if set(config) != {"min_mean_score"}:
-            raise PluginConfigError("the evaluated activation takes exactly min_mean_score")
+        if "min_mean_score" not in config or set(config) - {"min_mean_score", "min_scored_share"}:
+            raise PluginConfigError("the evaluated activation takes min_mean_score, and optionally min_scored_share")
         try:
-            return cls(config["min_mean_score"])
+            # Without min_scored_share, the rule is built with one argument, as a subclass may expect.
+            if "min_scored_share" not in config:
+                return cls(config["min_mean_score"])
+            return cls(config["min_mean_score"], config["min_scored_share"])
         except ValueError as exc:
             raise PluginConfigError(f"activation.config.{exc}") from exc
 
@@ -117,14 +128,20 @@ class EvaluatedActivation(ActivationRule):
         return False
 
     def activates_evaluated(self, artifact_id: str, evaluation: PolicyEvaluation) -> bool:
-        return self.meets_threshold(evaluation.mean_score)
+        return self.meets_threshold(evaluation.mean_score) and self.has_scored_share(evaluation.scores)
 
     def accepts(self, scores: VersionScores) -> bool:
-        return self.meets_threshold(scores.mean_score)
+        if scores.candidate is None:
+            return False
+        return self.meets_threshold(scores.mean_score) and self.has_scored_share(scores.candidate)
 
     def meets_threshold(self, score: float | None) -> bool:
         """Whether the evaluation has a score at or above the threshold."""
         return score is not None and score >= self.min_mean_score
+
+    def has_scored_share(self, scores: RolloutScores) -> bool:
+        """Whether enough of the rollouts of ``scores`` have a score."""
+        return scores.scored_share() >= self.min_scored_share
 
 
 class EvaluationActivation(ActivationRule):
@@ -210,14 +227,18 @@ def activation_setting(reference: PluginReference | None) -> dict[str, object]:
     """The JSON form ``{"module", "config"}`` of the rule that ``reference`` names.
 
     ``module`` is the name of a built-in rule, or the ``package.module:ClassName`` of a rule class of your own.
-    A None ``reference`` is ``always``, the default rule.
+    ``config`` is the config of ``reference``, but without a ``min_scored_share`` of 0 for ``evaluated``: that is
+    the default, and a Reef without the setting reads the rule. A None ``reference`` is ``always``, the default rule.
     """
     if reference is None:
         return {"module": "always", "config": {}}
     plugin_class = ActivationRule.referenced_class(reference)
     names = {rule_class: name for name, rule_class in BUILT_IN_RULES.items()}
     module = names.get(plugin_class, f"{plugin_class.__module__}:{plugin_class.__qualname__}")
-    return {"module": module, "config": dict(reference.config)}
+    config = dict(reference.config)
+    if plugin_class is EvaluatedActivation and config.get("min_scored_share") == 0:
+        config.pop("min_scored_share")
+    return {"module": module, "config": config}
 
 
 def build_activation_rule(reference: PluginReference | None) -> ActivationRule:

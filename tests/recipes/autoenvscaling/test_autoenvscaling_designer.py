@@ -43,7 +43,6 @@ from recipes.beta.autoenvscaling.designer import (
     ModelCalls,
     RecordingGateway,
     RepositorySnapshots,
-    call_receipt,
     repository_snapshot,
 )
 from reef.harness.runs.model_binding import ModelBinding
@@ -107,8 +106,6 @@ def test_the_gateway_records_each_model_call_on_reef_and_keeps_its_receipt(tmp_p
     [call] = served
     assert call["model"] == "designer" and call["headers"]["authorization"] == "Bearer token"
     assert call["headers"]["x-reef-scenario"] == "autoenvscaling" and call["headers"]["x-reef-tag-role"] == "designer"
-    streamed = b'event: response.completed\ndata: {"type":"response.completed","reef":{"agent_record_id":"rec-9"}}\n\n'
-    assert call_receipt({}, streamed) == "rec-9" and call_receipt({}, b"{}") is None
 
 
 def test_the_session_renderer_cuts_tool_output_first_and_never_the_users_words() -> None:

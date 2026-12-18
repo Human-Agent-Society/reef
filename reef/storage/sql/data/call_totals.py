@@ -14,7 +14,7 @@ from sqlalchemy.engine import Connection
 
 from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCallTotals
-from reef.storage.data.store import RolloutCallTotals, check_owner, sum_evaluation_calls
+from reef.storage.data.metadata import RolloutCallTotals, check_owner, sum_evaluation_calls
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.schema import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
 

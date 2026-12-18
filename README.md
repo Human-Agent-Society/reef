@@ -127,7 +127,7 @@ Each learning cycle has four steps:
 
 | Step | What happens | Where it lives |
 |---|---|---|
-| **1&nbsp;·&nbsp;Inference** | Serve agent requests and record each call and its feedback. | [`api/`](reef/api) — agent requests and interaction records<br>[`inference/`](reef/inference) — inference and artifact updates |
+| **1&nbsp;·&nbsp;Inference** | Serve agent requests and record each call and its feedback. | [`inference/api/`](reef/inference/api) — model requests and streaming<br>[`control/api/`](reef/control/api) — interaction records<br>[`inference/`](reef/inference) — inference and artifact updates |
 | **2&nbsp;·&nbsp;Sample** | Turn reports and the calls they reference into training samples. | [`storage/scenario/records.py`](reef/storage/scenario/records.py) — stored interactions and feedback<br>[`samples/`](reef/samples) — feedback matching, eligibility, and samples |
 | **3&nbsp;·&nbsp;Train** | Train new weights or a new harness from the samples. | [`control/recipe/`](reef/control/recipe) — recipe integration<br>[`train/`](reef/train) — the training pipeline, job data, and training jobs |
 | **4&nbsp;·&nbsp;Evaluate** | Decide whether the new version serves, and keep every version. | [`evaluation/`](reef/evaluation) — candidate evaluation<br>[`artifact/`](reef/artifact) — version history and snapshot components |
@@ -238,9 +238,10 @@ names one: `job-parameters.objective` for weights, and `evolution.method` for a 
 - The recipes and the examples are in the [`recipes/`](recipes/) cookbook of this repository, and do not ship in the
   wheel. The [full catalog](https://reefinfra.ai/docs/user-guide/recipes/) lists every recipe and algorithm, the beta
   ones included.
-- To write a recipe, start from [`recipes/minimal/`](recipes/minimal/) and read
-  [Write a recipe](docs/developer-guide/write-a-recipe.rst). A new training algorithm goes into its backend: read
-  [Write an algorithm](docs/developer-guide/write-an-algorithm.rst).
+- Start with [Python protocols](docs/reference/python-protocols.rst) to try `reef.protocol` without a server.
+  Use [`recipes/minimal/`](recipes/minimal/) to [write a recipe](docs/developer-guide/write-a-recipe.rst),
+  [write an algorithm](docs/developer-guide/write-an-algorithm.rst) or
+  [chain jobs in a recipe program](docs/user-guide/recipes/recipe-programs.rst).
 
 **Recipes**
 

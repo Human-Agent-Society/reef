@@ -14,6 +14,7 @@ import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,11 +29,16 @@ from tests.support.provider_streams import STREAMS, folded
 
 from reef.artifact.artifact import Artifact
 from reef.control.candidates import ScenarioCandidates
+from reef.control.operations.evaluation_results import rollout_failure_cause
 from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
 from reef.core.messages import MessageError
+from reef.core.model_calls import reply_summary
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
+from reef.core.values import JsonValue
+from reef.core.work import evaluation as evaluation_queues
+from reef.core.work.harnesses import TreeHarnessSpec
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service import calls as service_calls
 from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
@@ -41,7 +47,6 @@ from reef.evaluation.service.calls import (
     PendingCalls,
     RolloutCalls,
     evaluation_call,
-    reply_summary,
     verifier_output,
 )
 from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints, LocalCandidateEndpoints
@@ -72,16 +77,22 @@ from reef.evaluation.service.worker import (
     CAPACITY_WAIT_ERROR,
     EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
     RETRY_WAIT_METADATA,
+    SANDBOX_REQUEUE_COUNT_METADATA,
+    SANDBOX_STOP_RECORD_METADATA,
     TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRolloutWorker,
+    MovableAttempt,
     TaskTemplateWorker,
     agent_calls_kept,
     check_finish_timeout,
+    failed_attempt,
     rollout_of,
     run_while_held,
+    stop_sandboxes,
 )
-from reef.execution.sandbox.agentenv.build import AgentEnvBuildError
+from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.task_environment import environment_config
 from reef.execution.workers import ItemDeferredError, ItemFailedError, ServiceWorkers, WorkerStoppedError
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
@@ -90,7 +101,9 @@ from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError, WorkQueue
 from reef.storage.data.tasks import LocalTaskFileStore
-from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue, memory_coordination
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 def candidate_artifacts() -> Mock:
@@ -183,7 +196,9 @@ def test_the_scenario_candidates_hold_a_task_directory_in_the_deployments_task_f
 class ServedWorker(EvaluationRolloutWorker):
     """A worker whose candidate needs no start."""
 
-    def served_candidate(self, rollout: EvaluationRollout, lease_lost: threading.Event) -> ServedArtifact | None:
+    def served_candidate(
+        self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
+    ) -> ServedArtifact | None:
         return None
 
 
@@ -404,8 +419,10 @@ def test_a_rollout_that_its_worker_lost_is_not_parked(tmp_path):
         # Modal's own error, which comes from after the sandbox's creation, such as from a command of the agent: an
         # ordinary failed attempt, retried as any other.
         ("ResourceExhaustedError", "queued", "ReefError: the rollout reached no model: {reason}", 0),
+        # A sandbox that did not start in time: also an ordinary failed attempt, with the cause of a failed start.
+        ("EnvironmentStartTimeoutError", "queued", "ReefError: the rollout reached no model: {reason}", 0),
     ],
-    ids=["capacity", "compose-capacity", "invalid-request", "other-provider-error"],
+    ids=["capacity", "compose-capacity", "invalid-request", "other-provider-error", "start-timeout"],
 )
 def test_the_error_that_ended_a_trial_decides_whether_its_rollout_waits_fails_or_retries(
     tmp_path, exception_type, state, error, given_back
@@ -424,6 +441,38 @@ def test_the_error_that_ended_a_trial_decides_whether_its_rollout_waits_fails_or
     # The trial observer learns whether the attempt was given back for want of capacity, so its logs can show it.
     [(trial, _)] = observer.trials
     assert trial.deferred == bool(given_back)
+    # A request that the service refused and a start that timed out have a cause. A wait for capacity is no failure,
+    # and an error that the list does not name leaves the cause to the reader.
+    causes = {"SandboxRequestError": "sandbox_start_failed", "EnvironmentStartTimeoutError": "sandbox_start_failed"}
+    expected = {"attempt": 1, "cause": causes[exception_type]} if exception_type in causes else None
+    assert item.metadata.get(FAILURE_CAUSE_METADATA) == expected
+
+
+@pytest.mark.unit
+def test_a_failure_cause_holds_only_when_its_attempt_ends_the_rollout(tmp_path):
+    queue = memory_coordination().work_queue
+    value = rollout()
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+    workers = [ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id=name) for name in ("a", "b", "c")]
+    first = queue.take(EVALUATIONS_QUEUE, "a", [EVALUATION_ROLLOUT_KIND])
+    failure = failed_attempt(ReefError("the service failed"), 1, "provider_unavailable")
+    workers[0].fail_attempt(first, failure.error, failure.metadata)
+    record = {"attempt": 1, "cause": "provider_unavailable"}
+    assert queue.read(EVALUATIONS_QUEUE, value.item_id()).metadata[FAILURE_CAUSE_METADATA] == record
+    second = queue.take(EVALUATIONS_QUEUE, "b", [EVALUATION_ROLLOUT_KIND])
+    workers[1].fail_attempt(second, ReefError("the sandbox stopped"), {})
+    # The lease of the last attempt expires before its worker fails it: the queue ends the rollout, so the worker's
+    # late failure and its cause change nothing.
+    last = queue.take(EVALUATIONS_QUEUE, "c", [EVALUATION_ROLLOUT_KIND])
+    assert last is not None and last.attempt_count == 3
+    queue.requeue_expired(now=time.time() + 3600)
+    failure = failed_attempt(ItemFailedError("no credit"), 3, "provider_credit")
+    workers[2].fail_attempt(last, failure.error, failure.metadata)
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert (item.state, item.error) == ("failed", "the worker's lease expired")
+    assert item.metadata[FAILURE_CAUSE_METADATA] == record
+    # The record names an earlier attempt, so the rollout has the cause of any other failure.
+    assert rollout_failure_cause(item) == "harness_error"
 
 
 class AnsweringEndpoints(OpenEndpoints):
@@ -616,6 +665,9 @@ def test_a_rollout_whose_verifier_sandbox_was_refused_gets_no_score(
     # The agent called the model, but the rollout gets no score of 0.
     assert (item.state, item.result, item.error) == (state, None, error.format(reason=reason))
     assert (item.attempt_count, item.stopped_attempt_count, item.deferred_attempt_count) == (1, given_back, given_back)
+    # A refused request is a failure with a cause. A rollout that waits for capacity has no cause.
+    cause = {"attempt": 1, "cause": "sandbox_start_failed"} if exception_type == "SandboxRequestError" else None
+    assert item.metadata.get(FAILURE_CAUSE_METADATA) == cause
 
 
 def turn(path: str, status: int, response: dict[str, object] | None) -> CapturedTurn:
@@ -653,7 +705,7 @@ def test_the_rollouts_of_one_candidate_ask_inference_to_serve_it_one_at_a_time()
     served = ServedArtifact("artifact-1", "http://engine", "sampler:artifact-1")
     lease_lost = threading.Event()
     with ThreadPoolExecutor(2) as pool:
-        waits = [pool.submit(worker.served_candidate, rollout(repeat), lease_lost) for repeat in (0, 1)]
+        waits = [pool.submit(worker.served_candidate, rollout(repeat), lease_lost, 1) for repeat in (0, 1)]
         wait_until(lambda: len(queue.items(SERVING_QUEUE)) == 2)
         first = queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND])
         # The second item waits for the first, so inference has a free slot for other work.
@@ -666,17 +718,46 @@ def test_the_rollouts_of_one_candidate_ask_inference_to_serve_it_one_at_a_time()
 
 
 @pytest.mark.unit
+def test_dedicated_evaluations_do_not_block_each_other_or_shared_serving():
+    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None))
+    worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
+    dedicated = {"dedicated_evaluation": True}
+    requests = [
+        replace(rollout(), serving_config=dedicated),
+        replace(rollout(1), serving_config=dedicated),
+        replace(rollout(), evaluation_id="e2", serving_config=dedicated),
+        replace(rollout(), evaluation_id="e3"),
+        replace(rollout(), evaluation_id="e4", serving_config={}),
+    ]
+    lease_lost = threading.Event()
+    with ThreadPoolExecutor(len(requests)) as pool:
+        try:
+            for count, request in enumerate(requests, 1):
+                pool.submit(worker.served_candidate, request, lease_lost, 1)
+                wait_until(lambda count=count: len(queue.items(SERVING_QUEUE)) == count)
+            # Keep the first start of each server in flight. The two duplicates must wait.
+            pending = queue.items(SERVING_QUEUE)
+            for index in (0, 2, 3):
+                item = queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND])
+                assert item is not None and item.id == pending[index].id
+            assert queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND]) is None
+        finally:
+            lease_lost.set()
+
+
+@pytest.mark.unit
 def test_a_rollout_that_stops_waiting_for_its_candidate_cancels_its_serve_item():
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None))
     worker = EvaluationRolloutWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1")
     lease_lost = threading.Event()
     with ThreadPoolExecutor(1) as pool:
-        wait = pool.submit(worker.served_candidate, rollout(), lease_lost)
+        wait = pool.submit(worker.served_candidate, rollout(), lease_lost, 2)
         wait_until(lambda: len(queue.items(SERVING_QUEUE)) == 1)
         lease_lost.set()
         with pytest.raises(WorkLeaseLostError):
             wait.result(5)
     (item,) = queue.items(SERVING_QUEUE)
+    assert item.id == f"serve_artifact:{rollout().item_id()}:2"
     assert item.state == "failed" and "stopped waiting" in item.error
     assert queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND]) is None
 
@@ -684,7 +765,9 @@ def test_a_rollout_that_stops_waiting_for_its_candidate_cancels_its_serve_item()
 class ServingRefusedWorker(EvaluationRolloutWorker):
     """A worker that fails the test when it asks to serve a candidate."""
 
-    def served_candidate(self, rollout: EvaluationRollout, lease_lost: threading.Event) -> ServedArtifact | None:
+    def served_candidate(
+        self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
+    ) -> ServedArtifact | None:
         raise AssertionError("a rollout that cannot run serves no candidate")
 
 
@@ -715,11 +798,11 @@ def test_cleanup_after_a_failed_candidate_read(tmp_path, monkeypatch, cancel_err
         monkeypatch.setattr(queue, "cancel", Mock(side_effect=cancel_error))
     if isinstance(cancel_error, ValueError):
         with pytest.raises(ValueError, match="bad cancel") as caught:
-            worker.served_candidate(rollout(), threading.Event())
+            worker.served_candidate(rollout(), threading.Event(), 1)
         assert isinstance(caught.value.__context__, OSError)
     else:
         with pytest.raises(OSError, match="temporary queue read failure"):
-            worker.served_candidate(rollout(), threading.Event())
+            worker.served_candidate(rollout(), threading.Event(), 1)
     if cancel_error is None:
         assert queue.take(SERVING_QUEUE, "inference", [SERVE_ARTIFACT_KIND]) is None
 
@@ -1154,6 +1237,7 @@ def test_a_refused_last_call_fails_the_rollout_even_without_an_agent_error(tmp_p
     assert len(bodies) == len(replies)
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert (item.state, item.attempt_count, item.result, item.error) == ("failed", 1, None, PAYMENT_ERROR)
+    assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": "provider_credit"}
 
 
 @pytest.mark.unit
@@ -1177,6 +1261,8 @@ def test_a_refusal_that_reached_the_agent_fails_the_rollout_once_whatever_calls_
     assert lab.statuses == [status for status, _, _ in replies] and len(bodies) == len(replies)
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert (item.state, item.attempt_count, item.result, item.error) == ("failed", 1, None, error)
+    cause = "provider_credit" if error == PAYMENT_ERROR else "provider_access"
+    assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": cause}
 
 
 @pytest.mark.unit
@@ -1397,14 +1483,18 @@ def test_a_failed_trial_counts_a_refused_last_call_when_no_tool_bearing_refusal_
         # A call that waited out the request timeout took much of the time: 300 s of 1000 s.
         (
             [(200, 0, 400), (502, 400, 300), (200, 700, 300)],
-            "the inference service failed 1 of 3 model calls, which took 300 s of 1000 s of model calls; "
-            "the rollout has no score",
+            (
+                "the inference service failed 1 of 3 model calls, which took 300 s of 1000 s of model calls; "
+                "the rollout has no score"
+            ),
         ),
         # The agent stopped on a failed call, however short it was.
         (
             [(200, 0, 990), (503, 990, 1)],
-            "the inference service failed 1 of 2 model calls, the last one among them, which took 1 s of 991 s of "
-            "model calls; the rollout has no score",
+            (
+                "the inference service failed 1 of 2 model calls, the last one among them, which took 1 s of 991 s of "
+                "model calls; the rollout has no score"
+            ),
         ),
     ],
 )
@@ -1663,7 +1753,7 @@ class TemplateBuilds:
         outcome = self.outcomes.pop(0)
         if outcome is not None:
             raise outcome
-        return "add__0123456789ab__aenv"
+        return "add__0123456789ab"
 
 
 @pytest.mark.unit
@@ -1711,7 +1801,7 @@ def test_a_template_item_builds_from_the_stored_files_not_the_trials_view(monkey
     ("outcome", "message"),
     [
         (TimeoutError("the template was waiting after 600 s"), "the template of task 'add' was not ready after 0 s"),
-        (AgentEnvBuildError("aenv build of add failed with exit code 1"), "aenv build of add failed"),
+        (ReefError("template build of add failed"), "template build of add failed"),
     ],
 )
 def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monkeypatch, tmp_path, outcome, message):
@@ -2195,6 +2285,10 @@ def tree_rollout() -> EvaluationRollout:
 @pytest.mark.unit
 def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_before_them():
     tree = tree_rollout()
+    assert EvaluationRollout is evaluation_queues.EvaluationRollout
+    assert TASK_TEMPLATE_KIND_CONTRACT is evaluation_queues.TASK_TEMPLATE_KIND_CONTRACT
+    assert type(tree.tree) is TreeHarnessSpec
+    assert TreeHarness.from_spec(tree.tree).to_json() == tree.tree.to_json()
     pinned = replace(tree, task_digest=TASK_DIGEST)
     # The payload as ``EvaluationRollout.to_payload`` wrote it: ``task_digest`` is left out when None.
     old = {
@@ -2810,3 +2904,394 @@ def test_rollout_worker_applies_agent_timeout_cap_with_task_directory(tmp_path: 
     assert env_kwargs["sandbox_timeout_secs"] == expected_timeout
     assert isinstance(expected_timeout, int) and isinstance(uncapped_timeout, int)
     assert expected_timeout < uncapped_timeout
+
+
+class FakeSandboxService:
+    """A sandbox service of one test, which each worker of the test reaches, as the processes of a deployment do.
+
+    ``sandboxes`` holds the running sandboxes, and ``started`` counts the starts. Once ``moving`` is set, the service
+    asks to move the sandboxes of each attempt. Each stop shows the sandboxes gone or not by the next of
+    ``stop_answers`` (the last one repeats), and ``stops`` counts the stops. ``handoffs`` keeps the ``handoffs`` of
+    each attempt that opened, in order.
+    """
+
+    def __init__(self, name: str = "service") -> None:
+        self.name = name
+        self.lock = threading.Lock()
+        self.sandboxes: set[str] = set()
+        self.started = 0
+        self.moving = threading.Event()
+        self.stop_answers = [True]
+        self.stops = 0
+        self.handoffs: list[int] = []
+
+    def start(self) -> str:
+        """Start a sandbox. It joins the open attempt (``OPEN_FAKE_SANDBOXES``), when there is one."""
+        with self.lock:
+            self.started += 1
+            sandbox_id = f"sandbox-{self.started}"
+            self.sandboxes.add(sandbox_id)
+        attempt = OPEN_FAKE_SANDBOXES.get()
+        if attempt is not None:
+            attempt.sandbox_ids.add(sandbox_id)
+        return sandbox_id
+
+
+class FakeSandboxes(AttemptSandboxes):
+    """The sandboxes ``sandbox_ids`` of one attempt on ``service``. A ``pinned`` attempt cannot move."""
+
+    def __init__(self, service: FakeSandboxService, sandbox_ids: set[str], *, pinned: bool = False) -> None:
+        self.service = service
+        self.sandbox_ids = sandbox_ids
+        self.pinned = pinned
+
+    async def move_requested(self) -> None:
+        while True:
+            await asyncio.sleep(0.01)
+            if self.service.moving.is_set():
+                return
+
+    def record(self) -> JsonValue | None:
+        if self.pinned or not self.sandbox_ids:
+            return None
+        return {"service": self.service.name, "sandboxes": [*sorted(self.sandbox_ids)]}
+
+    async def stop(self) -> bool:
+        with self.service.lock:
+            self.service.stops += 1
+            answers = self.service.stop_answers
+            gone = answers.pop(0) if len(answers) > 1 else answers[0]
+            if gone:
+                self.service.sandboxes -= self.sandbox_ids
+                self.sandbox_ids.clear()
+        return gone
+
+
+#: The attempt of ``FakeHandoff`` that the running code belongs to.
+OPEN_FAKE_SANDBOXES: ContextVar[FakeSandboxes | None] = ContextVar("open_fake_sandboxes", default=None)
+
+
+class FakeHandoff(SandboxHandoff):
+    """The handoff of ``service``. It reads only the records of a service with its name."""
+
+    def __init__(self, service: FakeSandboxService) -> None:
+        self.service = service
+
+    @contextmanager
+    def attempt(self, handoffs: int) -> Iterator[AttemptSandboxes]:
+        self.service.handoffs.append(handoffs)
+        sandboxes = FakeSandboxes(self.service, set())
+        token = OPEN_FAKE_SANDBOXES.set(sandboxes)
+        try:
+            yield sandboxes
+        finally:
+            OPEN_FAKE_SANDBOXES.reset(token)
+
+    def recover(self, record: JsonValue) -> AttemptSandboxes:
+        if not isinstance(record, dict) or record.get("service") != self.service.name:
+            raise HandoffRecordError("the record is of another sandbox service")
+        listed = record["sandboxes"]
+        assert isinstance(listed, list)
+        return FakeSandboxes(self.service, {str(sandbox_id) for sandbox_id in listed})
+
+
+@pytest.fixture
+def quick_handoffs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Short checks of the lease, and short pauses between the stops of moving sandboxes."""
+    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.worker.HANDOFF_STOP_FIRST_PAUSE_S", 0.01)
+
+
+class SandboxLab(TaskLab):
+    """A lab whose trial starts one sandbox on ``service`` and runs until ``finish`` is set; then it ends with no model
+    call. ``started`` and ``cancelled`` count the trials that started and that a cancel stopped."""
+
+    def __init__(self, root: Path, service: FakeSandboxService, finish: threading.Event) -> None:
+        self.root = root
+        self.service = service
+        self.finish = finish
+        self.started = 0
+        self.cancelled = 0
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.started += 1
+        # The trial runs in a task of the worker's event loop; the sandbox joins the attempt that the worker opened.
+        self.service.start()
+        try:
+            while not self.finish.is_set():
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        trial = self.root / f"{key}-{self.started}"
+        trial.mkdir(parents=True)
+        return RolloutRow(rewards={}, error="the agent made no model call", trial_uri=trial.as_uri())
+
+    async def build_environment(self, task_path, *, overrides) -> str:
+        return ""
+
+
+class HandoffCase:
+    """One queued rollout on a coordination store whose leases last ``lease_seconds``, the fake sandbox service of the
+    test (``service``), and a ``SandboxLab`` on it whose trials end once ``finish`` is set."""
+
+    def __init__(self, root: Path, *, service: str = "service", lease_seconds: float = 60.0) -> None:
+        self.queue = memory_coordination(lease_seconds=lease_seconds).work_queue
+        self.rollout = rollout()
+        add_rollout(self.queue, self.rollout)
+        self.service = FakeSandboxService(service)
+        self.finish = threading.Event()
+        self.lab = SandboxLab(root / "trials", self.service, self.finish)
+        self.endpoints = OpenEndpoints(root / "tasks")
+
+    def worker(self, worker_id: str = "w", *, handoff: bool = True) -> ServedWorker:
+        """A worker of the rollout; with ``handoff``, it has a handoff of ``service`` of its own, as a process has."""
+        return ServedWorker(
+            self.queue,
+            self.endpoints,
+            worker_id=worker_id,
+            lab=self.lab,
+            sandbox_handoff=FakeHandoff(self.service) if handoff else None,
+        )
+
+    def item(self) -> WorkItem:
+        item = self.queue.read(EVALUATIONS_QUEUE, self.rollout.item_id())
+        assert item is not None
+        return item
+
+    def held(self) -> WorkItem:
+        """The rollout's item, taken as a worker takes it."""
+        held = self.queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+        assert held is not None
+        return held
+
+    def wait_for_sandboxes(self, count: int) -> None:
+        wait_until(lambda: self.service.started == count, message="the rollout started no sandbox")
+
+
+@pytest.mark.unit
+def test_a_worker_without_a_handoff_opens_no_attempt_and_moves_no_sandbox(
+    quick_handoffs: None, tmp_path: Path
+) -> None:
+    case = HandoffCase(tmp_path)
+    case.service.moving.set()
+
+    def end_trial() -> None:
+        case.wait_for_sandboxes(1)
+        time.sleep(0.1)
+        case.finish.set()
+
+    threading.Thread(target=end_trial, daemon=True).start()
+    assert case.worker(handoff=False).run_once()
+    item = case.item()
+    # The trial runs to its end, and its failure counts: nothing moves, and no record is kept.
+    assert (case.lab.started, case.lab.cancelled, case.service.stops) == (1, 0, 0)
+    assert case.service.sandboxes == {"sandbox-1"} and (item.attempt_count, item.stopped_attempt_count) == (1, 0)
+    assert not {SANDBOX_REQUEUE_COUNT_METADATA, SANDBOX_STOP_RECORD_METADATA} & set(item.metadata)
+
+
+@pytest.mark.unit
+def test_a_requested_move_hands_the_attempt_back_unused_and_the_next_attempt_gets_the_count(
+    quick_handoffs: None, tmp_path: Path
+) -> None:
+    case = HandoffCase(tmp_path)
+    worker = case.worker()
+    # A sandbox that no attempt started, such as an interactive session, stays.
+    interactive = case.service.start()
+
+    def request_move() -> None:
+        case.wait_for_sandboxes(2)
+        case.service.moving.set()
+
+    threading.Thread(target=request_move, daemon=True).start()
+    assert worker.run_once()
+    item = case.item()
+    assert item.state == "queued" and case.queue.has_attempts_left(item)
+    assert (item.attempt_count, item.stopped_attempt_count, item.metadata[SANDBOX_REQUEUE_COUNT_METADATA]) == (1, 1, 1)
+    assert item.metadata.get(SANDBOX_STOP_RECORD_METADATA) is None
+    assert (case.lab.cancelled, case.service.sandboxes) == (1, {interactive})
+
+    # The next attempt gets the count. It then ends with no model call, which counts.
+    case.service.moving.clear()
+    case.finish.set()
+    assert worker.run_once()
+    item = case.item()
+    assert case.service.handoffs == [0, 1] and (item.attempt_count, item.stopped_attempt_count) == (2, 1)
+
+
+@pytest.mark.unit
+def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
+    quick_handoffs: None, tmp_path: Path
+) -> None:
+    case = HandoffCase(tmp_path)
+    case.service.stop_answers = [False]
+    # The workers share only the queue and the sandbox service, as two processes do.
+    first, second = case.worker("first"), case.worker("second")
+
+    def stop_first_worker() -> None:
+        case.wait_for_sandboxes(1)
+        case.service.moving.set()
+        wait_until(lambda: case.service.stops > 0, message="the worker did not try to stop the sandbox")
+        first.rollouts_cancelled.set()
+
+    threading.Thread(target=stop_first_worker, daemon=True).start()
+    assert first.run_once()
+    item = case.item()
+    # The stop stayed unknown when the worker stopped: the record stays, and the attempt does not count.
+    assert item.state == "queued" and item.stopped_attempt_count == 1
+    assert item.metadata[SANDBOX_STOP_RECORD_METADATA] == {"service": "service", "sandboxes": ["sandbox-1"]}
+    assert SANDBOX_REQUEUE_COUNT_METADATA not in item.metadata
+
+    case.service.moving.clear()
+    with case.service.lock:
+        case.service.stop_answers = [False, True]
+    assert second.run_once()
+    item = case.item()
+    assert item.state == "queued" and item.metadata.get(SANDBOX_STOP_RECORD_METADATA) is None
+    assert (item.metadata[SANDBOX_REQUEUE_COUNT_METADATA], case.lab.started, case.service.sandboxes) == (1, 1, set())
+    case.finish.set()
+    assert second.run_once()
+    assert (case.lab.started, case.service.handoffs) == (2, [0, 1])
+
+
+@pytest.mark.unit
+def test_a_rollout_cancelled_while_its_stop_is_unknown_is_not_handed_back(
+    quick_handoffs: None, tmp_path: Path
+) -> None:
+    case = HandoffCase(tmp_path, lease_seconds=0.3)
+    # No stop shows the sandbox gone.
+    case.service.stop_answers = [False]
+
+    def move_then_cancel() -> None:
+        case.wait_for_sandboxes(1)
+        case.service.moving.set()
+        wait_until(lambda: case.service.stops >= 2, message="the worker did not try to stop the sandbox")
+        case.queue.cancel(EVALUATIONS_QUEUE, case.rollout.item_id(), "the evaluation was cancelled")
+
+    threading.Thread(target=move_then_cancel, daemon=True).start()
+    assert case.worker().run_once()
+    item = case.item()
+    assert (item.state, item.error) == ("failed", "the evaluation was cancelled")
+    assert SANDBOX_REQUEUE_COUNT_METADATA not in item.metadata and item.stopped_attempt_count == 0
+    # The sandbox can still run, so its record stays for a retry of the rollout.
+    assert "sandbox-1" in case.service.sandboxes
+    assert item.metadata[SANDBOX_STOP_RECORD_METADATA] == {"service": "service", "sandboxes": ["sandbox-1"]}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("has_handoff", [False, True])
+def test_a_record_that_the_worker_cannot_stop_fails_the_attempt_and_runs_no_trial(
+    tmp_path: Path, has_handoff: bool
+) -> None:
+    # The worker has no handoff, or the handoff of another sandbox service.
+    case = HandoffCase(tmp_path, service="other")
+    record: JsonValue = {"service": "service", "sandboxes": ["sandbox-1"]}
+    case.queue.write_metadata(EVALUATIONS_QUEUE, case.rollout.item_id(), SANDBOX_STOP_RECORD_METADATA, record)
+    assert case.worker(handoff=has_handoff).run_once()
+    item = case.item()
+    # The attempt counts and the rollout is retried, as on another worker whose handoff can stop the sandboxes. It does
+    # not wait for capacity again and again, and no trial runs while the sandboxes can still run.
+    assert (item.state, item.attempt_count, item.deferred_attempt_count) == ("queued", 1, 0)
+    assert item.error is not None and item.error.startswith("HandoffRecordError")
+    assert (item.metadata[SANDBOX_STOP_RECORD_METADATA], case.lab.started, case.service.stops) == (record, 0, 0)
+
+
+class TrialEndingSandboxes(FakeSandboxes):
+    """Sandboxes whose move request comes as the trial ends: the request sets ``ended``."""
+
+    def __init__(self, service: FakeSandboxService, ended: asyncio.Event) -> None:
+        super().__init__(service, {"sandbox-1"})
+        self.ended = ended
+
+    async def move_requested(self) -> None:
+        self.ended.set()
+
+
+@pytest.mark.unit
+def test_a_trial_that_ends_first_keeps_its_result_and_an_attempt_that_cannot_move_runs_on(
+    quick_handoffs: None, tmp_path: Path
+) -> None:
+    case = HandoffCase(tmp_path)
+    queue, held, service = case.queue, case.held(), case.service
+    service.moving.set()
+
+    async def runs() -> list[str]:
+        ended = asyncio.Event()
+
+        async def trial_until_the_request() -> str:
+            await ended.wait()
+            return "scored"
+
+        async def trial_for_a_while() -> str:
+            await asyncio.sleep(0.1)
+            return "scored again"
+
+        lease_lost, stopped = threading.Event(), threading.Event()
+        ending = MovableAttempt(TrialEndingSandboxes(service, ended), queue, held)
+        first = await run_while_held(trial_until_the_request(), lease_lost, stopped, ending)
+        # A sandbox start with an unknown outcome pins the attempt: a request does not move it.
+        pinned = MovableAttempt(FakeSandboxes(service, {"sandbox-2"}, pinned=True), queue, held)
+        second = await run_while_held(trial_for_a_while(), lease_lost, stopped, pinned)
+        return [first, second]
+
+    assert asyncio.run(runs()) == ["scored", "scored again"]
+    assert SANDBOX_STOP_RECORD_METADATA not in case.item().metadata and service.stops == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("event", "error", "stops"),
+    # A stale owner leaves the sandboxes to the lease holder; a stopping worker tries once and claims nothing.
+    [("lease_lost", WorkLeaseLostError, 0), ("stopped", WorkerStoppedError, 1)],
+)
+def test_a_stop_whose_outcome_stays_unknown_ends_with_the_lease_or_the_worker(
+    event: str, error: type[Exception], stops: int
+) -> None:
+    service = FakeSandboxService()
+    service.stop_answers = [False]
+    events = {"lease_lost": threading.Event(), "stopped": threading.Event()}
+    events[event].set()
+    with pytest.raises(error):
+        asyncio.run(stop_sandboxes(FakeSandboxes(service, {"sandbox-1"}), events["lease_lost"], events["stopped"]))
+    assert service.stops == stops
+
+
+@pytest.mark.unit
+def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert {SANDBOX_REQUEUE_COUNT_METADATA, SANDBOX_STOP_RECORD_METADATA} <= set(EVALUATIONS_CONTRACT.metadata)
+    case = HandoffCase(tmp_path)
+    sandboxes = FakeSandboxes(case.service, {"sandbox-b", "sandbox-a"})
+    attempt = MovableAttempt(sandboxes, case.queue, case.held())
+    with monkeypatch.context() as storage:
+        storage.setattr(case.queue, "write_metadata", Mock(side_effect=OSError("store unavailable")))
+        assert not attempt.save_stop_record()
+    assert SANDBOX_STOP_RECORD_METADATA not in case.item().metadata
+    assert attempt.save_stop_record()
+    kept = {"service": "service", "sandboxes": ["sandbox-a", "sandbox-b"]}
+    assert case.item().metadata[SANDBOX_STOP_RECORD_METADATA] == kept
+
+    # A cancel ends the lease: the stale claim writes nothing.
+    case.queue.cancel(EVALUATIONS_QUEUE, case.rollout.item_id(), "the evaluation was cancelled")
+    sandboxes.sandbox_ids = {"sandbox-c"}
+    with pytest.raises(WorkLeaseLostError):
+        attempt.save_stop_record()
+    assert case.item().metadata[SANDBOX_STOP_RECORD_METADATA] == kept
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status", "response", "cause"),
+    [
+        (402, {"error": {"message": "no credit"}}, "provider_credit"),
+        (401, {"error": {"message": "invalid key"}}, "provider_access"),
+        (429, {"error": {"message": "busy"}}, "provider_throttled"),
+    ],
+)
+def test_rollout_calls_name_the_cause_of_a_refusal_that_leaves_no_score(status, response, cause):
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+    assert calls.refusal_and_cause(trial_failed=True) is None
+    calls.call_captured(turn("/v1/chat/completions", status, response))
+    calls.close()
+    assert calls.refusal_and_cause(trial_failed=False) == (calls.refusal(trial_failed=False), cause)

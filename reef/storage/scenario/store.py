@@ -11,13 +11,15 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Self
 
 from reef.core.errors import ReefError
 from reef.core.plugins import Plugin
 from reef.core.serving_config import ServingConfig
-from reef.storage.data.store import DataStore, check_owner
+from reef.storage.data.metadata import check_owner
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore, TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
@@ -29,11 +31,11 @@ class ScenarioStoreConflictError(ReefError):
     """A commit's expected commit number or content conflicts with the stored history."""
 
 
-#: The keys of a scenario's mounted recipe (``ScenarioSettings.recipe``): those of a ``recipe`` section that a mount
-#: sets, and the ``pipeline`` and ``activation`` sections.
-RECIPE_KEYS = ("implementation", "config", "samples", "jobs", "algorithm", "report", "pipeline", "activation")
-#: The keys of a mounted recipe whose value is an object.
-RECIPE_OBJECT_KEYS = ("config", "samples", "jobs", "algorithm", "pipeline", "activation")
+#: The sections that a recipe file places beside ``recipe``. A scenario mount stores them under their names.
+RECIPE_FILE_SECTIONS = ("pipeline", "activation", "recipes", "run_policy")
+#: All keys in a mount except ``implementation`` and ``report`` hold an object.
+RECIPE_OBJECT_KEYS = ("config", "samples", "jobs", "algorithm", *RECIPE_FILE_SECTIONS)
+RECIPE_KEYS = ("implementation", "report", *RECIPE_OBJECT_KEYS)
 
 
 #: The recipe class that a mount of a removed built-in recipe names instead (``OLDER_BUILTIN_RECIPES``).
@@ -86,10 +88,9 @@ OLDER_BUILTIN_RECIPES: Mapping[str, OlderBuiltinRecipe] = {
 class ScenarioSettings:
     """The settings of one scenario, kept with its records and commits.
 
-    ``training_mode`` is the scenario's mode, ``auto`` or ``manual``. It is
-    ``None`` until the scenario first loads with a recipe that trains: control
-    then stores the recipe's mode, and the scenario keeps it until an update
-    selects another (``ScenarioRegistry.apply_stored_settings``). ``artifact_evaluation`` is the
+    ``training_mode`` is a string or ``None``, which Reef ignores since RFC #2117: a scenario runs the training
+    mode of the recipe that it mounts. The field stays so that stored settings still parse, and so that a write
+    keeps the stored value. Reef sets no new value. A later release removes the field. ``artifact_evaluation`` is the
     ``ArtifactEvaluationSettings`` as JSON that Reef evaluates each new
     artifact with (``None`` evaluates none). ``activation`` is the scenario's
     own activation rule as JSON: ``{"module": <built-in rule>, "config": {...}}``.
@@ -105,9 +106,8 @@ class ScenarioSettings:
     to a JSON object. Each key of that object replaces the same key of the deployment's
     ``recipe.samples`` for the trainer of that component. An empty mapping changes no trainer. ``recipe`` is the
     recipe that the scenario mounts, as a JSON object with keys of ``RECIPE_KEYS``: ``implementation``, a non-empty
-    string, is required; ``report`` is a string; ``config``, ``samples``, ``jobs``, ``algorithm``, ``pipeline`` and
-    ``activation`` are objects. The keys have the meaning of the same keys of a ``recipe`` section, and ``pipeline``
-    and ``activation`` of the sections of those names. ``None`` mounts no recipe: the scenario runs the deployment's
+    string, is required. ``report`` is a string. The other keys hold the objects of the ``recipe`` section and
+    the sections beside it (``RECIPE_FILE_SECTIONS``). ``None`` mounts no recipe: the scenario runs the deployment's
     recipe. The scenario registry loads and checks the recipe before it stores it.
     Construction checks these types, and keeps its own copies of ``samples_config`` and ``recipe``.
 
@@ -151,6 +151,17 @@ class ScenarioSettings:
         object.__setattr__(self, "samples_config", copied)
         if self.recipe is not None:
             object.__setattr__(self, "recipe", checked_recipe(self.recipe))
+
+
+def recipe_sha256(recipe: Mapping[str, Any] | None) -> str | None:
+    """Identify the public mount before resolving defaults. No mount has no digest.
+
+    Use ASCII escapes and compact, sorted JSON. This preserves distinctions that mapping equality misses,
+    such as ``true`` and ``1``.
+    """
+    if recipe is None:
+        return None
+    return sha256(json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def checked_recipe(recipe: object) -> dict[str, Any]:
@@ -324,4 +335,11 @@ class ScenarioStorage(Plugin, ABC):
         """Release shared storage resources; repeated closes are harmless."""
 
 
-__all__ = ["ScenarioSettings", "ScenarioStorage", "ScenarioStore", "ScenarioStoreConflictError", "checked_recipe"]
+__all__ = [
+    "ScenarioSettings",
+    "ScenarioStorage",
+    "ScenarioStore",
+    "ScenarioStoreConflictError",
+    "checked_recipe",
+    "recipe_sha256",
+]

@@ -1297,6 +1297,12 @@ def test_component_forwards_requests_to_the_engines_without_its_token(component)
         assert response.read() == b"data: 0\n\ndata: 1\n\ndata: 2\n\n"
 
 
+def test_component_sets_no_limit_on_its_connections_to_the_engines(component, server):
+    # With aiohttp's default of 100 connections, the next generation would wait in the component.
+    for session in (server.session, server.pinned_session):
+        assert session is not None and session.connector is not None and session.connector.limit == 0
+
+
 def test_a_shared_filesystem_loads_full_weights_in_place_and_uploads_adapters(component, server, tmp_path):
     url, events, work_dir, _ = component
     server.shared_filesystem = True
@@ -1690,6 +1696,80 @@ def test_a_base_root_reaches_the_component_as_the_base_models_files_or_as_no_loa
     adapters.shutdown()
 
 
+def test_a_runtime_gives_one_handler_for_a_group_url_and_drops_the_least_recently_used():
+    component_url = "https://component.example"
+    runtime = RuntimeRegistry().build(
+        serving_config(component_url, artifact_format=ArtifactFormat("full").to_dict()),
+        model_path="Qwen/Qwen3-8B",
+        environ=TOKENS,
+    )
+    # One group runs at once, so the runtime keeps the handlers of two group URLs.
+    assert isinstance(runtime, EngineGroupsRuntime) and runtime.served_artifact_capacity == 1
+    first_url, second_url, third_url = (engine_group_url(component_url, full(number)) for number in (1, 2, 3))
+    first = runtime.handler_for(first_url)
+    # An inference service asks for each request: the same handler answers, so its tokenizer loads once.
+    assert first is not None and runtime.handler_for(first_url) is first
+    second = runtime.handler_for(second_url)
+    assert second is not None and second is not first
+    # A later request for the first URL makes it the most recently used one.
+    assert runtime.handler_for(first_url) is first
+    # A group name is not used again, so a third URL replaces the least recently used one.
+    assert runtime.handler_for(third_url) is not None
+    assert runtime.handler_for(first_url) is first
+    assert runtime.handler_for(second_url) is not second
+
+
+def test_a_shared_handler_serializes_concurrent_prompt_renders():
+    component_url = "https://component.example"
+    runtime = RuntimeRegistry().build(
+        serving_config(component_url, artifact_format=ArtifactFormat("full").to_dict()),
+        model_path="Qwen/Qwen3-8B",
+        environ=TOKENS,
+    )
+    handler = runtime.handler_for(engine_group_url(component_url, full(1)))
+    assert handler is not None
+    entered = threading.Event()
+    release = threading.Event()
+    in_use = threading.Lock()
+    overlapped = False
+
+    class SingleThreadTokenizer:
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, **kwargs):
+            nonlocal overlapped
+            if not in_use.acquire(blocking=False):
+                overlapped = True
+                raise RuntimeError("Already borrowed")
+            try:
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(timeout=5.0)
+                return [1, 2, 3]
+            finally:
+                in_use.release()
+
+    handler._tokenizer = SingleThreadTokenizer()
+    request = {"messages": [{"role": "user", "content": "hi"}]}
+    results: list[list[int]] = []
+    errors: list[BaseException] = []
+
+    def render() -> None:
+        try:
+            results.append(handler._render_prompt(request))
+        except BaseException as exc:
+            errors.append(exc)
+
+    first = threading.Thread(target=render)
+    second = threading.Thread(target=render)
+    first.start()
+    assert entered.wait(timeout=5.0)
+    second.start()
+    time.sleep(0.05)
+    release.set()
+    first.join(timeout=5.0)
+    second.join(timeout=5.0)
+    assert not overlapped and not errors and results == [[1, 2, 3], [1, 2, 3]]
+
+
 def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(component, server, tmp_path, monkeypatch):
     monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
     url, events, services = component[0], component[1], component[3]
@@ -2003,3 +2083,30 @@ def test_a_runtime_without_an_owner_sequence_starts_no_engine(component):
     with pytest.raises(RuntimeError, match="serving-owner sequence"):
         runtime.open()
     assert component[1] == []
+
+
+def test_remote_control_routes_and_wire_shapes():
+    from reef.core.http import remote
+
+    assert remote.engine_group_url is engine_group_url
+    assert remote.unload_adapter("adapter/one") == ("DELETE", "adapters/adapter%2Fone")
+    assert len({path for endpoint in remote.GROUP_ROUTES.values() for path in endpoint.paths()}) == 10
+    for pinned in (False, True):
+        request = remote.EngineStart("sglang", {"port": 8080}, 2, pinned)
+        assert ("request_pinning" in request.to_json()) is pinned
+        assert remote.EngineStart.from_json(request.to_json(), engine="sglang", pinned=pinned) == request
+        assert (
+            "binding_uncertain" in remote.health_report("i", engines=True, pinned=pinned, uncertain=False)
+        ) is pinned
+    with pytest.raises(ValueError, match="positive num_gpus"):
+        remote.EngineStart.from_json(
+            {"backend": "sglang", "config": {}, "num_gpus": True}, engine="sglang", pinned=False
+        )
+    assert remote.weight_fields(remote.weight_query("adapter", "a", "v")) == ("adapter", "a", "v", None)
+
+    assert remote.started_instance({"instance": "r"}, pinned=False) == "r"
+    with pytest.raises(RuntimeError, match="confirm request pinning"):
+        remote.started_instance({"instance": "r"}, pinned=True)
+    assert remote.engines_lost({"instance": "r", "engines": True}, "older")
+    with pytest.raises(RuntimeError, match="replaced-engine count"):
+        remote.replaced_engines({"replaced": False})

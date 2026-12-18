@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
 
 import pytest
@@ -35,7 +35,7 @@ from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.builder import TrainerSpec, build_trainers
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, PendingTrainingResult, Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import TrainingStartRefusedError
@@ -648,7 +648,12 @@ def test_trainer_restores_algorithm_state_from_metadata() -> None:
 
     def pipeline(context: PipelineContext) -> TrainingPipeline:
         return threshold_pipeline(
-            PipelineContext(context.scenario, samples=context.samples, job_parameters=context.job_parameters),
+            PipelineContext(
+                context.scenario,
+                sample_listing=context.sample_listing,
+                trainer=context.trainer,
+                job_parameters=context.job_parameters,
+            ),
             job_samples=1,
         )
 
@@ -893,3 +898,26 @@ def test_a_trainer_links_the_calls_that_it_reads_by_the_links_of_their_store() -
     assert stage.trajectories.trajectory("call-3") == ("call-1", "retry-2", "call-3")
     # A call that the index linked by its store's link has no list hash: the index hashed no messages.
     assert {call.list_sha256 for call in stage.trajectories.calls.values()} == {""}
+
+
+def test_the_trainer_gives_the_stores_to_its_pipeline_and_only_their_reads_to_the_stages(tmp_path) -> None:
+    session, samples = open_sample_store(tmp_path / "records", "math")
+    trainer_samples = samples.for_trainer("agent")
+    contexts: list[PipelineContext] = []
+
+    def pipeline(context: PipelineContext) -> TrainingPipeline:
+        contexts.append(context)
+        return threshold_pipeline(context, job_samples=1)
+
+    trainer = Trainer.build(
+        "math", memory_records("math"), pipeline_factory=pipeline, task_storage=session.tasks, samples=trainer_samples
+    )
+    [context] = contexts
+    assert (context.task_reads, context.sample_listing, context.trainer) == (
+        session.tasks,
+        trainer_samples.store,
+        "agent",
+    )
+    assert not {"task_storage", "samples"} & {field.name for field in fields(PipelineContext)}
+    assert trainer.pipeline.stores == PipelineStores(session.tasks, trainer_samples)
+    assert trainer.pipeline.store is trainer_samples

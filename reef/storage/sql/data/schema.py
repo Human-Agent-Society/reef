@@ -44,7 +44,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.values import canonical_json
-from reef.storage.data.store import MAX_QUERY_LIMIT
+from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.sql.data.trajectory_nodes import trajectory_node_table
 from reef.storage.sql.schema_upgrades import SchemaStep
 from reef.storage.sql.setup import prefix_range
@@ -103,7 +103,7 @@ def use_id_prefix(uses: Table, prefix: str, *, sqlite: bool) -> ColumnElement[bo
 
 def item_is_inference(items: Table, *, sqlite: bool) -> ColumnElement[bool]:
     """The condition that an item row is a record item of the source ``inference``
-    (``reef.storage.data.store.record_source``), in the form of the predicate of the partial index ``data_item_of_inference``.
+    (``reef.storage.data.metadata.record_source``), in the form of the predicate of the partial index ``data_item_of_inference``.
 
     The condition holds only literals, not parameters, so that the database can prove that a query with the same
     condition reads only rows of the index, also in a prepared statement.
@@ -150,10 +150,13 @@ def item_columns() -> list[Column[Any]]:
 
 def data_tables(
     metadata: MetaData, *, sqlite: bool
-) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
+) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
     """Define ``data_item``, ``data_item_use``, ``data_record_node``, ``data_segment``, ``data_job_directory``,
     ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
-    ``data_deleted_item``, ``data_evaluation_call_total`` and ``data_evaluation_call_total_fill`` in ``metadata``.
+    ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill`` and ``data_set`` in
+    ``metadata``. ``data_set`` has one row for each stored set of an owner (``StoredSet``): its kind and name, its
+    source key or null, its attributes as JSON, and the time of its create. An owner has at most one set of a kind
+    with a given source key.
     ``data_evaluation_call_total`` has one row for each attempt and ``Caller`` of an evaluation rollout with a counted
     call: the key ``CALL_TOTAL_KEY``, where ``scenario`` is the origin of the calls, and the ``EvaluationCallTotals``
     of these calls in ``CALL_TOTAL_COLUMNS``, with ``call_count`` from 1. ``data_evaluation_call_total_fill`` has at
@@ -309,6 +312,21 @@ def data_tables(
         PrimaryKeyConstraint("owner", "kind", "name", "sequence"),
         Index("data_item_set_by_item", "owner", "item_id"),
     )
+    # A stored set (``StoredSet``, RFC #2047). A unique index allows many rows without a source key. The table has
+    # no step and no version of its own: ``upgrade_schema`` makes it in a database of this version that lacks it, and
+    # an earlier Reef reads the other tables as before, so a deployment can mix the two.
+    stored_sets = Table(
+        "data_set",
+        metadata,
+        Column("owner", Text, nullable=False),
+        Column("kind", String(16), nullable=False),
+        Column("name", Text, nullable=False),
+        Column("source_key", Text),
+        Column("attributes_json", Text, nullable=False),
+        Column("created_at", Float, nullable=False),
+        PrimaryKeyConstraint("owner", "kind", "name"),
+        UniqueConstraint("owner", "kind", "source_key", name="data_set_by_source_key"),
+    )
     deleted = Table(
         "data_deleted_item",
         metadata,
@@ -354,6 +372,7 @@ def data_tables(
         deleted,
         call_totals,
         call_total_fill,
+        stored_sets,
     )
 
 
@@ -422,7 +441,7 @@ class ItemSets(SchemaStep):
 
     The ``set_id`` of a trajectory's metadata, when it is a non-empty string, becomes ``trajectory_sets``, a list of
     that one name, and leaves the metadata. A trajectory sample that a scenario's stage made from its records
-    (``origin`` with a ``component``) joins the set ``samples:<scenario>`` (``record_samples_set``).
+    (``origin`` with a ``component``) joins the set ``samples:<scenario>`` (``record_samples_key``).
     ``data_item_set`` then gets one row for each set of each task and trajectory: the names of its ``benchmarks`` or
     ``trajectory_sets``. The step reads the items a page at a time, and parses only the metadata whose text has one
     of these keys.

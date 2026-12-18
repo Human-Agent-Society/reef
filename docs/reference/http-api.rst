@@ -1,9 +1,11 @@
 HTTP API
 ========
 
-Reef answers model requests in the OpenAI Chat Completions, OpenAI Responses and Anthropic Messages formats, and its
-own operations under ``/reef/*``. This page gives what all endpoints share and where each one is documented. The
-`quickstart <../user-guide/connect-an-agent.rst>`__ sends a first request.
+Use HTTP to call a model, send feedback or manage a deployment. Reef accepts OpenAI Chat Completions,
+OpenAI Responses and Anthropic Messages. Reef-specific operations use ``/reef/*``.
+
+`Connect an agent <../user-guide/connect-an-agent.rst>`__ walks through a request and its report.
+For Python code that processes feedback inside a recipe, see `Python protocols <python-protocols.rst>`__.
 
 Endpoints
 ---------
@@ -26,7 +28,7 @@ its request, response, errors and an example. ``reef serve`` runs every `service
      - Reports about earlier calls, stored records and the operation history.
      - control, data
    * - `Scenarios <http-api-scenarios.rst>`__
-     - Create and list scenarios; read and update their settings; restore, redeploy and archive them.
+     - Create and list scenarios; read and update their settings; restore, redeploy and archive them; give a recipe a command.
      - control, data
    * - `Artifacts <http-api-artifacts.rst>`__
      - List artifacts, read their files and import new ones.
@@ -89,6 +91,12 @@ Headers
 
    ``x-reef-rollout`` : request
        ``1`` or ``true``: a call of Reef's own rollouts, without a record; a stream returns 400.
+
+   ``x-reef-client-records-cut`` : request
+       ``1`` or ``true``: the client appends the record of a stream that it cuts (``POST /reef/records``), such as
+       a gateway that ends the stream with its own text. Reef then keeps no record of a stream that the client cut.
+       It still records a stream that fails for another reason, and a stream that the client cuts after Reef appended
+       its record, while its receipt goes out.
 
    ``x-reef-agent-record-id`` : response
        The receipt of a model request.

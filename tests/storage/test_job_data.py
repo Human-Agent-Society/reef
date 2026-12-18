@@ -1,21 +1,27 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
+from tests.support.job_data import FixedBatches
 from tests.support.trajectories import policy_trajectory
 
+from reef.config.settings import ServiceSettings
 from reef.core.job_data import JobData, TaskFiles, TaskSample
+from reef.deploy.server.startup import build_data_store
 from reef.storage.data.job_data import (
     JOB_FILE,
     SAMPLES_FILE,
     JobDataRef,
     LocalJobData,
     job_data_key,
+    job_data_samples,
     job_task_files,
     read_job_data,
     write_job_data,
+    write_job_data_batches,
 )
 from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskStoreError
@@ -151,3 +157,96 @@ def test_a_job_data_reference_copies_nothing_until_a_component_reads_it(tmp_path
     assert local.read() == opened.read() and local == opened
     with pytest.raises(ValueError, match="malformed job data reference"):
         JobDataRef.from_dict({key: value for key, value in written.to_dict().items() if key != "key"}, store)
+
+
+def trajectories(count):
+    return tuple(policy_trajectory(f"t{index}", (1, 2), (1,), (-0.1,), float(index)) for index in range(count))
+
+
+def test_parallel_batches_give_the_directory_of_the_samples_whatever_order_their_reads_end_in(tmp_path):
+    samples = trajectories(5)
+    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks"))
+    # Batch 0 reads only after batches 1 and 2 ended their reads, so the reads overlap and batch 0 ends last.
+    batches = FixedBatches((samples[:2], samples[2:3], samples[3:]), waits={0: (1, 2)})
+    written = store.write_job_directory_batches("s:data:1", batches, workers=3)
+
+    assert batches.read_order == [1, 2, 0] or batches.read_order == [2, 1, 0]
+    assert written.key == job_data_key(JobData("any", samples)), "the key of the samples in one piece"
+    assert written.read() == JobData("s:data:1", samples)
+    assert (written.sample_count, written.kind) == (5, "trajectory")
+    assert json.loads((written.path / JOB_FILE).read_text())["key"] == written.key
+
+    # Other batches of the same samples give the same directory.
+    again = store.write_job_directory_batches("s:data:2", FixedBatches((samples,)), workers=1)
+    assert (again.uri, again.key) == (written.uri, written.key)
+
+
+def test_a_batch_that_fails_writes_no_directory(tmp_path):
+    samples = trajectories(3)
+    batches = FixedBatches([samples[index : index + 1] for index in range(3)], fails=1)
+    with pytest.raises(OSError, match="batch 1 cannot be read"):
+        write_job_data_batches(batches, tmp_path / "job-data", workers=2)
+    assert list(tmp_path.iterdir()) == [], "no directory and no staged copy"
+
+    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks"))
+    with pytest.raises(OSError, match="batch 1 cannot be read"):
+        store.write_job_directory_batches("s:data:1", batches, workers=2)
+    assert not (store.job_directories.directory / "directories").exists(), "the segment store holds no directory"
+
+
+def test_batches_of_trajectories_and_tasks_are_refused(tmp_path):
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
+    store = MemoryDataStore(task_files)
+    with pytest.raises(ValueError, match="both trajectories and tasks"):
+        store.write_job_directory_batches("s:data:1", FixedBatches((trajectories(1), (task,))), workers=2)
+
+
+def test_the_samples_of_a_directory_come_one_line_at_a_time(tmp_path):
+    samples = tuple(policy_trajectory(f"t{index}", (1, 2), (1,), (-0.1,), float(index)) for index in range(3))
+    write_job_data(JobData("s:data:1", samples), tmp_path / "job")
+    assert tuple(job_data_samples(tmp_path / "job", ())) == read_job_data(tmp_path / "job", ()).samples == samples
+
+    # A malformed last line stops the generator only when it reaches that line.
+    lines = (tmp_path / "job" / SAMPLES_FILE).read_text().splitlines()
+    (tmp_path / "job" / SAMPLES_FILE).write_text("\n".join([*lines[:2], '{"kind": "trajectory"}']) + "\n")
+    read = job_data_samples(tmp_path / "job", ())
+    assert [next(read), next(read)] == list(samples[:2])
+    with pytest.raises(ValueError, match="malformed job data"):
+        next(read)
+
+
+def test_the_deployment_sets_how_many_batches_the_data_store_reads_at_once(tmp_path):
+    settings = ServiceSettings(agent_record_dir=str(tmp_path / "records"), job_data_writers=2)
+    with closing(LocalTaskFileStore(tmp_path / "files")) as task_files:
+        store = build_data_store(settings, task_files)
+        try:
+            samples = trajectories(2)
+            # Batch 0 reads only after batch 1 ended its read, so the write needs two batches at once.
+            written = store.write_job_directory_batches(
+                "s:data:1", FixedBatches((samples[:1], samples[1:]), waits={0: (1,)})
+            )
+            assert written.read().samples == samples
+        finally:
+            store.close()
+    for value, message in ((0, "at least 1"), (2.0, "an integer"), (True, "an integer")):
+        with pytest.raises(ValueError, match=f"storage.job_data_writers must be {message}"):
+            ServiceSettings(job_data_writers=value)
+
+
+def test_format_two_task_directory_keeps_the_original_digest(tmp_path):
+    from reef.protocol.training import job_data
+
+    assert JobData is job_data.JobData
+    sample = TaskSample(tmp_path / "task", files=TaskFiles("store", "digest"))
+    data = JobData("data", (sample,))
+    directory = tmp_path / "rows"
+    write_job_data(data, directory)
+    key = "0d8454976b016927a948b6284433181648697fca2baebb43ee4239f8d3d27748"
+    assert (directory / "job.json").read_bytes() == (
+        '{"format": 2, "key": "' + key + '", "sample_count": 1, "kind": "task"}'
+    ).encode()
+    line = '{"kind":"task","source_agent_record_ids":[],"metadata":{},"files":{"partition":"store","digest":"digest","name":"task"}}\n'
+    assert (directory / "samples.jsonl").read_text() == line
+    assert job_data_key(data) == key
+    assert list(job_data_samples(directory, [sample.task_path])) == [sample]

@@ -130,7 +130,7 @@ def test_a_single_method_recipe_trains_every_job_with_its_default_objective() ->
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
     stage = trainer.pipeline.jobs
     assert stage.job_parameters(batch("b"), ()) == stage.job_parameters(task("t"), ()) == sft
-    assert stage.experiment_config() == {"job_parameters": {"trajectory": sft, "task": sft}}
+    assert trainer.pipeline.context.job_parameters == {"trajectory": sft, "task": sft}
 
 
 @pytest.mark.unit

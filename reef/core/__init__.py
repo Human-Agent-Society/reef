@@ -1,4 +1,4 @@
-"""Shared value types, contracts, and root errors: the bottom of the dependency graph.
+"""Shared values and errors built on the primitives in ``reef.protocol``.
 
 ``config`` holds field declarations and value parsing shared by service,
 recipe and runtime components; it does not discover or import components.
@@ -10,17 +10,19 @@ shared identities and wire types defined here.
 The admission bar is concrete: a type belongs here only when at least two
 packages that do not depend on each other need it, and it carries no I/O.
 ``job_data`` and ``evaluation`` hold the values and candidate contracts shared
-by runtimes and training; ``weight_layout`` holds the values that
-``reef.train`` and ``reef.inference`` both read; ``requirements`` validates training-request requirements
-and reads their snapshot-chain records.
-``training_request`` validates TRAIN bodies at admission and holds the queued
-request carried by a job's data. ``reasoning`` splits a sampled reply into its
+by runtimes and training; ``weight_layout`` defines saved weights, ``training_jobs`` defines checkpoint progress,
+and ``serving`` defines model routes and startup phases. ``requirements`` reads requirements across a snapshot chain.
+``training_request`` adds resolved sample IDs and client context to a learning request.
+``messages`` defines the service message base and field readers.
+``task_document`` encodes task files for Harbor digests and the generator API.
+``reasoning`` splits a sampled reply into its
 reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tinker.sampling``;
 ``reef.inference`` imports ``reef.integration.tinker``, but the split is here because training
 imports ``reef.integration.tinker`` and never ``reef.inference``.
-Anything with one consumer stays in that consumer — the ``x-reef-*`` header
-parsing and the HTTP report envelope live in ``reef/api/wire.py`` — while the
-typed report *body* is ``reports/`` here because four packages parse it.
+``work/`` defines internal work items, queue contracts and service messages.
+``http/wire`` defines headers and report payloads. ``recipe_commands`` defines submissions, revisions and receipts
+shared by API clients, Control and Data.
+Importing core does not construct a service or load the web server.
 ``trajectory/`` builds, links and renders the ATIF trajectories that the samples
 classes, the stores and the training components all read.
 
@@ -32,9 +34,9 @@ so storage locators can be shared without pulling in backend implementations, an
 """
 
 from reef.core.errors import ReefError, ScenarioNotFoundError
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report, ReportValidationError
 from reef.core.snapshot import SnapshotRef
+from reef.protocol.records import AgentRecord, RequestType
 
 __all__ = [
     "AgentRecord",

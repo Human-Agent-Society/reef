@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from reef.inference import deployment as registry
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.control import VLLMExecutor

@@ -4,7 +4,7 @@ The generated-task samples class (``reef.samples.generated_tasks``) and the depl
 (:class:`reef.samples.generated_tasks.TaskGenerator`) run on the trainer's record selection in control, where nothing may block the
 trainer and nothing should need Docker. The slow, container bound steps therefore run in the generator, a
 process ``reef serve`` starts beside the Reef server when a deployment carries a ``generator`` section,
-and the recipe and the task generator call it over HTTP. The generator is not a service (``reef.api.contracts``):
+and the recipe and the task generator call it over HTTP. The generator is not a service (``reef.data.contracts``):
 it uses no shared store and no work queue.
 
 - ``designer``: the task contract as a prompt, the served model asked for one task through Reef (every
@@ -18,7 +18,7 @@ it uses no shared store and no work queue.
 - ``inputs``: ``TaskGenerationRequest``, what a task generator is asked for, and the materials the designer
   reads.
 - ``server``: the HTTP API and its job runner; ``client``: the same steps as asynchronous calls; ``wire``:
-  the JSON forms. The ``generator`` section that starts the generator is parsed in
+  the Harbor adapter for the JSON forms in ``reef.core.http.generator``. The ``generator`` section that starts the generator is parsed in
   ``reef.deploy.generator``, and ``reef.deploy.generator_process`` runs the process.
 
 What is method policy, the prompt's experience section, the measurement arms a task asks for and the score a

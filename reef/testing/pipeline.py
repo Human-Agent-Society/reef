@@ -9,10 +9,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.api.assembly.server import recipe_of
-from reef.api.request_handling import normalize_request_payload
 from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
 from reef.config.training import training_deployment_for
+from reef.control.api.request_handling import normalize_request_payload
 from reef.control.recipe import Recipe, WeightTrainingRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.job_data import JobData, Sample
@@ -21,6 +20,7 @@ from reef.core.reports import ReportValidationError, validate_report_payload
 from reef.core.trajectory.index import TrajectoryIndex
 from reef.deploy.orchestrator import load_deployment
 from reef.deploy.scenario_cli import recipe_object
+from reef.deploy.server.startup import recipe_of
 from reef.samples.context import PipelineContext
 from reef.train.component import training_backend_facts
 from reef.train.slime_backend import objectives as slime_objectives
@@ -78,7 +78,7 @@ class OfflinePipeline:
         deployment file at ``path``.
 
         Both files are read as ``reef serve`` and ``reef scenario mount`` read them, environment variables included,
-        and the recipe is loaded as control loads a mounted recipe (``reef.api.assembly.server.recipe_of``): its
+        and the recipe is loaded as control loads a mounted recipe (``reef.deploy.server.startup.recipe_of``): its
         ``recipe.config``, ``pipeline`` and ``activation`` sections apply. The jobs are for the deployment's training
         backend, whose facts give ``backend``. The training backend and the inference engines are not started.
         ``ValueError``: the recipe does not train weights, or the deployment names no training backend.
@@ -210,7 +210,7 @@ class OfflinePipeline:
         if not self.pipeline.ready(job_samples):
             return None
         data = self.pipeline.build_job_data(job_samples)
-        evaluation_tasks = self.pipeline.recipe.evaluation_tasks(self.pipeline.queries)
+        evaluation_tasks = self.pipeline.classic_recipe.evaluation_tasks(self.pipeline.queries)
         job = OfflineJob(data, dict(self.pipeline.jobs.job_parameters(data, evaluation_tasks)))
         self.pipeline.acknowledge(data.data_id)
         return job

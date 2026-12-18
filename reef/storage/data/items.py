@@ -1,0 +1,167 @@
+"""The item values of the data store (RFC #1028), and the errors of an item.
+
+A client creates a ``NewItem``, and the store answers with a ``StoredItem``. ``ItemGroup`` describes the items of
+one group, ``DeletedItem`` is an item that a delete removed, and ``ItemUse`` is one use of an item by a scenario.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from reef.core.errors import MissingResourceError, ReefError, ResourceConflictError
+from reef.core.work import data
+from reef.storage.data.item_kinds import TaskFilesReference
+from reef.storage.data.tasks import SPLIT_NAMES
+
+
+ItemKind = data.ItemKind
+ITEM_KINDS = data.ITEM_KINDS
+
+
+class ItemConflictError(ResourceConflictError):
+    """An item ID that the owner already stores with other content."""
+
+
+class ItemNotFoundError(MissingResourceError):
+    """An item ID that the owner does not store."""
+
+
+class ScenarioArchivedError(ReefError):
+    """A write of record items for a generation of their scenario that is no longer current."""
+
+
+@dataclass(frozen=True)
+class NewItem:
+    """An item that a client creates.
+
+    Values: ``item_id`` passes ``check_item_id``. ``content`` is a JSON object for a trajectory, a record or an
+    artifact. For a task, it is the path of a task directory, or a ``TaskFilesReference`` to a directory that the
+    owner's task file partition holds; the directory has the name ``item_id``. ``metadata`` is the client's
+    metadata, which ``created_metadata`` checks against the owner.
+
+    Purpose: the input of ``DataStore.create``.
+    """
+
+    item_id: str
+    content: Mapping[str, Any] | Path | TaskFilesReference
+    metadata: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class StoredItem:
+    """An item in a data store.
+
+    Values: ``sequence`` is a positive int, the position of the item in the order the store received its items.
+    ``owner`` and ``item_id`` identify the item; no two items of one owner have the same ``item_id``.
+    ``metadata`` passes ``created_metadata`` for ``owner``, and its ``kind`` is the item's kind. ``digest`` is the
+    SHA-256 of the content: ``json_digest`` of the JSON content, without ``created_at`` for a record
+    (``record_digest``), or the task file store's digest of a task directory. A trajectory, a record or an artifact has its JSON ``content``, except in the result of a ``query``
+    without content. A task has no ``content``: the task file store
+    keeps its directory under ``digest``, in the owner's partition (``task_partition``). ``inserted`` is True only
+    in the result of the ``create`` that stored the item.
+
+    Purpose: what ``DataStore`` returns. Training reads a scenario's items, and clients read and query them.
+    """
+
+    sequence: int
+    owner: str
+    item_id: str
+    metadata: Mapping[str, Any]
+    digest: str
+    content: Mapping[str, Any] | None = field(default=None, compare=False)
+    inserted: bool = field(default=False, compare=False)
+
+    @property
+    def kind(self) -> ItemKind:
+        return self.metadata["kind"]
+
+    @property
+    def scenarios(self) -> Mapping[str, str]:
+        return self.metadata["scenarios"]
+
+
+@dataclass(frozen=True)
+class ItemGroup:
+    """The items of one owner and kind that have one value under one metadata key.
+
+    Values: ``value`` is the string under the key, or None for the items whose metadata has no string there.
+    ``item_count`` is a positive int. ``first_sequence`` and ``last_sequence`` are the smallest and the largest
+    sequence of the group's items, so ``first_sequence <= last_sequence``. ``metadata`` is the metadata of the item at
+    ``first_sequence``.
+
+    The items of one set (``DataStore.sets``) are a group too: ``value`` is then the set's name.
+
+    Purpose: ``DataStore.groups`` and ``DataStore.sets`` return it. A client lists the groups or the sets of an
+    owner's items without reading each item.
+    """
+
+    value: str | None
+    item_count: int
+    first_sequence: int
+    last_sequence: int
+    metadata: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if self.value is not None and not isinstance(self.value, str):
+            raise ValueError("a group's value is a string or None")
+        for name in ("item_count", "first_sequence", "last_sequence"):
+            number = getattr(self, name)
+            if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+                raise ValueError(f"a group's {name} is a positive int")
+        if self.first_sequence > self.last_sequence:
+            raise ValueError("a group's first_sequence is at most its last_sequence")
+
+
+@dataclass(frozen=True)
+class DeletedItem:
+    """An item that ``DataStore.delete`` removed, and that ``DataStore.restore`` can bring back.
+
+    Values: ``item`` is the item as it was at the delete, without its content: its sequence, ID, metadata and
+    digest. ``deleted_at`` is the time of the delete, in seconds since the epoch, a finite number.
+
+    Purpose: ``DataStore.deleted_items`` and ``DataStore.read_deleted`` return it. A client lists the deleted items of
+    an owner, and chooses the ones to restore.
+    """
+
+    item: StoredItem
+    deleted_at: float
+
+    def __post_init__(self) -> None:
+        if self.item.content is not None:
+            raise ValueError("a deleted item is listed without its content")
+        if isinstance(self.deleted_at, bool) or not isinstance(self.deleted_at, (int, float)):
+            raise ValueError("a deleted item's deleted_at is a number of seconds")
+        if not math.isfinite(self.deleted_at):
+            raise ValueError("a deleted item's deleted_at is finite")
+
+
+@dataclass(frozen=True)
+class ItemUse:
+    """One use of an item by a scenario.
+
+    Values: ``sequence`` is a positive int, the sequence of the use: it increases across the store, and a new use
+    and a use whose split changes get a new one. ``item`` is the used item. ``split`` is ``train`` or ``eval``.
+    ``held_set`` is the name of the set that the scenario holds and through which it uses the item: a benchmark for
+    a task, a trajectory set for a trajectory. It is None for the use that the item's own ``scenarios`` metadata
+    gives. So a scenario has at most one use of an item with None, and at most one for each set of the item and
+    split.
+
+    Purpose: ``DataStore.scenario_items`` returns it. A trainer reads its scenario's items by the sequences.
+    """
+
+    sequence: int
+    item: StoredItem
+    split: str
+    held_set: str | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.sequence, bool) or not isinstance(self.sequence, int) or self.sequence < 1:
+            raise ValueError("a use's sequence is a positive int")
+        if self.split not in SPLIT_NAMES:
+            raise ValueError(f"a use's split is one of {', '.join(SPLIT_NAMES)}")
+        if self.held_set is not None and (not isinstance(self.held_set, str) or not self.held_set):
+            raise ValueError("a use's held_set is None or a non-empty string")

@@ -10,6 +10,9 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 import ray
 from ray.exceptions import RayTaskError
 

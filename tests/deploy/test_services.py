@@ -32,18 +32,14 @@ from tests.support.runtime_stubs import (
 from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
 from tests.support.trajectories import policy_trajectory
 
-from reef.api import app as service_app
-from reef.api.app import create_data_app, get_dispatcher
-from reef.api.assembly import server as assembly
-from reef.api.assembly import services as service_apps
-from reef.api.assembly.services import build_service_app
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.sources import ArtifactSources, DirectorySource
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.control.api import app as service_app
+from reef.control.api.app import get_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.data_service import DataJob, DataWorker
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
@@ -58,6 +54,7 @@ from reef.control.scenario.live_objects import (
 )
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.workers.data_sync import DataSyncWorker
+from reef.control.workers.recipe_commands import RecipeCommandWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
@@ -65,8 +62,13 @@ from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
+from reef.data.app import create_data_app
+from reef.data.worker import DataJob, DataWorker
 from reef.deploy.cli import build_serve_parser
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server import services as service_apps
+from reef.deploy.server import startup as assembly
+from reef.deploy.server.services import build_service_app
 from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
@@ -111,7 +113,7 @@ def worker_types(tmp_path: Path, components: frozenset[str]) -> set[type]:
 
 @pytest.mark.unit
 def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> None:
-    control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker}
+    control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker, RecipeCommandWorker}
     assert worker_types(tmp_path / "all", frozenset(SERVICE_NAMES)) == control | {
         SamplesWorker,
         DataWorker,

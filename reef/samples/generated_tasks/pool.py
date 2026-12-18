@@ -39,7 +39,7 @@ from reef.samples.generated_tasks.training import (
     TaskUse,
     published_train_tasks,
 )
-from reef.storage.data.tasks import TaskStoreReads
+from reef.storage.data.tasks import StoredTask, TaskStoreReads
 
 logger = logging.getLogger(__name__)
 
@@ -250,9 +250,9 @@ class TrainingPool(TaskTraining):
     scenario's task store ``generated-tasks``. ``capacity`` is a positive int: a round has
     room only while fewer train tasks than this are active. ``review_rule`` is the ``PoolReviewRule`` of the reviews.
     ``tasks`` are the published train tasks of complete generations with their generation, oldest first, as the
-    store held them at construction, at the last ``tasks_published`` or at the last ``ended_uses``; an active task
+    store held them at the last ``refresh``, ``tasks_published`` or ``ended_uses``; an active task
     is one of them that ``retired`` does not name. ``uses``, ``retired`` and ``reviews`` are the store's documents
-    ``use/``, ``retired/`` and ``review/``: the pool reads them at construction and again at each ``ended_uses``, and
+    ``use/``, ``retired/`` and ``review/``: the pool reads them at ``refresh`` and again at each ``ended_uses``, and
     adds each document that it keeps for control to write (``documents``, ``take_documents``). So a document whose
     write failed is kept again at the next end. The stage of a scenario is their only writer. The constructor refuses
     other values.
@@ -274,8 +274,14 @@ class TrainingPool(TaskTraining):
         self.uses: dict[str, list[TaskUse]] = {}
         self.retired: dict[str, RetiredTask] = {}
         self.reviews: list[PoolReview] = []
+        #: The published train tasks; empty until ``refresh``, which the stage calls when it starts.
+        self.tasks: tuple[tuple[int, StoredTask], ...] = ()
+
+    def refresh(self) -> None:
+        """Read the documents and the published train tasks from the store. The pool reads nothing when it is
+        built, so a store that cannot answer does not fail the stage's construction."""
         self.read_documents()
-        self.tasks = published_train_tasks(store)
+        self.tasks = published_train_tasks(self.store)
 
     def read_documents(self) -> None:
         """Read ``uses``, ``retired`` and ``reviews`` from the store again."""
@@ -322,9 +328,10 @@ class TrainingPool(TaskTraining):
         have the tasks' rewards, and the other uses have none. In ``auto``, a job takes samples after those of the
         jobs before it, so a candidate before the job's first own sample belongs to an earlier job that a new
         training start cancelled, and one after it to a job that started before the stage read this end. The end
-        ends the uses of its own samples and of the candidates before them. The rewards of a failed job name no
-        task, and its end ends the use of every candidate: the stage cannot tell the samples of that job from those
-        of a job that started before it read the end.
+        ends the uses of its own samples and of the candidates before them. A job whose rewards name tasks but no
+        candidate, finished or failed, ends no use: the use of a cancelled job's sample waits for the end of a later
+        job that trains a sample after it. A failed job whose rewards name no task ends the use of every candidate:
+        the stage cannot tell the samples of that job from those of a job that started before it read the end.
         """
         # Each end reads the store again: a document whose write failed at an earlier end is kept again.
         self.read_documents()

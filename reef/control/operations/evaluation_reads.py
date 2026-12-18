@@ -1,7 +1,7 @@
 """The reads of the artifact evaluations of a scenario: their status, their rollouts, and the calls and
 trajectories of their rollouts.
 
-``EvaluationReads`` answers the evaluation read routes (``reef.api.routes.evaluations``). It reads the evaluations
+``EvaluationReads`` answers the evaluation read routes (``reef.control.api.routes.evaluations``). It reads the evaluations
 from the scenario's evaluation store, their rollouts from the ``evaluations`` work queue, and the kept calls of each
 rollout from the data store. It changes no evaluation and no rollout: ``ArtifactEvaluations``
 (``artifact_evaluations``) holds the operations that change them. No aiohttp types appear here.
@@ -20,10 +20,10 @@ from typing import Any, cast
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_results import (
     EvaluationResults,
-    evaluation_progress,
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
+    rollout_failure_cause,
     rollout_result,
     rollout_waits,
 )
@@ -41,16 +41,19 @@ from reef.core.evaluation import (
     mean_benchmark_score,
     mean_score,
 )
-from reef.evaluation.service.messages import item_position, rollout_item_id
-from reef.evaluation.service.worker import (
+from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
     agent_calls_kept,
+    item_position,
+    rollout_item_id,
     rollout_of,
 )
 from reef.storage.coordination.work_queue import JsonValue, WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
-from reef.storage.data.store import DataStore, RolloutCallTotals, StoredItem, record_source, sum_evaluation_calls
+from reef.storage.data.items import StoredItem
+from reef.storage.data.metadata import RolloutCallTotals, record_source, sum_evaluation_calls
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
 from reef.storage.scenario.record_items import (
     evaluation_call_items,
@@ -168,7 +171,7 @@ class EvaluationReads:
     ``summaries_json``, at most ``ENDED_PROGRESS_ENTRIES``, in the order of their last use; ``ended_summaries_lock``
     guards ``ended_summaries``.
 
-    Purpose: the app makes one beside its ``ArtifactEvaluations`` (``reef.api.app``). The evaluation read routes
+    Purpose: the app makes one beside its ``ArtifactEvaluations`` (``reef.control.api.app``). The evaluation read routes
     call ``get``, ``newest``, ``newest_for_list``, ``status_json``, ``summaries_json``, ``rollout_page_json``,
     ``rollouts_json``, ``calls_json``, ``call_json``, ``trajectories_json``, ``exported_rollouts`` and
     ``rollout_trajectories``. No method changes an evaluation or a rollout. ``status_json`` keeps the progress of an
@@ -265,7 +268,7 @@ class EvaluationReads:
     def rollouts_json(self, scenario: str, evaluation_id: str, *, calls: bool = True) -> list[dict[str, Any]] | None:
         """The rollouts of one evaluation, in task and repeat order, each as ``{task, task_index, repeat, state,
         attempt_count, started_at, ended_at, score, rewards, error, trial_exception, truncated_calls, calls,
-        verifier_calls}``; None when ``scenario`` has no evaluation ``evaluation_id``.
+        verifier_calls, latest_calls}``; None when ``scenario`` has no evaluation ``evaluation_id``.
 
         ``state`` is the rollout's queue state, or ``waiting`` for a rollout that ``max_concurrent_rollouts`` keeps
         out of the queue yet, also one that a retry or a resume runs again (``rollout_waits``). ``started_at`` and
@@ -275,10 +278,10 @@ class EvaluationReads:
         of its verifier (``verifier_rewards``, RFC #1297), and null when it has none, as for a rollout that finished
         before Reef kept them; ``error`` is the reason of a failed rollout, else null. ``calls`` is the ``EvaluationCallTotals`` of the rollout's kept agent calls as JSON,
         or null when the data store keeps no agent call of it; ``verifier_calls`` is the same for its verifier calls.
+        ``latest_calls`` gives the agent totals for ``attempt_count`` only, or null without a kept call for it.
         It reads the call totals that the data store keeps (``DataStore.rollout_call_totals``), and the calls of an
         ended rollout whose totals miss agent calls, which it repairs; until the store knows every total, it reads
-        the metadata of the calls. With ``calls`` false, the views have no ``calls`` and no ``verifier_calls``, and it
-        reads the queue only.
+        the metadata of the calls. With ``calls`` false, it reads the queue only and omits all three totals.
         """
         stored = self.get(scenario, evaluation_id)
         if stored is None:
@@ -326,6 +329,10 @@ class EvaluationReads:
                 # A rollout that finished with a failed score keeps its reason in its result. A rollout that
                 # waits for a retry shows no result of its last attempt.
                 "error": None if waits else (item.error if result is None else result.error),
+                # A cancel or a stop ended a rollout whose work did not fail, so it has no cause, as in the progress.
+                "cause": (
+                    rollout_failure_cause(item) if rollout_ended(item) and not rollout_cancelled(item) else None
+                ),
                 "trial_exception": None if result is None else result.trial_exception,
                 "truncated_calls": None if result is None else result.truncated_calls,
             }
@@ -353,6 +360,7 @@ class EvaluationReads:
                 "score": None,
                 "rewards": None,
                 "error": None,
+                "cause": None,
                 "trial_exception": None,
                 "truncated_calls": None,
             }
@@ -389,6 +397,8 @@ class EvaluationReads:
         fields: tuple[tuple[Caller, str], ...] = (("agent", "calls"), ("verifier", "verifier_calls"))
         for view in listed:
             of_rollout = kept.get((view["task_index"], view["repeat"]), {})
+            latest = of_rollout.get((view["attempt_count"], "agent"))
+            view["latest_calls"] = None if latest is None else latest.to_json()
             for caller, field in fields:
                 parts = [found for (_, of_caller), found in of_rollout.items() if of_caller == caller]
                 view[field] = (
@@ -464,7 +474,7 @@ class EvaluationReads:
             return True
         task_index, repeat = item_position(item.id)[1:]
         kept = Counter(
-            int(call.metadata["origin"]["evaluation"]["attempt"])
+            evaluation_call_summary(call).attempt
             for call in self.rollout_items(scenario, evaluation_id, task_index, repeat, "agent")
         )
         return agent_calls_kept(item, kept)
@@ -481,13 +491,8 @@ class EvaluationReads:
             else evaluation_call_items(*place, scenario, evaluation_id, content=False, rollout=(task_index, repeat))
         )
         found = [item for item in kept if evaluation_call_summary(item).caller == caller]
-        return sorted(
-            found,
-            key=lambda item: (
-                item.metadata["origin"]["evaluation"]["attempt"],
-                item.metadata["origin"]["evaluation"]["index"],
-            ),
-        )
+        summaries = {item.item_id: evaluation_call_summary(item) for item in found}
+        return sorted(found, key=lambda item: (summaries[item.item_id].attempt, summaries[item.item_id].index))
 
     def rollout_calls(
         self,
@@ -634,7 +639,7 @@ class EvaluationReads:
         include_task_digests: bool = False,
     ) -> list[dict[str, object]]:
         """Each of ``evaluations`` as the status routes answer it: ``StoredEvaluation.to_json`` and its
-        ``progress`` (``evaluation_progress``), null when the queue holds none of its rollouts. It reads the rollouts
+        ``progress`` (``evaluation_progress``), null without rollouts or a dedicated server request. It reads the rollouts
         of these evaluations only, not those of the scenario's other evaluations, and not those of an ended
         evaluation whose progress, or lack of rollouts, ``ended_progress`` or the evaluation store keeps
         (``EvaluationStore.keep_ended_progress``). ``include_task_digests`` passes to ``StoredEvaluation.to_json``:
@@ -669,6 +674,21 @@ class EvaluationReads:
                             for row in cast(list[JsonValue], progress["benchmarks"])
                         ],
                     }
+                if progress is not None and "failed_by_cause" not in progress:
+                    # Progress that an older Reef kept did not count causes. Its rollouts can still name theirs, so a
+                    # count of each as a harness error could disagree with them: the counts are unknown.
+                    rows = [progress, *cast(list[dict[str, JsonValue]], progress["benchmarks"])]
+                    with_causes: list[dict[str, JsonValue]] = [
+                        {
+                            **row,
+                            "failed_by_cause": None,
+                            "scored_share": (
+                                cast(int, row["scored"]) / cast(int, row["total"]) if row["total"] else None
+                            ),
+                        }
+                        for row in rows
+                    ]
+                    progress = {**with_causes[0], "benchmarks": cast(list[JsonValue], with_causes[1:])}
                 collection = stored.request.collection
                 if progress is not None and collection is not None and collection.average == "benchmark":
                     # Older progress averaged only the benchmarks with scores. Their separate means survived retention.
@@ -682,7 +702,7 @@ class EvaluationReads:
                 self.ended_progress.add(scenario, stored, (), progress)
             elif not kept:
                 items = self.results.rollouts(stored.evaluation_id, scenario, payload=False)
-                progress = evaluation_progress(stored, items, now) if items else None
+                progress = self.results.progress(stored, items, now)
                 self.ended_progress.add(scenario, stored, items, progress)
                 if stored.finished_at is not None and self.ended_progress.read(scenario, stored)[0]:
                     store.keep_ended_progress(stored.evaluation_id, stored.finished_at, progress)

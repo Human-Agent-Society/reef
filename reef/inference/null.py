@@ -15,7 +15,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import InferenceUnavailableError
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.inference.interfaces import InferenceAdmissionHandle, InferenceArtifact, InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeFactory
 

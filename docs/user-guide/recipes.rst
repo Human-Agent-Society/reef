@@ -1,17 +1,19 @@
 Recipes
 =======
 
-This page lists the recipes and the training algorithms that come with Reef. A scenario mounts a recipe file, and
-the file names both:
+Choose a recipe by the feedback you have and what you want to improve.
 
-- **A recipe** is control's part of learning: what a report becomes, when a job starts, and which version serves.
-- **A training algorithm** trains each job: a loss on Slime or Tinker, or a harness evolution method. It is a built-in
-  of its training backend. A recipe file names it in ``recipe.config.job-parameters.objective`` for weights, and in
-  ``recipe.config.evolution.method`` for a harness. A recipe class can name it instead.
+- A **recipe** decides which runs become examples, when to start a job and which version to serve.
+- An **algorithm** decides how a job changes the model weights or the harness.
 
-Choose an algorithm by what you train and the feedback you have. Then use its example's recipe file, or a recipe
-that names the algorithm. To write your own, see `Write a recipe <../developer-guide/write-a-recipe.rst>`__ and
-`Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
+Start with a recipe below or `choose an algorithm <#algorithms>`__ and use its example.
+`The recipe file <recipes/recipe-file.rst>`__ selects the recipe and its settings for one scenario.
+A weight recipe can set ``recipe.config.job-parameters.objective``.
+A harness recipe can set ``recipe.config.evolution.method``. A recipe class can also select the algorithm.
+
+To build your own, `write a recipe <../developer-guide/write-a-recipe.rst>`__ or
+`write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
+See `Python protocols <../reference/python-protocols.rst>`__ for the types they share.
 
 Recipes
 -------

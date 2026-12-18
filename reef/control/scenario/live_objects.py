@@ -1,7 +1,7 @@
 """The live objects of one process, and what a recipe's configuration means with them.
 
 A recipe is configuration (RFC #1390): it holds no runtime, no training component and no store. The process that
-builds those objects holds them in one ``LiveObjects`` value. The service assembly (``reef.api.assembly.server``) makes
+builds those objects holds them in one ``LiveObjects`` value. The service assembly (``reef.deploy.server.startup``) makes
 the value, and the dispatcher, the scenario registry and the scenario factory get it as an argument. The type is in
 this package because the scenario factory is its lowest reader, and the service package imports this one.
 
@@ -13,7 +13,7 @@ scenario, the default start, the check of an item start, and the models of a har
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from reef.artifact.base_root import MODEL_INPUT
@@ -23,11 +23,15 @@ from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRe
 from reef.control.recipe.composite import component_recipes
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.host import InProcessHost, ProcessHost, RecipeHost
+from reef.control.recipe.runs import RunSettings
+from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.core.errors import ConfigError, ReefError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
 from reef.inference.interfaces import InferenceRuntime
+from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.data_service import DataServiceReads
@@ -87,8 +91,12 @@ class LiveObjects:
     - ``sample_queue`` is the work queue to which the trainers send the record sets whose samples the samples
       service makes (``reef.samples.service.QueuedSampleSets``), or ``None`` when the trainers make all samples
       in this process. Only the value that the dispatcher gives its scenarios has it.
+    - ``recipe_calls`` is where the trainers keep the calls that control makes for a recipe outside the trainer's
+      lock (``reef.control.trainers.recipe_calls.RecipeCalls``), or ``None`` in a process that makes none.
     - ``data_service`` is where recipe code reads a scenario's stores, the data service
       (``reef.storage.scenario.data_service.DataServiceReads``), or ``None`` to read them in this process.
+    - ``recipe_host`` is where each trainer's recipe runs (``reef.control.recipe.host.RecipeHost``, the deployment's
+      ``reef.recipe_host``): in this process by default.
     - ``samples_in_process`` is whether this process also runs the samples service. Its trainers then make the
       samples of a class that calls no model themselves, and send only the sets of a class that calls one
       (``reef.samples.Samples.model_call_concurrency``).
@@ -98,7 +106,7 @@ class LiveObjects:
     ``scenario_components``). The two components, when both are set, have different names: a job names its
     component by that name.
 
-    Purpose: the service assembly builds one value for each process (``reef.api.assembly.server``). The dispatcher
+    Purpose: the service assembly builds one value for each process (``reef.deploy.server.startup``). The dispatcher
     gets it, runs the jobs of its components when the process is a training service, and gives the scenario factory
     a copy whose components are the jobs queue's views. The functions of this module read it together with the
     recipe. It holds exactly these objects; nothing else is looked up in it.
@@ -114,7 +122,9 @@ class LiveObjects:
     harness_models: HarnessModels | None = None
     sample_queue: WorkQueue | None = None
     samples_in_process: bool = False
+    recipe_calls: RecipeCalls | None = None
     data_service: DataServiceReads | None = None
+    recipe_host: RecipeHost = field(default_factory=InProcessHost)
 
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):
@@ -224,9 +234,22 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
     (``check_objective_name``). Facts that state no names (None) check each job's objective when they admit the job. A weight recipe whose jobs are task jobs (``WeightTrainingRecipe.trains_task_jobs``)
     needs a training component that takes the recipe's task parameters (``TrainingComponent.check_task_jobs``); a
     process that holds the facts and no component runs no job and leaves that check to the training service, which
-    holds the component. Raise ``RecipeConfigError`` otherwise.
+    holds the component. A named weight recipe must use its trainer's component and pass the same backend checks.
+    Raise ``RecipeConfigError`` otherwise.
     """
     for _, one in component_recipes(recipe):
+        stages = one.pipeline_stages
+        if stages is not None and stages.runs is not None:
+            settings = RunSettings.from_config(stages.runs)
+            if "train" in settings.kinds and one.trained_component is None:
+                raise RecipeConfigError("run_policy.kinds includes train but this trainer has no training component")
+            if settings.isolated and not isinstance(one, WeightTrainingRecipe):
+                raise RecipeConfigError("isolated_training requires a mounted weight trainer")
+            for name, child in settings.recipes.items():
+                if isinstance(child, WeightTrainingRecipe):
+                    if not isinstance(one, WeightTrainingRecipe):
+                        raise RecipeConfigError(f"recipes.{name} requires a mounted weight trainer")
+                    check_recipe_objects(child, live)
         if not isinstance(one, WeightTrainingRecipe):
             continue
         if live.training_facts is None:
@@ -254,6 +277,64 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
                     f"{type(one).__name__} trains task jobs, whose recipe.config.job_parameters name the "
                     f"objective, the rollouts of each task and the agent that runs them: {exc}"
                 ) from exc
+
+
+def check_source_recipes(recipe: Recipe, live: LiveObjects, scenario: str) -> None:
+    """Check each recipe of ``recipe`` (``component_recipes``) whose stages come from a recipe source
+    (``PipelineSettings.source``), by starting it once in a recipe process for ``scenario`` and reading what it
+    reports (``RecipeAlgorithm.describe``).
+
+    Control never imports a source's classes, so this is the check that they import, inherit their bases and take
+    their config. The recipe must be a weight recipe, ``live.recipe_host`` a ``ProcessHost`` that keeps the source,
+    a jobs class whose every job is a task job (``RecipeFacts.task_jobs_only``) needs ``task`` in the recipe's
+    ``job_parameter_kinds``, and a source's samples class generates no tasks (``RecipeFacts.generation``): the samples
+    service builds a task generator in its own process. Raise ``RecipeConfigError`` otherwise, with what the recipe
+    raised. Purpose: a mount (``ScenarioRegistry.check_recipe``) runs it, not each load of a stored recipe: a trainer
+    starts the recipe anyway, and a failure there stops the recipe with its error.
+    """
+    for _, one in component_recipes(recipe):
+        stages = one.stages()
+        if stages.source is None:
+            continue
+        source = stages.source
+        if not isinstance(one, WeightTrainingRecipe):
+            raise RecipeConfigError(f"{type(one).__name__} names recipe source {source}; only a weight recipe does")
+        host = live.recipe_host
+        if not isinstance(host, ProcessHost):
+            raise RecipeConfigError(
+                f"the recipe names recipe source {source}, and this deployment runs recipes in the control process: "
+                "a recipe of a source runs in a process of its own (reef.recipe_host)"
+            )
+        if host.sources is None or not host.sources.contains(source):
+            raise RecipeConfigError(
+                f"control keeps no recipe source {source}: PUT /reef/recipe-sources/{source} before the mount"
+            )
+        backend = None if live.training_facts is None else live.training_facts.algorithm_backend
+        context = PipelineContext(
+            scenario,
+            one.report_type,
+            training_mode=one.training_mode,
+            job_parameters=one.parameters_by_kind(backend),
+        )
+        try:
+            started = host.start(stages, context)
+            try:
+                facts = started.describe()
+            finally:
+                started.close()
+        except ReefError as exc:
+            raise RecipeConfigError(f"the recipe of source {source} does not start: {exc}") from exc
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RecipeConfigError(f"the recipe of source {source} does not start: {exc}") from exc
+        if facts.task_jobs_only and "task" not in one.job_parameter_kinds:
+            raise RecipeConfigError(
+                "every job of the recipe's jobs class is a task job, so job_parameter_kinds must name task"
+            )
+        if facts.generation is not None:
+            raise RecipeConfigError(
+                f"the samples class {facts.samples_class} of recipe source {source} generates tasks; a recipe source "
+                "has no task generator"
+            )
 
 
 def check_harness_objects(recipe: Recipe, live: LiveObjects) -> None:
@@ -524,6 +605,7 @@ __all__ = [
     "check_recipe_components",
     "check_recipe_objects",
     "check_root_start",
+    "check_source_recipes",
     "close_runtimes",
     "component_facts",
     "default_start",

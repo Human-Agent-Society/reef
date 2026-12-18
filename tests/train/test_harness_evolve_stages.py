@@ -18,7 +18,7 @@ from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import task_for
 
 from reef.artifact import SnapshotRef
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import TaskSample
 from reef.core.reports import ReportValidationError
@@ -27,7 +27,7 @@ from reef.core.trajectory.atif import recorded_payload, recorded_payloads, sourc
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import InferenceSamples
-from reef.storage.data.store import NewItem
+from reef.storage.data.items import NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
@@ -248,8 +248,13 @@ def add_tasks(samples: SampleStore, root: Path, split: str, *names: str) -> None
 
 def offline_pipeline(samples: SampleStore, *, job_samples: int, buffer_size: int | None = None) -> TrainingPipeline:
     """An offline pipeline of the scenario whose samples are ``samples``, in ``auto``."""
-    context = PipelineContext("offline", samples=samples.for_trainer(""))
-    return TrainingPipeline(context, jobs=TrainTaskJobData(context, buffer_size, job_samples))
+    trainer_samples = samples.for_trainer("")
+    context = PipelineContext("offline", sample_listing=trainer_samples.store)
+    return TrainingPipeline(
+        context,
+        jobs=TrainTaskJobData(context, buffer_size, job_samples),
+        stores=PipelineStores(samples=trainer_samples),
+    )
 
 
 def task_names(data: JobData) -> list[str]:
@@ -283,11 +288,13 @@ def test_imported_train_tasks_reach_the_job_data_through_the_buffer_and_each_tra
 
 def test_one_job_holds_traces_or_train_tasks_never_both(tmp_path: Path) -> None:
     session, samples = open_sample_store(tmp_path / "records", "s")
-    context = PipelineContext("s", samples=samples.for_trainer(""))
+    trainer_samples = samples.for_trainer("")
+    context = PipelineContext("s", sample_listing=trainer_samples.store)
     pipeline = TrainingPipeline(
         context,
         samples=ReportSamples(context),
         jobs=TrainTaskJobData(context, 4, 1),
+        stores=PipelineStores(samples=trainer_samples),
     )
     pipeline.push(_inference("inf-1", {"messages": []}))
     pipeline.push(_report("rep-1", 0.0, ["inf-1"]))

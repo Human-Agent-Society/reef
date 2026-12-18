@@ -19,22 +19,29 @@ from threading import Lock
 from typing import Any
 
 from reef.artifact.artifact import Artifact
+from reef.control.recipe.interface import CallFinished, TimePassed
+from reef.control.recipe.runs import RunState, call_id_for, read_run_summary, training_end
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError
+from reef.core.recipe_commands import RecipeCommandResult
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import Report
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
+from reef.core.values import JsonValue
+from reef.core.work.commands import RECIPE_COMMAND
+from reef.core.work.samples import ProducedSamples
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.samples.context import PipelineContext, RecordReader
-from reef.samples.service import ProducedSamples, Selection
+from reef.samples.service import Selection
 from reef.samples.service.records import TrainerRecords
 from reef.samples.staleness import ServedArtifacts
-from reef.storage.data.job_data import JobDataRef
+from reef.storage.coordination.work_queue import WorkItem
+from reef.storage.data.job_data import JobDataRef, StoredJobData
 from reef.storage.data.tasks import TaskReads, TaskStorage
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import used_record, used_records
@@ -121,6 +128,45 @@ class PendingTrainingResult:
 
 
 @dataclass(frozen=True)
+class CommittedJob:
+    """What a trainer's commits say of one of its jobs.
+
+    Values: ``request_id`` is the non-empty ID of the training request whose data the job trained, or None for an
+    automatic job. ``artifact_id`` is the non-empty ID of the artifact that the job's newest committed checkpoint
+    published, or None while the job published none.
+
+    Purpose: ``committed_jobs`` reads them from a trainer's commit records, and the trainer gives the recipe the
+    values of a job with the job's end (``JobEnded``).
+    """
+
+    request_id: str | None = None
+    artifact_id: str | None = None
+
+
+def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
+    """The ``CommittedJob`` of each job that ``records`` name, by job ID. ``records`` are the training commits of one
+    trainer in commit number order. A commit names its job's request in ``metrics["training_request"]``, and a
+    commit that saved a checkpoint names the artifact of its trainer's component."""
+    jobs: dict[str, CommittedJob] = {}
+    for record in records:
+        job_id = record.training_job_id
+        if job_id is None:
+            continue
+        known = jobs.get(job_id, CommittedJob())
+        request = (record.metrics or {}).get("training_request")
+        request_id = request.get("id") if isinstance(request, Mapping) else None
+        artifact_ids = record.artifact_ids if record.checkpoint else None
+        artifact_id = None
+        if artifact_ids:
+            artifact_id = artifact_ids[record.component] if record.component else next(iter(artifact_ids.values()))
+        jobs[job_id] = CommittedJob(
+            request_id if isinstance(request_id, str) and request_id else known.request_id,
+            artifact_id or known.artifact_id,
+        )
+    return jobs
+
+
+@dataclass(frozen=True)
 class ComponentTrainer:
     """One trainer and the snapshot component it evolves."""
 
@@ -157,6 +203,7 @@ class Trainer:
         root: ScenarioRoot | None = None,
         algorithm_state: Mapping[str, Any] | None = None,
         report_type: type[Report] | None = None,
+        admitted_report_type: type[Report] | None = None,
         experiment_logger: ExperimentLogger | None = None,
         training_mode: str = "auto",
         task_storage: TaskStorage | None = None,
@@ -174,11 +221,16 @@ class Trainer:
         ``job_samples``: the stage config's value, or the stage's own default,
         and the stage checks its own size rules. A trainer that trains with no
         ``job_samples`` is a ``PluginConfigError``.
+        ``pipeline_factory`` builds the pipeline from the context, which holds no store. The trainer then gives the
+        pipeline ``task_storage`` and ``samples`` (``TrainingPipeline.use_stores``), so a factory that opens a store
+        builds its pipeline with the same stores.
         ``task_reads`` opens the reads of the task stores that the stages read, such as the data service's
         (``reef.storage.scenario.data_service.ServiceTaskReads``); None reads them through ``task_storage``.
         ``record_reader`` reads records again for the stages, such as ``reef.samples.service.records.ServiceRecordReader``;
         None reads them from the trainer's stores (``TrainerRecords``). ``sample_listing``
         lists the scenario's samples for the stages, such as the data service's; None lists them through ``samples``.
+        ``admitted_report_type`` is the contract that the scenario's ingress admits, when several trainers share one
+        scenario and it is wider than ``report_type`` (``PipelineContext.admitted_report_type``).
         ``job_parameters`` is the parameters of each job of ``job_loop``, by
         the kind of its samples (``PipelineContext.job_parameters``); the
         pipeline's stage gives them with each job's data. ``None`` gives
@@ -202,12 +254,12 @@ class Trainer:
             PipelineContext(
                 scenario=scenario,
                 report_type=report_type,
+                admitted_report_type=admitted_report_type,
                 experiment_logger=(experiment_logger if experiment_logger is not None else NullExperimentLogger()),
                 training_mode=training_mode,
-                task_storage=task_storage,
-                task_reads=task_reads,
-                sample_listing=sample_listing,
-                samples=samples,
+                task_reads=task_storage if task_reads is None else task_reads,
+                sample_listing=sample_listing if sample_listing is not None or samples is None else samples.store,
+                trainer="" if samples is None else samples.trainer,
                 # None gives every kind empty parameters: the training component's own defaults.
                 job_parameters={kind: {} for kind in SAMPLE_KINDS} if job_parameters is None else job_parameters,
                 # A stage can read again a record that the trainer gives from these stores (push_retained), instead of
@@ -215,14 +267,15 @@ class Trainer:
                 records=stored_records if record_reader is None or stored_records is None else record_reader,
             )
         )
+        # Control writes the stores; the recipe reads only through the context.
+        pipeline.use_stores(PipelineStores(task_storage, samples))
         if pipeline.training_mode != training_mode:
             pipeline.close()
             raise ValueError("pipeline_factory must preserve the requested training_mode")
-        stage = pipeline.jobs
-        if trains and stage.job_samples is None:
+        if trains and pipeline.facts.job_samples is None:
             pipeline.close()
             raise PluginConfigError(
-                f"{type(stage).__name__} has no job_samples: set recipe.jobs.job-samples, "
+                "the recipe's jobs class has no job_samples: set recipe.jobs.job-samples, "
                 "the fewest samples one training job trains"
             )
         try:
@@ -273,7 +326,7 @@ class Trainer:
         self._job_loop = job_loop
         #: The fewest samples one job trains: automatic job data holds at least this many. None when the
         #: trainer trains nothing (it reads every record and is never ready).
-        self.job_samples = pipeline.jobs.job_samples if self.trains else None
+        self.job_samples = pipeline.facts.job_samples if self.trains else None
         self._state = dict(state)
         self._data_offset = 0
         self._data_sequence = 0
@@ -289,6 +342,9 @@ class Trainer:
         #: durable commit of a job's end and the pipeline reading it, so a new pipeline with no running job reads the
         #: last end again.
         self.job_ends_read = 0
+        #: What the trainer's commit history says of its jobs, as the record selection last read it
+        #: (``read_commits``); empty before the first read.
+        self.committed_jobs: Mapping[str, CommittedJob] = {}
         if job_loop is not None:
             restored = JobLoopState.from_dict(self._state)
             self.job_ends_read = restored.finished_jobs - (not restored.jobs and restored.last_job is not None)
@@ -351,6 +407,54 @@ class Trainer:
         with self._lock:
             self._pipeline.set_training_mode(training_mode)
 
+    def give_command(self, command: str, arguments: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+        """Give the recipe a client's command, in order with the record push and the job data reservation
+        (``TrainingPipeline.give_command``), and return the recipe's status after it (``RecipeAlgorithm.status``)."""
+        with self._lock:
+            self._pipeline.give_command(command, arguments)
+            return self._pipeline.recipe.status()
+
+    def apply_recipe_command(self, item: WorkItem) -> RecipeCommandResult:
+        """Apply a new command after the dispatcher checked the original journal for a receipt."""
+        command = RECIPE_COMMAND.payload_of(item)
+        with self._lock:
+            transitions = self._pipeline.transitions
+            if transitions is None:
+                return RecipeCommandResult(0, error="the trainer has no durable procedure")
+            if transitions.restoring and transitions.same_mount:
+                # A release without the journal could have advanced this mount. Restore the runner
+                # and publish its current state before a command can use the retained revision.
+                self._pipeline.give(TimePassed(time.time()))
+            version = transitions.version
+            if (
+                not transitions.same_mount
+                or transitions.journal.digest != command.expected_recipe_sha256
+                or version != command.expected_version
+            ):
+                return RecipeCommandResult(version, error="the mounted recipe or procedure version changed")
+            arguments = dict(command.arguments)
+            if command.command == "run":
+                digest = arguments.pop("expected_recipe_sha256", command.expected_recipe_sha256)
+                if digest != command.expected_recipe_sha256:
+                    return RecipeCommandResult(version, error="expected_recipe_sha256 must match the mounted recipe")
+            transitions.reply = None
+            try:
+                self._pipeline.give_command(command.command, arguments, item=item)
+            except ValueError as exc:
+                if transitions.invalid:
+                    raise
+                return RecipeCommandResult(version, error=str(exc) or "invalid recipe command")
+            if transitions.reply is None:
+                raise RuntimeError("no receipt after a queued recipe command")
+            return transitions.reply
+
+    def read_recipe_run(
+        self, run_id: str | None = None, *, request_id: str | None = None
+    ) -> dict[str, JsonValue] | None:
+        """Return the public tree matching the invocation ID or manual request ID on this trainer."""
+        with self._lock:
+            return read_run_summary(self._pipeline.queries, run_id, request_id=request_id)
+
     def consumed_among(self, ids: Iterable[str]) -> frozenset[str]:
         """The IDs among ``ids`` that a commit of this trainer consumed, or that its recovery read as consumed."""
         with self._lock:
@@ -382,11 +486,6 @@ class Trainer:
         of the scenario accepts them.
         """
         return self._pipeline.accepts_imported_tasks
-
-    def admit_reports_of(self, report_type: type[Report] | None) -> None:
-        """Name the contract the scenario's ingress admits, when several trainers share one scenario."""
-        with self._lock:
-            self._pipeline.admit_reports_of(report_type)
 
     @property
     def job_loop(self) -> JobLoop | None:
@@ -466,7 +565,7 @@ class Trainer:
         """The job data directory that the pipeline wrote for the reserved data, or None when that data holds its
         own samples. The job loop submits the job with it and writes no directory again."""
         data = self.pending_job_data
-        if data is None or data.written_samples is None:
+        if not isinstance(data, StoredJobData):
             return None
         return self._pipeline.pending_directory
 
@@ -564,7 +663,11 @@ class Trainer:
                 self._pipeline.push(item, link)
 
     def produce_samples(
-        self, selection: Selection | None = None, served: ServedArtifacts | None = None
+        self,
+        selection: Selection | None = None,
+        served: ServedArtifacts | None = None,
+        *,
+        history: Sequence[CommitRecord] = (),
     ) -> ProducedSamples:
         """Read the job ends of this trainer's state, judge the stored samples against ``served``
         (``TrainingPipeline.mark_stale``; nothing is stale without it), then push every record that arrived since the last
@@ -572,7 +675,8 @@ class Trainer:
         Return whether the trainer received new input (samples, requests, or a new judgment), whether background
         work of the pipeline still runs, and when a set that waits for time alone is due, so the record selection comes
         back. ``selection`` gets the counts so far after each page of records and after the stage runs, and names the
-        task in the samples that the step stores."""
+        task in the samples that the step stores. For a procedure, ``history`` supplies the trainer's commits in
+        order, so a late acknowledgement can still find the end of its request."""
         with self._lock:
             if not self.trains:
                 return ProducedSamples(changed=False, background=False)
@@ -600,6 +704,8 @@ class Trainer:
                 try:
                     first_sequence = self.read_records(report)
                     stored = self._pipeline.produce()
+                    if history and self._pipeline.has_procedure:
+                        self.reconcile_training(history)
                 finally:
                     self._pipeline.selection_task = None
                 report()
@@ -620,11 +726,60 @@ class Trainer:
                 record_sequences=None if first_sequence is None else (first_sequence, self._data_sequence),
             )
 
-    def read_commits(self, records: Iterable[CommitRecord]) -> None:
+    def reconcile_training(self, history: Sequence[CommitRecord]) -> None:
+        """Finish an acknowledged training step whose terminal commit the runner missed.
+
+        A job can end before the pipeline reads its request ID, including on recovery. A cancelled request can
+        commit without a job. Answer only the outstanding call, so the samples stage sees each job end once.
+        The caller holds the trainer lock and has read the job IDs and artifacts of this history.
+        """
+        stored = self._pipeline.read_state(self._pipeline.run_key)
+        if not isinstance(stored, Mapping):
+            return
+        for run in RunState.from_json(stored).attempts():
+            self.reconcile_attempt(run, history)
+
+    def reconcile_attempt(self, run: RunState, history: Sequence[CommitRecord]) -> None:
+        """Match a single acknowledged training attempt to its terminal commit."""
+        request_id = run.request_id
+        if run.status != "running" or request_id is None:
+            return
+        for record in reversed(history):
+            metrics = record.metrics or {}
+            if record.training_job_id is None:
+                request = metrics.get("training_request")
+                if (
+                    isinstance(request, Mapping)
+                    and request.get("id") == request_id
+                    and metrics.get("skipped") == "request failed"
+                ):
+                    self._pipeline.give(
+                        CallFinished(
+                            call_id_for(self._pipeline.run_key, run),
+                            error=str(metrics["error"]),
+                            request_id=request_id,
+                        )
+                    )
+                    return
+                continue
+            job = self.committed_jobs.get(record.training_job_id)
+            if job is None or job.request_id != request_id:
+                continue
+            state = JobLoopState.from_dict(record.algorithm_state or {})
+            if state.last_job is not None and state.last_job.job_id == record.training_job_id:
+                self._pipeline.give(
+                    training_end(call_id_for(self._pipeline.run_key, run), request_id, state.last_job, job.artifact_id)
+                )
+            return
+
+    def read_commits(self, records: Iterable[CommitRecord], jobs: Mapping[str, CommittedJob] | None = None) -> None:
         """Read ``records``, this trainer's newer training commits in commit number order: give the pipeline each job end that
-        it has not read, and hold the record IDs that they name. The record selection calls it
-        (``Scenario.produce_samples``)."""
+        it has not read, and hold the record IDs that they name. ``jobs`` is what the trainer's whole commit history
+        says of its jobs (``committed_jobs``): the pipeline gets the request and the artifact of each job with its
+        end. The record selection calls it (``Scenario.produce_samples``)."""
         with self._lock:
+            if jobs is not None:
+                self.committed_jobs = jobs
             for record in records:
                 self.read_job_end(JobLoopState.from_dict(record.algorithm_state or {}))
                 self.consumed_record_ids.update(record.consumed_ids)
@@ -634,7 +789,8 @@ class Trainer:
         """Give the pipeline ``state``'s last job end unless it has read that end. The caller holds the lock."""
         if state.finished_jobs > self.job_ends_read and state.last_job is not None:
             self.job_ends_read = state.finished_jobs
-            self._pipeline.job_ended(state.last_job)
+            job = self.committed_jobs.get(state.last_job.job_id, CommittedJob())
+            self._pipeline.job_ended(state.last_job, job.request_id, job.artifact_id)
 
     def read_new_records(self) -> None:
         """Move the record cursor of a trainer that trains nothing past the new records, which its pipeline ends. The
@@ -755,7 +911,7 @@ class Trainer:
             failure = None if data.request is None else self._pipeline.request_failure(data.request.id)
             if data.request is not None and failure is not None:
                 # Committed without a job: the failed request is consumed alone and the catalog row names why.
-                result = self.skip_failed_request(data, data.request, failure)
+                result = self.skip_failed_request(data, data.request.id, failure)
             else:
                 try:
                     result = (
@@ -804,14 +960,14 @@ class Trainer:
         data = self.reserve_job()
         return None if data is None else self.submit_job(data, train_from_artifact_id=train_from_artifact_id)
 
-    def skip_failed_request(self, data: JobData, request: TrainingRequest, error: str) -> TrainingCommit:
+    def skip_failed_request(self, data: JobData, request_id: str, error: str) -> TrainingCommit:
         """Consume the request alone; the samples of its job data stay untrained."""
         with self._lock:
             pending = self.pending_commit
             if not isinstance(pending, JobDataReservation) or pending.data_id != data.data_id:
                 raise RuntimeError("trainer reservation changed while its request was being skipped")
             self._pipeline.release_job_data(data.data_id)
-            self.pending_commit = replace(pending, consumed_ids=self._pipeline.discard_request(request.id))
+            self.pending_commit = replace(pending, consumed_ids=self._pipeline.discard_request(request_id))
         return TrainingCommit(dict(self._state), {"skipped": "request failed", "error": error})
 
     def reserve_job_data(self, automatic_jobs: bool = True) -> JobData | None:
@@ -888,6 +1044,7 @@ class Trainer:
                 metrics=metrics or None,
                 training_job_id=result.training_job_id,
                 train_from=result.train_from,
+                isolated=result.isolated,
             )
             self.pending_commit = replace(pending, prepared_commit=prepared)
             return prepared

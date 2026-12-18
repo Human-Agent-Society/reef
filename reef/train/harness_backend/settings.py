@@ -44,7 +44,7 @@ class HarnessDeploymentSettings(Settings):
     ``sandbox.harness-runs`` (``reef.execution.sandbox.config.build_executor``) and ``sandbox.harness-agent``
     (``None`` for its default), which the server sets after it parses the section. ``inference_url`` is the server's
     own setting (``ServiceSettings.harness_inference_url``), which the server reads before this section.
-    Purpose: the server parses it from the deployment (``reef.api.assembly.server``); the harness training
+    Purpose: the server parses it from the deployment (``reef.deploy.server.startup``); the harness training
     component builds itself from it, and a harness recipe checks its seed tree against ``adapter``.
     """
 
@@ -272,10 +272,15 @@ class HarnessJobSettings:
             raise ValueError("harness.offline must be true or false")
 
     def to_json(self) -> dict[str, Any]:
-        """The settings as the JSON object of a job's ``harness`` parameter."""
+        """The settings as the JSON object of a job's ``harness`` parameter. ``evaluation`` has
+        ``min_scored_share`` only when it is above 0."""
+        evaluation = json.loads(json.dumps(dataclasses.asdict(self.evaluation), default=list))
+        # A share of 0 is the default, so the JSON leaves it out, and a Reef without the setting reads the job.
+        if not self.evaluation.min_scored_share:
+            evaluation.pop("min_scored_share")
         return {
             "method": self.method if isinstance(self.method, str) else dict(self.method),
-            "evaluation": json.loads(json.dumps(dataclasses.asdict(self.evaluation), default=list)),
+            "evaluation": evaluation,
             "limits": dataclasses.asdict(self.limits),
             "evaluation_class": self.evaluation_class,
             "offline": self.offline,

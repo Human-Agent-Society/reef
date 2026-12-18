@@ -52,7 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from reef.core.errors import ReefError
+from reef.core.errors import MissingResourceError, ReefError
 from reef.core.job_data import FILES_DIGEST_PATTERN, TaskFiles
 from reef.core.plugins import NoSettings, Plugin
 
@@ -80,7 +80,7 @@ class TaskConflictError(TaskStoreError):
     """A task name is already published with different files or in the other split."""
 
 
-class TaskFilesNotFoundError(TaskStoreError):
+class TaskFilesNotFoundError(TaskStoreError, MissingResourceError):
     """A partition of the task file store holds no complete task directory of a digest and a name."""
 
 
@@ -364,6 +364,14 @@ class TaskStore(TaskStoreReads):
 
         A job data directory names a task by it. The call does not check that the store holds the digest.
         """
+
+
+def check_task_store_name(name: str) -> None:
+    """Reject the private command journal, including a component's journal, in recipe and client reads."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("a task store name must be a non-empty string")
+    if name.rsplit("/", 1)[-1] == "recipe-journal":
+        raise TaskStoreError("this store name is reserved for Control")
 
 
 class TaskReads(ABC):
@@ -837,6 +845,7 @@ __all__ = [
     "TaskStore",
     "TaskStoreError",
     "TaskStoreReads",
+    "check_task_store_name",
     "files_digest",
     "task_directory_digest",
     "task_file_order",

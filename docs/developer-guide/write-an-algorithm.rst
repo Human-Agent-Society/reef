@@ -1,26 +1,32 @@
 Write an algorithm
 ==================
 
-An algorithm trains each job of a recipe
-(`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__): it decides what the job trains, and gives the loss
-of each optimizer step. An algorithm belongs to its training backend, not to a recipe. An algorithm that Reef ships is
-a built-in of the backend, and a recipe names it by its name. This page shows the smallest algorithm and its test,
-where to put a built-in algorithm, then each member of the base classes.
+A recipe chooses which runs to train on. A weight algorithm decides how those runs affect the model.
+Here you will use the score of each run as its advantage in Tinker's importance-sampling loss.
 
-- **You will:** write an algorithm class, name it in a recipe, and test it without a GPU.
-- **You need:** a recipe (`Write a recipe <write-a-recipe.rst>`__). To train: a deployment with the class's
-  ``training.backend``, and on Slime the `GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__.
+Start with a `development checkout <../contributing/development.rst#setup>`__ and the
+`minimal recipe <write-a-recipe.rst>`__. The local test needs no GPU.
+To train a model, use a deployment with the matching `training backend <../reference/configuration-training.rst>`__.
 
-Control sends each job to the training service with its *job parameters*: values for the training backend, such as
-``objective``. The ``objective`` parameter names the job's algorithm: a built-in name such as ``sft``, or a reference
-``package.module:Class``. Control sets it from the recipe's attribute ``algorithm``.
+Your algorithm reads `JobData <../reference/python-protocols.rst#training>`__ from ``reef.protocol.training``.
+It returns a ``TrainingSignal`` from ``reef.train.objectives``. Each advantage must correspond to the
+trajectory at the same position in the job. The backend runs the loss at each optimizer step.
+
+To edit prompts, skills or tools, use a `harness algorithm <../user-guide/recipes/recipe-classes.rst#harness-algorithm>`__.
 
 The smallest algorithm
 ----------------------
 
-This class gives each run its score as the advantage. It subclasses ``ImportanceSamplingLoss``, Tinker's
-importance-sampling loss that Reef has, and writes only ``prepare_job``
-(`test_algorithm.py <../../tests/recipes/minimal/test_algorithm.py>`__):
+Run the `example test <../../tests/recipes/minimal/test_algorithm.py>`__ from the repository root.
+
+.. code:: bash
+
+   python -m pytest tests/recipes/minimal/test_algorithm.py -q
+
+Expect one passing test. It reports two runs with scores 0.5 and 1.0. The algorithm must return
+the advantages ``(0.5, 1.0)`` in that order and record one completed preparation in its state.
+
+Start with ``ImportanceSamplingLoss``. You can reuse its loss and override only ``prepare_job``.
 
 .. code:: python
 
@@ -32,8 +38,8 @@ importance-sampling loss that Reef has, and writes only ``prepare_job``
    import pytest
 
    from reef.control.recipe import WeightTrainingRecipe
-   from reef.core.job_data import JobData, trajectories
    from reef.core.trajectory.atif import trajectory_reward
+   from reef.protocol.training import JobData, trajectories
    from reef.samples import ReportSamples
    from reef.testing import OfflinePipeline
    from reef.train.objectives import TrainingSignal
@@ -67,14 +73,11 @@ The recipe names the class in its attribute ``algorithm``. Each job of the recip
        samples = ReportSamples
        algorithm = ScoredRuns
 
-The test loads the recipe as a mount does: from a recipe file, on a deployment file
-(``OfflinePipeline.from_deployment``, as in `Write the test <write-a-recipe.rst#write-the-test>`__). The recipe file
-names the recipe class by its reference and sets ``recipe.jobs.job-samples``. The deployment file is the Tinker
-example of ``minimal``, so the jobs are for the ``tinker`` backend, as ``ScoredRuns`` is. Use a deployment file of
-the backend that your class subclasses: ``tinker`` for ``TinkerAlgorithm``, ``slime`` for ``SlimeAlgorithm``.
+Use ``OfflinePipeline.from_deployment`` to load the recipe with the same settings it will use when mounted.
+Match the deployment to the base class. This example uses the Tinker deployment from ``minimal``.
+For a ``SlimeAlgorithm``, use a Slime deployment.
 
-The test sends two reported runs and reads the job and the algorithm's result for it, without a GPU. With the three
-blocks in one module, such as ``tests/recipes/<name>/test_algorithm.py``:
+Keep all three Python blocks in one module, such as ``tests/recipes/<name>/test_algorithm.py``.
 
 .. code:: python
 

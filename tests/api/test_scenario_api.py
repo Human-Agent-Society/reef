@@ -13,7 +13,6 @@ from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.api.app import create_app
 from reef.artifact import (
     ArtifactNotFoundError,
     ArtifactPublicationError,
@@ -24,6 +23,7 @@ from reef.artifact import (
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import DefaultStart
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe
 from reef.control.scenario.admission import ScenarioLimits
@@ -744,3 +744,22 @@ def test_a_control_instance_without_the_lease_fails_the_withdraw_step(tmp_path, 
     value.sweeper.sweep()
     assert cleanup_items(value, "delivery")[-1][0] == "finished"
     value.close()
+
+
+def test_public_request_decoders_preserve_receipts_and_item_names():
+    from reef.core.http import scenarios
+    from reef.core.http.records import request_identifier
+    from reef.inference.api.service import TrafficWeights
+
+    assert scenarios.TrafficWeights is TrafficWeights
+    assert scenarios.creation_fields({"name": " demo "}) == ("demo", None, None, None, True, None)
+    assert scenarios.artifact_import({"source": " uri "}) == ("source", "uri")
+    assert scenarios.artifact_import({"item": " opaque "}) == ("item", " opaque ")
+    with pytest.raises(scenarios.ScenarioRequestError, match="artifact_id or from model"):
+        scenarios.creation_fields({"name": "demo", "artifact_id": "a", "model": "m"})
+    with pytest.raises(ValueError, match="non-negative"):
+        scenarios.restore_commit({"commit_number": True})
+    assert scenarios.scenario_response("s", "o", {"main": "a"}, {})["artifact_id"] == "a"
+    assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"}, {})
+    with pytest.raises(ValueError, match="reserved"):
+        request_identifier({"agent_record_id": "training:1:s:recipe:1:r"}, training=True)

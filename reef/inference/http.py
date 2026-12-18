@@ -25,7 +25,8 @@ from reef_client.provider_protocol import provider_headers
 from reef.artifact.artifact import Artifact
 from reef.core.config import config_option
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
-from reef.core.served_models import ServedArtifact
+from reef.core.http.wire import ARTIFACT_HEADER, SERVED_MODEL_HEADER
+from reef.core.serving import ServedArtifact
 from reef.inference.interfaces import (
     FULL_WEIGHT_NAME_PREFIX,
     ConnectionUse,
@@ -55,10 +56,6 @@ HOP_BY_HOP_HEADERS = frozenset(
 
 #: Provider API dialects the proxy can describe to the training side.
 PROVIDER_APIS = ("openai", "responses", "anthropic")
-
-#: The request header with the engine-side name of the weights that a request selects. A remote inference
-#: component that keeps each request on its weights admits the request only while it serves that name.
-SERVED_MODEL_HEADER = "x-reef-served-model"
 
 #: The ``error.metadata.limit_source`` of OpenRouter's temporary limit on the requests of a key in flight.
 OPENROUTER_IN_FLIGHT_LIMIT = "openrouter_in_flight_budget"
@@ -165,7 +162,7 @@ def artifact_identity_headers(artifact: InferenceArtifact) -> dict[str, str]:
     carries ``served_model`` when that is a full-weight or adapter name that Reef gave the engines; a provider's
     own model name stays in the request body only.
     """
-    headers = {"x-reef-artifact-id": artifact.artifact_id}
+    headers = {ARTIFACT_HEADER: artifact.artifact_id}
     if artifact.served_model is not None and artifact.served_model.startswith(
         (FULL_WEIGHT_NAME_PREFIX, ADAPTER_NAME_PREFIX)
     ):

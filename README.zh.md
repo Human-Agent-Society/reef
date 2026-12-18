@@ -121,7 +121,7 @@ curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
 
 | 步骤 | 说明 | 对应模块 |
 |---|---|---|
-| **1&nbsp;·&nbsp;Inference** | 响应 Agent 请求，记录每次调用及其反馈。 | [`api/`](reef/api) — Agent 请求与交互记录<br>[`inference/`](reef/inference) — 推理与 artifact 更新 |
+| **1&nbsp;·&nbsp;Inference** | 响应 Agent 请求，记录每次调用及其反馈。 | [`inference/api/`](reef/inference/api) — 模型请求与流式响应<br>[`control/api/`](reef/control/api) — 交互记录<br>[`inference/`](reef/inference) — 推理与 artifact 更新 |
 | **2&nbsp;·&nbsp;Sample** | 将 report 及其引用的调用变成训练样本。 | [`storage/scenario/records.py`](reef/storage/scenario/records.py) — 已存储的交互与反馈<br>[`samples/`](reef/samples) — 反馈匹配、条件判定与样本生成 |
 | **3&nbsp;·&nbsp;Train** | 用样本训练新的权重或新的 harness。 | [`control/recipe/`](reef/control/recipe) — recipe 接入<br>[`train/`](reef/train) — 训练管线、训练任务数据（job data）与训练任务 |
 | **4&nbsp;·&nbsp;Evaluate** | 决定新版本是否上线，并保留每个版本。 | [`evaluation/`](reef/evaluation) — 候选评估<br>[`artifact/`](reef/artifact) — 版本历史与 snapshot 组件 |
@@ -221,9 +221,10 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 - 权重算法需要 GPU 训练栈或 Tinker，harness 方法只需要一个模型端点。
 - recipe 和示例位于本仓库的 [`recipes/`](recipes/) cookbook 中，不随 wheel 发布。
   [完整目录](https://reefinfra.ai/docs/user-guide/recipes/)列出了全部 recipe 和算法，包括 beta 版本。
-- 如需编写 recipe，请从 [`recipes/minimal/`](recipes/minimal/) 开始，并阅读
-  [编写 recipe](docs/developer-guide/write-a-recipe.rst)。新的训练算法放在其后端中：请阅读
-  [编写算法](docs/developer-guide/write-an-algorithm.rst)。
+- 从 [Python 协议](docs/reference/python-protocols.rst)开始，无需启动服务即可试用 `reef.protocol`。
+  你可以基于 [`recipes/minimal/`](recipes/minimal/) [编写 recipe](docs/developer-guide/write-a-recipe.rst)、
+  [编写算法](docs/developer-guide/write-an-algorithm.rst)，或
+  [用 recipe 程序串联多个训练任务](docs/user-guide/recipes/recipe-programs.rst)。
 
 **Recipes**
 

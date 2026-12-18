@@ -10,6 +10,8 @@ tests/contributing/test_example_executor_configs.py
 tests/contributing/test_http_api_docs.py
 tests/contributing/test_python_design_policy.py
 tests/contributing/test_python_statement_policy.py
+tests/control/test_harness_sync_messages.py
+tests/control/test_scenario_delete_messages.py
 tests/core/test_plugins.py
 tests/core/test_policy_tensors.py
 tests/core/test_reef_core_package.py
@@ -89,6 +91,7 @@ tests/samples/test_scored_rollout_samples.py
 tests/control/recipe/test_composite_recipe.py
 tests/control/recipe/test_generated_tasks.py
 tests/control/recipe/test_recipe_config_fields.py
+tests/control/recipe/test_recipe_protocol.py
 tests/control/recipe/test_recipe_runtime_model.py
 tests/control/recipe/test_reef_interface_inheritance.py
 tests/control/recipe/test_reef_recipes.py
@@ -104,6 +107,7 @@ tests/deploy/test_parallel_process_startup.py
 tests/deploy/test_process_executor_ray.py
 tests/deploy/test_process_executors.py
 tests/deploy/test_provider_startup.py
+tests/deploy/test_queue_transport.py
 tests/deploy/test_recipe_deployment.py
 tests/deploy/test_recipe_source_root.py
 tests/deploy/test_service_config_arguments.py
@@ -140,10 +144,15 @@ tests/api/test_async_pipeline_core.py
 tests/api/test_auth.py
 tests/api/test_client_agent_record_id.py
 tests/api/test_console_cors.py
+tests/api/test_domain_records.py
+tests/api/test_domain_results.py
 tests/api/test_error_translation.py
 tests/api/test_learning_inspection.py
 tests/api/test_manual_training.py
 tests/api/test_multi_scenario_training.py
+tests/api/test_queue_messages.py
+tests/api/test_queue_serving.py
+tests/api/test_queue_transport.py
 tests/api/test_record_import.py
 tests/api/test_record_import_cli.py
 tests/api/test_record_retention.py
@@ -162,6 +171,7 @@ tests/api/test_scenario_api.py
 tests/api/test_step_record_history.py
 tests/api/test_train_admission.py
 tests/api/test_training_backends.py
+tests/api/test_training_request_payload.py
 tests/api/test_training_server.py
 tests/control/test_activate_snapshot.py
 tests/control/test_commit_history.py
@@ -196,7 +206,11 @@ tests/slime_backend/test_slime_objectives.py
 tests/slime_backend/test_slime_schedule.py
 tests/slime_backend/test_teacher_engine.py
 tests/slime_backend/test_tttd_algorithm.py
+tests/storage/test_data_queue_messages.py
 tests/storage/test_postgres_records.py
+tests/storage/test_queue_contracts.py
+tests/storage/test_remote_work_queue.py
+tests/storage/test_serving_contracts.py
 tests/storage/test_sqlite_database.py
 tests/storage/test_scenario_store.py
 tests/tinker_backend/test_tinker_backend.py
@@ -210,6 +224,7 @@ tests/train/test_distill_stage.py
 tests/train/test_entropic_advantages.py
 tests/train/test_harness_backend.py
 tests/train/test_harness_evolve_stages.py
+tests/train/test_job_messages.py
 tests/train/test_record_stage.py
 tests/train/test_record_stage_job_data_parity.py
 tests/train/test_reef_trainer_contracts.py

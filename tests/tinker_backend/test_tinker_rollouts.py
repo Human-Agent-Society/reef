@@ -18,7 +18,13 @@ from reef.core.trajectory.atif import trajectory_reward
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingJob
-from reef.train.task_rollouts import ChatEndpoint, RolloutTokens, TaskJobRollouts, run_train_tasks
+from reef.train.task_rollouts import (
+    ChatEndpoint,
+    RolloutTokens,
+    TaskJobRollouts,
+    TooManyRolloutsFailedError,
+    run_train_tasks,
+)
 from reef.train.tinker_backend import component as component_module
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.client import SingleModelClients, TinkerClient
@@ -118,12 +124,38 @@ def test_a_rollout_samples_each_task_on_the_start_sampler_and_groups_its_samples
         {"task": "broken", "scores": ["failed", "failed"]},
         {"task": "unscored", "scores": ["failed", "failed"]},
     ]
-    assert rollouts.metrics()["removed_rollouts"] == 4
+    metrics = rollouts.metrics()
+    assert (metrics["removed_rollouts"], metrics["failed_rollouts"], metrics["scored_share"]) == (4, 4, 0.5)
     training = rollouts.samples[0].training
     assert (training["tokens"], training["rollout_log_probs"]) == ([1, 2, 3, 7, 8], [-0.1, -0.2])
     # Every call sampled the job's start, so the sample names it as the policy that produced its tokens.
     assert training["artifact_id"] == "tinker://start"
     assert trajectory_reward(rollouts.samples[0]) == 1.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("limit", "fails"), [(None, False), (0.5, False), (1 / 3, False), (0.25, True)])
+def test_a_task_job_fails_when_more_rollouts_fail_than_its_limit_allows(tmp_path, limit, fails):
+    # The sandbox of "broken" does not start, so 2 of the 6 rollouts fail: a third, which a limit of a third allows.
+    tasks = tuple(harbor_task(tmp_path, name) for name in ("add", "sort", "broken"))
+    settings = rollout_settings({"rollout": {**ROLLOUT, "max_failed_fraction": limit}})
+    lab = AgentLab({"add": 1.0, "sort": 0.0}, failing=frozenset({"broken"}))
+
+    def run() -> TaskJobRollouts:
+        chat = SamplerChat(Sampler(), None, model=MODEL, runtime_load_id="tinker:start", topk_logprobs=0)
+        return run_train_tasks(tasks, settings, chat, model=MODEL, work_dir=tmp_path / "work", start="s", lab=lab)
+
+    if fails:
+        with pytest.raises(TooManyRolloutsFailedError) as refused:
+            run()
+        # The error names no rollout's error, which belongs to the task "broken" only.
+        assert str(refused.value) == "too many rollouts failed: 2 of 6 (33%), over the limit of 25%"
+        # The job reports each task's rewards, so the tasks whose rollouts have a score keep them; it trained nothing.
+        metrics = refused.value.metrics
+        assert metrics["rollout_rewards"] == {"add": [1.0, 1.0], "sort": [0.0, 0.0], "broken": []}
+        assert not metrics.keys() & {"rollout_samples", "rollout_tokens", "rollout_trained_tokens"}
+    else:
+        assert run().metrics()["failed_rollouts"] == 2
 
 
 class StreamingAgentLab(AgentLab):
@@ -356,6 +388,8 @@ def test_the_sampler_chat_answers_a_bad_request_and_a_sampler_failure_with_their
         (None, "needs the rollout parameter"),
         ({"rollouts_per_task": 1}, "rollouts_per_task must be an int of at least 2"),
         ({"rollouts_per_task": 2, "concurrency": 0}, "concurrency must be an int of at least 1"),
+        ({"rollouts_per_task": 2, "max_failed_fraction": 1}, "max_failed_fraction must be a number between 0 and 1"),
+        ({"rollouts_per_task": 2, "max_failed_fraction": True}, "max_failed_fraction must be a number between"),
         ({"rollouts_per_task": 2, "provider": "docker"}, r"takes no \['provider'\]"),
         ({}, "incomplete"),
     ],

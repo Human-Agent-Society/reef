@@ -60,12 +60,10 @@ ORPHAN_WAITING_S = 180.0
 ORPHAN_BUILDING_GRACE_S = 4500.0
 #: The HTTP statuses of an AgentENV API that is busy, down or overloaded for a while: a later request can pass. Each
 #: AgentENV worker runs a fixed number of builds at once, and refuses another with 429 ("node concurrent build limit
-#: reached; retry later"). A 503 of ``aenv build`` with ``LAYER_CAPACITY_REFUSAL`` is not transient.
+#: reached; retry later"). A 503 with ``DEFERRED_EXIT_CODE`` is not transient.
 TRANSIENT_STATUSES = (429, 502, 503, 504)
-#: The body of the HTTP 503 that the proxy in front of an AgentENV deployment gives to the start of a new template
-#: build while the deployment's layer storage is full. The request reached no worker. The deployment starts no new
-#: build until its layer storage is free again, which can take longer than the build's deadline.
-LAYER_CAPACITY_REFUSAL = "New template builds wait for managed layer storage. Retry later."
+#: A final HTTP 503 with this exit status (``EX_TEMPFAIL``) signals a deferred build.
+DEFERRED_EXIT_CODE = 75
 #: The status that also counts as transient when a proxy in front of the AgentENV API answers it, with an HTML page.
 #: The API's own 500 has a JSON body and names a failure that a later request meets again, such as a full disk.
 PROXY_ERROR_STATUS = 500
@@ -126,8 +124,8 @@ class TransientBuildError(AgentEnvBuildError):
 class TemplateBuildDeferredError(AgentEnvBuildError):
     """``aenv build`` failed because the AgentENV deployment defers new template builds.
 
-    Values: those of ``AgentEnvBuildError`` for a build whose final error is ``HTTP 503: `` followed by
-    ``LAYER_CAPACITY_REFUSAL``. No value is a ``TransientBuildError``.
+    Values: those of ``AgentEnvBuildError`` for a build that exited with ``DEFERRED_EXIT_CODE`` and whose final error
+    is an HTTP 503. No value is a ``TransientBuildError``.
     Purpose: ``DockerfileBuild.run`` raises it. ``ensure_aenv_template``, ``build_image`` and the template build of
     ``KillOnTimeoutE2BEnvironment`` raise it at once and do not build again. So the caller of a build knows
     immediately that the deployment builds no template now.
@@ -337,7 +335,7 @@ class DockerfileBuild:
         message = f"aenv build of {self.alias} failed with exit code {process.returncode}: {tail}"
         # aenv prints its final error after the BuildKit output, which can contain its own HTTP errors.
         error = ("\n" + text).rpartition("\nError: ")[2]
-        if error.strip() == f"HTTP 503: {LAYER_CAPACITY_REFUSAL}":
+        if process.returncode == DEFERRED_EXIT_CODE and error.startswith("HTTP 503:"):
             raise TemplateBuildDeferredError(
                 f"the AgentENV deployment defers new template builds: {message}", template_id
             )
@@ -481,7 +479,6 @@ async def delete_orphan(templates: AgentEnvTemplates, alias: str, template_id: s
 __all__ = [
     "DOCKERFILE_BUILDS",
     "DOCKERFILE_BUILD_VARIABLE",
-    "LAYER_CAPACITY_REFUSAL",
     "AgentEnvBuildError",
     "AgentEnvTemplates",
     "AliasConflictError",

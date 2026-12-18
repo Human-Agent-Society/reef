@@ -34,10 +34,9 @@ from reef.artifact.artifact import Artifact
 from reef.core.errors import InferenceUnavailableError, InternalError, ReefError
 from reef.core.evaluation import ArtifactKind, PolicyModel
 from reef.core.plugins import Plugin
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import PHASES, ServedArtifact, StartupPhase
 from reef.core.values import JsonValue
 from reef.core.weight_layout import WeightFiles
-from reef.storage.coordination.served_models import PHASES, StartupPhase
 
 # -- Identities and errors ----------------------------------------------------
 
@@ -832,6 +831,13 @@ class InferenceRuntime(ABC):
         not take. Control calls it without opening the runtime. The default has the handler's fields only.
         """
         return self.inference_handler.serving_config(override)
+
+    def evaluation_serving_config(
+        self, artifact: Artifact, override: Mapping[str, JsonValue]
+    ) -> Mapping[str, JsonValue]:
+        """The serving fields to queue with each rollout of ``artifact``. Control calls this without opening an
+        engine. A runtime with settings for many artifacts can return only the fields this artifact uses."""
+        return override
 
     def apply_serving_config(self, scenario: str, override: Mapping[str, JsonValue]) -> None:
         """Make the engine fields of ``override``, which ``serving_config`` accepted, hold for ``scenario``: for the

@@ -290,13 +290,13 @@ def test_a_round_of_the_generated_task_recipe_runs_spade_end_to_end(tmp_path: Pa
     service = StandInGenerator(tmp_path / "tasks", refusals={1: "reply refused: no json"})
     generator = spade(tmp_path, service)
     session, samples = open_sample_store(tmp_path / "records", "spade")
-    context = PipelineContext("spade", task_storage=session.tasks, samples=samples.for_trainer(""))
+    context = PipelineContext("spade", task_reads=session.tasks, sample_listing=samples.for_trainer("").store)
     generation = GeneratedTaskSamples(
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    ).generation_runner(context.scenario, context.task_storage.open(TASK_STORE_NAME))
+    ).generation_runner(context.scenario, session.tasks.open(TASK_STORE_NAME))
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     saved_tasks = generation.task_store.tasks(split="train")
     for task in generated.tasks:

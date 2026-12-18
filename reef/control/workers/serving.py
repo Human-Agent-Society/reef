@@ -18,19 +18,11 @@ from reef.artifact.repository import Repository, RepositoryBackendFactory
 from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.live_objects import LiveObjects, scenario_components
 from reef.core.messages import EmptyMessage
-from reef.core.served_models import ACTIVE, CACHE_SECONDS, ServedArtifact
-from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
-from reef.inference.interfaces import InferenceOwnerLostError, InferenceRuntime
-from reef.inference.startup import (
-    STARTUP_FAILED_PREFIX,
-    StartupFailedError,
-    StartupReporter,
-    StartupStoppedError,
-    redeploying,
-    reporting_startup,
-    serving_work,
-)
-from reef.storage.coordination.served_models import (
+from reef.core.serving import ServedArtifact
+from reef.core.work.evaluation import EVALUATIONS_QUEUE, PREPARATION_PREFIX, candidate_rollout
+from reef.core.work.inference import (
+    ACTIVE,
+    CACHE_SECONDS,
     INFERENCE_OWNER_QUEUE,
     REPLACED,
     SERVE_ARTIFACT_KIND,
@@ -45,6 +37,19 @@ from reef.storage.coordination.served_models import (
     ServeRequest,
     ServeResult,
     StartupReport,
+)
+from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
+from reef.inference.interfaces import InferenceOwnerLostError, InferenceRuntime
+from reef.inference.startup import (
+    STARTUP_FAILED_PREFIX,
+    RequestingAttempt,
+    StartupFailedError,
+    StartupReporter,
+    StartupStoppedError,
+    redeploying,
+    reporting_startup,
+    serving_work,
+    stopping,
 )
 from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkItem, WorkLeaseLostError, WorkQueue
@@ -82,19 +87,29 @@ class QueueStartupReporter(StartupReporter):
     """Adds the startup reports of a serving work item to its progress, one progress entry each (RFC #1283).
 
     Values: ``queue`` holds ``item``, which ``worker_id`` holds; ``number`` is the next progress number. A failed write
-    is logged and lost.
+    leaves the number uncertain until the next report checks the same assignment.
 
     Purpose: ``ServingWorker.run_item`` makes one for each serving request, and binds the runtime's reports to it.
     """
 
     def __init__(self, queue: WorkQueue, item: WorkItem, worker_id: str) -> None:
         self.queue, self.item, self.worker_id = queue, item, worker_id
-        self.number = len(item.progress)
+        self.number: int | None = len(item.progress)
         self.lock = threading.Lock()
 
     def add(self, report: StartupReport) -> None:
         with self.lock:
             try:
+                if self.number is None:
+                    current = self.queue.read(self.item.queue, self.item.id)
+                    if (
+                        current is None
+                        or current.created_sequence != self.item.created_sequence
+                        or current.attempt_count != self.item.attempt_count
+                        or current.worker_id != self.worker_id
+                    ):
+                        return
+                    self.number = len(current.progress)
                 self.queue.append_progress(
                     self.item.queue,
                     self.item.id,
@@ -105,6 +120,8 @@ class QueueStartupReporter(StartupReporter):
                 )
                 self.number += 1
             except Exception:
+                # A lost reply can mean the write committed. Never reuse its number blindly.
+                self.number = None
                 logger.warning("could not report the startup of %s", self.item.id, exc_info=True)
 
 
@@ -345,6 +362,17 @@ class ServingWorker(QueueWorker):
         owner = self.owner
         if owner is None or owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost runtime ownership")
+        requester = None
+        if item.kind == SERVE_ARTIFACT_KIND and (rollout := candidate_rollout(item.id)) is not None:
+            rollout_id, attempt = rollout
+            requester = RequestingAttempt(self.queue, EVALUATIONS_QUEUE, rollout_id, item.scenario, attempt)
+            if requester.stopped():
+                raise ItemFailedError("the requesting rollout attempt ended")
+        elif item.kind == SERVE_ARTIFACT_KIND and item.id.startswith(PREPARATION_PREFIX):
+            # A cancel and immediate resume can replace this very item's lease before its next heartbeat.
+            requester = RequestingAttempt(self.queue, SERVING_QUEUE, item.id, item.scenario, item.attempt_count)
+            if requester.stopped():
+                raise WorkLeaseLostError("the evaluation start ended")
         with self.open_lock:
             if not self.opened:
                 self.open_runtime(runtime)
@@ -372,21 +400,41 @@ class ServingWorker(QueueWorker):
             return EmptyMessage().to_json()
         if item.kind == SERVE_ARTIFACT_KIND:
             candidate = SERVE_ARTIFACT_KIND_CONTRACT.payload_of(item)
-            # Each rollout of an evaluation asks for its candidate, and the items of one candidate run one at a time.
+            # Shared and legacy rollouts ask for their candidate one at a time.
             # A start that began after an item was made serves that item too, so the item gets its result at once.
-            key = (item.scenario, json.dumps(candidate.to_json(), sort_keys=True))
-            start = self.candidate_starts.get(key)
+            # A resumed preparation keeps its original creation time. Revalidate it with the runtime
+            # instead of returning an earlier endpoint, and keep the harness tree out of the cache.
+            key = (
+                None
+                if candidate.rollout_seed is not None
+                else (item.scenario, json.dumps(candidate.to_json(), sort_keys=True))
+            )
+            start = self.candidate_starts.get(key) if key is not None else None
             if start is not None and item.created_at < start[0]:
                 return start[1].to_json()
             began = time.time()
-            # Both leases belong to this start. The runtime polls them before each expensive startup step.
             try:
-                with serving_work(lease_lost, owner.lease_lost, redeploy=False):
+                with serving_work(
+                    lease_lost,
+                    owner.lease_lost,
+                    redeploy=False,
+                    requester=requester,
+                    evaluation=(item.scenario, candidate.evaluation_id) if candidate.evaluation_id else None,
+                ):
                     result = self.serve_artifact(item.scenario, candidate, runtime)
             except StartupStoppedError as error:
-                raise WorkLeaseLostError("the serve item ended while inference started its artifact") from error
+                if isinstance(error.__cause__, self.queue.unavailable_errors):
+                    raise
+                if requester is None or lease_lost.is_set() or owner.lease_lost.is_set():
+                    raise WorkLeaseLostError("the serve item ended while inference started its artifact") from error
+                raise ItemFailedError("the requesting rollout attempt ended") from error
             if lease_lost.is_set() or owner.lease_lost.is_set():
                 raise WorkLeaseLostError("the serving worker lost its lease")
+            if key is None:
+                return result.to_json()
+            # Distinct evaluation IDs cannot share a start report. Limit how many past starts this worker keeps.
+            if len(self.candidate_starts) >= 256:
+                self.candidate_starts.pop(next(iter(self.candidate_starts), key), None)
             self.candidate_starts[key] = (began, result)
             return result.to_json()
         selected = self.routes.current_request(item.scenario)
@@ -551,13 +599,19 @@ class ServingWorker(QueueWorker):
         self, scenario: str, candidate: ServeArtifactRequest, runtime: InferenceRuntime
     ) -> ServeArtifactResult:
         """Serve the artifact that ``candidate`` names for ``scenario``, with no route, and give its ``ServedArtifact``,
-        or None for a runtime with no address that another process can call. This worker is the only one that starts
-        engines, one item at a time, so a second item for a served artifact starts nothing."""
+        or None for a runtime with no address that another process can call. Starts for one server run in order.
+        Independent servers can start in different serving slots."""
         components = scenario_components(self.live)
         artifact = components.component_artifact(
             self.repository(scenario).select(candidate.selection), candidate.component
         )
-        # The newest request of the scenario carries the config that a person set last. The published config is
+        if stopping():
+            raise StartupStoppedError
+        if candidate.serving_config is not None:
+            return ServeArtifactResult(
+                runtime.serve_artifact(artifact, scenario=scenario, serving_config=candidate.serving_config)
+            )
+        # Older work has no snapshot. The published config is
         # older until that request publishes its routes, and an artifact's engine must not start with it. The config
         # goes to this call only: an evaluation does not change what serves the scenario.
         current = self.routes.current_request(scenario)

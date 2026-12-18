@@ -291,11 +291,12 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
     """
     job_component = None
     job_parameters = None
+    stages = recipe.stages()
     if isinstance(recipe, HarnessEvolutionRecipe):
         if live.harness_component is None:
             raise RecipeConfigError(
                 "harness evolution has no training component to run its jobs: the service builds one with "
-                "reef.api.assembly.server.with_harness_components"
+                "reef.deploy.server.startup.with_harness_components"
             )
         job_component = live.harness_component
         job_parameters = recipe.parameters_by_kind()
@@ -309,18 +310,25 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
             raise RecipeConfigError(f"{type(recipe).__name__} requires a training component")
         # A weight trainer's job size has no default: the recipe file sets recipe.jobs.job-samples.
         job_component = live.training_component
-        job_parameters = recipe.parameters_by_kind(live.training_facts.algorithm_backend)
+        backend = live.training_facts.algorithm_backend
+        job_parameters = recipe.parameters_by_kind(backend)
+        if stages.has_runs:
+            resources = live.training_facts.recipe_resources() if stages.runs is not None else {}
+            stages = replace(stages, algorithm_backend=backend, recipe_resources=resources)
     return TrainerSpec(
         name=recipe.name,
-        stages=recipe.stages(),
+        stages=stages,
         report_type=recipe.report_type,
-        training_mode=recipe.training_mode,
+        # A trainer without jobs accepts only auto. Its installed recipes can still evaluate and process.
+        training_mode="auto" if job_component is None and stages.has_runs else recipe.training_mode,
         job_parameters=job_parameters,
         component=recipe.trained_component,
         job_component=job_component,
         data_store=live.data_store,
         sample_queue=live.sample_queue,
         samples_in_process=live.samples_in_process,
+        recipe_calls=live.recipe_calls,
+        recipe_host=live.recipe_host,
     )
 
 
@@ -383,7 +391,7 @@ class RecipeLoader(ABC):
     scenario that mounts none.
 
     Purpose: the service assembly makes one from the deployment's settings
-    (``reef.api.assembly.server.DeploymentRecipes``), which loads a mounted recipe with the deployment's other
+    (``reef.deploy.server.startup.DeploymentRecipes``), which loads a mounted recipe with the deployment's other
     settings, such as its model path, so equal recipe objects give equal recipes. The scenario factory asks it for
     the recipe of each scenario (``ScenarioFactory.scenario_recipe``).
     """

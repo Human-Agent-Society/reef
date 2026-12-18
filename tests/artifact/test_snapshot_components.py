@@ -813,3 +813,19 @@ def test_two_readers_of_a_seedless_component_both_get_its_directory(tmp_path: Pa
         thread.join(timeout=10)
     assert [repr(error) for error in errors] == []
     assert artifact.component("weights").local_path == tmp_path / "snapshot" / "weights"
+
+
+def test_stored_snapshot_contract() -> None:
+    from reef.artifact.git_lfs import ArtifactManifest, manifest_metadata, manifest_parent
+    from reef.core.snapshot import SnapshotRef, decode_snapshot_ref
+
+    assert decode_snapshot_ref({"kind": "snapshot", "revision": "abc"}) == SnapshotRef("abc", None)
+    assert manifest_parent({}) is None
+    assert manifest_metadata({"source": {}}) == {}
+    assert ArtifactManifest.text(parent_revision=None, source={}, metadata={"artifact_id": "old"}) == (
+        '{\n  "metadata": {\n    "artifact_id": "old"\n  },\n  "parent_revision": null,\n  "source": {}\n}\n'
+    )
+    with pytest.raises(ValueError, match="metadata"):
+        manifest_metadata({"metadata": None})
+    with pytest.raises(TypeError, match="parent_revision"):
+        manifest_parent({"parent_revision": 1})

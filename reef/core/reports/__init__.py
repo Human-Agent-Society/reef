@@ -1,4 +1,4 @@
-"""Typed report contracts: the schema of the feedback a harness sends.
+"""Concrete reports and plugin resolution for the base class in ``reef.protocol.reports``.
 
 A report is the second thing a harness sends Reef, after the inference it
 refers to (``AgentRecord``); both live in ``core`` because the service

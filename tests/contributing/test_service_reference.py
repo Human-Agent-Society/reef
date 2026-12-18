@@ -1,18 +1,31 @@
 """The services reference is the output of its generator, and the contracts cover every service and every queue."""
 
+import ast
 import importlib
 import re
+from contextlib import closing
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
+import yaml
 
-from reef.api.contracts import QUEUES, SERVICES
+from reef.control.dispatcher import Dispatcher
+from reef.core.http.auth import QUEUE_ROUTES
+from reef.core.http.web import service_application
+from reef.core.messages import EmptyMessage, Message
+from reef.core.recipe_commands import RecipeCommand, RecipeCommandResult
+from reef.core.training_request import TrainingRequest
+from reef.core.work import catalog
+from reef.data.contracts import QUEUES, SERVICES
+from reef.data.resources import RESOURCES
+from reef.data.routes import register_internal_routes
 from reef.execution.workers import SERVICE_NAMES
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-#: A module-level queue contract: ``NAME = QueueContract(``.
-CONTRACT_DEFINITION = re.compile(r"^(?P<name>[A-Z][A-Z0-9_]*) = QueueContract\(", re.MULTILINE)
 
 
 @pytest.fixture
@@ -23,6 +36,7 @@ def reference(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 @pytest.mark.unit
 def test_the_page_is_the_generator_output(reference: ModuleType) -> None:
+    assert reference.HTTP_ROUTES.read_text(encoding="utf-8") == reference.http_routes(), f"run: {reference.COMMAND}"
     assert reference.PAGE.read_text(encoding="utf-8") == reference.render(), f"run: {reference.COMMAND}"
 
 
@@ -38,14 +52,47 @@ def test_there_is_one_contract_for_each_service_in_the_order_of_the_service_name
 
 @pytest.mark.unit
 def test_every_queue_contract_in_the_code_is_registered() -> None:
-    registered = {id(queue) for queue in QUEUES}
-    unregistered = []
+    assert QUEUES is catalog.QUEUES
+    assert tuple(catalog.CONTRACTS) == tuple(queue.name for queue in QUEUES)
+    assert all(catalog.CONTRACTS[queue.name] is queue for queue in QUEUES)
+    declared = []
     for path in sorted((REPO_ROOT / "reef").rglob("*.py")):
-        for match in CONTRACT_DEFINITION.finditer(path.read_text(encoding="utf-8")):
+        source = path.read_text(encoding="utf-8")
+        if "QueueContract" not in source:
+            continue
+        for node in ast.parse(source).body:
+            if not isinstance(node, ast.Assign | ast.AnnAssign) or not isinstance(node.value, ast.Call):
+                continue
+            constructor = node.value.func
+            if not (
+                (isinstance(constructor, ast.Name) and constructor.id == "QueueContract")
+                or (isinstance(constructor, ast.Attribute) and constructor.attr == "QueueContract")
+            ):
+                continue
+            assert path.is_relative_to(REPO_ROOT / "reef/core/work"), path
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            assert isinstance(target, ast.Name), path
             module = ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
-            if id(getattr(importlib.import_module(module), match["name"])) not in registered:
-                unregistered.append(f"{module}.{match['name']}")
-    assert unregistered == [], "add these to reef.api.contracts.QUEUES"
+            queue = vars(importlib.import_module(module))[target.id]
+            assert catalog.CONTRACTS.get(queue.name) is queue, f"{module}.{target.id}"
+            declared.append(queue.name)
+    assert sorted(declared) == sorted(catalog.CONTRACTS)
+
+
+@pytest.mark.unit
+def test_data_operations_cover_exactly_the_registered_kinds() -> None:
+    for queue in QUEUES:
+        for kind in queue.kinds:
+            for message in (kind.payload, kind.result, kind.progress):
+                assert issubclass(message, Message)
+                if message not in (EmptyMessage, RecipeCommand, RecipeCommandResult, TrainingRequest):
+                    assert message.__module__.startswith("reef.core.work."), (queue.name, kind.kind, message)
+        resource = RESOURCES[queue.name]
+        if resource.prefix:
+            assert not resource.operations
+            assert [kind.prefix for kind in queue.kinds] == [resource.prefix]
+        else:
+            assert sorted(resource.operations.values()) == sorted(kind.kind for kind in queue.kinds)
 
 
 @pytest.mark.unit
@@ -65,3 +112,25 @@ def test_the_services_diagram_names_every_queue_and_every_service() -> None:
     names = set(re.findall(r"[A-Za-z_-]+", words))
     missing = sorted({queue.name for queue in QUEUES} - names) + sorted(set(SERVICE_NAMES) - names)
     assert missing == [], f"the services diagram does not name {missing}"
+
+
+@pytest.mark.unit
+def test_runtime_openapi_covers_the_exact_authenticated_domain_routes() -> None:
+    """Every publicized verb and path has one handler and every internal route has one contract."""
+    directory = REPO_ROOT / "docs/reference/data-service-rest/runtime"
+    operations = [
+        (method.upper(), path)
+        for spec in directory.glob("*.yaml")
+        for path, item in yaml.safe_load(spec.read_text(encoding="utf-8"))["paths"].items()
+        for method in item
+        if method != "parameters"
+    ]
+    assert RESOURCES.keys() == {contract.name for contract in QUEUES}
+    assert len(set(operations)) == len(operations)
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        app = service_application("public")
+        register_internal_routes(
+            app, SQLWorkQueue(database), "example", {"control": "control-secret"}, dispatcher=Mock(spec=Dispatcher)
+        )
+        registered = {(route.method, route.resource.canonical) for route in app[QUEUE_ROUTES]}
+    assert set(operations) == registered

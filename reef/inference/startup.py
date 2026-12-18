@@ -22,10 +22,13 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 from reef.core.errors import InternalError
+from reef.core.serving import PHASES, StartupPhase
+from reef.core.work.inference import StartupReport
 from reef.inference.interfaces import StartupStep, StartupSteps
-from reef.storage.coordination.served_models import PHASES, StartupPhase, StartupReport
+from reef.storage.coordination.work_queue import WorkQueue
 
 #: The start of the error of a serving work item that failed with ``StartupFailedError``: the status gives the rest.
 STARTUP_FAILED_PREFIX = "startup failed: "
@@ -40,26 +43,80 @@ class StartupStoppedError(InternalError):
     """The runtime stopped serving work because ``stopping`` became true."""
 
 
-#: The stop events and the redeploy flag of the serving work that runs in this context (``serving_work``).
-WORK: ContextVar[tuple[tuple[threading.Event, ...], bool] | None] = ContextVar("reef_serving_work", default=None)
+@dataclass(frozen=True)
+class RequestingAttempt:
+    """The work attempt that needs a candidate. Its lease can end before the serving worker loses its own."""
+
+    queue: WorkQueue
+    queue_name: str
+    item_id: str
+    scenario: str
+    attempt: int
+
+    def stopped(self) -> bool:
+        found = self.queue.read_items(self.queue_name, [self.item_id], payload=False)
+        if not found:
+            return True
+        item = found[0]
+        return (
+            item.scenario != self.scenario
+            or item.state != "running"
+            or item.attempt_count != self.attempt
+            or item.lease_expires_at is None
+            or item.lease_expires_at < time.time()
+        )
+
+
+#: The stop events, redeploy flag and requesting attempt of this serving work.
+WORK: ContextVar[tuple[tuple[threading.Event, ...], bool, RequestingAttempt | None] | None] = ContextVar(
+    "reef_serving_work", default=None
+)
+
+
+EVALUATION: ContextVar[tuple[str, str] | None] = ContextVar("reef_serving_evaluation", default=None)
+
+
+def serving_evaluation() -> tuple[str, str] | None:
+    """The scenario and evaluation ID that requested this candidate start. None for a route or older work without an ID."""
+    return EVALUATION.get()
 
 
 @contextmanager
-def serving_work(stop: threading.Event, *additional_stops: threading.Event, redeploy: bool) -> Iterator[None]:
-    """In this block, ``stopping`` is true when any stop event is set, and ``redeploying`` returns ``redeploy``.
+def serving_work(
+    stop: threading.Event,
+    *additional_stops: threading.Event,
+    redeploy: bool,
+    evaluation: tuple[str, str] | None = None,
+    requester: RequestingAttempt | None = None,
+) -> Iterator[None]:
+    """In this block, ``stopping`` is true when a stop event is set or the requesting attempt ends.
+    ``redeploying`` returns ``redeploy``.
     A child thread sees these values when it runs in a copy of the context (``contextvars.copy_context``)."""
-    token = WORK.set(((stop, *additional_stops), redeploy))
+    candidate = EVALUATION.set(evaluation)
+    token = WORK.set(((stop, *additional_stops), redeploy, requester))
     try:
         yield
     finally:
         WORK.reset(token)
+        EVALUATION.reset(candidate)
 
 
 def stopping() -> bool:
     """Whether the serving work that runs in this context should stop: a newer request replaced it, or its worker lost
     it. A runtime reads it in long steps and then raises ``StartupStoppedError``. Outside a serving work, False."""
     work = WORK.get()
-    return work is not None and any(stop.is_set() for stop in work[0])
+    if work is None:
+        return False
+    events, _, requester = work
+    if any(stop.is_set() for stop in events):
+        return True
+    if requester is None:
+        return False
+    try:
+        return requester.stopped()
+    except requester.queue.unavailable_errors as error:
+        # Let the runtime clean up any partial start before the worker retries the read.
+        raise StartupStoppedError("could not check the requesting attempt") from error
 
 
 def redeploying() -> bool:
@@ -138,6 +195,7 @@ def reported_steps(
 
 __all__ = [
     "STARTUP_FAILED_PREFIX",
+    "RequestingAttempt",
     "StartupFailedError",
     "StartupReporter",
     "StartupStoppedError",

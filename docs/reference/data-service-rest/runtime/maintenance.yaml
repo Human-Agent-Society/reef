@@ -1,0 +1,111 @@
+openapi: 3.1.0
+info:
+  title: Maintenance
+  version: 1.0.0
+  description: Housekeeping for durable business resources. Any service can requeue expired assignments; the response
+    includes only resources it consumes. Only Control can delete retained final resources. Expiry is checked against
+    Data service time. Requeue processes up to 16 expired assignments per transaction. When the response would
+    exceed the byte limit, Data retries with one assignment. If has_more is true, poll again with a fresh key,
+    even when this role sees no items. All operations require the service authentication and idempotency headers.
+security:
+- ServiceToken: []
+  Deployment: []
+paths:
+  /internal/v1/maintenance/requeue-expired:
+    post:
+      operationId: runtimeMaintenanceRequeueExpired
+      summary: Requeue expired
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Empty'}
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Expired'}
+        default: {$ref: common.yaml#/components/responses/Error}
+  /internal/v1/maintenance/retention:
+    post:
+      operationId: runtimeMaintenanceRetention
+      summary: Retention
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Retention'}
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: {type: integer, minimum: 0}
+                required: [count]
+                additionalProperties: false
+        default: {$ref: common.yaml#/components/responses/Error}
+components:
+  securitySchemes:
+    ServiceToken:
+      type: http
+      scheme: bearer
+      description: Dedicated service-role credential.
+    Deployment:
+      type: apiKey
+      in: header
+      name: X-Reef-Deployment
+  schemas:
+    Empty:
+      type: object
+      properties: {}
+      required: []
+      additionalProperties: false
+    Expired:
+      type: object
+      properties:
+        has_more: {type: boolean}
+        items:
+          type: array
+          maxItems: 16
+          items:
+            oneOf:
+            - {$ref: training-jobs.yaml#/components/schemas/Resource}
+            - {$ref: training-checks.yaml#/components/schemas/Resource}
+            - {$ref: training-requests.yaml#/components/schemas/Resource}
+            - {$ref: evaluations.yaml#/components/schemas/Resource}
+            - {$ref: samples.yaml#/components/schemas/Resource}
+            - {$ref: serving.yaml#/components/schemas/Resource}
+            - {$ref: serving-owners.yaml#/components/schemas/Resource}
+            - {$ref: data-transfers.yaml#/components/schemas/Resource}
+            - {$ref: data-syncs.yaml#/components/schemas/Resource}
+            - {$ref: harness-imports.yaml#/components/schemas/Resource}
+            - {$ref: recipe-commands.yaml#/components/schemas/Resource}
+            - {$ref: scenario-deletions.yaml#/components/schemas/Resource}
+      required: [items, has_more]
+      additionalProperties: false
+      examples:
+      - items: []
+        has_more: false
+    Retention:
+      type: object
+      properties:
+        finished_before: {$ref: common.yaml#/components/schemas/UtcTime}
+        keep:
+          type: object
+          additionalProperties:
+            type: array
+            items: {$ref: common.yaml#/components/schemas/Identifier}
+          propertyNames: {enum: [/training/jobs, /training/checks, /training/requests, /evaluations, /samples/generations,
+              /serving/requests, /serving/owners, /data/transfers, /data/syncs, /harness/imports, /scenarios/deletions, /recipe/commands]}
+      required: [finished_before]
+      additionalProperties: false
+      description: Delete final resources older than finished_before except IDs retained in keep. Keep keys are
+        resource collection paths, such as /training/jobs.

@@ -9,16 +9,17 @@ import pytest
 from sqlalchemy import event, func, select
 from tests.support.conversations import conversation
 
-from reef.api.assembly.server import build_dispatcher
 from reef.config.settings import ServiceSettings
+from reef.deploy.server.startup import build_dispatcher
+from reef.storage.data.items import NewItem
 from reef.storage.data.segments import (
     LocalSegmentStore,
     SegmentLine,
     SegmentNotFoundError,
     SegmentPartition,
+    SegmentStore,
     segment_lines,
 )
-from reef.storage.data.store import NewItem
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
 from reef.storage.sql.data import compaction
@@ -42,8 +43,9 @@ def open_store(request, tmp_path):
     """Open the durable data store of the test; ``segments=False`` opens it without a segment store."""
     task_files = LocalTaskFileStore(tmp_path / "task-files")
 
-    def opened(*, segments: bool = True):
-        segment_store = LocalSegmentStore(tmp_path / "segments") if segments else None
+    def opened(*, segments: bool = True, segment_store: SegmentStore | None = None):
+        if segment_store is None and segments:
+            segment_store = LocalSegmentStore(tmp_path / "segments")
         if request.param == "postgres":
             url, schema = request.getfixturevalue("postgres_config")
             return PostgresDataStore(url, task_files, schema=schema, segments=segment_store)
@@ -400,6 +402,70 @@ def test_create_refuses_a_staged_segment_that_cleanup_reclaimed(open_store, monk
         with pytest.raises(SegmentNotFoundError):
             store.create("acme", [trajectory("t", "A")])
         assert store.read("acme", "t") is None
+
+
+class FirstByteCacheStore(LocalSegmentStore):
+    """A local store behind a cache of first bytes: ``read`` gives the first byte of a segment that it gave before,
+    also after the segment is gone. ``check_readable`` reads the files."""
+
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.first_bytes = {}
+
+    def read(self, partition, lines):
+        first = [line for line in lines if (line.offset, line.length) == (0, 1)]
+        if len(first) == len(lines) and all((partition, line.segment_id) in self.first_bytes for line in lines):
+            return tuple(self.first_bytes[partition, line.segment_id] for line in lines)
+        found = super().read(partition, lines)
+        if len(first) == len(lines):
+            self.first_bytes.update(
+                {(partition, line.segment_id): data for line, data in zip(lines, found, strict=True)}
+            )
+        return found
+
+    def check_readable(self, partition, segment_ids):
+        super().read(partition, [SegmentLine(segment_id, 0, 1) for segment_id in segment_ids])
+
+
+def test_publication_refuses_a_reclaimed_segment_that_a_cache_still_serves(open_store, tmp_path):
+    segments = FirstByteCacheStore(tmp_path / "segments")
+    with closing(open_store(segment_store=segments)) as store:
+        (kept,) = store.write_segment(SegmentPartition(segments, "acme"), ["{}"])
+        (reclaimed,) = store.write_segment(SegmentPartition(segments, "acme"), ["{}"])
+        first_byte = [SegmentLine(reclaimed.segment_id, 0, 1)]
+        # A reader fills the cache. Cleanup then removes the file and loses its transaction, so the row stays.
+        assert segments.read("acme", first_byte) == (b"{",)
+        segments.delete("acme", reclaimed.segment_id)
+        assert segments.read("acme", first_byte) == (b"{",)
+
+        with store.transaction() as connection:
+            store.check_segments(connection, "acme", [kept.segment_id])
+            with pytest.raises(SegmentNotFoundError):
+                store.check_segments(connection, "acme", [kept.segment_id, reclaimed.segment_id])
+
+
+class FixedReplyStore(LocalSegmentStore):
+    """A store whose ``read`` gives ``replies`` for each call, as a store outside this repository can."""
+
+    def __init__(self, directory, replies):
+        super().__init__(directory)
+        self.replies = replies
+
+    def read(self, partition, lines):
+        return self.replies
+
+
+def test_the_default_check_refuses_a_missing_segment_and_a_short_reply(tmp_path):
+    store = LocalSegmentStore(tmp_path)
+    store.write("acme", "kept", b"{}\n")
+    store.check_readable("acme", ["kept"])
+    store.check_readable("acme", [])
+    with pytest.raises(SegmentNotFoundError):
+        store.check_readable("acme", ["kept", "gone"])
+    # Fewer replies than segments, and an empty reply.
+    for replies, segment_ids in (((), ["kept"]), ((b"",), ["kept"]), ((b"{", b""), ["kept", "other"])):
+        with pytest.raises(SegmentNotFoundError):
+            FixedReplyStore(tmp_path, replies).check_readable("acme", segment_ids)
 
 
 def test_cleanup_waits_for_a_postgres_reader_of_a_replaced_segment(postgres_config, tmp_path, monkeypatch):

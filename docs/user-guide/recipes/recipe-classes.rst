@@ -1,50 +1,40 @@
 Recipe classes
 ==============
 
-A recipe names three classes, ``report``, ``samples`` and ``evaluation``, its ``algorithm``, which is a built-in
-name of the training backend or a class, and the ``jobs`` class that belongs to the samples and has a default. This page gives the full contract of each base class: its methods, the rules that a subclass follows, the types that it reads and returns,
-and the classes that Reef has. To learn how the classes fit together, read
-`Write a recipe <../../developer-guide/write-a-recipe.rst>`__ first.
+A training recipe selects the classes that turn feedback into jobs and decide which versions to accept.
+Use this reference to find the method you need to implement. For a complete example, `write a recipe
+<../../developer-guide/write-a-recipe.rst>`__. For the values these methods exchange, see
+`Python protocols <../../reference/python-protocols.rst>`__.
 
 .. list-table::
    :header-rows: 1
 
    * - Attribute
-     - Base class
-     - Called by
-     - Called
-   * - ``report``
-     - ``Report``
-     - control
-     - For each ``POST /reef/report``, before the report is stored
-   * - ``samples``
-     - ``ReportSamples``
-     - samples service
-     - Once for each stored report
-   * - ``jobs``
-     - ``Jobs``
-     - control
-     - When ``recipe.jobs.job-samples`` samples wait
-   * - ``algorithm``
-     - ``WeightAlgorithm`` or ``HarnessAlgorithm``
-     - training service
-     - Once for each job
-   * - ``evaluation``
-     - ``Evaluation``
-     - control
-     - When training publishes a new version, or when its evaluation finishes
-       (`When control asks`_)
+     - What you supply
+     - What Reef does with it
+   * - `report <#report>`__
+     - A ``Report`` subclass
+     - Checks the fields of each incoming report
+   * - `samples <#samples>`__
+     - A samples class such as ``ReportSamples``
+     - Converts records into examples or skips them
+   * - `jobs <#jobs>`__
+     - A ``Jobs`` subclass
+     - Orders the samples for one job
+   * - `algorithm <#algorithm>`__
+     - An algorithm name or class reference
+     - Runs the selected algorithm on the training backend
+   * - `evaluation <#evaluation>`__
+     - An ``Evaluation`` subclass
+     - Decides whether to accept a candidate version
+
+To run a sequence of jobs, `choose a recipe program <#run-a-recipe>`__.
 
 Report
 ------
 
-.. code:: text
-
-   @dataclass(frozen=True)
-   class Report:                                  # reef/core/reports/base.py
-       def validate(self) -> None                 # optional: rules between fields
-
-A subclass is a frozen dataclass. Each field is one field of the report body:
+Import ``Report`` and ``ReportValidationError`` from ``reef.protocol.reports``.
+Define a frozen dataclass and optionally override ``validate(self)`` for checks across fields.
 
 - The field ``score`` is the body's top-level ``score``. Every other field is ``metadata.<field>``.
 - A field has the type ``float``, ``int``, ``str``, ``bool`` or ``Mapping[str, str]``, optionally ``| None``. A
@@ -52,9 +42,9 @@ A subclass is a frozen dataclass. Each field is one field of the report body:
 - A field without a default is required. ``null`` passes only for a ``| None`` field.
 - ``validate()`` raises ``ReportValidationError`` for a rule between fields.
 
-Control answers 400 for a body that does not parse, and the message names the field. Every report also passes two
-checks of Reef, with or without a report class: its ``score`` is a finite number, and its ``references`` name stored
-calls.
+Reef returns HTTP 400 for an invalid field. A supplied score must be finite.
+The report's ``references`` must identify stored calls.
+See `a working report <../../reference/python-protocols.rst#reports>`__.
 
 **Classes that Reef has** (`reef/core/reports/ <../../../reef/core/reports/__init__.py>`__):
 
@@ -112,24 +102,8 @@ Samples
      - The report's ``score``. Raises ``ValueError`` when the report has no finite score, which fails the item of
        the report
 
-``Sample`` is ``TrajectorySample | TaskSample`` (`job_data.py <../../../reef/core/job_data.py>`__):
-
-.. list-table::
-   :header-rows: 1
-
-   * - Field
-     - Value
-   * - ``TrajectorySample.trajectory``
-     - An ATIF document: ``schema_version`` ``ATIF-v…``, an ``agent`` object and a non-empty ``steps`` list. Reef's
-       fields are in ``extra.reef``. The training backend renders the tokens
-   * - ``TrajectorySample.group_id``
-     - The comparison group of the sample in the job, or None
-   * - ``TrajectorySample.source_agent_record_ids``
-     - The calls that the sample came from
-   * - ``TaskSample.task_path``
-     - A task directory, for a training backend that rolls the task out
-   * - ``TaskSample.metadata``, ``TaskSample.files``
-     - The task's metadata, and its files in the task file store
+Return a ``TrajectorySample`` for an existing run or a ``TaskSample`` for a task to run.
+See `sample fields and return types <../../reference/python-protocols.rst#samples>`__.
 
 Samples without a report
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -201,8 +175,8 @@ Jobs
   subclass only ``PluginSettings`` refuse ``recipe.jobs.job-samples`` as an unknown field.
 - ``recipe.jobs.job-samples`` sets how many samples start a job.
 
-``JobData`` (`job_data.py <../../../reef/core/job_data.py>`__): ``data_id``, the job's ID, and ``samples``, the samples
-that the job trains.
+Use ``JobData`` from ``reef.protocol.training``. See `training inputs <../../reference/python-protocols.rst#training>`__
+for the optional request, sample kinds and grouping rules.
 
 Algorithm
 ---------
@@ -339,9 +313,12 @@ Harness algorithm
 Evaluation
 ----------
 
+Import ``Evaluation`` and ``VersionScores`` from ``reef.protocol.evaluation``.
+See `a rule you can run locally <../../reference/python-protocols.rst#evaluation>`__.
+
 .. code:: text
 
-   class Evaluation:                              # reef/core/evaluation.py
+   class Evaluation:
        sides: tuple[str, ...] = ("candidate",)
        def accepts(self, scores: VersionScores) -> bool
 
@@ -394,7 +371,7 @@ A harness recipe's training job calls ``accepts(scores)`` of the recipe's ``eval
 method, and keeps the tree when it returns True. The activation rule then decides, as in the last row, whether the
 kept version serves.
 
-``VersionScores`` (`evaluation.py <../../../reef/core/evaluation.py>`__):
+Read the following fields on ``VersionScores`` when you implement ``accepts``.
 
 .. list-table::
    :header-rows: 1
@@ -412,7 +389,8 @@ kept version serves.
      - ``candidate_mean`` and ``current_mean`` over the runs that both sides scored, ``paired`` and ``dropped``
        (counts of pairs), and ``difference``. Use it to compare two versions
 
-What an accepted version is:
+What acceptance changes
+~~~~~~~~~~~~~~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
@@ -430,8 +408,10 @@ What an accepted version is:
      - Is dropped
      - ``recipe.config.evolution.evaluation``; the training job runs them after the method
 
-**Classes that Reef has.** A recipe class names its ``evaluation`` without config, so it can name only a class
-whose config has defaults. The "Config" column says where each class gets its values.
+Built-in rules
+~~~~~~~~~~~~~~
+
+Reef constructs a recipe's ``evaluation`` without arguments. Choose a class that provides defaults for all settings.
 
 .. list-table::
    :header-rows: 1
@@ -455,8 +435,8 @@ whose config has defaults. The "Config" column says where each class gets its va
      - Weights
      - Candidate
      - A version whose mean score is at least ``min_mean_score``
-     - Required: ``min_mean_score``. Not a recipe class's ``evaluation``: the recipe fails to load. Name
-       ``evaluated`` in the recipe file's ``activation`` section
+     - Required: ``min_mean_score``. Optional: ``min_scored_share``. Not a recipe class's ``evaluation``: the
+       recipe fails to load. Name ``evaluated`` in the recipe file's ``activation`` section
    * - ``NoEvaluationPolicy``
      - Harness
      - None
@@ -466,14 +446,50 @@ whose config has defaults. The "Config" column says where each class gets its va
      - Harness
      - Candidate
      - A tree whose every task reaches ``floor_score``
-     - ``recipe.config.evolution.evaluation``; ``floor-score`` is 1.0 by default
+     - ``recipe.config.evolution.evaluation``; ``floor-score`` is 1.0 and ``min-scored-share`` is 0 by default
    * - ``ComparePolicy``
      - Harness
      - Candidate and current
      - A tree that scores better than the current tree
-     - ``recipe.config.evolution.evaluation``; ``statistic`` and ``min-margin`` have defaults
+     - ``recipe.config.evolution.evaluation``; ``statistic``, ``min-margin`` and ``min-scored-share`` have defaults
 
 ``AlwaysActivate``, ``NeverActivate`` and ``EvaluatedActivation`` are activation rules (``ActivationRule``):
 ``Evaluation`` classes that the ``activation`` section of a recipe file names with a config
 (`the activation section <recipe-file.rst#the-activation-section>`__). For a weight recipe, that section
 replaces the recipe's ``evaluation`` class, and a scenario's ``activation`` setting replaces both.
+
+Run a recipe
+------------
+
+Use a `recipe program <recipe-programs.rst>`__ to decide which jobs to run and how to use their results.
+
+- .. _what-a-call-can-do:
+
+  `Choose an operation <recipe-programs.rst#what-a-call-can-do>`__ to train, evaluate or call another recipe.
+- .. _a-named-weight-recipe:
+
+  `Run a weight recipe <recipe-programs.rst#a-named-weight-recipe>`__ on a set or benchmark.
+- .. _compare-two-updates-on-held-out-tasks:
+
+  `Compare two updates <recipe-programs.rst#compare-two-updates-on-held-out-tasks>`__ on held-out tasks.
+- .. _call-another-recipe:
+
+  `Try several recipes <recipe-programs.rst#call-another-recipe>`__ from the same artifact.
+- .. _combine-built-in-recipes:
+
+  `Chain a fixed list of steps <recipe-programs.rst#combine-built-in-recipes>`__ with ``Sequence``.
+- .. _rounds:
+
+  `Repeat training and evaluation <recipe-programs.rst#rounds>`__ with ``Rounds``.
+- .. _directed:
+
+  `Let a client choose each step <recipe-programs.rst#directed>`__ with ``Directed``.
+- .. _save-progress-between-steps:
+
+  `Save a summary <recipe-programs.rst#save-progress-between-steps>`__ with ``Checkpoint``.
+- .. _run-independent-steps-together:
+
+  `Run independent steps together <recipe-programs.rst#run-independent-steps-together>`__.
+- .. _recover-a-run:
+
+  `Resume a run <recipe-programs.rst#recover-a-run>`__ after a failure.

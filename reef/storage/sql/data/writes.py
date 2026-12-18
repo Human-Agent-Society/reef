@@ -20,31 +20,24 @@ from reef.core.trajectory.index import ParentCandidate, call_key
 from reef.core.trajectory.payloads import call_shape
 from reef.core.values import canonical_json
 from reef.storage.data.item_kinds import TaskFilesReference
-from reef.storage.data.segments import SegmentLine
-from reef.storage.data.store import (
-    SET_KEYS,
-    ItemConflictError,
-    ItemNotFoundError,
-    NewItem,
-    ScenarioArchivedError,
-    StoredItem,
+from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem, ScenarioArchivedError, StoredItem
+from reef.storage.data.metadata import (
     check_item_id,
     check_owner,
     declared_item_id,
-    generation_origin,
-    held_sets,
     patched_metadata,
-    prepared_items,
     record_link_scope,
-    replaced_task_digest,
-    replaced_trajectory_digest,
 )
+from reef.storage.data.segments import SegmentLine
+from reef.storage.data.sets import SET_KEYS, held_sets
+from reef.storage.data.store import generation_origin, prepared_items, replaced_task_digest, replaced_trajectory_digest
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json
 from reef.storage.sql.data.uses import ItemUses, scenarios_of
+from reef.storage.sql.tables import batches
 
 #: The content bytes of the new trajectory items of one ``create`` call from which the call writes them as a segment.
 CREATE_SEGMENT_BYTES = 2**20
@@ -436,9 +429,10 @@ class ItemWrites:
             if holds is not None:
                 # The patch named a key of the sets: the rows of the items' sets follow their new metadata.
                 item_sets = self.database.item_sets_table
-                connection.execute(
-                    delete(item_sets).where(item_sets.c.owner == owner, item_sets.c.item_id.in_(unique_ids))
-                )
+                for ids in batches(unique_ids):
+                    connection.execute(
+                        delete(item_sets).where(item_sets.c.owner == owner, item_sets.c.item_id.in_(ids))
+                    )
                 self.item_sets.insert_sets(connection, owner, changed)
             return tuple(
                 StoredItem(existing[item_id]["sequence"], owner, item_id, metadata, existing[item_id]["digest"])
@@ -448,6 +442,12 @@ class ItemWrites:
     def scenario_generation(self, owner: str, scenario: str) -> str:
         check_owner(owner)
         check_owner(scenario)
+        # A scenario that has a generation needs no write transaction. A write that names a generation checks it
+        # again under the scenario's lock, so a generation that an archive ends after this read is refused there.
+        with self.database.transaction(read_only=True) as connection:
+            current = self.current_generation(connection, owner, scenario)
+        if current is not None:
+            return current
         with self.database.transaction() as connection:
             self.database.lock_scenarios(connection, owner, [scenario])
             current = self.current_generation(connection, owner, scenario)

@@ -14,6 +14,7 @@ from tests.support.recipe_files import SDPO_MOUNT, mounted_recipe, sft_recipe
 from tests.support.trajectories import recorded_trajectory
 
 from reef.control.recipe.classic import ClassicRecipe
+from reef.control.recipe.host import SubprocessHost
 from reef.control.recipe.interface import ArtifactMade, RecordArrived, ServedChanged, TimePassed, TrainingRequested
 from reef.control.trainers.pipeline import grouped
 from reef.core.activation import MadeArtifact
@@ -116,7 +117,8 @@ def recorded(pipeline: OfflinePipeline, script: Callable[[OfflinePipeline], None
     [(minimal, runs), (sft, demonstrations), (sdft, demonstrations), (sdpo, sdpo_steps)],
     ids=["minimal", "sft", "sdft", "sdpo"],
 )
-def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, make, script):
+@pytest.mark.parametrize("host", ["in-process", "subprocess"])
+def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, make, script, host):
     for name, value in ENVIRONMENT.items():
         monkeypatch.setenv(name, value)
     records = recorded(make(), script)
@@ -135,8 +137,18 @@ def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, m
         training_mode=base.recipe.training_mode,
         job_parameters=base.pipeline.context.job_parameters,
     )
-    control = MemoryControl(ClassicRecipe.of(base.recipe, context), scenario=base.scenario)
-    job_samples = base.pipeline.jobs.job_samples
+    # A recipe in its own process makes the same samples and jobs (``reef.control.recipe.host``).
+    recipe = (
+        ClassicRecipe.of(base.recipe, context)
+        if host == "in-process"
+        else SubprocessHost().start(base.recipe.stages(), context)
+    )
+    jobs = base.pipeline.jobs
+    # Control reads the stage classes' facts from the recipe's answer, not from the classes.
+    assert recipe.describe() == base.pipeline.facts
+    assert (recipe.describe().job_samples, recipe.describe().buffer_size) == (jobs.job_samples, jobs.buffer_size)
+    control = MemoryControl(recipe, scenario=base.scenario)
+    job_samples = base.pipeline.facts.job_samples
     for record in records:
         control.give(RecordArrived(record))
         # The reference advances the stage before it looks for a job (``OfflinePipeline.next_job``); control's step
@@ -145,6 +157,7 @@ def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, m
         while control.offer_job(job_samples):
             pass
 
+    recipe.close()
     assert reference_jobs, "the script makes at least one job"
     assert [(data.data_id, data.samples, parameters) for data, parameters in control.jobs] == [
         (data.data_id, data.samples, dict(parameters)) for data, parameters in reference_jobs
@@ -252,8 +265,26 @@ def test_an_upload_trains_as_the_samples_class_renders_it():
     upload = recorded_trajectory("call-1", {"messages": [{"role": "user", "content": "Hi"}]}, 1.0)
     control = interface_of(pipeline)
     control.entries["upload-1"] = StoredEntry(upload, None, origin="upload")
+    # Control's polls: the next automatic job would take the upload, which the recipe can render. They plan no job.
+    assert control.recipe.automatic_job_samples(control) == ("upload-1",)
+    assert control.recipe.trains_upload("upload-1", upload)
+    assert control.jobs == []
     assert control.offer_job(1)
 
     rendered = pipeline.pipeline.samples.uploaded_sample(upload)
     assert len(control.jobs) == 1
     assert control.jobs[0][0].samples == (rendered,)
+
+
+@pytest.mark.unit
+def test_an_upload_that_the_samples_class_cannot_render_does_not_train(monkeypatch, caplog):
+    pipeline = OfflinePipeline(sft_recipe({"pipeline": {"jobs": {"config": {"job_samples": 1}}}}))
+    upload = recorded_trajectory("call-1", {"messages": [{"role": "user", "content": "Hi"}]}, 1.0)
+    control = interface_of(pipeline)
+
+    def refused(trajectory):
+        raise ValueError("the upload is longer than max_tokens")
+
+    monkeypatch.setattr(control.recipe.samples, "uploaded_sample", refused)
+    assert not control.recipe.trains_upload("upload-1", upload)
+    assert "uploaded trajectory upload-1" in caplog.text

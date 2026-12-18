@@ -3,42 +3,45 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import closing, nullcontext
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 import sqlalchemy
 import sqlalchemy.event
 from sqlalchemy import func, select
 from tests.support.conversations import conversation
+from tests.support.job_data import FixedBatches
 from tests.support.records import item_records
 from tests.support.trajectories import policy_trajectory
 
-from reef.api.assembly.server import build_dispatcher
 from reef.config.settings import ServiceSettings
 from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory
 from reef.core.job_data import JobData
+from reef.core.model_calls import CallSummary
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType
 from reef.core.trajectory.index import TrajectoryIndex, call_key, trajectory_calls
 from reef.core.trajectory.payloads import canonical_json
+from reef.deploy.server.startup import build_dispatcher
 from reef.storage.data import store as data_module
-from reef.storage.data.item_kinds import TaskFilesReference, json_digest, task_partition
-from reef.storage.data.store import (
+from reef.storage.data.item_kinds import TaskFilesReference, json_digest, run_call_id, task_partition
+from reef.storage.data.items import (
     DeletedItem,
     ItemConflictError,
     ItemNotFoundError,
-    MemoryDataStore,
     NewItem,
-    RecordLink,
     ScenarioArchivedError,
-    ScenarioHold,
     StoredItem,
 )
+from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.storage.data.sets import ScenarioHold
+from reef.storage.data.store import MemoryDataStore, RecordLink
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFilesNotFoundError, files_digest
 from reef.storage.scenario.record_items import (
@@ -47,6 +50,7 @@ from reef.storage.scenario.record_items import (
     evaluation_trajectory_item,
     evaluation_trajectory_items,
     record_item,
+    run_call_item,
     stored_evaluation_call,
 )
 from reef.storage.sql.data.schema import USES_TABLE
@@ -915,6 +919,8 @@ def test_evaluation_calls_of_one_scenario_do_not_wait_for_each_other(postgres_co
             # Another process writes evaluation calls of the scenario.
             store.lock_scenarios(holder, "acme", [], shared=["coding"])
             assert pool.submit(store.create, "acme", [first]).result(timeout=10)
+            # A call of another run locks the scenario shared too.
+            assert pool.submit(store.create, "acme", [run_call(1, "s1", 0)]).result(timeout=10)
             own = pool.submit(store.create, "acme", calls(1))
             with pytest.raises(FutureTimeoutError):
                 own.result(timeout=0.5)
@@ -1163,6 +1169,50 @@ def test_the_store_lists_the_scenarios_with_record_items(store):
     store.update("acme", ["coding/call-1"], {"scenarios": {"reader": "train"}})
     assert store.scenarios_with_records("acme") == ("coding", "reader")
     assert store.scenarios_with_records("globex") == ()
+
+
+def test_the_record_watermarks_are_the_last_record_sequence_of_each_scenario(store):
+    assert store.record_watermarks("acme") == {}
+    first, second = store.create("acme", calls(1, 2))
+    store.create("acme", [NewItem("t", ATIF, {"kind": "trajectory", "scenarios": {"coding": "train"}})])
+    assert store.record_watermarks("acme") == {"coding": second.sequence}
+    # A new use of an older item moves no watermark past the item: ``query`` pages by item sequence.
+    store.update("acme", ["coding/call-1"], {"scenarios": {"reader": "train"}})
+    watermarks = store.record_watermarks("acme")
+    assert watermarks == {"coding": second.sequence, "reader": first.sequence}
+    assert watermarks == {
+        scenario: store.last_sequence("acme", kind="record", scenario=scenario)
+        for scenario in store.scenarios_with_records("acme")
+    }
+    assert store.query("acme", kind="record", scenario="reader", after=watermarks["reader"]) == ()
+    assert store.record_watermarks("globex") == {}
+
+
+def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
+    """SQLite bounds the variables of one statement (32766 by default): an inserted row takes one for each column,
+    and a list of IDs one for each ID. The store sends the rows and the IDs of one call in bounded lists."""
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
+        # The lower bound keeps the test short. One bounded list of rows still fits in a statement.
+        store.connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 6000)
+        ids = [f"t{index:04d}" for index in range(6100)]
+        created = store.create("acme", [trajectory(item_id) for item_id in ids])
+        assert [item.item_id for item in created] == ids
+        assert [item.sequence for item in created] == sorted(item.sequence for item in created)
+        assert [item.item_id for item in store.read_many("acme", ids)] == ids
+        patch = {"scenarios": {"math": "train"}, "trajectory_sets": ["large"]}
+        assert len(store.update("acme", ids, patch)) == len(ids)
+        assert [(found.value, found.item_count) for found in store.sets("acme", "trajectory_set")] == [("large", 6100)]
+
+
+def test_a_create_bounds_its_statements_by_the_variables_of_a_row(tmp_path):
+    """One inserted row takes one variable for each of its columns: a list of 500 rows would take 5500 variables.
+    The store bounds a statement by the variables of its rows, so a limit of 500 still takes a create of 100."""
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
+        store.connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 500)
+        ids = [f"t{index:04d}" for index in range(100)]
+        assert [item.item_id for item in store.create("acme", [trajectory(item_id) for item_id in ids])] == ids
 
 
 def test_a_create_of_many_records_takes_as_many_statements_as_a_create_of_one(open_durable_store):
@@ -1494,7 +1544,7 @@ def test_a_directory_published_before_an_error_remains_eligible_for_cleanup(stor
     monkeypatch.setattr(time, "time", lambda: 20.0)
     with pytest.raises(OSError, match="publication acknowledgement"):
         if by_rows:
-            store.write_job_directory_rows("empty", ())
+            store.write_job_directory_batches("empty", FixedBatches(()))
         else:
             store.write_job_directory(JobData("empty"))
     assert store.job_directory(written[0]).is_dir()
@@ -1565,6 +1615,56 @@ def evaluation_call(turns: int, attempt: int, index: int, status: int = 200, res
     )
     call = EvaluationCall(summary, payload, reply if response == "reply" else response)
     return call, evaluation_call_item("coding", "a1", "e1", call)
+
+
+def earlier_form(item: NewItem) -> NewItem:
+    """``item``, an evaluation call, with the form of its origin from before RFC #2246: the same ID and content."""
+    origin = dict(item.metadata["origin"])
+    run, call = origin.pop("run"), origin.pop("call")
+    task_index, repeat, attempt, *caller = run["session"].split(":")
+    origin["evaluation"] = {
+        "evaluation_id": run["id"],
+        "task_index": int(task_index),
+        "repeat": int(repeat),
+        "attempt": int(attempt),
+        **call,
+        "caller": caller[0] if caller else "agent",
+    }
+    return NewItem(item.item_id, item.content, {**item.metadata, "origin": origin})
+
+
+def test_an_evaluation_call_links_to_the_calls_of_its_attempt_that_have_the_form_before(store):
+    first, second = evaluation_call(1, 1, 0), evaluation_call(2, 1, 1)
+    agent, _ = evaluation_call(1, 1, 0)
+    judged = EvaluationCall(replace(agent.summary, caller="verifier", label="judge"), agent.request, agent.response)
+    verifier = evaluation_call_item("coding", "a1", "e1", judged)
+    # One attempt holds a call of each form: the new call links to the one that an earlier release stored.
+    store.create("acme", [earlier_form(first[1]), second[1], earlier_form(verifier)])
+    entries = {turns: call_key(conversation("c", turns).payload).entry_count for turns in (1, 2)}
+    assert store.record_links("acme", [second[1].item_id, verifier.item_id]) == {
+        second[1].item_id: RecordLink(first[1].item_id, entries[2]),
+        verifier.item_id: RecordLink(None, entries[1]),
+    }
+    assert stored_evaluation_call(store.read("acme", second[1].item_id)) == second[0]
+    assert stored_evaluation_call(store.read("acme", verifier.item_id)) == judged
+    found = evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(0, 0))
+    assert [item.item_id for item in found] == [first[1].item_id, second[1].item_id, verifier.item_id]
+    totals = store.rollout_call_totals("acme", "coding", "e1", [(0, 0)])
+    assert {key: total.count for key, total in totals[(0, 0)].items()} == {(1, "agent"): 2, (1, "verifier"): 1}
+
+    changed = evaluation_call(3, 1, 2)[1]
+    for change, message in (
+        (lambda origin: {**origin, "run": {**origin["run"], "session": "0:0"}}, "session"),
+        (lambda origin: {**origin, "run": {**origin["run"], "session": "0:0:2"}}, "evaluation call has the ID"),
+        (lambda origin: {**origin, "run": {**origin["run"], "id": "e2"}}, "evaluation_id"),
+        (lambda origin: {**origin, "call": {**origin["call"], "task_index": 0}}, "origin.call"),
+        (lambda origin: {**origin, "call": {**origin["call"], "status": 99}}, "status"),
+        (lambda origin: {**origin, "evaluation": {}}, "run and call"),
+    ):
+        metadata = {**changed.metadata, "origin": change(changed.metadata["origin"])}
+        with pytest.raises(ValueError, match=message):
+            store.create("acme", [NewItem(changed.item_id, changed.content, metadata)])
+    assert store.create("acme", [changed])[0].inserted
 
 
 def test_the_calls_of_one_rollout_leave_out_the_other_rollouts_of_the_evaluation(store):
@@ -1739,7 +1839,7 @@ def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_pa
         assert crowded <= 2 * sparse + 10
 
         # One rollout can span several storage pages. The cursor follows insertion order, not ID sort order.
-        new_calls = [call_item(0, index) for index in range(data_module.MAX_QUERY_LIMIT + 1, 0, -1)]
+        new_calls = [call_item(0, index) for index in range(MAX_QUERY_LIMIT + 1, 0, -1)]
         store.create("acme", new_calls)
         kept = evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(0, 0))
         assert [item.item_id for item in kept] == ["coding/e1:0:0:1:0", *(call.item_id for call in new_calls)]
@@ -1816,7 +1916,7 @@ def test_a_verifier_call_links_apart_from_the_agent_calls_and_a_call_kept_before
     verifier_item = evaluation_call_item("coding", "a1", "e1", verifier)
     assert verifier_item.item_id == "coding/e1:0:0:1:verifier:0"
     # A call kept before RFC #1293 has no caller and no label in its metadata.
-    old = evaluation_call_item("coding", "a1", "e1", agent)
+    old = earlier_form(evaluation_call_item("coding", "a1", "e1", agent))
     location = {
         key: value for key, value in old.metadata["origin"]["evaluation"].items() if key not in ("caller", "label")
     }
@@ -1893,14 +1993,137 @@ def test_a_trajectory_that_a_verifier_wrote_is_no_scenarios_data(store):
     ],
 )
 def test_the_metadata_of_an_evaluation_call_is_checked(store, change, message):
-    _, item = evaluation_call(1, 1, 0)
+    item = earlier_form(evaluation_call(1, 1, 0)[1])
     with pytest.raises(ValueError, match=message):
         store.create("acme", [NewItem(item.item_id, item.content, change(item.metadata))])
+    assert store.create("acme", [item])[0].inserted
     plain = record_item(conversation("call-1", 1, scenario="coding"))
     with pytest.raises(ValueError, match="evaluation_id"):
         store.create("acme", [NewItem(plain.item_id, plain.content, {**plain.metadata, "evaluation_id": "e1"})])
     explicit = {**plain.metadata, "origin": {**plain.metadata["origin"], "source": "inference"}}
     assert store.create("acme", [NewItem(plain.item_id, plain.content, explicit)])[0].inserted
+
+
+def run_call(turns: int, session: str, index: int, run_id: str = "r1") -> NewItem:
+    """The record item of call ``index`` of session ``session`` of the generation run ``run_id`` of ``coding``: a
+    conversation of ``turns`` turns."""
+    record = conversation(run_call_id("generation", run_id, session, index), turns, scenario="coding")
+    summary = CallSummary(index, "/v1/chat/completions", 200, 10.0 + index, 0.5)
+    return run_call_item(replace(record, artifact_id="a1"), "generation", run_id, session, asdict(summary))
+
+
+def test_a_call_of_a_run_links_only_within_its_session_and_is_no_scenarios_data(store):
+    first, second, other_session, other_run = (
+        run_call(1, "s1", 0),
+        run_call(2, "s1", 1),
+        run_call(2, "s2", 0),
+        run_call(2, "s1", 0, run_id="r2"),
+    )
+    evaluation = evaluation_call(2, 1, 0)[1]
+    store.create("acme", [first, second, other_session, other_run, evaluation, *calls(1, 2)])
+    entries = {turns: call_key(conversation("c", turns).payload).entry_count for turns in (1, 2)}
+    ids = [item.item_id for item in (first, second, other_session, other_run)]
+    assert ids == [
+        "coding/generation:r1:s1:0",
+        "coding/generation:r1:s1:1",
+        "coding/generation:r1:s2:0",
+        "coding/generation:r2:s1:0",
+    ]
+    assert store.record_links("acme", [*ids, evaluation.item_id, "coding/call-2"]) == {
+        ids[0]: RecordLink(None, entries[1]),
+        ids[1]: RecordLink(ids[0], entries[2]),
+        # The same messages in another session, another run, an evaluation and the scenario's traffic link apart.
+        ids[2]: RecordLink(None, entries[2]),
+        ids[3]: RecordLink(None, entries[2]),
+        evaluation.item_id: RecordLink(None, entries[2]),
+        "coding/call-2": RecordLink("coding/call-1", entries[2]),
+    }
+    assert store.read("acme", ids[1]).content == second.content
+    found = store.query("acme", kind="record", id_prefix="coding/generation:r1:", content=False)
+    assert [item.item_id for item in found] == ids[:3]
+    assert all(item.scenarios == {} for item in found)
+    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["coding/call-1", "coding/call-2"]
+    with pytest.raises(ValueError, match="no scenario"):
+        store.update("acme", [ids[0]], {"scenarios": {"coding": "train"}})
+    # Pruning deletes and counts the scenario's own calls only.
+    assert store.prune_records(0) == 2
+    assert [item.item_id for item in store.query("acme", kind="record")] == [*ids, evaluation.item_id]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda metadata: {**metadata, "scenarios": {"coding": "train"}}, "no scenario"),
+        (lambda metadata: {**metadata, "evaluation_id": "e1"}, "evaluation_id"),
+        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "Generation"}}, "source"),
+        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "g" * 32}}, "source"),
+        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "inference"}}, "run and call"),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {key: value for key, value in metadata["origin"].items() if key != "run"},
+            },
+            "run and call",
+        ),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {key: value for key, value in metadata["origin"].items() if key != "call"},
+            },
+            "run and call",
+        ),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "label": "x"}},
+            },
+            "origin.call",
+        ),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "status": 99}},
+            },
+            "status",
+        ),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "duration_s": None}},
+            },
+            "no call summary",
+        ),
+        (
+            lambda metadata: {
+                **metadata,
+                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "index": 3}},
+            },
+            "call of a run is an inference with the ID",
+        ),
+        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r1"}}}, "origin.run"),
+        (
+            lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r:1", "session": "s1"}}},
+            "origin.run",
+        ),
+        (
+            lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r1", "session": "s/1"}}},
+            "origin.run",
+        ),
+        (
+            lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r1", "session": "s2"}}},
+            "call of a run is an inference with the ID",
+        ),
+        (
+            lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "replay"}},
+            "call of a run is an inference with the ID",
+        ),
+    ],
+)
+def test_the_metadata_of_a_call_of_a_run_is_checked(store, change, message):
+    item = run_call(1, "s1", 0)
+    with pytest.raises(ValueError, match=message):
+        store.create("acme", [NewItem(item.item_id, item.content, change(item.metadata))])
+    assert store.create("acme", [item])[0].inserted
 
 
 def benchmark_task(tmp_path, name: str, *benchmarks: str, **metadata) -> NewItem:
@@ -2112,6 +2335,29 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
         store.sets("acme", "trajectory")
 
 
+def test_a_listing_of_sets_with_one_first_item_gives_each_set_once(store):
+    store.create("acme", [trajectory("old", trajectory_sets=["older"])])
+    # One trajectory is the first item of six sets, so the six have one first sequence. "é" follows "z" by code point.
+    tied = ["b", "a", "é", "B", "z", "c"]
+    store.create("acme", [trajectory("shared", trajectory_sets=tied)])
+    in_order = [*sorted(tied), "older"]
+    assert [group.value for group in store.sets("acme", "trajectory_set")] == in_order
+
+    for limit in (1, 2, 6, 7):
+        listed, before, before_name = [], None, None
+        while page := store.sets("acme", "trajectory_set", before=before, before_name=before_name, limit=limit):
+            listed += [group.value for group in page]
+            before, before_name = page[-1].first_sequence, page[-1].value
+        assert listed == in_order, limit
+
+    # Without the name of the last set, the next page leaves out each set with that first sequence, as before.
+    (first,) = store.sets("acme", "trajectory_set", limit=1)
+    assert [group.value for group in store.sets("acme", "trajectory_set", before=first.first_sequence)] == ["older"]
+    for bad in ({"before_name": "a"}, {"before": 1, "before_name": ""}, {"before": 1, "before_name": 1}):
+        with pytest.raises(ValueError, match="before_name"):
+            store.sets("acme", "trajectory_set", **bad)
+
+
 def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open_durable_store):
     def read(store):
         """What the store gives for the uses of coding: the records and items in item order, their counts, and the
@@ -2170,6 +2416,111 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
+
+
+def test_a_stored_set_has_its_own_id_and_needs_no_item(store):
+    made, created = store.create_set(
+        "acme", "trajectory_set", attributes={"title": "Week 43", "source": {"kind": "upload"}}
+    )
+    assert created and len(made.name) == 36 and made.source_key is None
+    assert made.attributes == {"title": "Week 43", "source": {"kind": "upload"}}
+    # The set exists with no item, and the listing of the sets that have items does not show it.
+    assert store.stored_sets("acme", "trajectory_set") == (made,)
+    assert store.sets("acme", "trajectory_set") == ()
+    # Another owner and another kind have their own sets.
+    assert store.stored_sets("other", "trajectory_set") == () and store.stored_sets("acme", "benchmark") == ()
+
+    # An item joins the set by its name, as it joins a set that has no stored object.
+    store.create("acme", [trajectory("t1", trajectory_sets=[made.name]), trajectory("t2", trajectory_sets=["day-1"])])
+    assert [group.value for group in store.sets("acme", "trajectory_set")] == ["day-1", made.name]
+    assert store.stored_sets("acme", "trajectory_set", names=["day-1", made.name]) == (made,)
+
+    # A create with a name that exists writes nothing and gives the set that exists.
+    again, created = store.create_set("acme", "trajectory_set", name=made.name, attributes={"title": "Other"})
+    assert not created and again == made
+
+
+def test_the_writers_of_one_source_get_one_set(store):
+    first, created = store.create_set("acme", "trajectory_set", source_key="evaluation:e1", attributes={"title": "E1"})
+    assert created and first.source_key == "evaluation:e1"
+    second, created = store.create_set(
+        "acme", "trajectory_set", source_key="evaluation:e1", attributes={"title": "No"}
+    )
+    assert not created and second == first
+    assert store.stored_sets("acme", "trajectory_set", source_key="evaluation:e1") == (first,)
+    assert store.stored_sets("acme", "trajectory_set", source_key="evaluation:e2") == ()
+    # The same source key of another kind or owner is another set, and many sets have no source key.
+    other, created = store.create_set("other", "trajectory_set", source_key="evaluation:e1")
+    assert created and other.name != first.name
+    assert store.create_set("acme", "benchmark", source_key="evaluation:e1")[1]
+    plain = [store.create_set("acme", "trajectory_set")[0] for _ in range(2)]
+    assert len({first.name, *(each.name for each in plain)}) == 3
+
+    # A set that existed under a name keeps the name when a source takes it.
+    named, created = store.create_set("acme", "trajectory_set", name="samples:coding", source_key="samples:coding")
+    assert created and named.name == "samples:coding"
+    assert store.create_set("acme", "trajectory_set", source_key="samples:coding") == (named, False)
+    # A name and a source key of two different sets do not make one create.
+    with pytest.raises(ValueError, match="two sets"):
+        store.create_set("acme", "trajectory_set", name=plain[0].name, source_key="evaluation:e1")
+
+
+def test_an_update_replaces_the_attributes_of_a_stored_set(store):
+    made, _ = store.create_set("acme", "trajectory_set", attributes={"title": "Draft", "note": 1})
+    changed = store.update_set("acme", "trajectory_set", made.name, {"title": "Final"})
+    assert changed == replace(made, attributes={"title": "Final"})
+    assert store.stored_sets("acme", "trajectory_set") == (changed,)
+    assert store.update_set("acme", "trajectory_set", "unknown", {}) is None
+    assert store.update_set("acme", "benchmark", made.name, {}) is None
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"kind": "group"}, "kind"),
+        ({"name": ""}, "name"),
+        ({"source_key": ""}, "source_key"),
+        ({"attributes": {"title": ""}}, "title"),
+        ({"attributes": {"source": {"kind": ""}}}, "source"),
+        ({"attributes": {"source": "upload"}}, "source"),
+        ({"attributes": {"text": "x" * 20000}}, "bytes"),
+        ({"attributes": {"when": {1, 2}}}, "JSON object"),
+    ],
+)
+def test_a_stored_set_refuses_what_is_no_set(store, arguments, message):
+    rest = {key: value for key, value in arguments.items() if key != "kind"}
+    with pytest.raises(ValueError, match=message):
+        store.create_set("acme", arguments.get("kind", "trajectory_set"), **rest)
+    assert store.stored_sets("acme", "trajectory_set") == ()
+
+
+def test_concurrent_creates_of_one_source_make_one_set(open_durable_store):
+    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
+        made = list(
+            pool.map(lambda _: store.create_set("acme", "trajectory_set", source_key="traffic:coding"), range(16))
+        )
+        assert len({stored.name for stored, _ in made}) == 1
+        assert sum(created for _, created in made) == 1
+        assert len(store.stored_sets("acme", "trajectory_set")) == 1
+
+
+def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(open_durable_store):
+    # A Reef before RFC #2047 made the tables of this version without ``data_set``. The version does not change, so
+    # that Reef still opens the database beside this one.
+    with closing(open_durable_store()) as store:
+        store.create("acme", [trajectory("t1", trajectory_sets=["day-1"])])
+        schema = getattr(store, "schema", None)
+        prefix = f'"{schema}".' if schema else ""
+        with store.transaction() as connection:
+            connection.exec_driver_sql(f"DROP TABLE {prefix}data_set")
+    with closing(open_durable_store()) as store:
+        # The set of the item stays a name, with no stored object, and a new set gets its row.
+        assert [group.value for group in store.sets("acme", "trajectory_set")] == ["day-1"]
+        assert store.stored_sets("acme", "trajectory_set") == ()
+        assert store.create_set("acme", "trajectory_set", name="day-1")[1]
+        with store.transaction(read_only=True) as connection:
+            versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+            assert versions.fetchall() == [(9,)]
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):

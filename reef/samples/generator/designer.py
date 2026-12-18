@@ -22,15 +22,18 @@ from reef_client.client import ReefClient, ReefClientError
 from reef.core.errors import InternalError, ReefError
 from reef.core.prompts import untrusted_text
 from reef.core.tasks.harbor import HarborTaskError, checked_files
-from reef.samples.generator.inputs import MAX_ASSET_BYTES, MAX_ASSET_FILES, TaskGenerationRequest, record_document
+from reef.protocol.samples import generator as inputs
+from reef.protocol.samples.generator import DesignerRequest
 
-DIFFICULTIES = ("easy", "medium", "hard")
-DEFAULT_TURN_LIMIT = 12
+DIFFICULTIES = inputs.DIFFICULTIES
+SKILL_PATTERN = inputs.SKILL_PATTERN
+DEFAULT_TURN_LIMIT = inputs.DEFAULT_TURN_LIMIT
+TaskGenerationRequest = inputs.TaskGenerationRequest
+
 GROUNDING_CHARS = 6000
 DESIGNER_TIMEOUT_S = 1800.0
 CHAT_PATH = "/v1/chat/completions"
 RESPONSES_PATH = "/v1/responses"
-SKILL_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 JSON_BLOCK = re.compile(r"^[ \t]*```[^\n{]*(?:\r?\n)?[ \t]*(\{.*?\})[ \t]*(?:\r?\n)?[ \t]*```", re.S | re.M)
 HARBOR_FILE_PATTERN = re.compile(r"^\.?[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(/\.?[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){0,3}$")
 
@@ -46,49 +49,6 @@ class DesignerReplyError(ReefError, ValueError):
 
 class DesignerError(InternalError, RuntimeError):
     """A designer call or report did not go through."""
-
-
-@dataclass(frozen=True)
-class DesignerRequest:
-    """The shared task inputs ``inputs`` plus the Designer settings."""
-
-    inputs: TaskGenerationRequest
-    skill: str | None = None
-    difficulty: str = "medium"
-    turn_limit: int = DEFAULT_TURN_LIMIT
-    grounding: str | None = None
-    experience_text: str = ""
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.inputs, TaskGenerationRequest):
-            raise ValueError("inputs must be TaskGenerationRequest")
-        if self.skill is not None and (not isinstance(self.skill, str) or not SKILL_PATTERN.fullmatch(self.skill)):
-            raise ValueError(f"skill {self.skill!r} must match {SKILL_PATTERN.pattern}")
-        if self.difficulty not in DIFFICULTIES:
-            raise ValueError(f"difficulty must be one of {DIFFICULTIES}")
-        if isinstance(self.turn_limit, bool) or not isinstance(self.turn_limit, int) or self.turn_limit < 2:
-            raise ValueError("turn_limit must be an integer of at least 2")
-        if self.grounding is not None and (not isinstance(self.grounding, str) or not self.grounding.strip()):
-            raise ValueError("grounding must be non-empty text when set")
-        if not isinstance(self.experience_text, str):
-            raise ValueError("experience_text must be text")
-        if (
-            len(self.inputs.asset_files) > MAX_ASSET_FILES
-            or sum(len(text.encode("utf-8")) for text in self.inputs.asset_files.values()) > MAX_ASSET_BYTES
-        ):
-            raise ValueError(f"assets exceed {MAX_ASSET_FILES} files or {MAX_ASSET_BYTES} bytes")
-        try:
-            source_json = json.dumps(
-                {
-                    "source_records": [record_document(record) for record in self.inputs.source_records],
-                    "asset_files": dict(self.inputs.asset_files),
-                },
-                allow_nan=False,
-            )
-        except (TypeError, ValueError) as exc:
-            raise ValueError("source records and assets must be JSON-compatible") from exc
-        if len(source_json.encode("utf-8")) > 512 * 1024:
-            raise ValueError("source records and assets exceed 512 KiB of JSON; select a smaller input")
 
 
 @dataclass(frozen=True)
@@ -125,7 +85,7 @@ def designer_prompt(request: DesignerRequest) -> str:
         parts.append(request.experience_text.strip())
     if request.inputs.source_records or request.inputs.asset_files:
         sources = {
-            "source_records": [record_document(record) for record in request.inputs.source_records],
+            "source_records": [record.to_json() for record in request.inputs.source_records],
             "asset_files": dict(request.inputs.asset_files),
         }
         parts.append(

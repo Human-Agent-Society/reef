@@ -3,6 +3,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+
+pytest.importorskip("slime", reason="requires the Slime runtime")
+
 from slime.ray import actor_group
 
 from reef.execution.executor import ExecutorFuture, resolve

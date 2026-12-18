@@ -28,13 +28,13 @@ from typing import Any
 
 from reef.core.job_data import TrajectorySample
 from reef.core.prompts import untrusted_text
-from reef.core.requirements import parse_requires
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import recorded_payload
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.parts import Format, TreeLayout
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, TreePatch
+from reef.protocol.training.requirements import parse_requires
 from reef.train.harness_backend import ModelCalls, Services, Trace
 from reef.train.harness_backend.methods.reefine.harness_facts import harness_facts
 from reef.train.harness_backend.methods.reefine.prompts import prompt, prompt_words

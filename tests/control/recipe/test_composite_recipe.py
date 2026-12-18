@@ -29,12 +29,11 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.api.app import create_app
-from reef.api.assembly.server import with_harness_components
 from reef.artifact import Artifact, DefaultStart, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
 from reef.artifact.artifact import ArtifactValidator
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.composite import compose_snapshot
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.recipe import CompositeRecipe, Recipe, RecipeConfigError, WeightTrainingRecipe, build_recipe
@@ -57,6 +56,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
 from reef.core.reports import ReportValidationError, ScoredRolloutReport, TeacherContextReport
 from reef.core.snapshot import RootSource
+from reef.deploy.server.startup import with_harness_components
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.workers import ServiceSet
@@ -393,6 +393,23 @@ def test_composite_recipe_builds_from_config() -> None:
 
 
 @pytest.mark.unit
+def test_a_composite_procedure_belongs_to_one_component() -> None:
+    pipeline = {
+        "procedure": {
+            "protocol": "reef.recipe/v1",
+            "entrypoint": "reef.control.recipe.directed:Directed.run",
+            "config": {"max_steps": 1},
+        }
+    }
+    with pytest.raises(RecipeConfigError, match=r"components\.<name>\.config\.pipeline\.procedure"):
+        build_recipe(COMPOSITE, {}, config=composite_config({"implementation": TREE}, pipeline=pipeline))
+    harness = {"implementation": TREE, "config": {"pipeline": pipeline}}
+    recipe = build_recipe(COMPOSITE, {}, config=composite_config(harness, data={"training_mode": "manual"}))
+    assert recipe.components["harness"].stages().procedure is not None
+    assert recipe.components["weights"].stages().procedure is None
+
+
+@pytest.mark.unit
 def test_each_component_of_a_composite_sets_its_own_report_type() -> None:
     environ = {"REEF_UPSTREAM_URL": "http://upstream.test"}
     report = "reef.core.reports:TeacherContextReport"
@@ -434,9 +451,9 @@ def test_composite_recipe_names_its_weight_training_component() -> None:
 def test_service_connects_the_training_component_of_a_composite_weight_component(tmp_path) -> None:
     from tests.support.training_deployment import LocalRuntime
 
-    from reef.api.assembly.server import DeploymentRecipes, deployment_objects
     from reef.config.parsing import service_config_from_mapping
     from reef.core.errors import DeployConfigError
+    from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
 
     settings = service_config_from_mapping({"reef": {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING}})
     recipes = DeploymentRecipes(settings, {})
@@ -467,8 +484,8 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
 
 @pytest.mark.unit
 def test_the_recipes_algorithm_options_reach_the_recipe_that_trains_weights() -> None:
-    from reef.api.assembly.server import DeploymentRecipes
     from reef.config.parsing import service_config_from_mapping
+    from reef.deploy.server.startup import DeploymentRecipes
 
     options = {"lambda-alpha": 1.5, "length-adaptive-lambda": True}
     settings = service_config_from_mapping({"reef": {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING}})
@@ -919,8 +936,8 @@ def test_only_a_deployment_of_several_components_evaluates_through_the_service(
     """A deployment of several components (a training backend and a harness section) sends its evaluation calls back
     to the service and holds its local cycles until it answers. A deployment of one component keeps calling its
     runtime's endpoint directly: it gets no served endpoint and runs at once."""
-    from reef.api.assembly import server as assembly
     from reef.config.settings import ServiceSettings
+    from reef.deploy.server import startup as assembly
 
     built: dict[str, Any] = {}
 
@@ -1081,10 +1098,11 @@ def test_status_and_contract_speak_of_the_trainer_that_steps(tmp_path: Path) -> 
     """A component listed first that runs no step does not lend its mode and processor to the whole scenario: the
     weights component builds no batch, so the harness alone decides whether training requests are taken."""
     recipe, live = _trained_composite(tmp_path, config_first=True)
+    components = {name: replace(component, training_mode="manual") for name, component in recipe.components.items()}
+    recipe = replace(recipe, components=components, training_mode="manual")
     with closing(_serve(recipe, tmp_path, live=live)) as dispatcher:
         scenario = dispatcher.get_or_create_scenario("agent")
         assert scenario is not None
-        assert dispatcher.set_training_mode("agent", "manual") == {"scenario": "agent", "training_mode": "manual"}
         assert scenario.training_mode == "manual"
         assert scenario.trainer_for("weights").pipeline.training_mode == "auto"
         harness = scenario.trainer_for("harness")

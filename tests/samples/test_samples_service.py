@@ -24,7 +24,9 @@ from reef.samples.service import (
     selection_triggers,
 )
 from reef.storage.coordination.work_queue import NewWork
-from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue, memory_coordination
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 class Producers(SampleProducers):

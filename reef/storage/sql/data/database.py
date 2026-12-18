@@ -13,12 +13,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import Table, insert, select
+from sqlalchemy import Table, Text, any_, bindparam, insert, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.errors import ReefError
 from reef.core.trajectory.payloads import provider_payload
+from reef.storage.data.items import StoredItem
 from reef.storage.data.segments import (
     LocalSegmentStore,
     SegmentLine,
@@ -27,7 +29,7 @@ from reef.storage.data.segments import (
     SegmentStore,
     segment_lines,
 )
-from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, StoredItem
+from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes, row_line
 from reef.storage.sql.tables import ScopedTable, batches
@@ -41,7 +43,8 @@ class SQLDataDatabase(ABC):
     the segment store that keeps the content of trajectory items and nodes in the partition of each owner.
     ``job_directories`` keeps the job data directories: ``job_directories`` when given, else ``segments``, else a
     local segment store in a new temporary directory, ``private_job_directory``, that the store removes when it
-    closes. ``job_directory_ttl_seconds`` is how long the store keeps a job data directory that no job used. A
+    closes. ``job_directory_ttl_seconds`` is how long the store keeps a job data directory that no job used, and
+    ``job_data_writers`` the batches that it reads at once to write one. A
     subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
     transactions run at once, ``lock_scenarios`` and ``pack_lock``.
 
@@ -51,11 +54,14 @@ class SQLDataDatabase(ABC):
 
     def __init__(
         self,
-        tables: tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table],
+        tables: tuple[
+            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
+        ],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directories: SegmentStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
         (
             self.items_table,
@@ -71,6 +77,7 @@ class SQLDataDatabase(ABC):
             self.deleted_table,
             self.call_totals_table,
             self.call_total_fill_table,
+            self.stored_sets_table,
         ) = tables
         self.task_files = task_files
         self.segments = segments
@@ -83,6 +90,7 @@ class SQLDataDatabase(ABC):
             self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
             self.job_directories = LocalSegmentStore(self.private_job_directory)
         self.job_directory_ttl_seconds = job_directory_ttl_seconds
+        self.job_data_writers = job_data_writers
 
     @abstractmethod
     @contextmanager
@@ -97,8 +105,9 @@ class SQLDataDatabase(ABC):
 
     @abstractmethod
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        """Insert the ``data_item`` rows ``values`` in one statement, each unless the owner has its ID already; return
-        the sequence of each row that it inserted, by item ID.
+        """Insert the ``data_item`` rows ``values`` in order, each unless the owner has its ID already; return the
+        sequence of each row that it inserted, by item ID. The rows go to the database in statements of at most
+        ``IN_LIST_SIZE`` rows, so the number of rows has no limit of one statement's variables.
 
         The insert never fails on the unique ``(owner, item_id)``: a row that another transaction inserts first wins,
         and the caller compares digests after the insert.
@@ -161,13 +170,31 @@ class SQLDataDatabase(ABC):
         self, connection: Connection, owner: str, item_ids: Sequence[str], *, lock: bool = False
     ) -> dict[str, RowMapping]:
         """The rows of ``item_ids`` by item ID. With ``lock``, the transaction holds them until it ends, in item ID
-        order, so that two transactions that lock the same rows do not deadlock."""
-        statement = select(self.items_table).where(
-            self.items_table.c.owner == owner, self.items_table.c.item_id.in_(list(item_ids))
-        )
-        if lock:
-            statement = statement.order_by(self.items_table.c.item_id).with_for_update()
-        return {row["item_id"]: row for row in connection.execute(statement).mappings()}
+        order, so that two transactions that lock the same rows do not deadlock.
+
+        The IDs go to the database in lists of at most ``IN_LIST_SIZE``, so the number of IDs has no limit of one
+        statement's variables. On a database with row locks, the IDs go as one array in one statement instead:
+        the statement takes one variable for the whole list, and only one statement locks every row in the
+        database's own order of the IDs."""
+        items = self.items_table
+        if lock and connection.dialect.name != "sqlite":
+            statement = (
+                select(items)
+                .where(
+                    items.c.owner == owner,
+                    items.c.item_id == any_(bindparam("lock_item_ids", type_=ARRAY(Text), value=list(item_ids))),
+                )
+                .order_by(items.c.item_id)
+                .with_for_update()
+            )
+            return {row["item_id"]: row for row in connection.execute(statement).mappings()}
+        found: dict[str, RowMapping] = {}
+        for ids in batches(item_ids):
+            statement = select(items).where(items.c.owner == owner, items.c.item_id.in_(ids))
+            if lock:
+                statement = statement.order_by(items.c.item_id).with_for_update()
+            found.update((row["item_id"], row) for row in connection.execute(statement).mappings())
+        return found
 
     def stored_items(
         self, connection: Connection, owner: str, rows: Sequence[RowMapping], *, content: bool = True
@@ -228,7 +255,8 @@ class SQLDataDatabase(ABC):
         """Keep each staged file available until its publication commits.
 
         Cleanup can unlink a file and then lose its database transaction. Its catalog entry survives that rollback.
-        Check one byte of each file while holding the row locks that exclude cleanup.
+        Check one byte of each file while holding the row locks that exclude cleanup. The segment store checks the
+        place that keeps the files (``SegmentStore.check_readable``), so a cached byte does not pass.
         """
         segment = self.segment_table
         for batch in batches(sorted(set(segment_ids))):
@@ -243,7 +271,7 @@ class SQLDataDatabase(ABC):
                 raise SegmentNotFoundError(f"segment {min(missing)!r} of {owner!r} was reclaimed before publication")
             if self.segments is None:
                 raise ReefError("a segment pointer needs a segment store")
-            self.segments.read(owner, [SegmentLine(segment_id, 0, 1) for segment_id in batch])
+            self.segments.check_readable(owner, batch)
 
     def write_segment(self, partition: SegmentPartition, lines: Sequence[str]) -> tuple[SegmentLine, ...]:
         """Write ``lines`` as a new segment of ``partition``, and return the place of each line.

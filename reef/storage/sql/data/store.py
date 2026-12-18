@@ -52,21 +52,12 @@ from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.records_types import RecordLoss
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
+from reef.storage.data.items import DeletedItem, ItemGroup, ItemKind, ItemUse, NewItem, StoredItem
+from reef.storage.data.metadata import RolloutCallTotals
+from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
-from reef.storage.data.store import (
-    JOB_DIRECTORY_TTL_SECONDS,
-    MAX_QUERY_LIMIT,
-    DataStore,
-    DeletedItem,
-    ItemGroup,
-    ItemKind,
-    ItemUse,
-    NewItem,
-    RecordLink,
-    RolloutCallTotals,
-    ScenarioHold,
-    StoredItem,
-)
+from reef.storage.data.sets import ScenarioHold, StoredSet
+from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, DataStore, RecordLink
 from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.call_totals import CallTotals
@@ -90,10 +81,17 @@ from reef.storage.sql.data.uses import ItemUses
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema
-
+from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 #: The seconds that one ``maintain`` gives ``CallTotals.fill_call_totals``; the next call goes on where it stopped.
 CALL_TOTAL_FILL_SECONDS = 240.0
+
+
+def item_row_batches(values: Sequence[Mapping[str, Any]]) -> Iterable[list[Mapping[str, Any]]]:
+    """``values`` in lists that one statement can hold: a row takes one variable for each of its columns, so a
+    list holds at most ``IN_LIST_SIZE`` divided by the columns of a row."""
+    columns = len(values[0]) if values else 1
+    return batches(values, max(1, IN_LIST_SIZE // columns))
 
 
 class SQLDataStore(DataStore, SQLDataDatabase):
@@ -121,13 +119,18 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def __init__(
         self,
-        tables: tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table],
+        tables: tuple[
+            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
+        ],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directories: SegmentStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
-        SQLDataDatabase.__init__(self, tables, task_files, segments, job_directories, job_directory_ttl_seconds)
+        SQLDataDatabase.__init__(
+            self, tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers
+        )
         self.job_directory_records = JobDirectoryUses(self)
         self.item_sets = ItemSets(self)
         self.item_uses = ItemUses(self, self.item_sets)
@@ -169,9 +172,10 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         *,
         scenario: str | None = None,
         before: int | None = None,
+        before_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
     ) -> tuple[ItemGroup, ...]:
-        return self.item_sets.sets(owner, kind, scenario=scenario, before=before, limit=limit)
+        return self.item_sets.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
 
     def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
         return self.item_writes.create(owner, items, generation=generation)
@@ -287,8 +291,30 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def holding_scenarios(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]:
         return self.item_sets.holding_scenarios(owner, kind, names)
 
+    def create_set(
+        self,
+        owner: str,
+        kind: str,
+        *,
+        name: str | None = None,
+        source_key: str | None = None,
+        attributes: Mapping[str, Any] | None = None,
+    ) -> tuple[StoredSet, bool]:
+        return self.item_sets.create_set(owner, kind, name=name, source_key=source_key, attributes=attributes)
+
+    def stored_sets(
+        self, owner: str, kind: str, *, names: Sequence[str] | None = None, source_key: str | None = None
+    ) -> tuple[StoredSet, ...]:
+        return self.item_sets.stored_sets(owner, kind, names=names, source_key=source_key)
+
+    def update_set(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None:
+        return self.item_sets.update_set(owner, kind, name, attributes)
+
     def scenarios_with_records(self, owner: str) -> tuple[str, ...]:
         return self.item_uses.scenarios_with_records(owner)
+
+    def record_watermarks(self, owner: str) -> dict[str, int]:
+        return self.item_uses.record_watermarks(owner)
 
     def last_use_sequence(self, owner: str, scenario: str) -> int:
         return self.item_uses.last_use_sequence(owner, scenario)
@@ -371,12 +397,13 @@ class SQLiteDataStore(SQLDataStore):
         segments: SegmentStore | None = None,
         job_directories: SegmentStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
         metadata = MetaData()
         tables = data_tables(metadata, sqlite=True)
         if directory is not None and segments is None and job_directories is None:
             job_directories = LocalSegmentStore(directory / "job-directories")
-        super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds)
+        super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers)
         if directory is None:
             database = ":memory:"
         else:
@@ -411,12 +438,19 @@ class SQLiteDataStore(SQLDataStore):
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> Self:
         if config:
             raise PluginConfigError(
                 f"the sqlite data store takes no config, got {', '.join(sorted(map(str, config)))}"
             )
-        return cls(directory, task_files, segments, job_directory_ttl_seconds=job_directory_ttl_seconds)
+        return cls(
+            directory,
+            task_files,
+            segments,
+            job_directory_ttl_seconds=job_directory_ttl_seconds,
+            job_data_writers=job_data_writers,
+        )
 
     @contextmanager
     def transaction(
@@ -436,13 +470,17 @@ class SQLiteDataStore(SQLDataStore):
                 yield self.connection
 
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        statement = (
-            sqlite_insert(self.items_table)
-            .values(list(values))
-            .on_conflict_do_nothing(index_elements=["owner", "item_id"])
-            .returning(self.items_table.c.item_id, self.items_table.c.sequence)
-        )
-        return {item_id: int(sequence) for item_id, sequence in connection.execute(statement)}
+        written: dict[str, int] = {}
+        # One statement holds one variable for each column of each row, so the rows go in bounded lists.
+        for rows in item_row_batches(values):
+            statement = (
+                sqlite_insert(self.items_table)
+                .values(rows)
+                .on_conflict_do_nothing(index_elements=["owner", "item_id"])
+                .returning(self.items_table.c.item_id, self.items_table.c.sequence)
+            )
+            written.update((item_id, int(sequence)) for item_id, sequence in connection.execute(statement))
+        return written
 
     def metadata_string(self, key: str) -> ColumnElement[str]:
         path = f"$.{key}"
@@ -493,11 +531,12 @@ class PostgresDataStore(SQLDataStore):
         segments: SegmentStore | None = None,
         job_directories: SegmentStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
         validate_postgres_schema(schema)
         metadata = MetaData(schema=schema)
         tables = data_tables(metadata, sqlite=False)
-        super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds)
+        super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers)
         try:
             self.engine: Engine | None = create_engine(
                 postgres_url(database_url), pool_pre_ping=True, hide_parameters=True
@@ -524,6 +563,7 @@ class PostgresDataStore(SQLDataStore):
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> Self:
         settings = PostgresDataStoreSettings.parse(config, plugin_class=cls)
         return cls(
@@ -533,6 +573,7 @@ class PostgresDataStore(SQLDataStore):
             segments=segments,
             job_directories=segments or LocalSegmentStore(directory / "job-directories"),
             job_directory_ttl_seconds=job_directory_ttl_seconds,
+            job_data_writers=job_data_writers,
         )
 
     @contextmanager
@@ -551,13 +592,17 @@ class PostgresDataStore(SQLDataStore):
             yield connection
 
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        statement = (
-            postgresql_insert(self.items_table)
-            .values(list(values))
-            .on_conflict_do_nothing(index_elements=["owner", "item_id"])
-            .returning(self.items_table.c.item_id, self.items_table.c.sequence)
-        )
-        return {item_id: int(sequence) for item_id, sequence in connection.execute(statement)}
+        written: dict[str, int] = {}
+        # One statement holds one variable for each column of each row, so the rows go in bounded lists.
+        for rows in item_row_batches(values):
+            statement = (
+                postgresql_insert(self.items_table)
+                .values(rows)
+                .on_conflict_do_nothing(index_elements=["owner", "item_id"])
+                .returning(self.items_table.c.item_id, self.items_table.c.sequence)
+            )
+            written.update((item_id, int(sequence)) for item_id, sequence in connection.execute(statement))
+        return written
 
     def metadata_string(self, key: str) -> ColumnElement[str]:
         metadata = cast(self.items_table.c.metadata_json, JSONB)

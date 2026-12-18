@@ -20,11 +20,40 @@ from reef.storage.scenario.records import RecordConflictError, RecordStore
 @pytest.mark.unit
 def test_core_package_exports_protocol_and_record_types() -> None:
     assert tuple(RequestType) == (RequestType.INFERENCE, RequestType.REPORT)
-    assert AgentRecord.__module__ == "reef.core.records_types"
+    assert AgentRecord.__module__ == "reef.protocol.records"
     assert RecordStore.__module__ == "reef.storage.scenario.records"
     assert inspect.isabstract(RecordStore)
     assert issubclass(ItemRecordStore, RecordStore)
     assert all(symbol is not None for symbol in (RecordConflictError,))
+
+
+@pytest.mark.unit
+def test_extension_types_are_identical_at_runtime_and_in_author_imports() -> None:
+    from reef.core import evaluation, reports
+    from reef.core import training_jobs as jobs
+    from reef.core import weight_layout
+    from reef.core.evaluation import selection
+    from reef.core.reports import base
+    from reef.inference import interfaces
+    from reef.protocol import reports as report_types
+    from reef.protocol import samples
+    from reef.protocol.evaluation import selection as rules
+    from reef.protocol.training import job_data
+    from reef.samples import base as stage
+    from reef.train import component
+
+    assert reef.Report is reports.Report is base.Report is report_types.Report
+    assert reef.ReportValidationError is report_types.ReportValidationError
+    assert evaluation.Evaluation is selection.Evaluation is rules.Evaluation
+    assert evaluation.VersionScores is rules.VersionScores
+    assert reef.CandidateSelector is selection.CandidateSelector
+    assert stage.SampleResult is samples.SampleResult
+    assert stage.SampleStatus is samples.SampleStatus
+    assert interfaces.InferenceBackend.__module__ == "reef.inference.interfaces"
+    assert interfaces.WeightFiles is weight_layout.WeightFiles
+    assert component.JobStatus is jobs.JobStatus
+    assert component.SavedCheckpoint is jobs.SavedCheckpoint
+    assert stage.JobOutcome is job_data.JobOutcome
 
 
 @pytest.mark.unit

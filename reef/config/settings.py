@@ -18,6 +18,7 @@ from typing import Any
 from reef.artifact.repository import ConfigurableRepositoryBackendFactory
 from reef.artifact.sources import ArtifactSourceReader
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
+from reef.control.recipe.host import RECIPE_HOSTS, RecipeHost
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, config_option
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
@@ -26,8 +27,9 @@ from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
 from reef.execution.sandbox.task_environment import checked_task_environment
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
 from reef.storage.data.segments import SegmentStore
-from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, DataStore
+from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, DataStore
 from reef.storage.data.tasks import TaskFileStore
+from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.scenario.records import RecordRetention
 from reef.storage.scenario.store import ScenarioStorage
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
@@ -539,6 +541,15 @@ class ServiceSettings:
             "samples uses it again. Default: 7 days."
         ),
     )
+    job_data_writers: int = config_option(
+        JOB_DATA_WRITERS,
+        public_path=("storage", "job_data_writers"),
+        help=(
+            "Threads that control uses to read the samples of a training request when it writes the job's data "
+            "directory. Each thread holds one batch of samples in memory, and reads from the data store's database "
+            "and segments. Default: 4."
+        ),
+    )
     #: ``local``, or a ``TaskFileStore`` plugin: ``package.module:ClassName`` or module and config.
     task_file_backend: str | Mapping[str, Any] = config_option(
         "local",
@@ -574,6 +585,27 @@ class ServiceSettings:
             "Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task "
             "store of a generated-task trainer, so the reads load the data service, not control. Unset reads them "
             "in the control process. The reads send the first token of reef.tokens."
+        ),
+    )
+    #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.
+    data_credentials: str | Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("data", "credentials"),
+        help=(
+            "Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which "
+            "gives a credential for each read's scenario. Unset sends the first token of reef.tokens."
+        ),
+    )
+    #: Unset, a key of ``RECIPE_HOSTS``, or a ``RecipeHost`` plugin: ``package.module:ClassName`` or module and config.
+    recipe_host: str | Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("reef", "recipe_host"),
+        help=(
+            "Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only "
+            "Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples "
+            "service also makes each recipe's samples in a worker process of that host, not in its own process. "
+            "The subprocess host takes config.sources, a store of uploaded recipe code (module directory, config "
+            "path), which a recipe's pipeline.source names."
         ),
     )
     task_import_manifest: str | None = config_option(
@@ -802,6 +834,10 @@ class ServiceSettings:
             raise ValueError("storage.work_retention_s must be a positive number of seconds")
         if not math.isfinite(self.job_directory_ttl_s) or self.job_directory_ttl_s <= 0:
             raise ValueError("storage.job_directory_ttl_s must be a positive number of seconds")
+        if isinstance(self.job_data_writers, bool) or not isinstance(self.job_data_writers, int):
+            raise ValueError("storage.job_data_writers must be an integer")
+        if self.job_data_writers < 1:
+            raise ValueError("storage.job_data_writers must be at least 1")
         if self.coordination_backend not in (None, "sqlite", "postgres"):
             raise ValueError("storage.coordination_backend must be sqlite or postgres")
         if self.coordination_backend is None and self.record_backend not in ("sqlite", "postgres"):
@@ -825,6 +861,12 @@ class ServiceSettings:
             if isinstance(self.task_file_backend, str) and ":" not in self.task_file_backend:
                 raise ValueError("storage.task_file_backend must be local or 'package.module:ClassName'")
             TaskFileStore.reference(self.task_file_backend, setting="storage.task_file_backend")
+        if self.data_credentials is not None:
+            if isinstance(self.data_credentials, str) and ":" not in self.data_credentials:
+                raise ValueError("data.credentials must be 'package.module:ClassName' or a module with its config")
+            DataServiceCredentials.reference(self.data_credentials, setting="data.credentials")
+        if self.recipe_host is not None:
+            RecipeHost.reference(self.recipe_host, setting="reef.recipe_host", builtins=RECIPE_HOSTS)
         if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
             raise ValueError("data.url must be a non-empty URL")
         archive_bytes = self.max_task_archive_bytes
@@ -868,7 +910,7 @@ class RecipeSettings:
     None; ``report_setting`` is a ``package.module:ClassName`` or None; ``recipe_config`` holds the recipe's own keys
     of the resolved ``reef`` section (``recipe.config`` and the recipe's config sections), which the recipe class
     reads (``reef.config.training.training_recipe_config``), so their defaults live with the recipe.
-    Purpose: ``reef.api.assembly.server.recipe_of`` builds the ``Recipe`` of these settings with the deployment's
+    Purpose: ``reef.deploy.server.startup.recipe_of`` builds the ``Recipe`` of these settings with the deployment's
     ``ServiceSettings``, such as its model path.
     """
 

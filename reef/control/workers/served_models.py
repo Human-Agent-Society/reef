@@ -12,16 +12,10 @@ from dataclasses import replace
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ReefError
-from reef.core.served_models import CACHE_SECONDS
+from reef.core.work.inference import CACHE_SECONDS, WITHDRAWAL, ServePayload, ServeRequest, automatic_retry_count
 from reef.execution.workers import ServiceWorker
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
-from reef.storage.coordination.served_models import (
-    WITHDRAWAL,
-    ControlLeaseConflictError,
-    ServePayload,
-    ServeRequest,
-    automatic_retry_count,
-)
+from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import clock
 
@@ -150,11 +144,17 @@ class ServedModelsPublisher(ServiceWorker):
                 logger.exception("could not queue serving requests")
             self.stopped.wait(self.interval_seconds)
 
-    def desired(self, scenario: str) -> ServePayload:
+    def desired(self, scenario: str) -> ServePayload | None:
         """The selected snapshot, the route names and the serving config of the served component, without opening
-        or calling an engine; ``WITHDRAWAL`` for a scenario that serves nothing (``Scenario.serves`` is false)."""
-        current = self.registry.get_loaded(scenario)
-        if current is None or current.runtime is None or not current.runtime.serves_requests or not current.serves:
+        or calling an engine; ``WITHDRAWAL`` for a loaded scenario that serves nothing (``Scenario.serves`` is
+        false), or ``None`` when ``scenario`` is not loaded.
+
+        The read is not a use of the scenario (``ScenarioRegistry.touch``): ``run_once`` reads every loaded scenario
+        on each interval, and a use on each read would keep an idle scenario loaded."""
+        current = self.registry.get_optional(scenario)
+        if current is None:
+            return None
+        if current.runtime is None or not current.runtime.serves_requests or not current.serves:
             return WITHDRAWAL
         aliases = tuple(
             status["active"] for status in current.artifact_status().values() if status["active"] is not None
@@ -200,6 +200,8 @@ class ServedModelsPublisher(ServiceWorker):
             if not self.held:
                 return
             desired = self.desired(current.name)
+            if desired is None:
+                return
             if redeploy and desired.request is not None:
                 desired = ServePayload(replace(desired.request, redeploy=time.time_ns()))
             retries = 0
@@ -246,15 +248,14 @@ class ServedModelsPublisher(ServiceWorker):
         """Renew the lease and publish every loaded scenario, which retries the failed requests that are due;
         return whether this instance holds the lease."""
         moment = time.time() if now is None else now
-        state = self.coordination.control_lease.acquire(self.instance_id, now=moment)
-        if state is None:
+        # A fresh epoch requires a fresh dispatcher. Never carry loaded trainers across an expiry.
+        state = self.coordination.control_lease.extend(self.instance_id, now=moment)
+        if state is None or state.number != self.lease_number:
             if self.held:
                 self.held = False
                 logger.error("control instance %s lost the control lease", self.instance_id)
                 self.instance.control_lease_lost()
             return False
-        self.held = True
-        self.lease_number = state.number
         for current in self.registry.loaded_scenarios():
             self.publish(current, now=moment)
         return True

@@ -8,7 +8,9 @@ from typing import Any
 
 import yaml
 
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.stages import pipeline_section
 from reef.core.plugins import PluginConfigError
 
@@ -38,6 +40,13 @@ def recipe_config_from_mapping(loaded: Any) -> dict[str, Any]:
     return config
 
 
+def runs_without_training(recipe_class: type[Recipe]) -> bool:
+    """Whether the class defines a call and needs no training component of its own."""
+    return recipe_class.trained_component is None and (
+        recipe_class.run is not Recipe.run or recipe_class.next_step is not Recipe.next_step
+    )
+
+
 #: The keys of a file's ``recipe`` section that hold the config of a recipe's stage, and the key of that stage in
 #: the ``pipeline`` section.
 RECIPE_STAGE_KEYS: Mapping[str, str] = {"samples": "samples", "jobs": "jobs"}
@@ -47,9 +56,9 @@ def stage_config_in_pipeline(config: Mapping[str, Any]) -> dict[str, Any]:
     """A copy of ``config``, a file's sections, with ``recipe.samples`` and ``recipe.jobs`` moved into ``pipeline``.
 
     ``recipe.samples`` becomes ``pipeline.samples.config``, the config of the recipe's samples class, and
-    ``recipe.jobs`` becomes ``pipeline.jobs.config``, the config of its jobs class. The rest of the file is copied as
-    it is. ``RecipeConfigError``: ``recipe``, ``pipeline`` or a stage section is not an object, the ``pipeline``
-    section has a key that names no stage, or the file sets the config of one stage in both places.
+    ``recipe.jobs`` becomes ``pipeline.jobs.config``, the config of its jobs class. Carry the named recipes and
+    their policy with the stages of the trainer that runs them. Raise ``RecipeConfigError`` for an invalid
+    section or for two sources of the same setting.
     """
     resolved = dict(config)
     if isinstance(resolved.get("pipeline"), Mapping):
@@ -57,14 +66,32 @@ def stage_config_in_pipeline(config: Mapping[str, Any]) -> dict[str, Any]:
             resolved["pipeline"] = pipeline_section(resolved["pipeline"])
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
+    if "run-policy" in resolved:
+        if "run_policy" in resolved:
+            raise RecipeConfigError("duplicate config section: run_policy")
+        resolved["run_policy"] = resolved.pop("run-policy")
+    stages = resolved.get("pipeline", {})
+    if not isinstance(stages, Mapping):
+        raise RecipeConfigError("pipeline must be an object")
+    if ("recipes" in stages or "run_policy" in stages) and ("recipes" in resolved or "run_policy" in resolved):
+        raise RecipeConfigError("recipes and run_policy belong together beside pipeline")
+    pipeline = dict(stages)
+    if "run_policy" in resolved and "recipes" not in resolved:
+        raise RecipeConfigError("run_policy requires recipes")
+    if "recipes" in resolved:
+        if pipeline.get("procedure") is not None:
+            raise RecipeConfigError("recipes and pipeline.procedure cannot be combined")
+        for key in ("recipes", "run_policy"):
+            if key in resolved:
+                value = resolved.pop(key)
+                if not isinstance(value, Mapping):
+                    raise RecipeConfigError(f"{key} must be an object")
+                pipeline[key] = dict(value)
+        resolved["pipeline"] = pipeline
     recipe = resolved.get("recipe")
     if not isinstance(recipe, Mapping) or not any(key in recipe for key in RECIPE_STAGE_KEYS):
         return resolved
     recipe = dict(recipe)
-    stages = resolved.get("pipeline") or {}
-    if not isinstance(stages, Mapping):
-        raise RecipeConfigError("pipeline must be an object")
-    pipeline = dict(stages)
     for key, stage in RECIPE_STAGE_KEYS.items():
         if key not in recipe:
             continue
@@ -87,8 +114,6 @@ def recipe_config_from_section(section: Any, path: str, framework_sections: tupl
     to ``data`` unless the recipe class declares it in ``config_sections`` or
     the caller names it in ``framework_sections``.
     """
-    from reef.control.recipe.registry import recipe_class_for
-
     implementation = section.get("implementation") if isinstance(section, Mapping) else None
     recipe_type = recipe_class_for(implementation) if isinstance(implementation, str) else None
     if not isinstance(section, Mapping) or recipe_type is None:
@@ -102,12 +127,20 @@ def recipe_config_from_section(section: Any, path: str, framework_sections: tupl
                 f"{path}.{key} is not accepted: {path} takes implementation, config and report; "
                 f"recipe fields go under {path}.config"
             )
-    supplied = section.get("config", {})
+    sections = (*recipe_type.config_sections, *framework_sections)
+    resolved = recipe_fields(section.get("config", {}), sections, path)
+    resolved["implementation"] = implementation
+    if section.get("report") is not None:
+        resolved["report"] = section["report"]
+    return resolved
+
+
+def recipe_fields(supplied: Mapping[str, Any], sections: tuple[str, ...], path: str) -> dict[str, Any]:
+    """Separate a recipe's named sections from its fields, for both mounted and called recipes."""
     if not isinstance(supplied, Mapping):
         raise RecipeConfigError(f"{path}.config must be an object")
-    sections = (*recipe_type.config_sections, *framework_sections)
     data: dict[str, Any] = {}
-    resolved: dict[str, Any] = {"implementation": implementation, "data": data}
+    resolved: dict[str, Any] = {"data": data}
     for name, value in supplied.items():
         if not isinstance(name, str):
             raise RecipeConfigError(f"{path}.config field names must be strings")
@@ -119,8 +152,6 @@ def recipe_config_from_section(section: Any, path: str, framework_sections: tupl
     for name in sections:
         if name in resolved and not isinstance(resolved[name], Mapping):
             raise RecipeConfigError(f"{path}.config.{name} must be an object")
-    if section.get("report") is not None:
-        resolved["report"] = section["report"]
     return resolved
 
 

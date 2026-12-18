@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -26,6 +27,7 @@ from typing import Any
 
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
+from reef.core.errors import ReefError, UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.core.values import JsonValue, require_integer
 from reef.inference.anthropic import NATIVE_REQUEST_KEYS, anthropic_request, anthropic_response
@@ -66,6 +68,16 @@ class CapturedGeneration:
             raise ValueError(f"captured finish reason must be stop, length or abort, got {self.finish_reason!r}")
 
 
+class EngineAnswerError(ReefError, ValueError):
+    """The engine's answer is not usable: it lacks the sample or another field that the handler reads from it.
+
+    Values: the message names the field that the answer lacks or that has the wrong form.
+    Purpose: a ``NativeGenerateClient.parse`` raises it for data that the engine supplied; the handler turns
+    it into an ``UpstreamStatusError`` of 502. A ``ValueError`` from other code is a defect in that code, not
+    an answer of the engine, and keeps its own meaning.
+    """
+
+
 def engine_request_id(meta: Mapping[str, Any]) -> str | None:
     """The engine's ID of a request in its public metadata ``meta`` (``CapturedGeneration.public_meta``): SGLang's
     ``id`` or vLLM's ``request_id``, as a string; None when ``meta`` names neither."""
@@ -98,7 +110,10 @@ class NativeGenerateClient(ABC):
 
     @abstractmethod
     def parse(self, response: Mapping[str, Any]) -> CapturedGeneration:
-        """Validate one buffered native response and read the exact sample out of it."""
+        """Validate one buffered native response and read the exact sample out of it.
+
+        Raise ``EngineAnswerError`` when the answer lacks the sample or another field that the handler
+        reads from it. Raise no other ``ValueError`` for data that the engine supplied."""
 
     @abstractmethod
     def tool_parser(self, tools: list[dict[str, Any]], parser_name: str, tokenizer: Any) -> Any:
@@ -671,6 +686,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         self._client = client
         self._model_path = model_path
         self._tokenizer = tokenizer
+        # Guards lazy tokenizer loading and shared fast-tokenizer calls (apply_chat_template mutates backend
+        # truncation/padding state before encoding, which is not thread-safe on Rust tokenizers).
+        self.tokenizer_lock = threading.Lock()
         self._tool_call_parser = tool_call_parser.strip() if tool_call_parser else None
         # Sampling values applied when the client omits a parameter. Native
         # generate routes have engine defaults (temperature 1.0), NOT the
@@ -761,7 +779,14 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             self._client.generate_path,
             self._client.payload(call.request, call.prompt_ids, call.sampling_params, stream=False),
         )
-        captured = self._client.parse(native)
+        try:
+            captured = self._client.parse(native)
+        except EngineAnswerError as exc:
+            # The engine answered without a usable sample or another field that the handler reads: its
+            # failure, which a 400 would lay on the caller's request.
+            raise UpstreamStatusError(
+                f"the engine's answer is not usable: {exc}", status=502, is_unusable_answer=True
+            ) from exc
         response = self._response_from_capture(call, captured, call.tool_parser)
         if not call.anthropic:
             return response, response
@@ -786,7 +811,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """The OpenAI-shaped response of one exact sample."""
         text = captured.text
         if text is None:
-            text = self._require_tokenizer().decode(captured.output_ids, skip_special_tokens=True)
+            tokenizer = self._require_tokenizer()
+            with self.tokenizer_lock:
+                text = tokenizer.decode(captured.output_ids, skip_special_tokens=True)
         pre_opened = self.reasoning_is_pre_opened(call.prompt_ids)
         message, parsed_tool_calls = self._assistant_message(text, tool_parser, force_reasoning=pre_opened)
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -931,11 +958,13 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     def _require_tokenizer(self):
         if self._tokenizer is None:
-            if not self._model_path:
-                raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
-            from transformers import AutoTokenizer
+            with self.tokenizer_lock:
+                if self._tokenizer is None:
+                    if not self._model_path:
+                        raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
+                    from transformers import AutoTokenizer
 
-            self._tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+                    self._tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
         return self._tokenizer
 
     def _render_prompt(self, payload: Mapping[str, Any]) -> list[int]:
@@ -956,12 +985,13 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         if tools is not None and payload.get("tool_choice") != "none":
             render_kwargs["tools"] = tools
         tokenizer = self._require_tokenizer()
-        rendered = tokenizer.apply_chat_template(
-            template_messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            **render_kwargs,
-        )
+        with self.tokenizer_lock:
+            rendered = tokenizer.apply_chat_template(
+                template_messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                **render_kwargs,
+            )
         if isinstance(rendered, Mapping):
             rendered = rendered.get("input_ids")
         if hasattr(rendered, "tolist"):
@@ -1032,7 +1062,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """
         if self.force_reasoning is not None:
             return self.force_reasoning
-        tail = self._require_tokenizer().decode(prompt_ids[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False)
+        tokenizer = self._require_tokenizer()
+        with self.tokenizer_lock:
+            tail = tokenizer.decode(prompt_ids[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False)
         return is_reasoning_pre_opened(tail)
 
     @classmethod
@@ -1076,9 +1108,10 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     def _openai_logprobs(self, token_ids: list[int], log_probs: list[float]) -> list[dict[str, Any]]:
         tokenizer = self._require_tokenizer()
+        with self.tokenizer_lock:
+            decoded_tokens = [tokenizer.decode([token_id], skip_special_tokens=False) for token_id in token_ids]
         values = []
-        for token_id, log_prob in zip(token_ids, log_probs, strict=True):
-            token = tokenizer.decode([token_id], skip_special_tokens=False)
+        for token, log_prob in zip(decoded_tokens, log_probs, strict=True):
             selected = {
                 "token": token,
                 "bytes": list(token.encode("utf-8")),
@@ -1140,6 +1173,7 @@ __all__ = [
     "CapturedGeneration",
     "ChatCall",
     "ChatStreamRelay",
+    "EngineAnswerError",
     "NativeGenerateClient",
     "TokenNativeChatHandler",
     "finite_log_prob",

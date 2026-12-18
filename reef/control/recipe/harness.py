@@ -277,7 +277,8 @@ class HarnessEvolutionRecipe(Recipe):
 
     def runs_offline(self) -> bool:
         """Whether the jobs roll out the imported train tasks (``TrainTaskJobData``)."""
-        return issubclass(self.stages().jobs.plugin_class, TrainTaskJobData)
+        jobs = self.stages().jobs
+        return isinstance(jobs, PluginReference) and issubclass(jobs.plugin_class, TrainTaskJobData)
 
     def job_settings(self) -> HarnessJobSettings:
         """What each job of the recipe runs with: the method, the evaluation section, the limits, the recipe's
@@ -324,7 +325,13 @@ class HarnessEvolutionRecipe(Recipe):
         ``buffer-size`` other than it; or ``evolution.method`` names no method.
         """
         stages = super().stages()
+        if stages.source is not None:
+            raise RecipeConfigError(
+                "a harness recipe names no recipe source: pipeline.source is for the stages of a weight recipe"
+            )
         jobs = stages.jobs
+        if not isinstance(jobs, PluginReference):
+            raise RecipeConfigError("a harness recipe's jobs class is an installed class")
         stage_class = jobs.plugin_class
         if not issubclass(stage_class, TraceJobData):
             return stages

@@ -749,6 +749,65 @@ def test_malformed_training_rows_are_rejected(field, value):
 # -- The sampler runtime
 
 
+class HeldClient(RemoteClient):
+    """A sampler double that holds each sample until ``release`` is set, and counts the samples in flight."""
+
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+        self.count_lock = threading.Lock()
+        self.in_flight = 0
+        self.most_in_flight = 0
+
+    def sample(self, sampler_path, prompt, params, *, topk_logprobs):
+        with self.count_lock:
+            self.in_flight += 1
+            self.most_in_flight = max(self.most_in_flight, self.in_flight)
+        try:
+            self.release.wait(timeout=30)
+            return super().sample(sampler_path, prompt, params, topk_logprobs=topk_logprobs)
+        finally:
+            with self.count_lock:
+                self.in_flight -= 1
+
+
+def test_samples_wait_in_their_own_threads_up_to_the_configured_count(tmp_path):
+    """Waiting samples do not take the default executor, which the service's routing reads also use."""
+    client = HeldClient()
+    runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, max_concurrent_samples=40)
+    try:
+        artifact = empty_artifact(tmp_path)
+        runtime.activate_checkpoint(artifact)
+        handler = runtime.inference_handler
+        request = handler.address_model(
+            {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}, runtime.served_model_name("s")
+        )
+
+        async def check() -> None:
+            calls = [
+                asyncio.ensure_future(handler.inference(artifact, "/v1/chat/completions", request)) for _ in range(50)
+            ]
+            for _ in range(200):
+                if client.most_in_flight >= 40:
+                    break
+                await asyncio.sleep(0.02)
+            # A routing read runs on the default executor while every sample thread waits.
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: "read"), timeout=5) == "read"
+            client.release.set()
+            await asyncio.gather(*calls)
+
+        asyncio.run(check())
+        assert client.most_in_flight == 40
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("count", [0, True])
+def test_a_runtime_refuses_a_sample_count_that_is_not_a_positive_integer(count):
+    with pytest.raises(ValueError, match="max_concurrent_samples"):
+        TinkerInferenceRuntime(SameSampler(RemoteClient()), base_model=MODEL, max_concurrent_samples=count)
+
+
 def test_exact_chat_tokens_and_buffered_sse(inference, client, tmp_path):
     artifact = empty_artifact(tmp_path)
     # A scenario serves its active artifact once the runtime activated it, at its start.
@@ -1063,8 +1122,8 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     from aiohttp.test_utils import TestClient, TestServer
 
     from recipes.tttd.recipe import TTTDRecipe
-    from reef.api.app import create_app
     from reef.artifact import InMemoryRepositoryBackend
+    from reef.control.api.app import create_app
     from reef.control.dispatcher import Dispatcher
     from reef.control.recipe.stages import PipelineSettings
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

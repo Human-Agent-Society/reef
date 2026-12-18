@@ -23,7 +23,8 @@ inside its job, between prepare and settle.
 
 The package does not import recipes, service assembly or ``reef.inference``.
 The harness evolution recipe lives in ``reef.control.recipe.harness``.
-``reef.train.component`` defines ``TrainingComponent`` and ``TrainingJob``, and
+``reef.train.training_requests`` files, cancels and settles requests from ``reef.core.training_request``.
+``reef.train.component`` defines ``TrainingComponent``, re-exports ``TrainingJob`` and
 builds a component from its config. ``slime_backend.component``,
 ``tinker_backend.component`` and ``spindle_backend.component`` are training
 components over ``reef.train.local_jobs.LocalJobComponent``; Reef's service

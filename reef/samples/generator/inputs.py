@@ -3,84 +3,18 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from collections.abc import Sequence
+from pathlib import Path
 
-from reef.core.records_types import AgentRecord
+from reef.protocol.records import AgentRecord
+from reef.protocol.samples.generator import MAX_ASSET_BYTES, MAX_ASSET_FILES, TaskGenerationRequest
 
-MAX_ASSET_FILES = 128
-MAX_ASSET_BYTES = 256 * 1024
-
-
-@dataclass(frozen=True)
-class TaskGenerationRequest:
-    """Source records, requirements, and materials for one call to a task generator.
-
-    Assets name files or directories on the caller's machine. Alternatively,
-    asset_files maps relative file names to UTF-8 contents. Supply paths or
-    contents, not both. Construction validates fields but performs no I/O.
-    Consumers own file reads, transport limits, and generation settings.
-    Description-only generation uses an empty source_records tuple.
-    The source records have distinct IDs and belong to one scenario, and
-    ``description`` is non-empty text.
-    ``generation`` numbers the request among the requests of one recipe; the
-    recipe sends the results of the request's tasks back under this number.
-    """
-
-    source_records: tuple[AgentRecord, ...]
-    description: str
-    assets: tuple[Path, ...] = ()
-    asset_files: Mapping[str, str] = field(default_factory=dict)
-    generation: int = 0
-
-    def __post_init__(self) -> None:
-        if isinstance(self.generation, bool) or not isinstance(self.generation, int) or self.generation < 0:
-            raise ValueError("generation must be a non-negative integer")
-        if not isinstance(self.source_records, tuple):
-            raise ValueError("source_records must be a tuple of AgentRecord values")
-        if any(not isinstance(record, AgentRecord) for record in self.source_records):
-            raise TypeError("source_records must contain AgentRecord values")
-        if len({record.scenario for record in self.source_records}) > 1:
-            raise ValueError("source_records must belong to one scenario")
-        record_ids = [record.agent_record_id for record in self.source_records]
-        if any(not isinstance(record_id, str) or not record_id for record_id in record_ids) or len(
-            set(record_ids)
-        ) != len(record_ids):
-            raise ValueError("source_records must have distinct non-empty record ids")
-        if not isinstance(self.description, str) or not self.description.strip():
-            raise ValueError("description must be non-empty text")
-        if not isinstance(self.assets, tuple) or any(not isinstance(path, Path) for path in self.assets):
-            raise TypeError("assets must be a tuple of pathlib.Path values")
-        if not isinstance(self.asset_files, Mapping) or any(
-            not isinstance(name, str) or not isinstance(text, str) for name, text in self.asset_files.items()
-        ):
-            raise ValueError("asset_files must map relative file names to UTF-8 text")
-        if self.assets and self.asset_files:
-            raise ValueError("supply assets or asset_files, not both")
-        for name, text in self.asset_files.items():
-            path = PurePosixPath(name)
-            if not name or name == "." or path.is_absolute() or ".." in path.parts or "\\" in name or "\x00" in name:
-                raise ValueError("asset_files must use relative file names without parent traversal")
-            if "\x00" in text:
-                raise ValueError("asset_files must contain UTF-8 text without NUL bytes")
-            try:
-                text.encode("utf-8")
-            except UnicodeEncodeError as exc:
-                raise ValueError("asset_files must contain UTF-8 text") from exc
+__all__ = ["MAX_ASSET_BYTES", "MAX_ASSET_FILES", "TaskGenerationRequest", "read_asset_files", "record_document"]
 
 
 def record_document(record: AgentRecord) -> dict[str, object]:
-    """Keep the source record's payload, identity, references, and artifact version."""
-    return {
-        "agent_record_id": record.agent_record_id,
-        "scenario": record.scenario,
-        "request_type": record.request_type.value,
-        "payload": dict(record.payload),
-        "created_at": record.created_at,
-        "references": list(record.references),
-        "artifact_id": record.artifact_id,
-    }
+    """Keep all source record fields, including the artifact and referenced receipts."""
+    return record.to_json()
 
 
 def read_asset_files(paths: Sequence[Path]) -> dict[str, str]:

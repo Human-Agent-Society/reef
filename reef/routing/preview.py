@@ -32,6 +32,7 @@ from aiohttp import ClientConnectionError, ClientError, ClientResponse, ClientSe
 from reef.core.values import strict_json_object
 from reef.routing.manifest import (
     DEFAULT_RULE,
+    PREVIEW_BODY_LIMIT_BYTES,
     RoutingAdapter,
     RoutingDecision,
     RoutingRequestError,
@@ -44,10 +45,6 @@ PREVIEW_PATH = "/api/v1/routing/preview"
 #: The runtime hash a preview must run against, and the one it actually used (pkg/headers/config_hash.go).
 EXPECTED_HASH_HEADER = "x-sr-bench-expected-config-hash"
 RETURNED_HASH_HEADER = "x-vsr-config-hash"
-#: The router accepts a preview body of at most this many bytes. A larger one fails in its outer
-#: ``http.MaxBytesReader`` (apiserver/middleware.go:36), which the pinned native router reports as 400
-#: INVALID_INPUT rather than 413. Reef refuses such a body locally with 413 and never sends it.
-PREVIEW_BODY_LIMIT_BYTES = 10 * 1024 * 1024
 #: The router may still be writing a reply this long after its request deadline (config/api_routing_preview.go:12).
 RESPONSE_WRITE_ALLOWANCE_SECONDS = 5.0
 #: A reply echoes the evaluated prompt as ``original_text``; Go's JSON encoder writes one byte as at most six.

@@ -1,0 +1,5388 @@
+openapi: 3.1.0
+info:
+  title: Reef Data Service domain API proposal
+  version: 0.1.0-proposal
+  description: Design proposal, not implemented routes. Data owns all shared persistence. Control owns policy; workers
+    execute authorized work. The companion openapi.yaml defines queue tasks. This document defines domain transactions
+    and immutable resources; existing public Data API routes remain as specified in resources.rst. All service-to-Data
+    traffic uses authenticated HTTP JSON, except authorized bulk bytes through Data-issued resource grants.
+servers:
+- url: /internal/v1
+security:
+- ServiceBearer: []
+paths:
+  /leases/{lease_kind}:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: lease_kind
+      required: true
+      schema:
+        type: string
+        enum:
+        - control
+        - inference
+    get:
+      operationId: readOwnerLease
+      summary: Read ownership without the lease secret
+      description: Control and inference are separate deployment-singleton leases. Only the owning role may mutate
+        its kind. Data uses server time.
+      x-reef-roles:
+      - control
+      - inference
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseObservation'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+  /leases/{lease_kind}/acquire:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: lease_kind
+      required: true
+      schema:
+        type: string
+        enum:
+        - control
+        - inference
+    post:
+      operationId: acquireOwnerLease
+      summary: Acquire a deployment owner lease
+      description: Acquire only when unheld or expired, else 409 lease_busy. New ownership advances epoch and creates
+        a fresh token. Duplicate idempotency key returns the same current lease; an expired duplicate is 409 lease_expired
+        and does not allocate. A process with an existing lease renews explicitly.
+      x-reef-roles:
+      - control
+      - inference
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerLease'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeaseAcquire'
+  /leases/{lease_kind}/renew:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: lease_kind
+      required: true
+      schema:
+        type: string
+        enum:
+        - control
+        - inference
+    post:
+      operationId: renewOwnerLease
+      summary: Renew current ownership
+      description: Compare principal, kind, holder, epoch, token and nonexpired lease in the transaction. A stale
+        or expired claim is 409 lease_lost; never resurrect it.
+      x-reef-roles:
+      - control
+      - inference
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerLease'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeaseRenew'
+  /leases/{lease_kind}/release:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: lease_kind
+      required: true
+      schema:
+        type: string
+        enum:
+        - control
+        - inference
+    post:
+      operationId: releaseOwnerLease
+      summary: Release current ownership
+      description: Fence by the full current claim. Preserve epoch after release. Stale release cannot release a
+        newer owner.
+      x-reef-roles:
+      - control
+      - inference
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseObservation'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeaseRelease'
+  /scenarios/{scenario}:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    get:
+      operationId: readScenario
+      summary: Read persisted settings and lifecycle
+      description: Authorized first discovery returns the current incarnation. All subsequent scenario reads and
+        mutations pin it; archived names remain tombstoned. Omit the incarnation header only for authorized discovery.
+        If supplied, Data checks it against the returned incarnation and rejects a mismatch with 409 incarnation_mismatch.
+      parameters:
+      - in: header
+        name: X-Reef-Scenario-Incarnation
+        required: false
+        schema:
+          $ref: '#/components/schemas/Incarnation'
+        description: Optional only for discovery. Supply the discovered incarnation on subsequent reads.
+      x-reef-roles:
+      - control
+      - inference
+      - training
+      - samples
+      - evaluation
+      - data
+      - harness
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScenarioView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+    post:
+      operationId: createScenario
+      summary: Create a scenario incarnation
+      description: Current Control claim required. Allocate a fresh incarnation and admission revision only for
+        a never-used scenario name. An existing active, deleting or archived name returns 409 scenario_exists. Version
+        1 permanently reserves archived names, preserving current storage behavior; no old task or write can target
+        a recreated name.
+      x-reef-roles:
+      - control
+      responses:
+        '201':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScenarioView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScenarioCreate'
+    put:
+      operationId: replaceScenarioSettings
+      summary: Replace checked scenario settings
+      description: CAS expected_revision and live incarnation with current Control claim. Persist settings and admission
+        together. Recipe loading and runtime compatibility validation remain in Control; Data does not call Control.
+      x-reef-roles:
+      - control
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScenarioView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScenarioUpdate'
+  /scenarios/{scenario}/archive:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: archiveScenario
+      summary: Tombstone a scenario before cleanup
+      description: Atomically change active to deleting, fence new records/tasks/uploads/commits and withdraw routes.
+        Persist durable cleanup intent in the same transaction. Cleanup archives retained resources and ends in
+        archived; the tombstone survives. Every concurrent domain write checks incarnation and active state under
+        the same lock.
+      x-reef-roles:
+      - control
+      responses:
+        '202':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScenarioView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScenarioArchive'
+  /scenarios/{scenario}/records:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: appendRecords
+      summary: Append an atomic bounded record batch
+      description: All records must name this scenario. Check admission, active incarnation and owner scope in the
+        append transaction. IDs are store-wide unique. Equal content ignoring created_at replays; different content
+        is 409 record_conflict and rolls back the entire batch. Assign increasing, never-reused sequences. Server
+        body limit is 8 MiB; no partial append.
+      x-reef-roles:
+      - inference
+      - control
+      responses:
+        '201':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordAppendResult'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordBatch'
+    get:
+      operationId: listRecords
+      summary: Replay retained records with loss information
+      description: Training visibility excludes audit-only retained rows; audit visibility requires the separate
+        record-audit scope. A pagination cursor fixes a snapshot. A resume_cursor starts a fresh snapshot strictly
+        after its last scanned sequence, including records appended after the preceding snapshot. The two query
+        parameters are mutually exclusive. Omit both to start at sequence zero. Both bind deployment, scenario
+        incarnation, principal scope and visibility; a changed binding returns 409 cursor_scope_mismatch.
+        Resume positions remain valid for that scenario incarnation and do not expire with a pagination snapshot.
+        RecordLoss reports cumulative scenario eviction totals at that snapshot, independently of the resume
+        position. Its first/last sequence bounds do not enumerate gaps or identify a safe resume watermark.
+        Advance only through the page's actually scanned sequence window, never directly to loss.last_sequence.
+        Persist a returned resume_cursor only after processing its records and inspecting the loss totals.
+        Even a caught-up or empty page returns a resume_cursor; use it to poll for later records without rescanning.
+      x-reef-roles:
+      - control
+      - data
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordPage'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/ScenarioIncarnation'
+      - in: query
+        name: resume_cursor
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 8192
+        description: RecordPage.resume_cursor from the last processed page. Cannot be combined with cursor.
+      - in: query
+        name: visibility
+        schema:
+          type: string
+          enum:
+          - training
+          - audit
+          default: training
+  /scenarios/{scenario}/records/read:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: readRecordsById
+      summary: Read a bounded set of record IDs
+      description: Read-only batch with the same visibility rules as replay. Out-of-scope IDs never disclose data;
+        return missing_ids for absent IDs in this authorized scenario.
+      x-reef-roles:
+      - control
+      - data
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordReadResult'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordRead'
+  /scenarios/{scenario}/commits:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    get:
+      operationId: listCommits
+      summary: Read durable scenario history
+      description: Read committed history only, ordered by commit_number. Resolve immutable artifact IDs through
+        Data; responses contain no server-local snapshot paths.
+      x-reef-roles:
+      - control
+      - training
+      - inference
+      - evaluation
+      - data
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommitPage'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/ScenarioIncarnation'
+    post:
+      operationId: appendCommit
+      summary: Commit history and consumption with CAS
+      description: Fence the Control lease, active incarnation and expected commit number. Validate ready publication,
+        scenario-owned artifact references and record consumption. Append history and consumption atomically; preserve
+        identical retry semantics ignoring recorded_at even after later commits. Stale different content is 409
+        commit_conflict. Active selection is derived from durable history. Git/object head reconciliation can remain
+        pending; it must not undo the commit or discard its bytes.
+      x-reef-roles:
+      - control
+      responses:
+        '201':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommitResult'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommitAppend'
+  /scenarios/{scenario}/serving-desired:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    put:
+      operationId: writeServingDesired
+      summary: Change desired serving state and enqueue work
+      description: One transaction checks Control lease, incarnation and expected generation, advances generation,
+        replaces queued obsolete work and stores the new serve task. Withdrawal also removes routes and served config,
+        finishes the withdrawal task, and schedules unused endpoints for cleanup. No generic queue submit may create
+        serve or stop_serving work.
+      x-reef-roles:
+      - control
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DesiredResult'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DesiredWrite'
+  /scenarios/{scenario}/serving:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    get:
+      operationId: readServing
+      summary: Read desired and observed serving state
+      description: One consistent read returns routes and the config published with them. Inference replicas never
+        compose desired config with older routes.
+      x-reef-roles:
+      - control
+      - inference
+      - evaluation
+      - harness
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServingView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/ScenarioIncarnation'
+  /serving/requests/{task_id}/publish:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: task_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: publishServing
+      summary: Publish routes and complete serving work atomically
+      description: One database transaction checks current task incarnation/attempt/token, task revision, current
+        inference owner claim, active scenario incarnation and latest desired generation. If current, publish routes
+        with the desired config and traffic weights and finish the task. If superseded, finish this task with empty
+        result, keep current routes, and schedule only unreferenced endpoints for cleanup; outcome is superseded.
+        Lost task/owner claims return 409 without mutations. Never perform generic complete followed by route PUT.
+        Claiming stop_serving atomically installs a durable fence for the normalized receiver URL/model_name across
+        aliases and artifact IDs; store its exact scheduled stop identity separately; only an unreferenced endpoint
+        is eligible. The fence survives lease expiry, cancellation and attempt exhaustion until definite unload
+        or owner reconciliation. Publication and candidate completion referencing a fenced endpoint return 409 endpoint_stopping
+        with no mutation. The inference owner must serialize actual startup/publication against unload, wait until
+        the fence clears, invalidate pre-stop caches and freshly load/verify the endpoint before resubmission; a
+        cached route from before unloading is not valid proof. Runtime adapters must exclude delayed unload effects
+        after confirmation, using conditional runtime identity/operation generation and owner fencing.
+      x-reef-roles:
+      - inference
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServingPublishResult'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServingPublish'
+  /serving/stops/{task_id}/complete:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: task_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: completeServingStop
+      summary: Complete a matching endpoint cleanup
+      description: One transaction validates current task and inference owner claims, compares the exact scheduled
+        stop generation, then removes only that stop and completes its task. Do not delete a replacement endpoint
+        or a newly referenced route. The identity comparison includes served artifact, URL/model_name and exact
+        stop_after from the claimed StopPayload, preserving the existing ScheduledStop check. Clear the durable
+        endpoint fence only after definite unload with no deferred effect possible. Never clear it on task lease
+        expiry or a timeout. Skipped obsolete stops require proving no unload was issued. Publication must wait
+        and rerun startup, not reuse a pre-stop route. Validate runtime_confirmation against this exact scheduled
+        stop before clearing the fence.
+      x-reef-roles:
+      - inference
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Applied'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServingStopComplete'
+  /serving/recover:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    post:
+      operationId: recoverServing
+      summary: Recover desired work after ownership changes
+      description: Check inference owner and every scope entry's expected serving revision in the same transaction.
+        Each entry names one scenario incarnation and explicit route names, with at most 1000 names total. Retain
+        verified routes in that scope; invalidate only named routes omitted from verified_routes. For each explicitly
+        scoped scenario, requeue its latest completed non-withdrawal desired request even if all scoped routes were
+        retained; leave unfinished, failed and withdrawn requests unchanged. Routes and desired work outside the
+        explicit scope remain unchanged. Empty names selects a scenario for desired recovery without pruning routes.
+        Empty scope performs only the explicitly named completed_stops reconciliation. Chunk larger deployments
+        across requests, rereading serving revisions between chunks; a bounded batch is never a deployment-wide
+        inventory. Every verified route must name a route key in scope and match its current endpoint. Recovery
+        cannot publish routes or reactivate
+        tombstoned scenarios. Runtime must separately enforce the owner epoch on engine mutations. Current inference
+        owner, including the same owner after a stop worker loss, may reconcile completed_stops after task attempt
+        exhaustion without the old task token. CAS the exact retained task incarnation and ScheduledStop (including
+        stop_after); verify no delayed unload can act, clear only that fence, and keep any terminal task cancellation/failure.
+        Unknown outcome remains fenced. No recovery republishes an endpoint until fresh post-stop startup verification;
+        retained verified_routes must not cross a pending stop fence. Pin each stop task, payload and incarnation
+        until its endpoint fence clears, even when failed or cancelled; existing queue reads let the current owner
+        discover it. That owner may inspect or retry the exact conditional unload under its current runtime owner
+        fence before submitting completed_stops, without a new task claim or attempt. No arbitrary new endpoint
+        may be unloaded through reconciliation.
+      x-reef-roles:
+      - inference
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServingRecoveryResult'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServingRecovery'
+  /scenarios/{scenario}/uploads:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: createResourceUpload
+      summary: Create a bounded immutable-content upload
+      description: Authorize the current task or Control claim before allocating staging. Return grants restricted
+        to declared files, sizes and checksums. Grants may target object storage directly; local backends use Data-hosted
+        streaming URLs. Never store caller-selected filesystem paths or forward unvalidated URLs.
+      x-reef-roles:
+      - control
+      - training
+      - samples
+      - evaluation
+      - data
+      - harness
+      responses:
+        '201':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadSession'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadCreate'
+  /scenarios/{scenario}/uploads/{upload_id}/finalize:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    - in: path
+      name: upload_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: finalizeResourceUpload
+      summary: Validate uploaded bytes and return a resource reference
+      description: Revalidate current authority and scenario tombstone. Confirm every declared file exists and matches
+        size/digest, then freeze immutable content and record its reference. Incomplete uploads return 409 upload_incomplete.
+        Duplicate finalize returns the same reference; this does not commit or activate an artifact.
+      x-reef-roles:
+      - control
+      - training
+      - samples
+      - evaluation
+      - data
+      - harness
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceRef'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadFinalize'
+  /scenarios/{scenario}/artifact-publications:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: publishArtifactContent
+      summary: Prepare durable immutable artifact snapshots
+      description: Validate Control lease and live scenario before recording a publication intent. Resolve only
+        finalized resources or scenario-owned artifact IDs. Each component contains exactly one resource_id or artifact_id.
+        Durable Git/object publication is recoverable and may outlive the request; it must not advance active heads.
+        A stale Control owner may finish bytes for an existing intent but cannot commit or activate them.
+      x-reef-roles:
+      - control
+      responses:
+        '202':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Publication'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ArtifactPublish'
+  /scenarios/{scenario}/artifact-publications/{publication_id}:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    - in: path
+      name: publication_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    get:
+      operationId: readArtifactPublication
+      summary: Read recoverable publication status
+      description: Use this read after an ambiguous POST. Ready content remains retained until committed or until
+        unreferenced staging cleanup can prove it safe.
+      x-reef-roles:
+      - control
+      - training
+      - data
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Publication'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/ScenarioIncarnation'
+  /scenarios/{scenario}/artifacts/{artifact_id}:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    - in: path
+      name: artifact_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    get:
+      operationId: readArtifact
+      summary: Read immutable artifact metadata
+      description: Verify the artifact belongs to this scenario and incarnation. Download bytes through resource
+        grants. Committed/active flags are derived from durable history, not Git head position.
+      x-reef-roles:
+      - control
+      - training
+      - inference
+      - evaluation
+      - data
+      - harness
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtifactView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/ScenarioIncarnation'
+  /resources/{resource_id}/downloads:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: resource_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: grantResourceDownloads
+      summary: Grant bounded direct content downloads
+      description: Read authorization is rechecked against deployment, owner, scenario and resource visibility.
+        Grant lifetime is capped; immutable manifests are content-addressed. A grant is a temporary capability to
+        bytes only, never permission to mutate metadata. Secret URLs must not enter task logs. Read the separately
+        paginated manifest first; explicit paths are required and bounded to 1000 per grant request. A 1001-file
+        upload remains downloadable in multiple batches.
+      x-reef-roles:
+      - control
+      - training
+      - inference
+      - samples
+      - evaluation
+      - data
+      - harness
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DownloadResult'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DownloadRequest'
+  /scenarios/{scenario}/trainers/{trainer}/state:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    - in: path
+      name: trainer
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    get:
+      operationId: readTrainingState
+      summary: Read bounded consumption and sample use state
+      description: Read the existing TrainingState/TrainerSamples projections, including train counts, ended records
+        and staleness judgments. Pagination pins the same revision; no unbounded consumed-ID dump.
+      x-reef-roles:
+      - control
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrainingStateView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/ScenarioIncarnation'
+  /scenarios/{scenario}/trainers/{trainer}/samples/actions:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    - in: path
+      name: trainer
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: applySampleAction
+      summary: Apply a checked sample transformation
+      description: 'Preserve TrainerSamples ownership: delete/stale only that trainer''s samples; existing sample
+        IDs retain their first content. Validate finalized resources, then atomically store sample metadata and
+        mark input records consumed in the shared SQL database. No consumed marker may survive without its samples.
+        End-records becomes committed consumption only through appendCommit.'
+      x-reef-roles:
+      - control
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Applied'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SampleAction'
+  /scenarios/{scenario}/task-stores/{store}:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - $ref: '#/components/parameters/ScenarioIncarnation'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        $ref: ./openapi.yaml#/components/schemas/Identifier
+    - in: path
+      name: store
+      required: true
+      schema:
+        $ref: ./openapi.yaml#/components/schemas/Identifier
+    get:
+      operationId: readTaskStore
+      summary: Read task-store state with its matching revision
+      description: Capture generations, published tasks, documents and state documents with the store revision
+        in one consistent snapshot. Return a bounded stream of typed entries. Order generations by generation,
+        then tasks by generation and candidate order, then documents and state documents by key within each kind. Every page
+        carries the same revision; cursor binds that snapshot, store, incarnation and principal scope. Follow
+        next_cursor until null. Never combine pages from different snapshots. An authorized store with no writes
+        returns revision 0, entries [] and next_cursor null; this read does not create a store. Use the returned
+        revision as TaskStoreAction.expected_revision. A conflict requires a fresh read. Paginate by both count
+        and encoded response size; return 1..limit entries when entries remain. Cursor expiry is 410 cursor_expired.
+      x-reef-roles:
+      - control
+      - samples
+      - training
+      - evaluation
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of state and its atomic store revision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskStorePage'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent scenario;
+            409 incarnation or cursor scope mismatch; 410 tombstoned incarnation or expired snapshot;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+  /scenarios/{scenario}/task-stores/{store}/actions:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    - in: path
+      name: store
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: applyTaskStoreAction
+      summary: Apply a generated-task or document operation
+      description: Preserve TaskStore generation state machine and conflict checks. Candidate resource IDs resolve
+        to immutable task directories in the same owner partition. This operation cannot replace arbitrary rows
+        or write paths. Validate all inputs and expected revision before changing state. Read the store and its
+        revision together through GET /scenarios/{scenario}/task-stores/{store}. The initial revision is 0.
+        Each state-changing action increments it in the same transaction; an idempotent replay never increments it.
+      x-reef-roles:
+      - control
+      - samples
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Applied'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskStoreAction'
+  /scenarios/{scenario}/evaluations:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: createEvaluation
+      summary: Admit an evaluation with durable first-work intent
+      description: Control admits the parent evaluation. In one metadata transaction, validate its lease, scenario
+        incarnation and start_id fingerprint; store parent plus first rollout/template work intent. Same start_id/content
+        returns the existing parent; changed content conflicts. The evaluation service executes child queue tasks,
+        never the parent state machine. Before storing the parent or creating any child, resolve the complete task/collection
+        membership and validate <=1000 distinct tasks and <=1000 rollouts per task, with one pinned digest per task.
+        Too-large resolved requests return 422 evaluation_limit_exceeded with no writes. These are proposal wire
+        limits, not current core-validator limits; preflight must check historical and configured workloads before
+        cutover.
+      x-reef-roles:
+      - control
+      responses:
+        '201':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluationEnvelope'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluationCreate'
+  /scenarios/{scenario}/evaluations/{evaluation_id}:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    - in: path
+      name: evaluation_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    get:
+      operationId: readEvaluation
+      summary: Read evaluation metadata and result
+      description: Return the existing evaluation projection plus its CAS revision.
+      x-reef-roles:
+      - control
+      - evaluation
+      - data
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluationEnvelope'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/ScenarioIncarnation'
+  /scenarios/{scenario}/evaluations/{evaluation_id}/actions:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: scenario
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    - in: path
+      name: evaluation_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: applyEvaluationAction
+      summary: Apply a validated evaluation transition
+      description: Control alone transitions the parent aggregate using its live owner lease and expected evaluation
+        revision. Validate legal EvaluationStore transitions. Begin/reopen create child work atomically; finish
+        aggregates only the authorized child results; fail/limit persist corresponding cancellation/concurrency
+        intents atomically. The evaluation service publishes child results through queue TaskClaim operations. No
+        new evaluation session lease or coordinating task kind is introduced.
+      x-reef-roles:
+      - control
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluationEnvelope'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluationAction'
+  /resource-changes:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    get:
+      operationId: watchResourceChanges
+      summary: Watch authorized resource invalidations
+      description: Requires the change_cursor of a resource snapshot or a prior response; missing cursor is 400
+        cursor_required. This cursor domain is separate from queue /changes. Emit ordered committed invalidations
+        at least once; deduplicate sequence and reread current resources. No cross-domain total order. Snapshot
+        creation pins change retention through its expires_at. A stale cursor returns 410 cursor_expired, requiring
+        a new resource snapshot. Long polls wait at most 25 seconds. Data category covers scenario-visible projections
+        only; owner-only item/set changes have no invented scenario incarnation.
+      x-reef-roles:
+      - control
+      - inference
+      - training
+      - samples
+      - evaluation
+      - data
+      - harness
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceChangePage'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - in: query
+        name: wait_seconds
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 25
+          default: 0
+      - in: query
+        name: scenario
+        schema:
+          type: string
+          minLength: 1
+        description: Must match the snapshot scope; filters cannot be changed while reusing its cursor.
+  /serving/artifacts/{task_id}/complete:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: task_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: completeServingArtifact
+      summary: Complete a candidate artifact startup
+      description: One transaction checks current task and inference owner claims, active scenario incarnation and
+        task revision. Kind must be serve_artifact and served artifact must match the task component/selection.
+        Complete with ServeArtifactResult; do not change scenario routes or serving config. Generic queue complete
+        remains prohibited for all serving kinds. served:null is valid for a runtime with no cross-process address,
+        preserving ServeArtifactResult; it does not fabricate a route. Claiming stop_serving atomically installs
+        a durable fence for the normalized receiver URL/model_name across aliases and artifact IDs; store its exact
+        scheduled stop identity separately; only an unreferenced endpoint is eligible. The fence survives lease
+        expiry, cancellation and attempt exhaustion until definite unload or owner reconciliation. Publication and
+        candidate completion referencing a fenced endpoint return 409 endpoint_stopping with no mutation. The inference
+        owner must serialize actual startup/publication against unload, wait until the fence clears, invalidate
+        pre-stop caches and freshly load/verify the endpoint before resubmission; a cached route from before unloading
+        is not valid proof. Runtime adapters must exclude delayed unload effects after confirmation, using conditional
+        runtime identity/operation generation and owner fencing.
+      x-reef-roles:
+      - inference
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServeArtifactCompleteResult'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServeArtifactComplete'
+  /resource-snapshots:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    post:
+      operationId: createResourceSnapshot
+      summary: Capture a resource index and matching watch cursor
+      description: In one read transaction capture the scoped resource-key/revision index and resource-change boundary.
+        Pin both for the returned lifetime. A replay returns the same snapshot while retained; expired replay is
+        410 snapshot_expired and never silently allocates a new baseline.
+      x-reef-roles:
+      - control
+      - inference
+      - training
+      - samples
+      - evaluation
+      - data
+      - harness
+      responses:
+        '201':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceSnapshot'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResourceSnapshotRequest'
+  /resource-snapshots/{snapshot_id}:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: snapshot_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    get:
+      operationId: readResourceSnapshot
+      summary: Page through a stable resource index
+      description: Cursor is scoped to the authenticated principal and fixed snapshot. Authorization revocation
+        invalidates further access. After the last page, consume /resource-changes from the snapshot change_cursor.
+        Expiry is 410; discard partial cache and create a new snapshot.
+      x-reef-roles:
+      - control
+      - inference
+      - training
+      - samples
+      - evaluation
+      - data
+      - harness
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceSnapshotPage'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+  /executions:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    post:
+      operationId: reserveExecution
+      summary: Reserve an immutable backend run before starting it
+      description: Atomically validate task claim and live scenario and bind an immutable execution identity to
+        the task attempt. Reject conflicting live identities or any unresolved stopping execution for this task
+        incarnation. Worker starts the backend only after this receipt, using execution_id as the backend idempotency
+        key. A timed-out start is inspected/retried by that exact ID; never start a replacement blindly. Require
+        an adapter with durable close-before-start support for this identity, including late first starts; start
+        deduplication alone is insufficient. Inspect task-bound executions/lookup before reserving, including when
+        the previous worker vanished.
+      x-reef-roles:
+      - training
+      responses:
+        '201':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecutionReserve'
+  /executions/{execution_id}:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: execution_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    get:
+      operationId: readExecution
+      summary: Read exact backend-run ownership
+      description: Authorized read only. execution_id is deployment-unique; backend/run_scope in mutation bodies
+        must match the stored identity. Reading this projection alone never authorizes external cancellation.
+      x-reef-roles:
+      - training
+      - control
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+  /executions/{execution_id}/started:
+    parameters: &id001
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: execution_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: confirmExecutionStarted
+      summary: Confirm an exact reserved run is running
+      description: CAS the current binding and task claim from starting to running. A lost claim or stopping reservation
+        rejects the acknowledgement; the worker reconciles that exact backend run without starting another.
+      x-reef-roles:
+      - training
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecutionStarted'
+  /executions/{execution_id}/adopt:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: execution_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: adoptExecution
+      summary: Adopt an existing run under a new task attempt
+      description: One transaction validates the current task claim, same task incarnation, exact backend/run_scope
+        identity and expected execution revision, then replaces an expired prior binding. Reject stopping/stopped/completed.
+        Starting runs may be adopted only to inspect or continue the same idempotent backend start; never launch
+        a second process. Adoption and stop reservation serialize on the same execution row. Reject adoption after
+        deadline, cancellation or scenario tombstone. Adoption atomically resolves cleanup intents for the old
+        binding; it never clears a stop reservation that committed first.
+      x-reef-roles:
+      - training
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecutionAdopt'
+  /executions/{execution_id}/stop-requests:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: execution_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: reserveExecutionStop
+      summary: Reserve cleanup without racing an adopter
+      description: 'In one transaction validate either the original worker recorded claim or a current Control lease,
+        compare the execution revision and server-stored exact task incarnation/attempt binding, and reject a newer
+        adopter. Original-worker cleanup requires a terminal/deleted task, its own current attempt, or a replacement
+        with proven disjoint run_scope; queued or same-scope potential adoption is not eligible. Control supervision
+        may request termination of the current binding. Mark stopping and return a durable stop token before external
+        cancellation. Adoption and new starts for this task incarnation remain blocked until definite termination.
+        The reservation never automatically expires on worker, HTTP or lease timeout. If already stopping, a successor
+        with a current Control claim and expected execution revision may reclaim that same stop: preserve stop_generation
+        and identity, increment revision, bind a fresh token to the successor principal, and invalidate the old
+        token. No old worker credential is needed and no replacement/start is unblocked. A reclaimed-token replay
+        is valid only while that token remains current; otherwise 409 stop_token_replaced. Retained stop_generation
+        is visible without its secret. Initial reservation is allowed only from starting/running and allocates a
+        positive stop_generation; stopped/completed executions return 409 execution_terminal. Reclaim only changes
+        the token and revision, never the stop_generation. Automatic Control reconciliation supplies cleanup_intent
+        and atomically checks its exact binding/revision as well as the execution revision. Adoption committed first
+        supersedes that intent, so stale cleanup cannot stop the adopted run; a stop committed first blocks adoption.
+        Control may choose stop for an ordinary-expiry orphan under this CAS without waiting forever for an adopter.'
+      x-reef-roles:
+      - training
+      - control
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionStopReservation'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecutionStopRequest'
+  /executions/{execution_id}/stopped:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: execution_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: confirmExecutionStopped
+      summary: Acknowledge definite termination of an exact run
+      description: 'Verify current stop token, its bound principal, stop_generation and exact identity, plus adapter-verified
+        BackendClosure. Then persist stopped with typed terminal outcome, retaining checkpoint prefix. Allowed after
+        task lease expiry; does not rewrite a task cancellation or failure. For never-started, no-run inspection
+        is insufficient: backend must durably refuse every delayed first start of this identity. A timeout or missing
+        closure leaves stopping. Reclaimed old tokens return 409 stop_token_replaced. An already-committed acknowledgement
+        may replay its durable receipt but performs no new action.'
+      x-reef-roles:
+      - training
+      - control
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionView'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecutionStopped'
+  /executions/{execution_id}/finished:
+    parameters: *id001
+    post:
+      operationId: confirmExecutionFinished
+      summary: Commit a backend outcome and its task projection atomically
+      description: In one SQL transaction check current claim, exact execution/task incarnation/attempt, both expected
+        revisions, accepted progress count, active scenario and verified backend closure. Persist completed execution
+        with typed outcome and retained checkpoint prefix; success finishes its task, failure applies FailRequest
+        failure-budget semantics and stores failed metrics atomically. Cancellation, deadline, tombstone or lease
+        loss committed first returns 409 and cannot be overwritten. A stopping execution uses stopped instead. A
+        crash after this commit, even with max_attempts=1, leaves the task settled; replay the same key or read
+        both projections without claiming or rerunning work. There is no separate completeTask call or durable completed-execution/unprojected-task
+        state. Return only a bounded receipt of IDs, revisions and states, not copies of the outcome and task.
+        Inline outcomes must fit every read/event envelope; larger results use validated finalized job-result
+        resources before this transaction. Pin those resources with the outcome and task atomically. Large failed
+        metrics use metrics_resource and remain accessible through the execution read; do not fabricate a metrics
+        key inside JobResult. Before this commit, absence of a stored outcome does not authorize late writes;
+        durable execution cleanup intents preserve lost-run reconciliation. Completed executions cannot be adopted
+        or started again.
+      x-reef-roles:
+      - training
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecutionFinished'
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionCompletionResult'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+  /resources/{resource_id}/manifest:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: resource_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    get:
+      operationId: readResourceManifest
+      summary: Page the complete finalized file manifest
+      description: Read a stable immutable manifest with 1..1000 entries per nonempty page. An empty resource returns
+        one page with files [] and next_cursor null. Follow next_cursor until null; a 1001-file resource takes at
+        least two pages. No transfer grants are implicit. Cursor expiry returns 410;
+        restart this immutable manifest without losing consistency. Recheck resource authorization on every page.
+      x-reef-roles:
+      - control
+      - training
+      - inference
+      - samples
+      - evaluation
+      - data
+      - harness
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceManifestPage'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+  /queues/{queue}/tasks/{task_id}/executions/lookup:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    - in: path
+      name: queue
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    - in: path
+      name: task_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    post:
+      operationId: lookupTaskExecutions
+      summary: Find backend runs by exact task incarnation
+      description: Read-only lookup; queue must be jobs. Verify current worker claim or Control owner claim and
+        exact task incarnation. Return live and retained terminal executions with identity, run_scope, revision
+        and terminal data, ordered by execution ID. A snapshot cursor fixes the lookup page set; mutations can change
+        state, so adoption still CASes the returned revision. Replacements inspect this result before reserving/adopting
+        any run. Retain this index and outcomes through task retention and unresolved cleanup; missing task incarnations
+        never match a recreated task. No stop secrets are exposed. Terminal projections inline at most 1 MiB of
+        combined result/error/metrics; larger supported result or failed-metrics values use immutable resource
+        references. Pages stop before the response byte limit, even when the requested item limit is larger.
+      x-reef-roles:
+      - training
+      - control
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      responses:
+        '200':
+          description: Operation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionPage'
+        default:
+          description: 400 invalid request; 401 unauthenticated; 403 unauthorized role/scope; 404 absent or inaccessible;
+            409 state, claim, generation or idempotency conflict; 410 tombstoned incarnation or expired cursor;
+            413 limit exceeded; 429 retry with Retry-After; 503 unavailable. No successful mutation is rolled back
+            because its HTTP reply was lost.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecutionLookup'
+  /execution-cleanup-intents:
+    parameters:
+    - $ref: '#/components/parameters/Deployment'
+    get:
+      operationId: listExecutionCleanupIntents
+      summary: Find durable backend cleanup and adoption decisions
+      description: Control's execution reconciler scans this durable pending-intent index on startup and every
+        reconciliation round. Lifecycle transactions that release/revoke a task binding, cancel it, expire its
+        deadline or lease, exhaust attempts, or tombstone its scenario atomically create/coalesce an intent for
+        each exact nonterminal execution binding. Data's restartable lease/deadline sweeper performs the same
+        write when detecting elapsed server time; it never relies on a vanished worker to enqueue cleanup.
+        A cursor pages a stable pending set; after its last page, begin a new scan to see newly committed intents.
+        Intent, task tombstone, execution identity and backend closure records stay discoverable until the
+        execution is adopted under a new valid claim or definitely stopped. Reads grant no cancellation power.
+        A terminal/cancelled/deadline-expired/deleted task requires stop. Ordinary release or retryable expiry
+        remains reconsiderable while the same run can be adopted. An expired worker cannot kill a queued or
+        unknown/same-scope replacement solely on expiry. The live Control reconciler may choose adoption or stop
+        for an orphan, including when no suitable adopter is available. It uses the exact intent binding/revision
+        and execution revision in stop-requests. If adoption commits first, it resolves that intent and the stale
+        stop CAS fails; if stop commits first, adoption/new starts block until closure. This is a serialized policy
+        decision, not an automatic stop on every expiry. Deadline, cancellation and tombstone forbid adoption.
+        Unknown backend stop outcomes remain pending through restarts.
+      x-reef-roles: [control]
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Pending intents; no worker or stop secret is exposed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionCleanupPage'
+        default:
+          description: Unauthorized scope, expired cursor, or unavailable storage; no intent is removed.
+          content:
+            application/json:
+              schema:
+                $ref: ./openapi.yaml#/components/schemas/Error
+components:
+  securitySchemes:
+    ServiceBearer:
+      type: http
+      scheme: bearer
+      description: Service identity with deployment, role, owner and scenario scopes. Roles in x-reef-roles are
+        allowlists, not client-supplied claims.
+  parameters:
+    Deployment:
+      in: header
+      name: X-Reef-Deployment
+      required: true
+      schema:
+        type: string
+        minLength: 1
+      description: Deployment authorized by the service principal; never trusted as authorization by itself.
+    Idempotency:
+      in: header
+      name: Idempotency-Key
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 256
+      description: Scoped by principal, deployment, method and canonical path. Bind to canonical request body. Retain
+        at least 7 days; task-related receipts last through terminal retention. Changed body is 409 idempotency_conflict.
+        Replay returns the durable result, not a new operation.
+    Cursor:
+      in: query
+      name: cursor
+      schema:
+        type: string
+        minLength: 1
+      description: Opaque cursor bound to principal scope, query, scenario incarnation and snapshot. Expired retention
+        is 410 cursor_expired; resnapshot before resuming.
+    Limit:
+      in: query
+      name: limit
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000
+        default: 256
+    ScenarioIncarnation:
+      in: header
+      name: X-Reef-Scenario-Incarnation
+      required: true
+      schema:
+        $ref: '#/components/schemas/Incarnation'
+      description: Protects reads from crossing deletion and recreation of the same name.
+  schemas:
+    Revision:
+      type: integer
+      minimum: 0
+      description: Server-assigned monotonic revision within the named resource incarnation.
+    Incarnation:
+      type: string
+      format: uuid
+      description: Immutable server-issued scenario identity; never reused. Every write and pinned read must match
+        the active incarnation.
+    JsonValue:
+      oneOf:
+      - type: 'null'
+      - type: boolean
+      - type: number
+      - type: string
+      - type: array
+        items:
+          $ref: '#/components/schemas/JsonValue'
+      - type: object
+        additionalProperties:
+          $ref: '#/components/schemas/JsonValue'
+      description: Finite JSON values only. No NaN or infinity.
+    JsonObject:
+      type: object
+      additionalProperties:
+        $ref: '#/components/schemas/JsonValue'
+    StringMap:
+      type: object
+      additionalProperties:
+        type: string
+        minLength: 1
+    OwnerLeaseClaim:
+      type: object
+      additionalProperties: false
+      properties:
+        holder_id:
+          type: string
+          minLength: 1
+        epoch:
+          type: integer
+          minimum: 1
+        token:
+          type: string
+          minLength: 1
+          description: Opaque secret bound to principal, deployment, kind, holder and epoch.
+      required:
+      - holder_id
+      - epoch
+      - token
+    OwnerLease:
+      type: object
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum:
+          - control
+          - inference
+        claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        expires_at:
+          type: string
+          format: date-time
+      required:
+      - kind
+      - claim
+      - expires_at
+    LeaseObservation:
+      type: object
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum:
+          - control
+          - inference
+        holder_id:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+        epoch:
+          $ref: '#/components/schemas/Revision'
+        expires_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+      required:
+      - kind
+      - holder_id
+      - epoch
+      - expires_at
+      description: Read projection omits the secret token. Expired or released leases have no holder or expiry;
+        their epoch remains.
+    LeaseAcquire:
+      type: object
+      additionalProperties: false
+      properties:
+        holder_id:
+          type: string
+          minLength: 1
+        ttl_seconds:
+          type: integer
+          minimum: 5
+          maximum: 300
+      required:
+      - holder_id
+      - ttl_seconds
+    LeaseRenew:
+      type: object
+      additionalProperties: false
+      properties:
+        claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        ttl_seconds:
+          type: integer
+          minimum: 5
+          maximum: 300
+      required:
+      - claim
+      - ttl_seconds
+    LeaseRelease:
+      type: object
+      additionalProperties: false
+      properties:
+        claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+      required:
+      - claim
+    Applied:
+      type: object
+      additionalProperties: false
+      properties:
+        revision:
+          $ref: '#/components/schemas/Revision'
+        replayed:
+          type: boolean
+      required:
+      - revision
+      - replayed
+    AgentRecord:
+      type: object
+      additionalProperties: false
+      properties:
+        agent_record_id:
+          type: string
+          minLength: 1
+        scenario:
+          type: string
+          minLength: 1
+        request_type:
+          type: string
+          enum:
+          - inference
+          - report
+        payload:
+          $ref: '#/components/schemas/JsonObject'
+        created_at:
+          type: number
+          description: Finite Unix seconds supplied by the producer.
+        references:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+        artifact_id:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+      required:
+      - agent_record_id
+      - scenario
+      - request_type
+      - payload
+      - created_at
+      - references
+      - artifact_id
+    RecordEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        sequence:
+          type: integer
+          minimum: 1
+        record:
+          $ref: '#/components/schemas/AgentRecord'
+      required:
+      - sequence
+      - record
+    RecordBatch:
+      type: object
+      additionalProperties: false
+      properties:
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        records:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/AgentRecord'
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+      required:
+      - scenario_incarnation
+      - records
+      description: Control-originated appends require control_claim. Inference record admission uses its authorized
+        service identity and the persisted scenario admission rules.
+    RecordAppendResult:
+      type: object
+      additionalProperties: false
+      properties:
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/RecordEntry'
+          maxItems: 1000
+        replayed:
+          type: boolean
+      required:
+      - records
+      - replayed
+    RecordLoss:
+      type: object
+      additionalProperties: false
+      properties:
+        record_count:
+          type: integer
+          minimum: 0
+        body_bytes:
+          type: integer
+          minimum: 0
+        first_sequence:
+          type: integer
+          minimum: 0
+        last_sequence:
+          type: integer
+          minimum: 0
+      required:
+      - record_count
+      - body_bytes
+      - first_sequence
+      - last_sequence
+      description: Cumulative durable capacity-eviction totals for the scenario at the page snapshot. The sequence
+        fields bound all recorded evictions; retained records can exist between them. These totals are not a
+        page-relative loss count or a resume position. Zero counts and sequence bounds mean no recorded eviction.
+    RecordPage:
+      type: object
+      additionalProperties: false
+      properties:
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/RecordEntry'
+          maxItems: 1000
+        next_cursor:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+          description: Continue this fixed snapshot; null means this snapshot has been fully scanned.
+        resume_cursor:
+          type: string
+          minLength: 1
+          maxLength: 8192
+          description: Durable position after the page's last scanned sequence, including filtered or evicted
+            positions in that scanned window. Never derive it from cumulative loss.last_sequence. Always present,
+            even when next_cursor is null. A scan with no new positions preserves the input position,
+            or sequence zero on first read. A page with records [] still advances past filtered rows or reported
+            retention gaps that it actually scanned.
+        loss:
+          $ref: '#/components/schemas/RecordLoss'
+        snapshot_revision:
+          $ref: '#/components/schemas/Revision'
+      required:
+      - records
+      - next_cursor
+      - resume_cursor
+      - loss
+      - snapshot_revision
+      examples:
+      - records: []
+        next_cursor: null
+        resume_cursor: records:demo:training:0
+        loss:
+          record_count: 0
+          body_bytes: 0
+          first_sequence: 0
+          last_sequence: 0
+        snapshot_revision: 0
+      - records: []
+        next_cursor: null
+        resume_cursor: records:demo:training:10
+        loss:
+          record_count: 0
+          body_bytes: 0
+          first_sequence: 0
+          last_sequence: 0
+        snapshot_revision: 10
+    RecordRead:
+      type: object
+      additionalProperties: false
+      properties:
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        record_ids:
+          type: array
+          uniqueItems: true
+          maxItems: 1000
+          items:
+            type: string
+            minLength: 1
+        visibility:
+          type: string
+          enum:
+          - training
+          - audit
+      required:
+      - scenario_incarnation
+      - record_ids
+      - visibility
+    RecordReadResult:
+      type: object
+      additionalProperties: false
+      properties:
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/RecordEntry'
+          maxItems: 1000
+        missing_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+      required:
+      - records
+      - missing_ids
+    ServingConfig:
+      type: object
+      additionalProperties:
+        type: object
+        minProperties: 1
+        additionalProperties:
+          allOf:
+          - $ref: '#/components/schemas/JsonValue'
+          - not:
+              type: 'null'
+      description: 'ServingConfig.to_json: component name -> nonempty override; validated by Control against runtime
+        capabilities before persistence.'
+      x-reef-source: reef/core/serving_config.py:ServingConfig
+    RecipeMount:
+      type: object
+      additionalProperties: false
+      properties:
+        implementation:
+          type: string
+          minLength: 1
+        report:
+          type: string
+          minLength: 1
+        config:
+          $ref: '#/components/schemas/JsonObject'
+        samples:
+          $ref: '#/components/schemas/JsonObject'
+        jobs:
+          $ref: '#/components/schemas/JsonObject'
+        algorithm:
+          $ref: '#/components/schemas/JsonObject'
+        pipeline:
+          $ref: '#/components/schemas/JsonObject'
+        activation:
+          $ref: '#/components/schemas/JsonObject'
+        recipes:
+          $ref: '#/components/schemas/JsonObject'
+        run_policy:
+          $ref: '#/components/schemas/JsonObject'
+      required:
+      - implementation
+    ScenarioSettings:
+      type: object
+      additionalProperties: false
+      properties:
+        training_mode:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+        artifact_evaluation:
+          anyOf:
+          - $ref: '#/components/schemas/JsonObject'
+          - type: 'null'
+        activation:
+          anyOf:
+          - $ref: '#/components/schemas/JsonObject'
+          - type: 'null'
+        owner:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+        serving_config:
+          $ref: '#/components/schemas/ServingConfig'
+        serves:
+          type: boolean
+        samples_config:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/JsonObject'
+        recipe:
+          anyOf:
+          - $ref: '#/components/schemas/RecipeMount'
+          - type: 'null'
+      required:
+      - training_mode
+      - artifact_evaluation
+      - activation
+      - owner
+      - serving_config
+      - serves
+      - samples_config
+      - recipe
+      description: ScenarioSettings in reef/storage/scenario/store.py. Preserve legacy training_mode but do not
+        create new values. Control validates executable recipe and activation configuration; Data checks serialized
+        shape and persisted admission policy.
+    ScenarioView:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+        incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        state:
+          type: string
+          enum:
+          - active
+          - deleting
+          - archived
+        settings:
+          $ref: '#/components/schemas/ScenarioSettings'
+        admission_revision:
+          $ref: '#/components/schemas/Revision'
+      required:
+      - name
+      - incarnation
+      - revision
+      - state
+      - settings
+      - admission_revision
+    ScenarioCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        settings:
+          $ref: '#/components/schemas/ScenarioSettings'
+        admission:
+          $ref: '#/components/schemas/Admission'
+      required:
+      - control_claim
+      - settings
+      - admission
+    Admission:
+      type: object
+      additionalProperties: false
+      properties:
+        owner:
+          type: string
+          minLength: 1
+        allowed_record_types:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum:
+            - inference
+            - report
+        components:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+      required:
+      - owner
+      - allowed_record_types
+      - components
+      description: Persisted structural admission projection, validated and written by Control. Authorization still
+        checks the authenticated principal. Data never imports or executes a recipe to admit a request.
+    ScenarioUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+        settings:
+          $ref: '#/components/schemas/ScenarioSettings'
+        admission:
+          $ref: '#/components/schemas/Admission'
+      required:
+      - control_claim
+      - scenario_incarnation
+      - expected_revision
+      - settings
+      - admission
+    ScenarioArchive:
+      type: object
+      additionalProperties: false
+      properties:
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+      required:
+      - control_claim
+      - scenario_incarnation
+      - expected_revision
+    RecordProgress:
+      type: object
+      additionalProperties: false
+      properties:
+        high_water_sequence:
+          $ref: '#/components/schemas/Revision'
+        high_water_offset:
+          $ref: '#/components/schemas/Revision'
+        consumed_ids:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+      required:
+      - high_water_sequence
+      - high_water_offset
+      - consumed_ids
+    CommitRecord:
+      type: object
+      additionalProperties: false
+      properties:
+        record:
+          const: reef-commit/9
+        scenario:
+          type: string
+          minLength: 1
+        commit_number:
+          type: integer
+          minimum: 1
+        snapshot:
+          $ref: '#/components/schemas/SnapshotRef'
+        selection:
+          $ref: '#/components/schemas/StringMap'
+        checkpoint:
+          type: boolean
+        algorithm_state:
+          anyOf:
+          - $ref: '#/components/schemas/JsonObject'
+          - type: 'null'
+        record_progress:
+          $ref: '#/components/schemas/RecordProgress'
+        recorded_at:
+          type: number
+        operation:
+          type: string
+          enum:
+          - training
+          - activate
+          - restore
+          - train_from
+          - import
+          - sync
+          - serve
+          - stop_serving
+        operation_verified:
+          type: boolean
+        activated:
+          type: boolean
+        metrics:
+          $ref: '#/components/schemas/JsonObject'
+        training_job_id:
+          type: string
+          minLength: 1
+        train_from:
+          type: string
+          minLength: 1
+        isolated:
+          type: boolean
+        component:
+          type: string
+          minLength: 1
+        components:
+          $ref: '#/components/schemas/StringMap'
+      required:
+      - record
+      - scenario
+      - commit_number
+      - checkpoint
+      - algorithm_state
+      - record_progress
+      - recorded_at
+      description: CommitRecord.to_dict/from_dict in reef/storage/scenario/commits.py. Exactly one of snapshot or
+        selection. scenario matches path; commit_number equals expected+1. The parser additionally enforces operation-specific
+        checkpoint, progress, training-state and activation invariants. A non-training operation carries no trainer
+        state; import/sync are its only checkpoint-producing operations. isolated requires train_from and cannot
+        activate. Preserve optional-field defaults and legacy operation_verified semantics.
+      oneOf:
+      - required:
+        - snapshot
+        not:
+          required:
+          - selection
+      - required:
+        - selection
+        not:
+          required:
+          - snapshot
+      x-reef-source: reef/storage/scenario/commits.py:CommitRecord
+    CommitAppend:
+      type: object
+      additionalProperties: false
+      properties:
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        expected_commit_number:
+          $ref: '#/components/schemas/Revision'
+        record:
+          $ref: '#/components/schemas/CommitRecord'
+        publication_id:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+      required:
+      - control_claim
+      - scenario_incarnation
+      - expected_commit_number
+      - record
+      - publication_id
+    CommitResult:
+      type: object
+      additionalProperties: false
+      properties:
+        record:
+          $ref: '#/components/schemas/CommitRecord'
+        replayed:
+          type: boolean
+        head_reconciliation:
+          type: string
+          enum:
+          - complete
+          - pending
+      required:
+      - record
+      - replayed
+      - head_reconciliation
+    CommitPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CommitRecord'
+          maxItems: 1000
+        next_cursor:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+        snapshot_revision:
+          $ref: '#/components/schemas/Revision'
+      required:
+      - items
+      - next_cursor
+      - snapshot_revision
+    ServingRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        artifact_id:
+          type: string
+          minLength: 1
+        selection:
+          $ref: '#/components/schemas/StringMap'
+        aliases:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+        beside:
+          type: object
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            properties:
+              selection:
+                $ref: '#/components/schemas/StringMap'
+              component:
+                type: string
+                minLength: 1
+            required:
+            - selection
+            - component
+        serving_config:
+          $ref: '#/components/schemas/JsonObject'
+        redeploy:
+          type: integer
+          minimum: 0
+        model:
+          type: string
+          minLength: 1
+      required:
+      - artifact_id
+      - selection
+      - aliases
+      - beside
+      - serving_config
+      description: ServeRequest.from_json. Each beside key equals the artifact ID selected by its component; all
+        artifacts belong to this scenario.
+    ServingDesired:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        properties: {}
+        required: []
+      - $ref: '#/components/schemas/ServingRequest'
+      description: Empty object is a withdrawal; a nonempty object is the complete ServeRequest.
+    DesiredWrite:
+      type: object
+      additionalProperties: false
+      properties:
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        expected_generation:
+          $ref: '#/components/schemas/Revision'
+        desired:
+          $ref: '#/components/schemas/ServingDesired'
+      required:
+      - control_claim
+      - scenario_incarnation
+      - expected_generation
+      - desired
+    DesiredResult:
+      type: object
+      additionalProperties: false
+      properties:
+        generation:
+          $ref: '#/components/schemas/Revision'
+        task:
+          $ref: ./openapi.yaml#/components/schemas/Task
+        replayed:
+          type: boolean
+      required:
+      - generation
+      - task
+      - replayed
+    ServedRoute:
+      type: object
+      additionalProperties: false
+      properties:
+        artifact_id:
+          type: string
+          minLength: 1
+        url:
+          type: string
+          format: uri
+          pattern: ^https?://
+          description: Engine base URL registered by the inference runtime; no credentials, query or fragment.
+        model_name:
+          type: string
+          minLength: 1
+      required:
+      - artifact_id
+      - url
+      - model_name
+    RouteMap:
+      type: object
+      additionalProperties:
+        $ref: '#/components/schemas/ServedRoute'
+    ServingView:
+      type: object
+      additionalProperties: false
+      properties:
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        desired_generation:
+          $ref: '#/components/schemas/Revision'
+        desired:
+          $ref: '#/components/schemas/ServingDesired'
+        routes:
+          $ref: '#/components/schemas/RouteMap'
+        serving_config:
+          $ref: '#/components/schemas/JsonObject'
+        traffic_weights:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+        request_task_id:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+      required:
+      - scenario_incarnation
+      - revision
+      - desired_generation
+      - desired
+      - routes
+      - serving_config
+      - traffic_weights
+      - request_task_id
+    ServingPublish:
+      type: object
+      additionalProperties: false
+      properties:
+        claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+        owner_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+        desired_generation:
+          $ref: '#/components/schemas/Revision'
+        routes:
+          $ref: '#/components/schemas/RouteMap'
+      required:
+      - claim
+      - owner_claim
+      - scenario_incarnation
+      - expected_revision
+      - desired_generation
+      - routes
+      description: expected_revision is the task business revision. Data derives scenario, desired config and traffic
+        split from the task. Routes must exactly cover that task's desired model names and artifacts. The owner
+        claim must be for inference.
+    ServingPublishResult:
+      type: object
+      additionalProperties: false
+      properties:
+        outcome:
+          type: string
+          enum:
+          - published
+          - superseded
+        task:
+          $ref: ./openapi.yaml#/components/schemas/Task
+        serving:
+          $ref: '#/components/schemas/ServingView'
+      required:
+      - outcome
+      - task
+      - serving
+    ServingStopComplete:
+      type: object
+      additionalProperties: false
+      properties:
+        claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+        owner_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+        runtime_confirmation:
+          type: string
+          minLength: 1
+          description: Adapter-verified receipt for this exact ScheduledStop proving unload completed or was durably
+            prevented, with no delayed effect on a reused physical endpoint.
+      required:
+      - claim
+      - owner_claim
+      - expected_revision
+      - runtime_confirmation
+      description: Data obtains the exact scheduled endpoint and stop generation from the claimed task. A newer
+        stop or a referenced endpoint cannot be removed.
+    ServingRecovery:
+      type: object
+      additionalProperties: false
+      properties:
+        owner_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scope:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/ServingRecoveryScope'
+        verified_routes:
+          type: array
+          maxItems: 1000
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              scenario:
+                type: string
+                minLength: 1
+              scenario_incarnation:
+                $ref: '#/components/schemas/Incarnation'
+              name:
+                type: string
+                minLength: 1
+                maxLength: 1024
+              route:
+                $ref: '#/components/schemas/ServedRoute'
+            required:
+            - scenario
+            - scenario_incarnation
+            - name
+            - route
+        completed_stops:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/ServingStopReconciliation'
+      required:
+      - owner_claim
+      - scope
+      - verified_routes
+      - completed_stops
+      description: Inference verifies runtime ownership before sending. Total scoped route names is at most 1000,
+        distinct by scenario/name, and each scenario appears once; every verified_routes entry belongs to scope.
+        Omission outside scope means unchanged, not invalid. Only omitted names inside scope can be invalidated;
+        desired recovery is limited to explicitly scoped scenarios, including selections with no routes. Empty
+        scope is valid only when completed_stops is nonempty. Scope revisions are checked atomically;
+        larger deployments use multiple independent bounded batches, not a truncated full inventory.
+      anyOf:
+      - properties: {scope: {minItems: 1}}
+      - properties: {completed_stops: {minItems: 1}}
+      examples:
+      - owner_claim: {holder_id: inference-owner-1, epoch: 2, token: example-owner-token}
+        scope:
+        - scenario: demo
+          scenario_incarnation: 00000000-0000-4000-8000-000000000002
+          expected_revision: 4
+          names: [active]
+        verified_routes:
+        - scenario: demo
+          scenario_incarnation: 00000000-0000-4000-8000-000000000002
+          name: active
+          route: {artifact_id: artifact-a1, url: 'http://engine:8000', model_name: model-a1}
+        completed_stops: []
+    ServingRecoveryResult:
+      type: object
+      additionalProperties: false
+      properties:
+        requeued_task_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+        revision:
+          $ref: '#/components/schemas/Revision'
+        cleared_stop_task_ids:
+          type: array
+          maxItems: 1000
+          items:
+            type: string
+            minLength: 1
+      required:
+      - requeued_task_ids
+      - revision
+      - cleared_stop_task_ids
+    FileManifestEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        path:
+          type: string
+          minLength: 1
+          description: Normalized relative POSIX file path; no absolute paths, dot segments, symlinks or duplicate
+            paths.
+        size_bytes:
+          type: integer
+          minimum: 0
+        sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        executable:
+          type: boolean
+      required:
+      - path
+      - size_bytes
+      - sha256
+      - executable
+    UploadCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        purpose:
+          type: string
+          enum:
+          - artifact
+          - task-files
+          - job-data
+          - evaluation-result
+          - job-result
+        files:
+          type: array
+          maxItems: 10000
+          items:
+            $ref: '#/components/schemas/FileManifestEntry'
+        claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+        queue:
+          type: string
+          minLength: 1
+        task_id:
+          type: string
+          minLength: 1
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+      required:
+      - scenario_incarnation
+      - purpose
+      - files
+      description: 'Exactly one authority is required: current task claim with queue/task_id, or current Control
+        claim. Data validates purpose against the task kind and scenario. Empty manifests are valid for empty artifacts.'
+      examples:
+      - scenario_incarnation: 00000000-0000-4000-8000-000000000002
+        purpose: artifact
+        files: []
+        control_claim:
+          holder_id: control-1
+          epoch: 1
+          token: example-control-token
+      oneOf: &id002
+      - required:
+        - control_claim
+        not:
+          anyOf:
+          - required:
+            - claim
+          - required:
+            - queue
+          - required:
+            - task_id
+      - required:
+        - claim
+        - queue
+        - task_id
+        not:
+          required:
+          - control_claim
+    TransferGrant:
+      type: object
+      additionalProperties: false
+      properties:
+        path:
+          type: string
+          minLength: 1
+        url:
+          type: string
+          format: uri
+        method:
+          type: string
+          enum:
+          - GET
+          - PUT
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        expires_at:
+          type: string
+          format: date-time
+      required:
+      - path
+      - url
+      - method
+      - headers
+      - expires_at
+    UploadSession:
+      type: object
+      additionalProperties: false
+      properties:
+        upload_id:
+          type: string
+          minLength: 1
+        expires_at:
+          type: string
+          format: date-time
+        manifest_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+          description: Data-computed digest of the immutable manifest accepted at creation. Echo this value at
+            finalization; clients do not compute it from their JSON serialization. Idempotent creation replays
+            return the same digest. A different finalization digest is 409 manifest_mismatch.
+        grants:
+          type: array
+          items:
+            $ref: '#/components/schemas/TransferGrant'
+          maxItems: 10000
+      required:
+      - upload_id
+      - expires_at
+      - manifest_sha256
+      - grants
+      examples:
+      - upload_id: upload-empty
+        expires_at: '2026-01-01T01:00:00Z'
+        manifest_sha256: 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
+        grants: []
+    UploadFinalize:
+      type: object
+      additionalProperties: false
+      properties:
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        manifest_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+        queue:
+          type: string
+          minLength: 1
+        task_id:
+          type: string
+          minLength: 1
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+      required:
+      - scenario_incarnation
+      - manifest_sha256
+      description: Same authority as upload creation, revalidated at finalize. Echo UploadSession.manifest_sha256;
+        Data compares it with the immutable creation manifest digest. Clients must not hash their own serialized
+        JSON. Every staged file must still match its declared size and per-file digest.
+      oneOf: *id002
+    ResourceRef:
+      type: object
+      additionalProperties: false
+      properties:
+        resource_id:
+          type: string
+          minLength: 1
+        scenario:
+          type: string
+          minLength: 1
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        kind:
+          type: string
+          enum:
+          - artifact-content
+          - task-files
+          - job-data
+          - evaluation-result
+          - log
+          - job-result
+        sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+          description: Digest of the immutable canonical manifest, equal to UploadSession.manifest_sha256 and
+            ResourceManifestPage.manifest_sha256. This is not a checksum of one file or their concatenated bytes.
+        size_bytes:
+          type: integer
+          minimum: 0
+          description: Sum of the logical size_bytes of all manifest files, excluding manifest and transport overhead.
+      required:
+      - resource_id
+      - scenario
+      - scenario_incarnation
+      - kind
+      - sha256
+      - size_bytes
+      description: Immutable authorized content reference. A reference is not a path, credential, or arbitrary URL.
+        Verify individual file bytes with FileManifestEntry.sha256, including result.json or metrics.json. Existing
+        FilesDigest/TaskDirectoryDigest values remain separate task-content identities; this manifest digest does
+        not replace their algorithms.
+    ArtifactPublish:
+      type: object
+      additionalProperties: false
+      properties:
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        expected_parent_artifact_id:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+        components:
+          type: object
+          minProperties: 1
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            properties:
+              resource_id:
+                type: string
+                minLength: 1
+              artifact_id:
+                type: string
+                minLength: 1
+            description: Exactly one of resource_id (finalized content) or artifact_id (existing immutable snapshot).
+            oneOf:
+            - required:
+              - resource_id
+              not:
+                required:
+                - artifact_id
+            - required:
+              - artifact_id
+              not:
+                required:
+                - resource_id
+        checkpoint:
+          type: boolean
+      required:
+      - control_claim
+      - scenario_incarnation
+      - expected_parent_artifact_id
+      - components
+      - checkpoint
+    Publication:
+      type: object
+      additionalProperties: false
+      properties:
+        publication_id:
+          type: string
+          minLength: 1
+        state:
+          type: string
+          enum:
+          - pending
+          - ready
+          - failed
+        artifact_ids:
+          $ref: '#/components/schemas/StringMap'
+        error:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+      required:
+      - publication_id
+      - state
+      - artifact_ids
+      - error
+      description: artifact_ids is empty until ready; error is nonnull exactly for failed. Ready means durable content
+        is readable, not committed or active. GET is safe after an ambiguous POST result.
+    ArtifactView:
+      type: object
+      additionalProperties: false
+      properties:
+        artifact_id:
+          type: string
+          minLength: 1
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        components:
+          $ref: '#/components/schemas/StringMap'
+        resource_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+        committed:
+          type: boolean
+        active:
+          type: boolean
+      required:
+      - artifact_id
+      - scenario_incarnation
+      - components
+      - resource_ids
+      - committed
+      - active
+    DownloadRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        paths:
+          type: array
+          uniqueItems: true
+          maxItems: 1000
+          items:
+            type: string
+            minLength: 1
+          minItems: 1
+        expires_in_seconds:
+          type: integer
+          minimum: 1
+          maximum: 3600
+      required:
+      - paths
+      - expires_in_seconds
+      description: Select 1..1000 explicit paths discovered through GET /resources/{resource_id}/manifest. Empty
+        paths is invalid. Data rechecks read authorization; every returned grant matches one requested declared
+        file. An expired grant is renewed by a new request, not by changing the immutable manifest.
+      examples:
+      - paths:
+        - weights/part-0001.bin
+        expires_in_seconds: 300
+    DownloadResult:
+      type: object
+      additionalProperties: false
+      properties:
+        resource:
+          $ref: '#/components/schemas/ResourceRef'
+        grants:
+          type: array
+          items:
+            $ref: '#/components/schemas/TransferGrant'
+          maxItems: 1000
+      required:
+      - resource
+      - grants
+    NamedSample:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        properties:
+          name:
+            type: string
+            minLength: 1
+          kind:
+            const: trajectory
+          trajectory:
+            $ref: '#/components/schemas/JsonObject'
+          group_id:
+            anyOf:
+            - type: string
+            - type: 'null'
+          source_agent_record_ids:
+            type: array
+            items:
+              type: string
+              minLength: 1
+            maxItems: 1000
+        required:
+        - name
+        - kind
+        - trajectory
+        - group_id
+        - source_agent_record_ids
+      - type: object
+        additionalProperties: false
+        properties:
+          name:
+            type: string
+            minLength: 1
+          kind:
+            const: task
+          resource_id:
+            type: string
+            minLength: 1
+          metadata:
+            $ref: '#/components/schemas/JsonObject'
+          source_agent_record_ids:
+            type: array
+            items:
+              type: string
+              minLength: 1
+            maxItems: 1000
+        required:
+        - name
+        - kind
+        - resource_id
+        - metadata
+        - source_agent_record_ids
+      description: Wire adaptation of reef/core/job_data.py TrajectorySample/TaskSample. Validate ATIF schema_version
+        beginning ATIF-v, agent object and nonempty steps. Task resource_id replaces local task_path/files; Data
+        resolves a finalized task directory in this owner partition.
+    SampleStoreAction:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: store
+        group:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+        record_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+        samples:
+          type: array
+          items:
+            $ref: '#/components/schemas/NamedSample'
+          maxItems: 1000
+        lineage:
+          $ref: '#/components/schemas/StringMap'
+        stale:
+          type: boolean
+      required:
+      - action
+      - group
+      - record_ids
+      - samples
+      - lineage
+      - stale
+    SampleIdsAction:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum:
+          - delete
+          - mark-stale
+        sample_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+      required:
+      - action
+      - sample_ids
+    RecordsEndAction:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: end-records
+        record_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+      required:
+      - action
+      - record_ids
+    SamplesJudgeAction:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: judge
+        commit_number:
+          $ref: '#/components/schemas/Revision'
+        rule:
+          type: string
+          minLength: 1
+          description: Staleness rule name without spaces.
+      required:
+      - action
+      - commit_number
+      - rule
+    SampleAction:
+      type: object
+      additionalProperties: false
+      properties:
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+        operation:
+          oneOf:
+          - $ref: '#/components/schemas/SampleStoreAction'
+          - $ref: '#/components/schemas/SampleIdsAction'
+          - $ref: '#/components/schemas/RecordsEndAction'
+          - $ref: '#/components/schemas/SamplesJudgeAction'
+      required:
+      - control_claim
+      - scenario_incarnation
+      - expected_revision
+      - operation
+      description: Named TrainerSamples operation by Control, checked against the trainer and scenario. All changed
+        sample metadata and consumption markers share the required SQL metadata transaction. Blob preparation is
+        separate and complete before the operation.
+    TrainingStateView:
+      type: object
+      additionalProperties: false
+      properties:
+        revision:
+          $ref: '#/components/schemas/Revision'
+        consumed_record_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+        ended_record_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+        train_counts:
+          type: object
+          additionalProperties:
+            type: object
+            additionalProperties:
+              type: integer
+              minimum: 0
+        judged_commits:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: -1
+        next_cursor:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+      required:
+      - revision
+      - consumed_record_ids
+      - ended_record_ids
+      - train_counts
+      - judged_commits
+      - next_cursor
+    TaskStoreCandidate:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+        files_digest:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+        split:
+          type: [string, 'null']
+          enum: [train, eval, null]
+        error:
+          type: string
+          maxLength: 65536
+      required: [name, files_digest, split, error]
+      allOf:
+      - if:
+          properties:
+            split:
+              type: string
+        then:
+          properties:
+            error:
+              const: ''
+      description: TaskCandidate.to_json. A pending candidate has null split and empty error; a rejected one has
+        null split and a nonempty error; a published one has train/eval split and empty error.
+    TaskStoreGeneration:
+      type: object
+      additionalProperties: false
+      properties:
+        generation:
+          $ref: '#/components/schemas/Revision'
+        source_record_ids:
+          type: array
+          uniqueItems: true
+          maxItems: 1000
+          items:
+            $ref: ./openapi.yaml#/components/schemas/Identifier
+        candidates:
+          anyOf:
+          - type: 'null'
+          - type: array
+            maxItems: 1000
+            items:
+              $ref: '#/components/schemas/TaskStoreCandidate'
+        is_complete:
+          type: boolean
+      required: [generation, source_record_ids, candidates, is_complete]
+      allOf:
+      - if:
+          properties:
+            is_complete:
+              const: true
+        then:
+          properties:
+            candidates:
+              type: array
+              items:
+                anyOf:
+                - properties:
+                    split:
+                      type: string
+                - properties:
+                    error:
+                      minLength: 1
+      description: GenerationState.to_json. Null candidates means not yet saved; [] means no candidates were produced.
+        A completed generation has a saved candidate array and every candidate has an outcome.
+    TaskStoreTask:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+        split:
+          type: string
+          enum: [train, eval]
+        files_digest:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+      required: [name, split, files_digest]
+      description: StoredTask.to_json; tasks follow generation and candidate order. Each name appears once, using
+        the first candidate that published that name.
+    TaskStoreEntry:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            const: generation
+          generation:
+            $ref: '#/components/schemas/TaskStoreGeneration'
+        required: [kind, generation]
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            const: task
+          task:
+            $ref: '#/components/schemas/TaskStoreTask'
+        required: [kind, task]
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum: [document, state-document]
+          key:
+            $ref: ./openapi.yaml#/components/schemas/Identifier
+          document:
+            type: string
+            maxLength: 1048576
+        required: [kind, key, document]
+    TaskStorePage:
+      type: object
+      additionalProperties: false
+      properties:
+        scenario:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        store:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+        revision:
+          $ref: '#/components/schemas/Revision'
+        entries:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/TaskStoreEntry'
+        next_cursor:
+          anyOf:
+          - $ref: ./openapi.yaml#/components/schemas/Cursor
+          - type: 'null'
+      required: [scenario, scenario_incarnation, store, revision, entries, next_cursor]
+      allOf:
+      - if:
+          properties:
+            revision:
+              const: 0
+        then:
+          properties:
+            entries:
+              maxItems: 0
+            next_cursor:
+              type: 'null'
+      - if:
+          properties:
+            next_cursor:
+              type: string
+        then:
+          properties:
+            entries:
+              minItems: 1
+      description: A page of a consistent task-store snapshot. Revision guards the complete store, including entries
+        on other pages. Revision 0 means no write has occurred. After any write the revision stays positive, even
+        if mutable state documents are deleted and the store becomes empty again.
+      examples:
+      - scenario: demo
+        scenario_incarnation: 00000000-0000-4000-8000-000000000002
+        store: generated-tasks
+        revision: 0
+        entries: []
+        next_cursor: null
+      - scenario: demo
+        scenario_incarnation: 00000000-0000-4000-8000-000000000002
+        store: generated-tasks
+        revision: 2
+        entries:
+        - kind: generation
+          generation:
+            generation: 0
+            source_record_ids: [record-1]
+            candidates: null
+            is_complete: false
+        - kind: state-document
+          key: generator-state
+          document: '{"generation":0}'
+        next_cursor: null
+    GenerationBegin:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: begin-generation
+        generation:
+          $ref: '#/components/schemas/Revision'
+        source_record_ids:
+          type: array
+          items:
+            $ref: ./openapi.yaml#/components/schemas/Identifier
+          uniqueItems: true
+          maxItems: 1000
+      required:
+      - action
+      - generation
+      - source_record_ids
+    GenerationCandidates:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: write-candidates
+        generation:
+          $ref: '#/components/schemas/Revision'
+        resource_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+      required:
+      - action
+      - generation
+      - resource_ids
+    GenerationPublish:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: publish-task
+        generation:
+          $ref: '#/components/schemas/Revision'
+        index:
+          $ref: '#/components/schemas/Revision'
+        split:
+          type: string
+          enum:
+          - train
+          - eval
+      required:
+      - action
+      - generation
+      - index
+      - split
+    GenerationReject:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: reject-task
+        generation:
+          $ref: '#/components/schemas/Revision'
+        index:
+          $ref: '#/components/schemas/Revision'
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 65536
+      required:
+      - action
+      - generation
+      - index
+      - reason
+    GenerationComplete:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: complete-generation
+        generation:
+          $ref: '#/components/schemas/Revision'
+      required:
+      - action
+      - generation
+    DocumentWrite:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum:
+          - write-document
+          - write-state-document
+        key:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+        document:
+          type: string
+          maxLength: 1048576
+      required:
+      - action
+      - key
+      - document
+    DocumentDelete:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: delete-state-document
+        key:
+          $ref: ./openapi.yaml#/components/schemas/Identifier
+      required:
+      - action
+      - key
+    TaskStoreAction:
+      type: object
+      additionalProperties: false
+      properties:
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+        operation:
+          oneOf:
+          - $ref: '#/components/schemas/GenerationBegin'
+          - $ref: '#/components/schemas/GenerationCandidates'
+          - $ref: '#/components/schemas/GenerationPublish'
+          - $ref: '#/components/schemas/GenerationReject'
+          - $ref: '#/components/schemas/GenerationComplete'
+          - $ref: '#/components/schemas/DocumentWrite'
+          - $ref: '#/components/schemas/DocumentDelete'
+        claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+        queue:
+          type: string
+          minLength: 1
+        task_id:
+          type: string
+          minLength: 1
+      required:
+      - scenario_incarnation
+      - expected_revision
+      - operation
+      oneOf: *id002
+      description: Control uses control_claim. Samples workers use claim/queue/task_id for generation actions authorized
+        by the exact generate_tasks payload, trainer, store and generation; document operations remain Control-owned.
+        Both paths CAS expected_revision and scenario incarnation. Reject an action before mutation if its resulting
+        entry violates TaskStoreEntry or cannot fit a complete single-entry TaskStorePage within the response limit.
+    EvaluationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        artifact_id:
+          type: string
+          minLength: 1
+        component:
+          type: string
+          minLength: 1
+        harness:
+          anyOf:
+          - oneOf:
+            - $ref: '#/components/schemas/HarnessItem'
+            - $ref: '#/components/schemas/HarnessAgent'
+          - type: 'null'
+        model:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+        task_names:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+          maxItems: 1000
+        rollouts_per_task:
+          type: integer
+          minimum: 1
+          maximum: 1000
+        sandbox:
+          type: string
+          minLength: 1
+        max_concurrent_rollouts:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+        max_failed_fraction:
+          anyOf:
+          - type: number
+            exclusiveMinimum: 0
+            exclusiveMaximum: 1
+          - type: 'null'
+        collection:
+          anyOf:
+          - $ref: '#/components/schemas/EvaluationCollection'
+          - type: 'null'
+        log_probs:
+          type: boolean
+        task_digests:
+          type: array
+          items:
+            type: string
+            pattern: ^[a-f0-9]{64}$
+          maxItems: 1000
+      required:
+      - artifact_id
+      - component
+      - harness
+      - model
+      - task_names
+      - rollouts_per_task
+      - sandbox
+      - max_concurrent_rollouts
+      - max_failed_fraction
+      - collection
+      - log_probs
+      description: ArtifactEvaluationRequest.to_json in reef/core/evaluation/requests.py. Exactly one of harness/model is
+        nonnull. Nonempty task_digests has one digest per task in the same order. Empty task_names selects all eval
+        tasks during admission, after which Control pins accepted task names/digests. New requests reject legacy
+        environment; migrated stored rows normalize it to sandbox. Version 1 admits at most 1000 resolved tasks
+        and 1000 rollouts per task. Before parent/child writes, resolve empty task_names and collections, pin digests,
+        and reject an excessive resolved count with 422 evaluation_limit_exceeded. Migration preflight must reject
+        existing evaluations outside these limits; do not silently truncate tasks or scores.
+      oneOf:
+      - properties:
+          harness:
+            not:
+              type: 'null'
+          model:
+            type: 'null'
+      - properties:
+          model:
+            type: string
+          harness:
+            type: 'null'
+      examples:
+      - artifact_id: artifact-a1
+        component: weights
+        harness:
+          name: terminus-2
+        model: null
+        task_names:
+        - task-a
+        rollouts_per_task: 1
+        sandbox: docker
+        max_concurrent_rollouts: null
+        max_failed_fraction: null
+        collection: null
+        log_probs: false
+        task_digests:
+        - dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+    EvaluationResult:
+      type: object
+      additionalProperties: false
+      properties:
+        harness:
+          type: object
+          additionalProperties: false
+          properties:
+            base:
+              type: string
+              minLength: 1
+            plugin:
+              type: object
+              additionalProperties:
+                type: string
+          required:
+          - base
+          - plugin
+        model:
+          type: object
+          additionalProperties: false
+          properties:
+            name:
+              type: string
+              minLength: 1
+            adapter:
+              anyOf:
+              - type: string
+                minLength: 1
+              - type: 'null'
+          required:
+          - name
+          - adapter
+        scores:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              task:
+                type: string
+                minLength: 1
+              scores:
+                type: array
+                items:
+                  oneOf:
+                  - type: number
+                  - const: failed
+                maxItems: 1000
+            required:
+            - task
+            - scores
+          maxItems: 1000
+      required:
+      - harness
+      - model
+      - scores
+      description: PolicyEvaluation.to_json in reef/core/evaluation/policy.py. Each task appears once; all tasks have the
+        same positive number of rollout scores, in run order. Finite numeric scores measure completed rollouts;
+        failed marks execution failure.
+    EvaluationView:
+      type: object
+      additionalProperties: false
+      properties:
+        evaluation_id:
+          type: string
+          minLength: 1
+        state:
+          type: string
+          enum:
+          - queued
+          - running
+          - finished
+          - failed
+        request:
+          $ref: '#/components/schemas/EvaluationRequest'
+        created_at:
+          type: number
+        finished_at:
+          anyOf:
+          - type: number
+          - type: 'null'
+        policy_evaluation:
+          anyOf:
+          - $ref: '#/components/schemas/EvaluationResult'
+          - type: 'null'
+        mean_score:
+          anyOf:
+          - type: number
+          - type: 'null'
+        benchmark_scores:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              benchmark:
+                type: string
+                minLength: 1
+              task_count:
+                type: integer
+                minimum: 0
+              mean_score:
+                anyOf:
+                - type: number
+                - type: 'null'
+            required:
+            - benchmark
+            - task_count
+            - mean_score
+          maxItems: 1000
+        error:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+        recipe_call:
+          anyOf:
+          - type: object
+            additionalProperties: false
+            properties:
+              trainer:
+                type: string
+              call_id:
+                type: string
+                minLength: 1
+            required:
+            - trainer
+            - call_id
+          - type: 'null'
+      required:
+      - evaluation_id
+      - state
+      - request
+      - created_at
+      - finished_at
+      - policy_evaluation
+      - mean_score
+      - benchmark_scores
+      - error
+      - recipe_call
+      description: StoredEvaluation.to_json(include_task_digests=True). finished_at is nonnull exactly for terminal
+        states; policy_evaluation exactly for finished, error exactly for failed. All times are finite Unix seconds
+        and finished_at >= created_at. Control owns this parent aggregate; evaluation workers own rollout task results.
+    EvaluationCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        start_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        request:
+          $ref: '#/components/schemas/EvaluationRequest'
+        recipe_call:
+          anyOf:
+          - type: object
+            additionalProperties: false
+            properties:
+              trainer:
+                type: string
+              call_id:
+                type: string
+                minLength: 1
+            required:
+            - trainer
+            - call_id
+          - type: 'null'
+      required:
+      - control_claim
+      - scenario_incarnation
+      - start_id
+      - request
+      - recipe_call
+    EvaluationBegin:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: begin
+      required:
+      - action
+    EvaluationFinish:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: finish
+        result:
+          $ref: '#/components/schemas/EvaluationResult'
+      required:
+      - action
+      - result
+    EvaluationFail:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: fail
+        error:
+          type: string
+          minLength: 1
+        stop_reason:
+          anyOf:
+          - type: string
+            enum:
+            - cancelled
+            - failure_stop
+            - service_stopped
+            - rollouts_lost
+          - type: 'null'
+      required:
+      - action
+      - error
+      - stop_reason
+    EvaluationReopen:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: reopen
+      required:
+      - action
+    EvaluationLimit:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          const: limit-rollouts
+        max_concurrent_rollouts:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+      required:
+      - action
+      - max_concurrent_rollouts
+    EvaluationAction:
+      type: object
+      additionalProperties: false
+      properties:
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+        operation:
+          oneOf:
+          - $ref: '#/components/schemas/EvaluationBegin'
+          - $ref: '#/components/schemas/EvaluationFinish'
+          - $ref: '#/components/schemas/EvaluationFail'
+          - $ref: '#/components/schemas/EvaluationReopen'
+          - $ref: '#/components/schemas/EvaluationLimit'
+      required:
+      - control_claim
+      - scenario_incarnation
+      - expected_revision
+      - operation
+    EvaluationEnvelope:
+      type: object
+      additionalProperties: false
+      properties:
+        revision:
+          $ref: '#/components/schemas/Revision'
+        evaluation:
+          $ref: '#/components/schemas/EvaluationView'
+      required:
+      - revision
+      - evaluation
+    ResourceChange:
+      type: object
+      additionalProperties: false
+      properties:
+        sequence:
+          $ref: '#/components/schemas/Revision'
+        category: &id003
+          type: string
+          enum:
+          - scenario
+          - records
+          - commit
+          - artifact
+          - serving
+          - data
+          - training-state
+          - task-store
+          - evaluation
+        scenario:
+          type: string
+          minLength: 1
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        resource_id:
+          type: string
+          minLength: 1
+        revision:
+          $ref: '#/components/schemas/Revision'
+        deleted:
+          type: boolean
+      required:
+      - sequence
+      - category
+      - scenario
+      - scenario_incarnation
+      - resource_id
+      - revision
+      - deleted
+      description: Invalidation of a scenario-visible projection. category=data names the scenario's view of owner
+        data, not arbitrary owner-only items or sets. Owner-only data retains existing Data API reads/reconciliation
+        and has no fabricated scenario incarnation.
+    ResourceChangePage:
+      type: object
+      additionalProperties: false
+      properties:
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResourceChange'
+          maxItems: 1000
+        next_cursor:
+          type: string
+          minLength: 1
+        has_more:
+          type: boolean
+      required:
+      - changes
+      - next_cursor
+      - has_more
+    SnapshotRef:
+      type: object
+      additionalProperties: false
+      properties:
+        kind:
+          const: snapshot
+        revision:
+          type: string
+          minLength: 1
+        parent_revision:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+      required:
+      - kind
+      - revision
+      - parent_revision
+      description: Existing SnapshotRef wire form. Data resolves this opaque registered backend key; reject caller-local
+        keys, filesystem paths and keys outside the scenario. Prefer complete artifact selection for remote clients.
+    HarnessItem:
+      type: object
+      additionalProperties: false
+      properties:
+        item:
+          type: string
+          minLength: 1
+        env:
+          type: object
+          propertyNames:
+            pattern: ^[A-Za-z_][A-Za-z0-9_]*$
+          additionalProperties:
+            type: string
+            not:
+              pattern: \$\{
+        config:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/JsonObject'
+      required:
+      - item
+    HarnessAgent:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+        import_path:
+          type: string
+          minLength: 1
+      anyOf:
+      - required:
+        - name
+      - required:
+        - import_path
+      not:
+        required:
+        - item
+      additionalProperties:
+        $ref: '#/components/schemas/JsonValue'
+      description: Harbor agent configuration permits provider-specific JSON options; name or import_path is required.
+        Existing ArtifactEvaluationRequest validation remains normative.
+    EvaluationCollection:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+        average:
+          type: string
+          enum:
+          - task
+          - benchmark
+        benchmarks:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              benchmark:
+                type: string
+                minLength: 1
+              task_names:
+                type: array
+                uniqueItems: true
+                items:
+                  type: string
+                  minLength: 1
+                maxItems: 1000
+            required:
+            - benchmark
+            - task_names
+          maxItems: 1000
+      required:
+      - name
+      - average
+      - benchmarks
+      description: EvaluationCollection.to_json. Benchmark names are unique, each task list is nonempty, and their
+        union equals the request task_names.
+    ServeArtifactComplete:
+      type: object
+      additionalProperties: false
+      properties:
+        claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+        owner_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+        served:
+          anyOf:
+          - $ref: '#/components/schemas/ServedRoute'
+          - type: 'null'
+          description: Required key; null preserves ServeArtifactResult for a runtime without an address callable
+            from another process.
+      required:
+      - claim
+      - owner_claim
+      - scenario_incarnation
+      - expected_revision
+      - served
+    ServeArtifactCompleteResult:
+      type: object
+      additionalProperties: false
+      properties:
+        task:
+          $ref: ./openapi.yaml#/components/schemas/Task
+      required:
+      - task
+    ResourceSnapshotRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        scenarios:
+          type: array
+          uniqueItems: true
+          maxItems: 1000
+          items:
+            type: string
+            minLength: 1
+        categories:
+          type: array
+          uniqueItems: true
+          items: *id003
+      required:
+      - scenarios
+      - categories
+      description: Explicit authorized scenarios and categories. Empty scenarios means all scenarios authorized
+        to this principal, empty categories means all resource categories. Scope is fixed for the snapshot and following
+        cursor. Only scenario-visible resources participate; owner-only datasets use existing Data API reads.
+    ResourceSnapshot:
+      type: object
+      additionalProperties: false
+      properties:
+        snapshot_id:
+          type: string
+          minLength: 1
+        expires_at:
+          type: string
+          format: date-time
+        change_cursor:
+          type: string
+          minLength: 1
+      required:
+      - snapshot_id
+      - expires_at
+      - change_cursor
+      description: The resource index snapshot and change_cursor share a single committed revision boundary. Server
+        pins the change history until expiry; snapshot does not include lease secrets or resource bytes.
+    ResourceSnapshotPage:
+      type: object
+      additionalProperties: false
+      properties:
+        snapshot_id:
+          type: string
+          minLength: 1
+        resources:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResourceChange'
+          maxItems: 1000
+        next_cursor:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+        change_cursor:
+          type: string
+          minLength: 1
+      required:
+      - snapshot_id
+      - resources
+      - next_cursor
+      - change_cursor
+      description: Immutable key/revision index as of the snapshot boundary. deleted is false. Resolve latest values
+        with scoped GETs, treating subsequent 404/410 as deletion, then replay changes from change_cursor. This
+        is cache synchronization, not a transactionally consistent bulk export of every payload.
+    ExecutionIdentity:
+      type: object
+      additionalProperties: false
+      properties:
+        backend:
+          type: string
+          minLength: 1
+        execution_id:
+          type: string
+          minLength: 1
+        run_scope:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+      required:
+      - backend
+      - execution_id
+      - run_scope
+      description: Immutable external execution identity, globally unique forever within this deployment, identifying
+        an exact process/run. The backend adapter must map it to an equally immutable backend identity; never use
+        a reusable job_id. Null run_scope does not prove two runs disjoint.
+    ExecutionView:
+      type: object
+      additionalProperties: false
+      properties:
+        identity:
+          $ref: '#/components/schemas/ExecutionIdentity'
+        queue:
+          type: string
+          minLength: 1
+        task_id:
+          type: string
+          minLength: 1
+        task_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+        attempt:
+          type: integer
+          minimum: 1
+        worker_id:
+          type: string
+          minLength: 1
+        revision:
+          $ref: '#/components/schemas/Revision'
+        state:
+          type: string
+          enum:
+          - starting
+          - running
+          - stopping
+          - stopped
+          - completed
+        terminal:
+          anyOf:
+          - $ref: '#/components/schemas/ExecutionTerminal'
+          - type: 'null'
+        stop_generation:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+      required:
+      - identity
+      - queue
+      - task_id
+      - task_incarnation
+      - attempt
+      - worker_id
+      - revision
+      - state
+      - terminal
+      - stop_generation
+      allOf:
+      - if:
+          properties:
+            state:
+              enum:
+              - starting
+              - running
+              - stopping
+        then:
+          properties:
+            terminal:
+              type: 'null'
+      - if:
+          properties:
+            state:
+              const: completed
+        then:
+          properties:
+            terminal:
+              allOf:
+              - $ref: '#/components/schemas/ExecutionTerminal'
+              - properties:
+                  outcome:
+                    enum:
+                    - succeeded
+                    - failed
+            stop_generation:
+              type: 'null'
+      - if:
+          properties:
+            state:
+              const: stopped
+        then:
+          properties:
+            terminal:
+              allOf:
+              - $ref: '#/components/schemas/ExecutionTerminal'
+              - properties:
+                  outcome:
+                    enum:
+                    - terminated
+                    - never-started
+            stop_generation:
+              type: integer
+              minimum: 1
+      - if:
+          properties:
+            state:
+              const: stopping
+        then:
+          properties:
+            stop_generation:
+              type: integer
+              minimum: 1
+      description: Read projection contains no claim or stop secret. terminal is null until the backend run is durably
+        closed. A completed outcome and its task projection commit atomically; read both after an ambiguous acknowledgement.
+      examples:
+      - identity: &id004
+          backend: tinker
+          execution_id: exampleexecution1
+          run_scope: tinker:demo
+        queue: jobs
+        task_id: job:demo:1
+        task_incarnation: 00000000-0000-4000-8000-000000000002
+        attempt: 1
+        worker_id: training-worker-1
+        revision: 2
+        state: running
+        terminal: null
+        stop_generation: null
+      - identity: *id004
+        queue: jobs
+        task_id: job:demo:1
+        task_incarnation: 00000000-0000-4000-8000-000000000002
+        attempt: 1
+        worker_id: training-worker-1
+        revision: 3
+        state: completed
+        terminal:
+          outcome: succeeded
+          result: &id006
+            state: finished
+            metrics:
+              loss: 0.25
+          error: null
+          metrics: {}
+          checkpoint_progress:
+            queue: jobs
+            task_id: job:demo:1
+            incarnation: 00000000-0000-4000-8000-000000000002
+            count: 1
+          closure: &id005
+            receipt: backend:exampleexecution1:closed:7
+            closed_to_starts: true
+          recorded_at: '2026-12-13T18:00:10Z'
+        stop_generation: null
+    ExecutionReserve:
+      type: object
+      additionalProperties: false
+      properties:
+        identity:
+          $ref: '#/components/schemas/ExecutionIdentity'
+        queue:
+          const: jobs
+        task_id:
+          type: string
+          minLength: 1
+        claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+        scenario_incarnation:
+          $ref: '#/components/schemas/Incarnation'
+      required:
+      - identity
+      - queue
+      - task_id
+      - claim
+      - scenario_incarnation
+    ExecutionStarted:
+      type: object
+      additionalProperties: false
+      properties:
+        identity:
+          $ref: '#/components/schemas/ExecutionIdentity'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+        claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+      required:
+      - identity
+      - expected_revision
+      - claim
+    ExecutionAdopt:
+      type: object
+      additionalProperties: false
+      properties:
+        identity:
+          $ref: '#/components/schemas/ExecutionIdentity'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+        claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+      required:
+      - identity
+      - expected_revision
+      - claim
+    ExecutionStopRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        identity:
+          $ref: '#/components/schemas/ExecutionIdentity'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+        recorded_claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        cleanup_intent:
+          $ref: '#/components/schemas/ExecutionCleanupClaim'
+      required:
+      - identity
+      - expected_revision
+      description: 'Exactly one authority: original worker recorded_claim or current Control owner claim. The original
+        worker may use its expired recorded token only for exact-run cleanup, never task writes. Control uses its
+        own claim and the server-stored execution binding; it never reads worker secrets. Automatic Control
+        reconciliation also supplies cleanup_intent, whose revision and exact binding Data compares atomically.
+        Adoption supersedes the old intent; its stale cleanup CAS cannot stop the adopted execution.'
+      oneOf:
+      - required:
+        - recorded_claim
+        not:
+          required:
+          - control_claim
+      - required:
+        - control_claim
+        not:
+          required:
+          - recorded_claim
+    ExecutionStopReservation:
+      type: object
+      additionalProperties: false
+      properties:
+        execution:
+          $ref: '#/components/schemas/ExecutionView'
+        stop_token:
+          type: string
+          minLength: 1
+          description: Opaque capability for acknowledging this exact stop reservation; never permits another cancellation
+            target.
+        stop_generation:
+          type: integer
+          minimum: 1
+      required:
+      - execution
+      - stop_token
+      - stop_generation
+    ExecutionStopped:
+      type: object
+      additionalProperties: false
+      properties:
+        identity:
+          $ref: '#/components/schemas/ExecutionIdentity'
+        stop_token:
+          type: string
+          minLength: 1
+        outcome:
+          type: string
+          enum:
+          - terminated
+          - never-started
+        stop_generation:
+          type: integer
+          minimum: 1
+        closure:
+          $ref: '#/components/schemas/BackendClosure'
+      required:
+      - identity
+      - stop_token
+      - outcome
+      - stop_generation
+      - closure
+      examples:
+      - identity: *id004
+        stop_token: example-rotated-stop-token
+        stop_generation: 1
+        outcome: never-started
+        closure: *id005
+    ExecutionFinished:
+      type: object
+      additionalProperties: false
+      properties:
+        identity:
+          $ref: '#/components/schemas/ExecutionIdentity'
+        expected_revision:
+          $ref: '#/components/schemas/Revision'
+        expected_task_revision:
+          $ref: '#/components/schemas/Revision'
+        expected_progress_count:
+          type: integer
+          minimum: 0
+        claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+        completion:
+          $ref: '#/components/schemas/ExecutionCompletion'
+        closure:
+          $ref: '#/components/schemas/BackendClosure'
+      required:
+      - identity
+      - expected_revision
+      - expected_task_revision
+      - expected_progress_count
+      - claim
+      - completion
+      - closure
+      description: CAS both execution and task business revisions and accepted progress count in one transaction.
+        This endpoint is limited to jobs training tasks. All checkpoint bytes/progress must already be durable before
+        completion. The closure proves terminal backend identity; Data then constructs ExecutionTerminal from this
+        completion and the accepted progress prefix.
+      examples:
+      - identity: *id004
+        expected_revision: 2
+        expected_task_revision: 4
+        expected_progress_count: 1
+        claim: &id007
+          token: example-training-opaque-lease-token
+          incarnation: 00000000-0000-4000-8000-000000000002
+          attempt: 1
+          worker_id: training-worker-1
+        completion: &id008
+          outcome: succeeded
+          result: *id006
+        closure: *id005
+      - identity:
+          backend: tinker
+          execution_id: exampleexecution1
+          run_scope: tinker:demo
+        expected_revision: 2
+        expected_task_revision: 4
+        expected_progress_count: 1
+        claim:
+          token: example-training-opaque-lease-token
+          incarnation: 00000000-0000-4000-8000-000000000002
+          attempt: 1
+          worker_id: training-worker-1
+        completion:
+          outcome: failed
+          error:
+            code: backend_failed
+            message: Training backend failed
+            retryable: false
+            details: {}
+          metrics:
+            loss: 0.9
+        closure:
+          receipt: backend:exampleexecution1:closed:7
+          closed_to_starts: true
+    ResourceManifestPage:
+      type: object
+      additionalProperties: false
+      properties:
+        resource:
+          $ref: '#/components/schemas/ResourceRef'
+        manifest_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        files:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/FileManifestEntry'
+        next_cursor:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+      required:
+      - resource
+      - manifest_sha256
+      - files
+      - next_cursor
+      allOf:
+      - if:
+          properties:
+            files:
+              maxItems: 0
+        then:
+          properties:
+            next_cursor:
+              type: 'null'
+            resource:
+              properties:
+                size_bytes:
+                  const: 0
+      description: Files ordered by normalized path. Cursor binds resource identity, manifest digest and authorization;
+        its scope cannot change between pages. This manifest retains size, file digest and executable bits independently
+        of expiring transfer grants.
+      examples:
+      - resource:
+          resource_id: resource-demo-1
+          scenario: demo
+          scenario_incarnation: 00000000-0000-4000-8000-000000000002
+          kind: artifact-content
+          sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+          size_bytes: 12
+        manifest_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        files:
+        - path: weights/part-0001.bin
+          size_bytes: 12
+          sha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+          executable: false
+        next_cursor: opaque-manifest-page-2
+      - resource:
+          resource_id: resource-empty
+          scenario: demo
+          scenario_incarnation: 00000000-0000-4000-8000-000000000002
+          kind: artifact-content
+          sha256: 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
+          size_bytes: 0
+        manifest_sha256: 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
+        files: []
+        next_cursor: null
+    ExecutionLookup:
+      type: object
+      additionalProperties: false
+      properties:
+        task_incarnation:
+          type: string
+          format: uuid
+        claim:
+          $ref: ./openapi.yaml#/components/schemas/TaskClaim
+        control_claim:
+          $ref: '#/components/schemas/OwnerLeaseClaim'
+        cursor:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 1000
+      required:
+      - task_incarnation
+      - cursor
+      - limit
+      description: Worker supplies its current task claim, or Control supplies its live owner claim. The exact task
+        incarnation is required even when the task row is retained only as a tombstone. No response grants cancellation
+        authority.
+      oneOf:
+      - required:
+        - claim
+        not:
+          required:
+          - control_claim
+      - required:
+        - control_claim
+        not:
+          required:
+          - claim
+      examples:
+      - task_incarnation: 00000000-0000-4000-8000-000000000002
+        claim: *id007
+        cursor: null
+        limit: 100
+    ExecutionPage:
+      type: object
+      additionalProperties: false
+      properties:
+        executions:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/ExecutionView'
+        next_cursor:
+          anyOf:
+          - type: string
+            minLength: 1
+          - type: 'null'
+      required:
+      - executions
+      - next_cursor
+    BackendClosure:
+      type: object
+      additionalProperties: false
+      properties:
+        receipt:
+          type: string
+          minLength: 1
+        closed_to_starts:
+          const: true
+      required:
+      - receipt
+      - closed_to_starts
+      description: Backend-verified receipt bound to this immutable execution identity. The backend has durably
+        closed the identity to ALL future/delayed starts and proves its existing run terminal or unable to start.
+        Retain the closure while any old request can arrive; if arrival cannot be bounded, retain it permanently.
+        Not-found inspection, timeout or a rejected Data started acknowledgement is insufficient. Data verifies
+        the adapter receipt, not merely this asserted boolean.
+      examples:
+      - *id005
+    TaskProgressPrefix:
+      type: object
+      additionalProperties: false
+      properties:
+        queue:
+          const: jobs
+        task_id:
+          type: string
+          minLength: 1
+        incarnation:
+          type: string
+          format: uuid
+        count:
+          type: integer
+          minimum: 0
+      required:
+      - queue
+      - task_id
+      - incarnation
+      - count
+      description: Immutable prefix [0,count) of the task progress stream, whose entries are typed StoredCheckpoint
+        messages. Data derives it from accepted progress, pins its metadata and referenced immutable content through
+        execution/task retention, and exposes it through existing paged task progress reads. A retry may append
+        entries, but cannot change this prefix. No unbounded checkpoint list is embedded in the outcome.
+    ExecutionCompletion:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        properties:
+          outcome: {const: succeeded}
+          result: {$ref: './messages.schema.json#/$defs/JobResult'}
+        required: [outcome, result]
+      - type: object
+        additionalProperties: false
+        properties:
+          outcome: {const: succeeded}
+          result_resource: {$ref: '#/components/schemas/JobResultReference'}
+        required: [outcome, result_resource]
+      - type: object
+        additionalProperties: false
+        properties:
+          outcome: {const: failed}
+          error: {$ref: './openapi.yaml#/components/schemas/Problem'}
+          metrics: {$ref: '#/components/schemas/JsonObject'}
+        required: [outcome, error, metrics]
+      - type: object
+        additionalProperties: false
+        properties:
+          outcome: {const: failed}
+          error: {$ref: './openapi.yaml#/components/schemas/Problem'}
+          metrics_resource: {$ref: '#/components/schemas/JobMetricsReference'}
+        required: [outcome, error, metrics_resource]
+      description: Inline result/error/metrics together encode to at most 1 MiB; larger supported JobResult or failed
+        metrics use finalized immutable resources, never a fabricated field inside canonical metrics. Problem
+        remains bounded inline (at most 64 KiB encoded); an oversized diagnostic uses a bounded error plus ordinary
+        diagnostic resources. Data verifies resource scope, digest and exact JSON schema before any commit. Success
+        installs either canonical ResultMessage or the transport StoredResult reference on the task. Failure keeps
+        the structured error on the task and pins any metrics_resource in the execution; clients materialize those
+        metrics through execution lookup instead of assuming task.metadata contains the large value. In the same
+        failure transaction clear any prior attempt's inline failed-metrics metadata when metrics_resource is used;
+        the current exact execution attempt is authoritative. Never expose an older attempt's metrics as this failure.
+      examples:
+      - outcome: succeeded
+        result: {state: finished, metrics: {loss: 0.25}}
+      - outcome: failed
+        error: {code: backend_failed, message: Training backend failed, retryable: false, details: {}}
+        metrics: {loss: 0.9}
+      - outcome: succeeded
+        result_resource:
+          resource_id: job-result-demo-1
+          scenario: demo
+          scenario_incarnation: 00000000-0000-4000-8000-000000000002
+          kind: job-result
+          sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          size_bytes: 2097152
+    ExecutionTerminal:
+      type: object
+      additionalProperties: false
+      properties:
+        outcome: {type: string, enum: [succeeded, failed, terminated, never-started]}
+        result:
+          anyOf:
+          - {$ref: './messages.schema.json#/$defs/JobResult'}
+          - {type: 'null'}
+        result_resource: {$ref: '#/components/schemas/JobResultReference'}
+        error:
+          anyOf:
+          - {$ref: './openapi.yaml#/components/schemas/Problem'}
+          - {type: 'null'}
+        metrics: {$ref: '#/components/schemas/JsonObject'}
+        metrics_resource: {$ref: '#/components/schemas/JobMetricsReference'}
+        checkpoint_progress: {$ref: '#/components/schemas/TaskProgressPrefix'}
+        closure: {$ref: '#/components/schemas/BackendClosure'}
+        recorded_at: {type: string, format: date-time}
+      required: [outcome, result, error, metrics, checkpoint_progress, closure, recorded_at]
+      description: Durable exact-execution outcome. Inline result/error/metrics together are bounded to 1 MiB and
+        error alone to 64 KiB; larger supported data uses a validated pinned resource. Success carries its metrics
+        only inside result or result_resource, so terminal.metrics is empty and never duplicates them. Failure has
+        inline metrics or metrics_resource; cleanup has neither business result nor metrics. References remain pinned
+        through task/execution retention and unresolved cleanup, even when task retries clear its result. Bytes decode
+        to the existing JobResult or JsonObject schema; canonical message parsers are unchanged.
+      allOf:
+      - if: {properties: {outcome: {const: succeeded}}}
+        then:
+          properties:
+            error: {type: 'null'}
+            metrics: {type: object, maxProperties: 0}
+          not: {required: [metrics_resource]}
+          oneOf:
+          - properties: {result: {$ref: './messages.schema.json#/$defs/JobResult'}}
+            not: {required: [result_resource]}
+          - properties: {result: {type: 'null'}}
+            required: [result_resource]
+      - if: {properties: {outcome: {const: failed}}}
+        then:
+          properties:
+            error: {$ref: './openapi.yaml#/components/schemas/Problem'}
+            result: {type: 'null'}
+          not: {required: [result_resource]}
+          if: {required: [metrics_resource]}
+          then: {properties: {metrics: {type: object, maxProperties: 0}}}
+      - if: {properties: {outcome: {enum: [terminated, never-started]}}}
+        then:
+          properties:
+            result: {type: 'null'}
+            error: {type: 'null'}
+            metrics: {type: object, maxProperties: 0}
+          not:
+            anyOf:
+            - {required: [result_resource]}
+            - {required: [metrics_resource]}
+    ExecutionCompletionResult:
+      type: object
+      additionalProperties: false
+      properties:
+        execution_id: {type: string, minLength: 1, maxLength: 1024}
+        execution_revision: {$ref: '#/components/schemas/Revision'}
+        execution_state: {const: completed}
+        task_id: {type: string, minLength: 1, maxLength: 1024}
+        task_incarnation: {type: string, format: uuid}
+        task_revision: {$ref: '#/components/schemas/Revision'}
+        task_state: {type: string, enum: [finished, failed, queued]}
+        outcome: {type: string, enum: [succeeded, failed]}
+      required: [execution_id, execution_revision, execution_state, task_id, task_incarnation, task_revision,
+        task_state, outcome]
+      description: Bounded IDs/revisions/states from the single commit; no result, request payload or metrics are
+        copied into the replay receipt. Success means task finished; failure may queue a retry under budget. Read
+        the execution/task for the inline outcome or immutable resource reference. Replaying this receipt allocates
+        no attempt and never repeats an external effect.
+      allOf:
+      - if: {properties: {outcome: {const: succeeded}}}
+        then: {properties: {task_state: {const: finished}}}
+      - if: {properties: {outcome: {const: failed}}}
+        then: {properties: {task_state: {enum: [failed, queued]}}}
+      examples:
+      - execution_id: exampleexecution1
+        execution_revision: 3
+        execution_state: completed
+        task_id: job:demo:1
+        task_incarnation: 00000000-0000-4000-8000-000000000002
+        task_revision: 5
+        task_state: finished
+        outcome: succeeded
+    JobResultReference:
+      allOf:
+      - $ref: '#/components/schemas/ResourceRef'
+      - properties:
+          kind: {const: job-result}
+          size_bytes: {type: integer, minimum: 0, maximum: 67108864}
+          resource_id: {type: string, minLength: 1, maxLength: 1024}
+          scenario: {type: string, minLength: 1, maxLength: 1024}
+      description: Finalized immutable resource containing exactly result.json, whose UTF-8 JSON parses as the
+        existing JobResult. Data validates its manifest, checksum, owner/scenario and JSON schema before installing
+        the reference; it never accepts a URI supplied as a metric. Size is at most 64 MiB of decoded UTF-8 JSON.
+        Inline values above the 1 MiB execution budget use this reference; larger unsupported values must be detected
+        in adapter/configuration preflight and stored as diagnostic content with a bounded result_size_unsupported
+        failure rather than leaving the task unset. Pin bytes through task/execution retention and pending cleanup.
+        A client downloads the resource and runs the same canonical message parser; no message schema is changed.
+      examples:
+      - resource_id: job-result-demo-1
+        scenario: demo
+        scenario_incarnation: 00000000-0000-4000-8000-000000000002
+        kind: job-result
+        sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        size_bytes: 2097152
+    JobMetricsReference:
+      allOf:
+      - $ref: '#/components/schemas/ResourceRef'
+      - properties:
+          kind: {const: job-result}
+          size_bytes: {type: integer, minimum: 0, maximum: 67108864}
+          resource_id: {type: string, minLength: 1, maxLength: 1024}
+          scenario: {type: string, minLength: 1, maxLength: 1024}
+      description: Finalized immutable resource containing exactly metrics.json, a finite JsonObject of failed-job
+        metrics, at most 64 MiB decoded UTF-8 JSON. It has the same scope/checksum/retention checks as JobResultReference.
+        The reference lives on ExecutionTerminal, not inside canonical JobResult metrics. Control materializes it
+        through execution lookup when failed metrics do not fit inline. The execution error remains bounded inline.
+    ServingRecoveryScope:
+      type: object
+      additionalProperties: false
+      properties:
+        scenario: {type: string, minLength: 1, maxLength: 1024}
+        scenario_incarnation: {$ref: '#/components/schemas/Incarnation'}
+        expected_revision: {$ref: '#/components/schemas/Revision'}
+        names:
+          type: array
+          minItems: 0
+          maxItems: 1000
+          uniqueItems: true
+          items: {type: string, minLength: 1, maxLength: 1024}
+      required: [scenario, scenario_incarnation, expected_revision, names]
+      description: Explicit scenario and subset of route-map keys, not endpoint model names. Empty names permits
+        desired-selection recovery without invalidation, including addressless runtimes. Missing verification
+        invalidates only these names. Other routes, even in the same scenario, remain unchanged. A 1001-route deployment can
+        reconcile 1000 keys then the remaining key using a fresh revision without dropping the unprocessed route.
+    ExecutionCleanupClaim:
+      type: object
+      additionalProperties: false
+      properties:
+        intent_id: {type: string, minLength: 1, maxLength: 1024}
+        expected_revision: {$ref: '#/components/schemas/Revision'}
+      required: [intent_id, expected_revision]
+    ExecutionCleanupIntent:
+      type: object
+      additionalProperties: false
+      properties:
+        intent_id: {type: string, minLength: 1, maxLength: 1024}
+        revision: {$ref: '#/components/schemas/Revision'}
+        identity: {$ref: '#/components/schemas/ExecutionIdentity'}
+        execution_revision: {$ref: '#/components/schemas/Revision'}
+        task_id: {type: string, minLength: 1, maxLength: 1024}
+        task_incarnation: {type: string, format: uuid}
+        binding_attempt: {type: integer, minimum: 1}
+        reason: {type: string, enum: [released, lease_expired, cancelled, deadline_exceeded, attempts_exhausted,
+            scenario_deleted, infrastructure_failure]}
+        policy: {type: string, enum: [reconsider, stop_required, stopping]}
+        created_at: {type: string, format: date-time}
+      required: [intent_id, revision, identity, execution_revision, task_id, task_incarnation, binding_attempt,
+        reason, policy, created_at]
+      description: Durable reconciliation obligation for this exact execution binding, never a reusable job ID.
+        reconsider allows Control to arrange adoption or CAS stop; stop_required forbids adoption, and stopping
+        awaits backend closure. Policy is rechecked against current task and binding inside the mutation. Intent
+        and binding remain pinned across task retention, worker loss and Data restart until adoption supersedes
+        this binding or closure settles cleanup. Stop-token takeover leaves the obligation intact.
+      examples:
+      - intent_id: cleanup-exampleexecution1-attempt1
+        revision: 1
+        identity: {backend: tinker, execution_id: exampleexecution1, run_scope: 'tinker:demo'}
+        execution_revision: 2
+        task_id: job:demo:1
+        task_incarnation: 00000000-0000-4000-8000-000000000002
+        binding_attempt: 1
+        reason: lease_expired
+        policy: reconsider
+        created_at: '2026-12-13T18:01:00Z'
+    ExecutionCleanupPage:
+      type: object
+      additionalProperties: false
+      properties:
+        intents:
+          type: array
+          maxItems: 1000
+          items: {$ref: '#/components/schemas/ExecutionCleanupIntent'}
+        next_cursor:
+          anyOf:
+          - {type: string, minLength: 1, maxLength: 2048}
+          - {type: 'null'}
+      required: [intents, next_cursor]
+    ServingStopReconciliation:
+      type: object
+      additionalProperties: false
+      properties:
+        task_id:
+          type: string
+          minLength: 1
+        task_incarnation:
+          type: string
+          format: uuid
+        stop:
+          $ref: ./messages.schema.json#/$defs/ScheduledStop
+        runtime_confirmation:
+          type: string
+          minLength: 1
+      required:
+      - task_id
+      - task_incarnation
+      - stop
+      - runtime_confirmation
+      description: Current inference owner confirms this exact scheduled unload has completed or was durably prevented,
+        with no delayed unload possible. Data checks the retained stop fence and adapter confirmation. Confirmation
+        must not rely on a missing task or expired lease.
+x-reef-global-invariants:
+- This is a proposal. Existing source references define payload semantics; they do not imply these HTTP routes already
+  exist.
+- Every state-producing write checks authorization and current active scenario incarnation/tombstone in the transaction
+  that changes durable state. Exact-run cleanup, matching scheduled-stop completion and historical diagnostic append
+  may target an archived incarnation; they must never revive it, publish content or create new work.
+- Every Control policy write checks the current nonexpired Control lease in that same transaction. Workers use current
+  task claims; serving additionally uses the inference owner lease. The narrow execution-stopped acknowledgement
+  instead uses the current principal-bound stop capability, even after task or Control lease expiry; it can only
+  settle that reserved cleanup. Reclaiming or rotating the capability still requires a live Control lease.
+- POST/PUT idempotency receipt and database effect commit together. Replays still authorize the caller; terminal
+  durable results may replay after a lease ends, but never resume new work under an expired lease.
+- Before committing any domain mutation, Data validates the exact UTF-8 JSON encoding of the complete success
+  response and durable replay receipt, including repeated nested results, against the 64 MiB response limit.
+  Every emitted change must also fit a complete one-event ChangePage under the same limit. Exceeding either
+  bound returns 413 limit_exceeded and rolls back the entire mutation; validating each nested Task separately
+  is insufficient. ExecutionCompletionResult uses a compact receipt; inline outcomes use the lower 1 MiB
+  execution budget and immutable references above it, so a successfully completed backend can be settled without
+  duplicating its large result in the acknowledgement.
+- No transaction claims atomicity across HTTP, Git and object storage. Stage bytes, validate them, then commit metadata
+  with durable recovery intent.
+- >-
+  Before reserving an execution or permitting backend start, Data reserves terminal-projection headroom: every
+  task/read/change envelope must still fit its byte cap after inserting the maximum bounded result reference or
+  64 KiB Problem, terminal timestamps and required metadata. Data-issued result-reference identifiers are bounded
+  to 1024 characters. Subsequent nonterminal metadata/progress/state/diagnostic writes must preserve that headroom.
+  Use inline completion only
+  when every resulting projection fits; otherwise use a validated result/metrics resource even below the 1 MiB
+  inline ceiling. Reject inadequate headroom before backend start, not after a successful backend becomes
+  impossible to settle. References leave canonical message payloads unchanged.
+- Bulk data is passed by immutable references; JSON batches have explicit limits. Providers retain their request
+  payload keys.
+- Data never calls Control or worker HTTP endpoints to complete a storage operation. Durable queue/outbox intents
+  connect domain writes to work.
+- 'Target prerequisite: Data stores coordination, owner leases, scenario tombstones and domain metadata in one transactional
+  SQL database. Existing split databases must be migrated before these atomic APIs are enabled. Blob/Git bytes are
+  independent; their durable intents and completion metadata live in the SQL transaction domain.'

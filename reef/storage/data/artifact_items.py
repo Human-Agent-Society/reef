@@ -33,10 +33,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.core.messages import EmptyMessage
+from reef.core.work.data import ARTIFACT_COPY_KIND, DATA_QUEUE
 from reef.storage.coordination.work_queue import WorkItem, WorkQueue
 from reef.storage.data.item_kinds import check_artifact_content
-from reef.storage.data.queue import ARTIFACT_COPY_KIND, DATA_QUEUE
-from reef.storage.data.store import NewItem
+from reef.storage.data.items import NewItem
 
 
 def artifact_item(

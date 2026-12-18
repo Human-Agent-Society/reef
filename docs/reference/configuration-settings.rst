@@ -45,6 +45,9 @@ The Reef server: its address, authentication and scenario limits.
    ``reef.routing-manifest`` : string : unset
        Path of the manifest that routes requests among external targets, for a deployment that trains nothing. Unset turns routing off; reef.routing-deployment holds the router's settings.
 
+   ``reef.recipe-host`` : plugin : unset
+       Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples service also makes each recipe's samples in a worker process of that host, not in its own process. The subprocess host takes config.sources, a store of uploaded recipe code (module directory, config path), which a recipe's pipeline.source names.
+
    ``reef.allow-implicit-scenario-creation`` : boolean : true
        Let a report or a record import create a scenario that does not exist yet. When false, such a request gets HTTP 404.
 
@@ -164,6 +167,9 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
    ``storage.job-directory-ttl-s`` : number : 604800
        Seconds that the data store keeps a job data directory that no training job used; a job of the same samples uses it again. Default: 7 days.
 
+   ``storage.job-data-writers`` : integer : 4
+       Threads that control uses to read the samples of a training request when it writes the job's data directory. Each thread holds one batch of samples in memory, and reads from the data store's database and segments. Default: 4.
+
    ``storage.task-file-backend`` : plugin : local
        Store of the files of generated tasks: local, or a TaskFileStore plugin reference.
 
@@ -187,6 +193,9 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
 
    ``data.url`` : string : unset
        Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task store of a generated-task trainer, so the reads load the data service, not control. Unset reads them in the control process. The reads send the first token of reef.tokens.
+
+   ``data.credentials`` : plugin : unset
+       Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which gives a credential for each read's scenario. Unset sends the first token of reef.tokens.
 
 **storage.artifact-backend.config.** With ``module: git_lfs``.
 
@@ -354,6 +363,9 @@ Request providers and engines that serve trained weights.
 
    ``inference.runtime.timeout-s`` : number : 300
        Sampling request timeout in seconds.
+
+   ``inference.runtime.max-concurrent-samples`` : integer : 64
+       Most Tinker samples that one inference process waits for at once; a further request waits.
 
    ``inference.runtime.parameterization`` : string : lora
        lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
@@ -776,7 +788,7 @@ Recipe selection, artifact activation and pipeline stages.
 .. container:: config
 
    ``recipe.config.training-mode`` : string : auto
-       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes. A scenario with no mode yet takes this mode when it first loads with a recipe that trains, and keeps it: a scenario update (training_mode) changes it, a new recipe does not.
+       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes. A scenario runs the mode of the recipe that it mounts: mount a recipe with another mode to change it. A recipe with pipeline.procedure runs manual, and refuses auto.
 
    ``recipe.config.job-parameters`` : object : unset
        Job parameters that the recipe sends with every job, over its default parameters; the training component refuses a parameter it does not take.
@@ -1031,6 +1043,9 @@ The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:Harnes
 
    ``recipe.config.evolution.evaluation.floor-score`` : number : 1
        The score every floor run must reach. It must be positive.
+
+   ``recipe.config.evolution.evaluation.min-scored-share`` : number : 0
+       The least share of runs that must have a score, from 0 to 1: of each task's runs for floor, and of the task pairings for compare. Below it, the candidate is not kept. 0 sets no limit. A job whose evaluation class is no floor or compare policy fails its check with a share above 0.
 
    ``recipe.config.evolution.evaluation.repeats`` : integer : 1
        The runs per task and tree.

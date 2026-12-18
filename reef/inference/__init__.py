@@ -1,5 +1,10 @@
 """Inference: its contracts, the serving of saved weights, and the concrete backends.
 
+``interfaces`` defines engine, backend and runtime contracts for inference integrations.
+``api`` is the HTTP entry layer. It serves model requests, selects external
+targets for routed requests and streams responses. Importing the model
+contracts and engines does not load those handlers.
+
 The modules at the package root hold the contracts and their coordination:
 ``interfaces`` the request, runtime and backend contracts; ``deployment`` the
 inference component; ``registry`` the serving runtime kinds; ``serving`` and

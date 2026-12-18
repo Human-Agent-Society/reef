@@ -11,25 +11,11 @@ function read(path) {
 }
 
 const configSource = read("recipes/basic/local-sglang.yaml");
-const routesDirectory = resolve(repoRoot, "reef/api/routes");
 const homeSource = read("docs/site/app/page.tsx");
 const httpApiPages = readdirSync(resolve(repoRoot, "docs/reference"))
   .filter((name) => /^http-api.*\.rst$/.test(name))
   .map((name) => `docs/reference/${name}`);
 const rootReadme = read("README.md");
-
-function readRouteFiles(directory) {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const path = resolve(directory, entry.name);
-    if (entry.isDirectory()) {
-      return readRouteFiles(path);
-    }
-    if (entry.isFile() && entry.name.endsWith(".py")) {
-      return [path];
-    }
-    return [];
-  });
-}
 
 const documentationExtensions = new Set([".md", ".mdx", ".rst", ".tsx", ".svg"]);
 const sourceExtensions = new Set([".py"]);
@@ -57,38 +43,16 @@ function readTerminologyFiles(directory, extensions) {
   });
 }
 
-// The routes of every app, the routes that every app shares (``reef/api/web.py``: ``/healthz``), the model routes
-// and the routed inference app's ``/readyz``. tests/contributing/test_http_api_docs.py checks the routes of the
-// built apps, which include the routes that this scan of literal paths cannot read.
-const routeFiles = [
-  ...readRouteFiles(routesDirectory),
-  ...["reef/api/web.py", "reef/api/inference/service.py", "reef/api/inference/routed.py"].map((path) =>
-    resolve(repoRoot, path),
-  ),
-];
-const routeSource = routeFiles.map(read).join("\n");
-
 const serviceConfig = configSource.match(/^reef:\s*\n((?:[ \t]+.*\n?)*)/m)?.[1];
 const port = serviceConfig?.match(/^[ \t]+port:\s*["']?(\d+)/m)?.[1];
 if (!port) {
   throw new Error("Could not derive the Reef port from recipes/basic/local-sglang.yaml");
 }
 
-// A parameter whose matcher lists literal choices, {route:chat/completions}, is one docs path per choice; any other
-// matcher, {step:\d{1,9}}, is the docs heading's {step}.
-// A signed download (``add_signed_download(app, "...", handler)``) is a GET route too.
-function documentedPaths(path) {
-  const choice = path.match(/\{(\w+):([\w/-]+(?:\|[\w/-]+)*)\}/);
-  if (choice) return choice[2].split("|").flatMap((value) => documentedPaths(path.replace(choice[0], value)));
-  return [path.replace(/\{(\w+):(?:[^{}]|\{[^{}]*\})*\}/g, "{$1}")];
-}
-const routes = [
-  ...routeSource.matchAll(/app\.router\.add_(get|post|put|delete)\(\s*r?"([^"]+)"/g),
-  ...[...routeSource.matchAll(/add_signed_download\(app, r?"([^"]+)"/g)].map(([match, path]) => [match, "get", path]),
-].flatMap(([, method, path]) =>
-  documentedPaths(path).map((documented) => ({ method: method.toUpperCase(), path: documented })),
-);
-if (!routes.length) throw new Error("Could not derive aiohttp routes from reef/api/routes");
+// The service reference generator expands each operation into its documented paths.
+// Python tests also check the running apps, including routes supplied by the model provider.
+const routes = JSON.parse(read("docs/reference/http-routes.json"));
+if (!routes.length) throw new Error("The public HTTP route list is empty");
 
 const health = routes.find(({ method, path }) => method === "GET" && path.includes("health"))?.path;
 if (!health) throw new Error("Could not derive the Reef health route");

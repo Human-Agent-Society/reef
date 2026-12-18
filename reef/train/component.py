@@ -21,30 +21,35 @@ service makes the component's start of it when it takes the job.
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import json
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import base_root_of
 from reef.artifact.components import ArtifactLayout, ComponentSpec
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.repository import DefaultStart
+from reef.core import training_jobs
 from reef.core.config import ConfiguredFactory
 from reef.core.errors import InternalError, ReefError, RuntimeConfigError
-from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
-from reef.storage.data.job_data import JobDataKind, JobDataRef
+from reef.core.work import jobs as work_jobs
+from reef.protocol.training import JobDataKind
+from reef.storage.data.training_job import TrainingJob
 
-JobState = Literal["running", "finished", "failed"]
+# Keep the original component imports for training backends.
+JobState = training_jobs.JobState
+job_id_for = work_jobs.job_id_for
+
 #: The first characters of a start that names a snapshot (``SnapshotStart.to_text``). No component's own start
 #: begins with them.
 SNAPSHOT_START_PREFIX = "snapshot:"
@@ -95,195 +100,22 @@ class SnapshotStart:
         return cls(value["revision"], None if value["root"] is None else RootSource.from_dict(value["root"]))
 
 
-@dataclass(frozen=True)
-class TrainingJob:
-    """One bounded training job: its data directory, the weights it starts from, and the backend's parameters.
+class JobFailedWithMetricsError(InternalError):
+    """A job fails, and reports metrics with its error.
 
-    A value has a non-empty ``job_id``, a non-empty ``backend`` name, ``start``
-    (the non-empty start: one that the component made, such as ``SavedCheckpoint.path``, or in a job that control
-    queued the name of a snapshot, ``SnapshotStart.to_text``, which the training service replaces by the component's
-    start of that snapshot before the component reads the job),
-    ``data`` (the reference to the job data directory that the job trains, ``reef.storage.data.job_data``; a component
-    that trains on Reef's host reads it with ``job.read_data()`` and cuts it into optimizer batches by its own batch
-    size, and a component that runs the job elsewhere gives that place ``data_uri``),
-    ``parameters``, a mapping that encodes as JSON, and ``scenario``, the non-empty name of the scenario whose
-    trainer submits the job. The jobs of one scenario can run at the same time when the component has
-    ``concurrent_jobs``; each starts from its own ``start``.
-    ``request_id`` is the ID of the training request that the job trains, or None. Reef's job listing reads it; a
-    component does not need it. ``component`` is the scenario component that the job trains, or None when the
-    trainer names none. ``previous_job_id`` is the last job whose end the trainer committed, or None before the
-    first: a component whose state advances also in a job that saves no checkpoint, such as a harness, continues the
-    state after it. ``train_from_artifact_id`` is the artifact that ``start`` came from, or None when the trainer did
-    not give it. Reef's job listing reads it; a component does not need it. ``model`` is the model that the
-    scenario names, or None for a scenario that names none; a harness binds its runs to it.
-
-    Reef makes the value and names the job with ``job_id_for``, so a retry of
-    the same request has the same ID. A component reads it in ``submit``.
+    Values: the message is the reason the job fails; ``metrics`` is the job's metrics (``JobStatus.metrics``), a
+    mapping that encodes as JSON with sorted keys and no NaN or infinity, as ``LocalJobComponent`` writes the job's
+    result. The constructor refuses other metrics, such as a mapping whose keys mix integers and strings.
+    Purpose: a component's job raises it when the job ran far enough to measure something, such as the rewards of
+    its rollouts; ``LocalJobComponent`` reports the metrics in the failed job's status.
     """
 
-    job_id: str
-    backend: str
-    start: str
-    data: JobDataRef
-    parameters: Mapping[str, Any] = field(default_factory=dict)
-    scenario: str = field(kw_only=True)
-    request_id: str | None = field(default=None, kw_only=True)
-    component: str | None = field(default=None, kw_only=True)
-    previous_job_id: str | None = field(default=None, kw_only=True)
-    train_from_artifact_id: str | None = field(default=None, kw_only=True)
-    model: str | None = field(default=None, kw_only=True)
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.job_id, str) or not self.job_id:
-            raise ValueError("TrainingJob.job_id must be a non-empty string")
-        if not isinstance(self.scenario, str) or not self.scenario:
-            raise ValueError("TrainingJob.scenario must be a non-empty string")
-        if not isinstance(self.backend, str) or not self.backend:
-            raise ValueError("TrainingJob.backend must be a non-empty string")
-        if not isinstance(self.start, str) or not self.start:
-            raise ValueError("TrainingJob.start must be a non-empty string")
-        if not isinstance(self.data, JobDataRef):
-            raise TypeError("TrainingJob.data must be a JobDataRef")
-        if not isinstance(self.parameters, Mapping):
-            raise TypeError("TrainingJob.parameters must be a mapping")
-        for name in ("request_id", "component", "previous_job_id", "train_from_artifact_id", "model"):
-            value = getattr(self, name)
-            if value is not None and (not isinstance(value, str) or not value):
-                raise ValueError(f"TrainingJob.{name} must be a non-empty string or None")
-        json.dumps(dict(self.parameters), allow_nan=False)
-
-    @property
-    def data_dir(self) -> Path:
-        """The local job data directory: read it with ``read_data``. The first read copies it from a remote store."""
-        return self.data.path
-
-    def read_data(self) -> JobData:
-        """The job's data, without a request: its samples in job order, each task with its local directory. The
-        read copies the directory and the tasks' directories from a remote store when the host does not hold them."""
-        return self.data.read()
-
-    @property
-    def data_uri(self) -> str:
-        """The URI of the job data directory, which a component that runs a container mounts."""
-        return self.data.uri
-
-    @property
-    def data_id(self) -> str:
-        """The ``JobData.data_id`` of the job's data. Reading it copies nothing."""
-        return self.data.data_id
-
-    @property
-    def sample_count(self) -> int:
-        """The number of the job's samples. Reading it copies nothing."""
-        return self.data.sample_count
-
-    @property
-    def kind(self) -> JobDataKind | None:
-        """The kind of the job's samples, or None for a job without samples."""
-        return self.data.kind
-
-
-def job_id_for(backend: str, start: str, data_identity: object, parameters: Mapping[str, Any]) -> str:
-    """The ID of a job: a hash of its backend, start, data and parameters, so a retry gets the same ID.
-
-    ``data_identity`` is a JSON value that names the data, not the job data's
-    process-local number: a reload numbers the same rows again.
-    """
-    encoded = json.dumps(
-        {"backend": backend, "start": start, "data": data_identity, "parameters": dict(parameters)},
-        allow_nan=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode()
-    return hashlib.sha256(encoded).hexdigest()
-
-
-@dataclass(frozen=True)
-class SavedCheckpoint:
-    """A checkpoint a job saved: the step that saved it, where it is, what Reef publishes of it, and its metrics.
-
-    ``step`` is a non-negative int, counted within the job. ``path`` is a
-    non-empty directory path as the component wrote it, which a later job
-    can start from. ``metrics`` is the backend's telemetry for the training that led to this
-    checkpoint, a mapping that encodes as JSON, which Reef records without
-    reading.
-
-    Exactly one of ``artifact_path`` and ``content`` is a non-empty string, and the other is None:
-
-    - In the value that a component makes, ``artifact_path`` is the local directory that Reef publishes as a
-      snapshot: the weights that serving loads, without the training state that only the component reads (for
-      example ``path`` itself, or its Hugging Face export). The component does not change the directory after it
-      reports the checkpoint. ``changed_parts`` is empty.
-    - In the value that the training service writes into the jobs queue, ``content`` is the name under which
-      the training service stored the files of that directory in the artifact store of the job's scenario
-      (``RepositoryBackend.store_content``), and ``changed_parts`` is ``TrainingComponent.changed_parts`` of the
-      checkpoint, a frozenset of non-empty strings.
-
-    A component makes the first value; ``TrainingJobWorker`` makes the second of it, and ``JobLoop`` reads the
-    second: control commits the checkpoint by ``content`` and reads no path of the training service.
-    """
-
-    step: int
-    path: str
-    artifact_path: str | None
-    metrics: Mapping[str, Any] = field(default_factory=dict)
-    changed_parts: frozenset[str] = frozenset()
-    content: str | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.step, int) or isinstance(self.step, bool) or self.step < 0:
-            raise ValueError("SavedCheckpoint.step must be a non-negative int")
-        if not isinstance(self.path, str) or not self.path:
-            raise ValueError("SavedCheckpoint.path must be a non-empty string")
-        named = [value for value in (self.artifact_path, self.content) if value is not None]
-        if len(named) != 1 or not isinstance(named[0], str) or not named[0]:
-            raise ValueError("SavedCheckpoint names exactly one of artifact_path and content, a non-empty string")
-        if not isinstance(self.metrics, Mapping):
-            raise TypeError("SavedCheckpoint.metrics must be a mapping")
-        if not isinstance(self.changed_parts, frozenset) or not all(
-            isinstance(part, str) and part for part in self.changed_parts
-        ):
-            raise TypeError("SavedCheckpoint.changed_parts must be a frozenset of non-empty strings")
-        json.dumps(dict(self.metrics), allow_nan=False)
-
-
-@dataclass(frozen=True)
-class JobStatus:
-    """What a component reports about one job.
-
-    ``job_id`` is the job's non-empty ID. ``state`` is ``running``,
-    ``finished`` or ``failed``. ``checkpoints`` are the checkpoints saved so
-    far, in increasing step order; once ``state`` is not ``running``, the list
-    is complete. ``metrics`` is the backend's telemetry, a mapping that encodes
-    as JSON, which Reef records without reading. ``error`` is a non-empty
-    string exactly when the job failed. A finished job without checkpoints
-    trained nothing, for example because its objective skipped the job's data.
-    ``TrainingComponent.status`` makes the value; ``JobLoop.poll`` reads it.
-    """
-
-    job_id: str
-    state: JobState
-    checkpoints: tuple[SavedCheckpoint, ...] = ()
-    metrics: Mapping[str, Any] = field(default_factory=dict)
-    error: str | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.job_id, str) or not self.job_id:
-            raise ValueError("JobStatus.job_id must be a non-empty string")
-        if self.state not in ("running", "finished", "failed"):
-            raise ValueError(f"JobStatus.state must be running, finished or failed, got {self.state!r}")
-        if (self.error is not None) != (self.state == "failed"):
-            raise ValueError("JobStatus.error must be set exactly when the job failed")
-        if self.error is not None and (not isinstance(self.error, str) or not self.error):
-            raise ValueError("JobStatus.error must be a non-empty string")
-        if not isinstance(self.metrics, Mapping):
-            raise TypeError("JobStatus.metrics must be a mapping")
-        json.dumps(dict(self.metrics), allow_nan=False)
-        if not all(isinstance(checkpoint, SavedCheckpoint) for checkpoint in self.checkpoints):
-            raise TypeError("JobStatus.checkpoints must hold SavedCheckpoint values")
-        steps = [checkpoint.step for checkpoint in self.checkpoints]
-        if steps != sorted(set(steps)):
-            raise ValueError("JobStatus.checkpoints must be in increasing step order")
+    def __init__(self, message: str, metrics: Mapping[str, Any]) -> None:
+        if not isinstance(metrics, Mapping):
+            raise TypeError("JobFailedWithMetricsError.metrics must be a mapping")
+        json.dumps(dict(metrics), allow_nan=False, sort_keys=True)
+        super().__init__(message)
+        self.metrics = dict(metrics)
 
 
 @dataclass(frozen=True)
@@ -442,6 +274,10 @@ class TrainingBackendFacts(ABC):
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
         """The JSON Schema of the complete parameters of a job of ``kind`` samples, or None when the backend
         declares none (``TrainingComponent.parameters_schema``)."""
+
+    def recipe_resources(self) -> Mapping[str, JsonValue]:
+        """Public capacity limits for named recipes. Omit credentials and private job parameters."""
+        return {}
 
     def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
         """The backend's own default parameters of a job of ``kind`` samples; an empty mapping for none.

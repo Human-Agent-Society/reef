@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import inspect
 import json
 import re
 from dataclasses import replace
@@ -24,17 +25,18 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import UNCHANGED, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 
-from reef.api.app import create_app
-from reef.api.auth import page_key_for_digest
-from reef.api.pages.artifact import build_artifact_page
-from reef.api.pages.request import MAX_ACTIVITY_SHOWN, REFRESH_SECONDS, build_request_page
+from reef.control.api.app import create_app
+from reef.control.api.pages.artifact import build_artifact_page
+from reef.control.api.pages.layout import requires_table
+from reef.control.api.pages.request import MAX_ACTIVITY_SHOWN, REFRESH_SECONDS, build_request_page
 from reef.control.operations.harness import STATE_WORDS, RequestView, settled_step
 from reef.core import AgentRecord, RequestType
+from reef.core.http.auth import page_key_for_digest
 from reef.core.training_request import TrainingRequest
 from reef.harness.tree import TreePatch
 from reef.train.harness_backend.backend import JobProgress
 
-MODULE = Path(__file__).parents[2] / "reef" / "api" / "pages" / "request.py"
+REPO_ROOT = Path(__file__).resolve().parents[2]
 REFRESH = f'<meta http-equiv="refresh" content="{REFRESH_SECONDS}">'
 RECORD_ID = "3f1c2a9d0b7e4c5d8e9f0a1b2c3d4e5f"
 TEXT = "text me when the run is blocked"
@@ -102,7 +104,7 @@ def _section(page: str, name: str) -> str:
 
 
 def test_both_harness_pages_carry_the_readme_logo_from_the_shared_layout() -> None:
-    logo = (MODULE.parents[3] / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
+    logo = (REPO_ROOT / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
     page = request_page(_record(), [CREATION], now=1_042.0)
     assert logo in page
     # The version page draws with the same layout, so one logo serves both.
@@ -343,11 +345,11 @@ def test_a_settled_request_shows_what_the_method_said_and_why_a_step_failed() ->
 
 
 def test_the_page_module_is_ascii_and_the_builder_escapes_the_request_the_method_text_and_the_link() -> None:
-    MODULE.read_text(encoding="utf-8").encode("ascii")
+    Path(inspect.getfile(build_request_page)).read_text(encoding="utf-8").encode("ascii")
     text = 'text me <script>alert(1)</script> & "quote" café'
     requires = [
         {"name": "TWILIO_SID", "kind": "env", "check": "TWILIO_SID"},
-        {"name": "<x>", "kind": "service", "prompt": "Sign in to <x>"},
+        {"name": "x", "kind": "service", "prompt": "Sign in to <x>"},
     ]
     method = {"method_summary": "<b>failed</b>", "method_notes": {"uncovered": ["<i>off</i>"]}}
     row = _row(_answered(skipped=UNCHANGED, **method), artifact_id="rel-0")
@@ -364,7 +366,8 @@ def test_the_page_module_is_ascii_and_the_builder_escapes_the_request_the_method
     assert "<summary>Needs from your machine (2)</summary>" in request
     assert "<thead><tr><th>name</th><th>kind</th><th>check</th><th>prompt</th></tr></thead>" in request
     assert '<tr><td>TWILIO_SID</td><td>env</td><td class="id">TWILIO_SID</td><td></td></tr>' in request
-    assert '<tr><td>&lt;x&gt;</td><td>service</td><td class="id"></td><td>Sign in to &lt;x&gt;</td></tr>' in request
+    assert '<tr><td>x</td><td>service</td><td class="id"></td><td>Sign in to &lt;x&gt;</td></tr>' in request
+    assert "<td>&lt;x&gt;</td>" in requires_table([{"name": "<x>", "kind": "service"}])
     assert "Needs from your machine" not in request_page(_record(text=text), [CREATION], now=1_100.0)
     assert "&lt;b&gt;failed&lt;/b&gt;" in page and "&quot;&lt;i&gt;off&lt;/i&gt;&quot;" in page
     assert 'href="/reef/harness/artifacts/1/page?scenario=a+b&amp;key=k%26%3C"' in page

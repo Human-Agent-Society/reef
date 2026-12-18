@@ -4,7 +4,7 @@ A collection names benchmarks and other collections of one owner (``reef.storage
 stores, lists, reads and deletes the collections of an owner. A scenario holds sets of items: benchmarks, each in one
 split, and trajectory sets. It then uses the items of the set, and no item changes (``DataStore.hold``). A client
 holds and releases a set, lists a scenario's holds, and holds each benchmark of a collection in one call. No aiohttp
-types appear here. ``reef.api.routes.data`` adapts it to HTTP.
+types appear here. ``reef.control.api.routes.data`` adapts it to HTTP.
 """
 
 from __future__ import annotations
@@ -13,7 +13,11 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.control.operations.data import DataAccess, Use, check_uses, sync_touched
-from reef.storage.data.store import MAX_QUERY_LIMIT, DataStore, check_hold, check_owner
+from reef.core.http.public import HOLD_ROUTES
+from reef.storage.data.metadata import check_owner
+from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.storage.data.sets import check_hold
+from reef.storage.data.store import DataStore
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import SPLIT_NAMES
 
@@ -109,10 +113,6 @@ def delete_collection(data: DataAccess, owner: str, name: str) -> dict[str, Any]
     if not store.delete_collection(owner, name):
         raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
     return {"owner": owner, "name": name, "deleted": True}
-
-
-#: The kinds of sets that a scenario holds, by the name of their routes.
-HOLD_ROUTES = {"benchmarks": "benchmark", "trajectory-sets": "trajectory_set"}
 
 
 def checked_hold(data: DataAccess, owner: str, scenario: str, kind: str, split: object) -> str:

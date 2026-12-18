@@ -12,38 +12,37 @@ installed Reef package.
 
 from importlib import import_module
 
-from reef.core.version import __version__
-
 export_modules = {
     "ActivationRule": "reef.evaluation",
-    "AgentRecord": "reef.core",
-    "CandidateEvaluationPlugin": "reef.evaluation",
-    "CandidateEvaluator": "reef.evaluation",
-    "CandidateSelector": "reef.evaluation",
+    "AgentRecord": "reef.protocol.records",
+    "CandidateEvaluationPlugin": "reef.core.evaluation.selection",
+    "CandidateEvaluator": "reef.core.evaluation.selection",
+    "CandidateSelector": "reef.core.evaluation.selection",
     "Dispatcher": "reef.control.dispatcher",
-    "EvaluationResult": "reef.evaluation",
+    "EvaluationResult": "reef.core.evaluation.selection",
     "InferenceRuntime": "reef.inference.interfaces",
     "MadeArtifact": "reef.evaluation",
     "Recipe": "reef.control.recipe",
     "RecipeConfigError": "reef.control.recipe",
     "RecordStore": "reef.storage.scenario.records",
-    "ReefError": "reef.core",
-    "Report": "reef.core",
-    "ReportPayload": "reef.api.wire",
-    "ReportValidationError": "reef.core",
-    "RequestHeaders": "reef.api.wire",
-    "RequestType": "reef.core",
+    "ReefError": "reef.protocol.base",
+    "Report": "reef.protocol.reports",
+    "ReportPayload": "reef.core.http.wire",
+    "ReportValidationError": "reef.protocol.reports",
+    "RequestHeaders": "reef.core.http.wire",
+    "RequestType": "reef.protocol.records",
     "SCENARIO_METADATA_KEY": "reef.storage.scenario.commits",
     "Jobs": "reef.train",
     "Scenario": "reef.control.scenario",
-    "SelectionDecision": "reef.evaluation",
+    "SelectionDecision": "reef.core.evaluation.selection",
     "Trainer": "reef.control.trainers.trainer",
     "TrainingComponent": "reef.train.component",
     "TrainingJob": "reef.train.component",
     "TrainingPipeline": "reef.control.trainers.pipeline",
-    "UpdateCandidate": "reef.evaluation",
+    "UpdateCandidate": "reef.core.evaluation.selection",
     "build_default_dispatcher": "reef.control.dispatcher",
-    "parse_request_headers": "reef.api.wire",
+    "parse_request_headers": "reef.core.http.wire",
+    "__version__": "reef.core.version",
 }
 
 
@@ -60,4 +59,4 @@ def __dir__() -> list[str]:
     return sorted(set(globals()).union(__all__))
 
 
-__all__ = [*export_modules, "__version__"]
+__all__ = list(export_modules)

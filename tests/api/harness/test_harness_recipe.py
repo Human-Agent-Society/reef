@@ -9,7 +9,9 @@ import dataclasses
 import hashlib
 import json
 import re
+import tarfile
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from tests.support.harness_jobs import (
     TreeArtifacts,
     build_harness_backend,
     changed_rules,
+    configured_component,
     configured_live,
     evolution_config,
     harness_backend,
@@ -57,8 +60,8 @@ from tests.support.strategies import resolve_task_scorer
 from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import recorded_trajectory
 
-from reef.api.app import create_app
 from reef.artifact import Artifact
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
@@ -66,11 +69,11 @@ from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError
-from reef.core.evaluation import RolloutScore
+from reef.core.evaluation import Evaluation, RolloutRequest, RolloutScore, VersionScores
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.prompts import untrusted_text
 from reef.core.reports import ScoredRolloutReport
@@ -80,25 +83,27 @@ from reef.evaluation.harness import (
     ComparePolicy,
     EvaluationSettings,
     FloorPolicy,
+    HarnessCandidateEvaluator,
     NoEvaluationPolicy,
     TaskEvaluationWorker,
     evaluation_selection,
     verifier_reward,
 )
-from reef.evaluation.harness.runner import run_task
+from reef.evaluation.harness.runner import BatchRuns, run_task
+from reef.evaluation.harness.scoring import ScoredRun
 from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError, ModelBindings
-from reef.harness.runs.run import TaskResult
+from reef.harness.runs.run import TaskResult, TrajectoryKeepError
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.inference.interfaces import InferenceRuntime
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
-from reef.storage.data.store import NewItem
+from reef.storage.data.items import NewItem
 from reef.storage.scenario.samples import StoredSample
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -106,7 +111,7 @@ from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
-from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
+from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings, HarnessJobSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
 from reef.train.types import JobData, TrainingCommit
@@ -305,9 +310,10 @@ def test_the_activation_section_names_the_rule_that_decides_whether_a_kept_tree_
         ({}, ComparePolicy, {"statistic": "wins", "min_margin": 0.0}),
         ({"statistic": "mean", "min_margin": 0.5}, ComparePolicy, {"statistic": "mean", "min_margin": 0.5}),
         ({"policy": "floor", "floor_score": 0.5}, FloorPolicy, {"floor_score": 0.5}),
+        ({"policy": "floor", "min_scored_share": 0.5}, FloorPolicy, {"min_scored_share": 0.5}),
         ({"policy": "none", "scorer": None, "tasks": []}, NoEvaluationPolicy, {}),
     ],
-    ids=["compare", "compare-mean", "floor", "none"],
+    ids=["compare", "compare-mean", "floor", "floor-share", "none"],
 )
 def test_the_policy_name_builds_the_publication_policy_the_trainer_decides_with(
     tmp_path: Path, evaluation: dict, policy: type, fields: dict
@@ -331,9 +337,13 @@ def test_the_policy_name_builds_the_publication_policy_the_trainer_decides_with(
 
 
 class KeepByMean(ComparePolicy):
-    """A recipe's own publication policy: the candidate's mean score against the head tree's."""
+    """A recipe's own publication policy: the candidate's mean score against the head tree's. Its constructor takes
+    no ``min_scored_share``, so a recipe that sets no share builds it."""
 
     setting_defaults = {"statistic": "mean"}
+
+    def __init__(self, evaluator: HarnessCandidateEvaluator, *, statistic: str, min_margin: float) -> None:
+        super().__init__(evaluator, statistic=statistic, min_margin=min_margin)
 
 
 class OtherMethod(IdleMethod):
@@ -364,6 +374,12 @@ def declared_config(tmp_path: Path, **evaluation: Any) -> dict[str, Any]:
 def test_a_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None:
     built = load_recipe(DeclaredRecipe, declared_config(tmp_path, min_margin=0.5), {})
     assert isinstance(built, DeclaredRecipe)
+    # Without a scored share, the job's settings have no min_scored_share; with one, they keep it.
+    assert "min_scored_share" not in built.job_settings().to_json()["evaluation"]
+    shared = load_recipe(DeclaredRecipe, declared_config(tmp_path, min_scored_share=0.5), {})
+    assert isinstance(shared, DeclaredRecipe)
+    assert shared.job_settings().to_json()["evaluation"]["min_scored_share"] == 0.5
+    assert HarnessJobSettings.from_json(shared.job_settings().to_json()) == shared.job_settings()
     live = configured_live(built, LiveObjects(runtime=runtime()), harness=declared_harness(tmp_path))
     # control and samples: the report, the samples and the jobs of every harness recipe.
     assert built.report_type is ScoredRolloutReport
@@ -382,6 +398,49 @@ def test_a_recipe_class_names_one_class_for_each_service(tmp_path: Path) -> None
         assert (selection.statistic, selection.min_margin) == ("mean", 0.5)
     finally:
         trainer.close()
+
+
+def test_a_job_whose_policy_takes_no_scored_share_fails_its_check(tmp_path: Path) -> None:
+    """KeepByMean takes no min_scored_share: a job that sets one fails when it is checked, before a candidate."""
+    unshared = load_recipe(DeclaredRecipe, declared_config(tmp_path), {})
+    shared = load_recipe(DeclaredRecipe, declared_config(tmp_path, min_scored_share=0.5), {})
+    assert isinstance(unshared, DeclaredRecipe) and isinstance(shared, DeclaredRecipe)
+    component = configured_component(unshared, harness=declared_harness(tmp_path))
+    with pytest.raises(ValueError, match=r"evolution\.evaluation does not build KeepByMean: .*min_scored_share"):
+        component.job_objects(shared.job_settings())
+    assert shared.job_settings().key() not in component.built_objects
+
+
+class AnyCandidateScore(Evaluation):
+    """A recipe's own evaluation, which the component builds without arguments: it accepts any scored candidate."""
+
+    sides = ("candidate",)
+
+    def accepts(self, scores: VersionScores) -> bool:
+        return scores.candidate is not None
+
+
+class OwnEvaluationRecipe(HarnessEvolutionRecipe):
+    """A harness recipe whose evaluation is no publication policy."""
+
+    algorithm = IdleMethod
+    evaluation = AnyCandidateScore
+
+
+def test_a_job_whose_evaluation_is_not_built_with_the_scored_share_fails_its_check(tmp_path: Path) -> None:
+    """An evaluation built without arguments would ignore min_scored_share, so a job that sets one fails its check."""
+    unshared = load_recipe(OwnEvaluationRecipe, declared_config(tmp_path), {})
+    shared = load_recipe(OwnEvaluationRecipe, declared_config(tmp_path, min_scored_share=0.5), {})
+    assert isinstance(unshared, OwnEvaluationRecipe) and isinstance(shared, OwnEvaluationRecipe)
+    assert shared.evaluation_settings.policy == "floor"
+    component = configured_component(unshared, harness=declared_harness(tmp_path))
+    objects = component.job_objects(unshared.job_settings())
+    with pytest.raises(ValueError, match="AnyCandidateScore is not built with min_scored_share"):
+        component.job_objects(shared.job_settings())
+    # Objects that code registers pass the same check before the component keeps them.
+    with pytest.raises(ValueError, match="AnyCandidateScore is not built with min_scored_share"):
+        component.add_job_objects(dataclasses.replace(objects, settings=shared.job_settings()))
+    assert shared.job_settings().key() not in component.built_objects
 
 
 def test_a_deployment_names_no_other_method_than_the_recipe_class(tmp_path: Path) -> None:
@@ -570,9 +629,10 @@ def test_each_step_evaluates_on_the_eval_split_of_the_imported_tasks_as_the_step
         batch = JobData("s:1", (recorded_trajectory("a1", {"messages": []}, 0.0),))
         # Control reads the eval split when the recipe makes the job's parameters, the harness stage names it, and
         # the step evaluates on it.
-        context = PipelineContext("s", samples=samples.for_trainer(""), job_parameters={"trajectory": {}})
+        trainer_samples = samples.for_trainer("")
+        context = PipelineContext("s", sample_listing=trainer_samples.store, job_parameters={"trajectory": {}})
         stage = TraceJobData(context, None, None, evaluation_split=True)
-        pipeline = TrainingPipeline(context, jobs=stage)
+        pipeline = TrainingPipeline(context, jobs=stage, stores=PipelineStores(samples=trainer_samples))
 
         def evaluation_tasks() -> list[str]:
             tasks = pipeline.recipe.job_parameters(batch, pipeline.queries)["evaluation_tasks"]
@@ -951,6 +1011,84 @@ def test_a_scorer_that_fails_or_returns_no_number_aborts_the_step_and_the_next_o
     )
     with pytest.raises(ValueError, match="run scorer returned a non-finite score"):
         step(backend)
+
+
+def test_a_wave_keeps_its_finished_runs_when_another_run_raises(tmp_path: Path) -> None:
+    """A run that finished joins the history also when another run of its wave raised, so a later call does not
+    run it again."""
+
+    def score(task, result):
+        if task == "bad":
+            raise RuntimeError("run scorer bug")
+        return 1.0
+
+    backend, _ = harness_backend(tmp_path, lambda workspace, services: MARKER, score=score)
+    try:
+        backend.history.add_candidate(PI_SEED, step=1, origin="seed")
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="run scorer bug"):
+                backend.evaluator.runs(PI_SEED, ["good", "bad"], repeats=1, step=1)
+            assert [record.task for record in backend.history.runs] == ["good"]
+        assert backend.evaluator.runs_to_run(PI_SEED, ["good", "bad"], repeats=1) == 1
+    finally:
+        backend.close()
+
+
+class StubBatchPool:
+    """A worker pool that returns one fixed batch; it records nothing and runs nothing."""
+
+    def __init__(self, batch: BatchRuns) -> None:
+        self.batch = batch
+        self.closed = False
+
+    def run_batch(self, runs, models) -> BatchRuns:
+        return self.batch
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def record_archive(text: str) -> bytes:
+    buffer = BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        data = text.encode()
+        info = tarfile.TarInfo("record.txt")
+        info.size = len(data)
+        archive.addfile(info, BytesIO(data))
+    return buffer.getvalue()
+
+
+def test_a_record_that_does_not_extract_keeps_the_other_runs_of_its_batch(tmp_path: Path) -> None:
+    """One run whose record archive does not extract does not finish; the other runs of its batch still do."""
+    backend, _ = harness_backend(tmp_path, lambda workspace, services: MARKER)
+    try:
+        evaluator = backend.evaluator
+        harness = evaluator.policy_harness(PI_SEED)
+        good_dir, bad_dir = tmp_path / "good-record", tmp_path / "bad-record"
+        requests = [
+            RolloutRequest(harness, evaluator.policy_model, "good", good_dir),
+            RolloutRequest(harness, evaluator.policy_model, "bad", bad_dir),
+        ]
+        good = ScoredRun(RolloutScore(1.0), None, record_archive=record_archive("kept"))
+        broken = ScoredRun(RolloutScore(1.0), None, record_archive=b"not an archive")
+        evaluator.worker_pool = StubBatchPool(BatchRuns(2, {0: good, 1: broken}, None))  # type: ignore[assignment]
+        batch = evaluator.run_batch(requests)
+        assert sorted(batch.finished) == [0]
+        assert isinstance(batch.error, TrajectoryKeepError)
+        assert (good_dir / "record.txt").read_text() == "kept"
+        # The run error of a batch stays its error; the extraction failure is a note on it.
+        run_error = RuntimeError("run scorer bug")
+        evaluator.worker_pool = StubBatchPool(BatchRuns(2, {0: broken}, run_error))  # type: ignore[assignment]
+        batch = evaluator.run_batch(
+            [
+                RolloutRequest(harness, evaluator.policy_model, "bad", tmp_path / "bad-record-again"),
+                RolloutRequest(harness, evaluator.policy_model, "bad", tmp_path / "raised-record"),
+            ]
+        )
+        assert batch.finished == {} and batch.error is run_error
+        assert any("also failed to extract" in note for note in run_error.__notes__)
+    finally:
+        backend.close()
 
 
 def task_order_score(task, result):

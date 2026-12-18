@@ -34,7 +34,6 @@ from types import MappingProxyType
 from typing import Any
 
 from reef.core.job_data import TrajectorySample
-from reef.core.requirements import parse_requires
 from reef.core.tasks import task_instruction
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import prompt_of, reply_of, source_record_id
@@ -42,6 +41,8 @@ from reef.evaluation.harness import History, RunRecord
 from reef.evaluation.harness.tasks import client_of
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.tree import HarnessTree
+from reef.protocol.training import requests as learning
+from reef.protocol.training.requirements import parse_requires
 
 HARNESS_DIR = "harness"
 MATERIAL_DIR = "material"
@@ -213,7 +214,7 @@ class Workspace:
         task_directories: bool,
         samples: Sequence[TrajectorySample] = (),
         runs: Sequence[RunRecord] = (),
-        request: TrainingRequest | None = None,
+        request: learning.TrainingRequest | None = None,
         state_files: Mapping[str, str] | None = None,
     ) -> Workspace:
         """Write a job's workspace under ``root``, which must be absent or empty.

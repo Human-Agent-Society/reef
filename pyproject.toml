@@ -26,9 +26,10 @@ dependencies = [
     "huggingface_hub",
     # Harbor's environment contract backs reef.execution.sandbox; task directory rollouts, the task player and the
     # generator service play Harbor tasks with reef-eval.
-    "harbor>=0.25,<0.26",
+    "harbor>=0.25,<0.28",
+    "httpx",  # The Data Service client (reef.data.client) and the scenario stores that read through it.
     "pyyaml",
-    "reef-client>=0.5.0",
+    "reef-client>=0.6.2",
     "reef-eval>=0.1.1",
     "sqlalchemy>=2.0,<3",
     "tenacity>=9.1.2",  # Harbor's retry policy in the E2B environment subclass.
@@ -41,9 +42,9 @@ sglang = ["requests", "ray[default]", "sglang-router>=0.3.2", "psutil>=5.9"]
 # Python-side vLLM adapter; install native vLLM in its GPU environment.
 vllm = ["requests", "ray[default]", "psutil>=5.9"]
 tinker = [
-    "tinker==0.39.2",
+    "tinker==0.43.0",
     # Converts Tinker checkpoints into PEFT adapters for a local engine (pulls torch).
-    "tinker-cookbook==0.7.0",
+    "tinker-cookbook==0.8.1",
     "jinja2>=3.1.0",
 ]
 postgres = ["psycopg[binary]>=3.1,<4"]
@@ -54,7 +55,7 @@ s3 = ["boto3"]
 # 0.25 because Reef's E2B trial environment uses its sandbox timeout. Harbor 0.26 removes that attribute and the
 # template methods that the environment overrides (_create_template, _does_template_exist). e2b 2.61 adds the
 # idempotency key of a sandbox create call, which the environment sends.
-e2b = ["harbor[e2b]>=0.25,<0.26", "e2b>=2.61", "connectrpc>=0.11.1,<0.14"]
+e2b = ["harbor[e2b]>=0.25,<0.28", "e2b>=2.61", "connectrpc>=0.11.1,<0.14"]
 modal = ["harbor[modal]", "modal>=1.6"]
 # Provider-neutral experiment tracking. Non-Slime training backends can opt in
 # without installing the Slime/GPU dependency stack.
@@ -98,7 +99,7 @@ dev = [
     "pytest-cov",
     # Runs the suite in parallel, as CI does (-n 8; addopts selects --dist worksteal).
     "pytest-xdist==3.8.0",
-    "ruff==0.17.6",
+    "ruff==0.17.7",
 ]
 
 [dependency-groups]
@@ -129,7 +130,6 @@ fallback_version = "0.0.0.dev0"
 # declared dependency; the reef wheel must not ship its source.
 # `reef` is the shared machinery. The sibling `recipes` tree is a cookbook,
 # not package code, so neither its methods nor its runnable examples ship.
-# runtime/ intentionally contains only its five modules and executor/ (PEP 420).
 [tool.setuptools.packages.find]
 namespaces = true
 include = ["reef", "reef.*"]

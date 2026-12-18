@@ -16,12 +16,10 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.served_models import CACHE_SECONDS, ScheduledStop, ServedArtifact, ServedBesideArtifact
 from reef.storage.coordination.served_models import AUTOMATIC_RETRIES, SERVING_KIND, SERVING_QUEUE
 from reef.storage.coordination.store import Coordination
-from reef.storage.sql.coordination.store import (
-    SQLControlLease,
-    SQLiteCoordinationDatabase,
-    SQLServedModels,
-    SQLWorkQueue,
-)
+from reef.storage.sql.coordination.control_lease import SQLControlLease
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.served_models import SQLServedModels
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 class Runtime:
@@ -66,7 +64,7 @@ class Registry:
     def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
         return (self.scenario,)
 
-    def get_loaded(self, scenario: str) -> SimpleNamespace | None:
+    def get_optional(self, scenario: str) -> SimpleNamespace | None:
         return self.scenario if scenario == "math" else None
 
 
@@ -85,9 +83,9 @@ class Instance(ControlInstance):
         self.lost += 1
 
 
-def coordination() -> Coordination:
+def coordination(*, lease_seconds: float = 30.0) -> Coordination:
     database = SQLiteCoordinationDatabase(None)
-    lease = SQLControlLease(database)
+    lease = SQLControlLease(database, lease_seconds=lease_seconds)
     return Coordination(database, SQLWorkQueue(database), SQLServedModels(database, lease), lease)
 
 
@@ -210,6 +208,19 @@ def test_an_instance_whose_lease_expired_while_it_started_stops_at_its_first_rou
 
 
 @pytest.mark.unit
+def test_an_expired_owner_cannot_renew_a_loaded_trainer_into_a_new_epoch() -> None:
+    store = coordination()
+    instance = Instance()
+    lease = store.control_lease.acquire("control", now=100.0)
+    publisher = ServedModelsPublisher(
+        Registry(Runtime()), store, instance, lease, instance_id="control", stop_delay_seconds=60
+    )
+    assert not publisher.run_once(now=131.0)
+    assert instance.lost == 1
+    assert store.control_lease.acquire("next", now=131.0).number == lease.number + 1
+
+
+@pytest.mark.unit
 def test_control_leaves_scheduled_engine_stops_to_inference() -> None:
     runtime = Runtime()
     store = coordination()
@@ -233,7 +244,7 @@ def test_control_leaves_scheduled_engine_stops_to_inference() -> None:
 @pytest.mark.unit
 def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_hour() -> None:
     runtime = Runtime()
-    store = coordination()
+    store = coordination(lease_seconds=4000)
     lease = store.control_lease.acquire("control", now=0.0)
     publisher = ServedModelsPublisher(
         Registry(runtime), store, Instance(), lease, instance_id="control", stop_delay_seconds=60
@@ -263,7 +274,7 @@ def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_ho
 
 @pytest.mark.unit
 def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
-    store = coordination()
+    store = coordination(lease_seconds=4000)
     registry = Registry(Runtime())
     lease = store.control_lease.acquire("control", now=0.0)
     publisher = ServedModelsPublisher(registry, store, Instance(), lease, instance_id="control", stop_delay_seconds=60)
@@ -282,3 +293,28 @@ def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
     assert store.served_models.current_request("math").id == manual.id
     publisher.run_once(now=121.0)
     assert store.served_models.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
+
+
+@pytest.mark.unit
+def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> None:
+    class UnloadingRegistry(Registry):
+        def __init__(self, runtime: Runtime) -> None:
+            super().__init__(runtime)
+            self.loaded = True
+
+        def get_optional(self, scenario: str) -> SimpleNamespace | None:
+            return super().get_optional(scenario) if self.loaded else None
+
+    store = coordination()
+    registry = UnloadingRegistry(Runtime())
+    lease = store.control_lease.acquire("control", now=0.0)
+    publisher = ServedModelsPublisher(registry, store, Instance(), lease, instance_id="control", stop_delay_seconds=60)
+    assert publisher.run_once(now=0.0)
+    published = store.served_models.current_request("math")
+    assert published is not None and published.payload["artifact_id"] == "artifact-1"
+
+    # The scenario unloads after loaded_scenarios() snapshots it and before desired() reads it.
+    registry.loaded = False
+    assert publisher.desired("math") is None
+    assert publisher.run_once(now=1.0)
+    assert store.served_models.current_request("math").id == published.id

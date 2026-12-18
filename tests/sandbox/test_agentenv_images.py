@@ -9,8 +9,10 @@ from types import SimpleNamespace
 
 import aiohttp
 import pytest
-from tests.support.agentenv import CAPACITY_REFUSAL, ColdAnswer, FakeAgentEnvApi, serving
+from tests.support.agentenv import CAPACITY_REFUSAL, ColdAnswer, DeploymentAttempt, FakeAgentEnvApi, serving
 
+from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, attempt_scope
+from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
 from reef.execution.sandbox.agentenv.images import ColdSandbox, SandboxCreateError, is_missing_snapshot
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
 
@@ -91,6 +93,57 @@ def test_a_cold_start_sends_the_values_of_the_template_start_and_returns_the_san
     plain = cold_sandbox(allow_internet_access=False, network=None, cpu_count=None, memory_mb=None).body()
     assert plain["allowInternetAccess"] is False
     assert not {"network", "cpuCount", "memoryMB"} & set(plain)
+
+
+@pytest.mark.unit
+def test_a_create_call_joins_its_open_attempt_and_sends_only_the_headers_of_that_attempt() -> None:
+    api = FakeAgentEnvApi([(201, {"sandboxID": f"sandbox-{n}"}) for n in (1, 2, 3, 4)])
+    plain = SandboxAttempt()
+    east = DeploymentAttempt(headers={"X-Placement": "east"})
+    west = DeploymentAttempt(headers={"X-Placement": "west"})
+
+    async def create(templates: AgentEnvTemplates, attempt: SandboxAttempt | None) -> None:
+        with attempt_scope(attempt):
+            await cold_sandbox().create(templates, 30.0)
+
+    async def run() -> None:
+        async with serving(api) as templates:
+            await create(templates, None)
+            await create(templates, plain)
+            await asyncio.gather(create(templates, east), create(templates, west))
+
+    asyncio.run(run())
+    # Only the two concurrent attempts specify placement.
+    first, second, *together = api.placements
+    assert (first, second, sorted(together)) == (None, None, ["east", "west"])
+    assert plain.sandbox_ids == {"sandbox-2"}
+    assert len(east.sandbox_ids) == len(west.sandbox_ids) == 1 and east.sandbox_ids != west.sandbox_ids
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"x-api-key": "other"},
+        {"Prefer": "wait=0"},
+        {"X-Placement": "east\r\nX-API-Key: other"},
+        # The Kelvin sign folds to "k" but is not a header character.
+        {"X-" + chr(0x212A) + "ind": "other"},
+    ],
+    ids=["api-key", "prefer", "line-break", "non-ascii-name"],
+)
+def test_an_invalid_header_stops_the_create_before_dispatch(headers: dict[str, str]) -> None:
+    api = FakeAgentEnvApi()
+    attempt = DeploymentAttempt(headers=headers)
+
+    async def run() -> None:
+        async with serving(api) as templates:
+            with attempt_scope(attempt), pytest.raises(ValueError, match="invalid AgentENV create header"):
+                await cold_sandbox().create(templates, 30.0)
+
+    asyncio.run(run())
+    # Nothing reached AgentENV, so the attempt stays unpinned.
+    assert api.cold_bodies == [] and not attempt.pinned and attempt.creating == 0
 
 
 @pytest.mark.unit

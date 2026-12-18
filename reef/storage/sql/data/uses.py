@@ -9,9 +9,13 @@ from typing import Any
 from sqlalchemy import bindparam, delete, func, insert, select
 from sqlalchemy.engine import Connection
 
-from reef.storage.data.store import MAX_QUERY_LIMIT, StoredItem, check_owner, held_sets, record_link_scope
+from reef.storage.data.items import StoredItem
+from reef.storage.data.metadata import check_owner, record_link_scope
+from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.storage.data.sets import held_sets
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
+from reef.storage.sql.tables import batches
 
 
 def scenarios_of(metadata: Iterable[Mapping[str, Any]]) -> set[str]:
@@ -89,6 +93,20 @@ class ItemUses:
         with self.database.transaction(read_only=True) as connection:
             return tuple(connection.execute(statement).scalars())
 
+    def record_watermarks(self, owner: str) -> dict[str, int]:
+        check_owner(owner)
+        items, uses = self.database.items_table, self.database.uses_table
+        # The item sequence, not the use sequence: it is the cursor of ``query`` with a scenario.
+        statement = (
+            select(uses.c.scenario, func.max(uses.c.item_sequence))
+            .join(items, items.c.sequence == uses.c.item_sequence)
+            .where(uses.c.owner == owner, items.c.owner == owner, items.c.kind == "record")
+            .group_by(uses.c.scenario)
+            .order_by(uses.c.scenario)
+        )
+        with self.database.transaction(read_only=True) as connection:
+            return {scenario: int(sequence) for scenario, sequence in connection.execute(statement)}
+
     def last_use_sequence(self, owner: str, scenario: str) -> int:
         check_owner(owner)
         uses = self.database.uses_table
@@ -107,8 +125,8 @@ class ItemUses:
         its metadata gives: one for each scenario of its ``scenarios``, and one for each hold in ``holds``
         (``holds_of``) of a set of the item (``held_sets``). With None for ``holds``, the write leaves the uses that
         holds give: the caller did not change the sets of the items, and does not hold ``HOLDS_LOCK``. An unchanged
-        use keeps its row and sequence, and a new use gets a new row. At most three statements read and write the
-        uses."""
+        use keeps its row and sequence, and a new use gets a new row. One statement for each ``IN_LIST_SIZE`` items
+        reads the uses, and at most two statements write them."""
         uses = self.database.uses_table
         metadata = {item_id: value for item_id, (_, value) in items.items()}
         wanted: dict[str, set[tuple[str, str, str]]] = {}
@@ -120,12 +138,13 @@ class ItemUses:
                     wanted[item_id].update((scenario, name, split) for scenario, split in holds.get((kind, name), ()))
         current: dict[str, set[tuple[str, str, str]]] = {item_id: set() for item_id in metadata}
         own = () if holds is not None else (uses.c.held_set == "",)
-        for row in connection.execute(
-            select(uses.c.item_id, uses.c.scenario, uses.c.held_set, uses.c.split).where(
-                uses.c.owner == owner, uses.c.item_id.in_(list(metadata)), *own
-            )
-        ):
-            current[row.item_id].add((row.scenario, row.held_set, row.split))
+        for item_ids in batches(metadata):
+            for row in connection.execute(
+                select(uses.c.item_id, uses.c.scenario, uses.c.held_set, uses.c.split).where(
+                    uses.c.owner == owner, uses.c.item_id.in_(item_ids), *own
+                )
+            ):
+                current[row.item_id].add((row.scenario, row.held_set, row.split))
         ended = [
             {"row_item_id": item_id, "row_scenario": scenario, "row_held_set": held_set, "row_split": split}
             for item_id, kept in wanted.items()

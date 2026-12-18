@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -15,17 +16,18 @@ from tests.support.polling import wait_until
 from tests.support.runtime_stubs import live_objects
 from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
 
-from reef.api.app import create_app
 from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import SnapshotRef
 from reef.artifact.files import directory_checksum
 from reef.artifact.sources import ArtifactSources
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.data_service import DataWorker, copy_scenario_artifacts, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe
+from reef.data.worker import DataWorker, copy_scenario_artifacts, data_jobs
+from reef.storage.data.store import StoredItem
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
@@ -293,6 +295,38 @@ def test_a_new_owner_gets_the_artifact_items_that_a_copy_made_for_the_default_ow
         wait_until(lambda: store.read("s", item_id) is not None, message="the data service did not copy the item")
         dispatcher.set_scenario_owner("s", "acme")
         wait_until(lambda: store.read("acme", item_id) is not None, message="the data service did not copy the item")
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_copy_reads_the_items_of_all_artifacts_in_one_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    try:
+        scenario = dispatcher.get_or_create_scenario("s")
+        item_id = f"s/{scenario.artifacts()[0]['artifact_id']}"
+        store = dispatcher.data_store
+        assert store is not None
+        dispatcher.set_scenario_owner("s", "acme")
+        wait_until(lambda: store.read("acme", item_id) is not None, message="the data service did not copy the item")
+        read, read_many = store.read, store.read_many
+        single_reads: list[str] = []
+        batched_reads: list[tuple[str, ...]] = []
+
+        def recorded_read(owner: str, read_id: str) -> StoredItem | None:
+            single_reads.append(read_id)
+            return read(owner, read_id)
+
+        def recorded_read_many(owner: str, item_ids: Sequence[str], *, content: bool = True) -> tuple[StoredItem, ...]:
+            batched_reads.append(tuple(item_ids))
+            return read_many(owner, item_ids, content=content)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "read", recorded_read)
+            patch.setattr(store, "read_many", recorded_read_many)
+            assert copy_scenario_artifacts(dispatcher, "s") == 0
+        # The copy runs after each commit and the scenario lists every artifact it made: one read covers them all.
+        assert item_id not in single_reads and (item_id,) in batched_reads
     finally:
         dispatcher.close()
 
