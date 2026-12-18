@@ -6,6 +6,7 @@ that the import below names. Reef's own code imports from there, not from here.
 
 from reef.samples.base import NoSamples, ReadyUnit, SampleRequests, Samples, SampleStage, SetResult
 from reef.samples.context import PipelineContext, RecordReader
+from reef.samples.distill import DemonstrationSamples
 from reef.samples.generated_tasks.generation import GenerationJob, GenerationRunner
 from reef.samples.generated_tasks.generator import (
     FailedTask,
@@ -28,6 +29,7 @@ from reef.samples.generator.harbor import OracleUnavailableError, oracle_check
 from reef.samples.generator.inputs import record_document
 from reef.samples.generator.terminus import VerifiedTerminus2
 from reef.samples.reports import ReportContext, ReportSamples, SkippedReport, report_score
+from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.samples.sets import RecordSet, RecordSetUnit
 from reef.samples.sft import SFTSamples
 from reef.samples.staleness import ServedArtifacts
@@ -35,6 +37,7 @@ from reef.samples.staleness import ServedArtifacts
 __all__ = [
     "DEFAULT_GENERATION_FAILURE_LIMIT",
     "TASK_STORE_NAME",
+    "DemonstrationSamples",
     "FailedTask",
     "GeneratedTaskResult",
     "GeneratedTaskSamples",
@@ -58,6 +61,7 @@ __all__ = [
     "SampleRequests",
     "SampleStage",
     "Samples",
+    "ScoredRolloutSamples",
     "ServedArtifacts",
     "SetResult",
     "SkippedReport",

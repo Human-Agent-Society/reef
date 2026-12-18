@@ -21,7 +21,9 @@ from reef.control.operations.evaluation_results import EvaluationResults, rollou
 from reef.control.operations.recipe_calls import TrajectoryProcessor
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.composite import CompositeRecipe
 from reef.control.recipe.directed import Directed
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.history import action_json
 from reef.control.recipe.host import (
     FRAME_TIMEOUT_SECONDS,
@@ -98,6 +100,7 @@ __all__ = [
     "ArchiveWriters",
     "AutoResearcher",
     "CallModel",
+    "CompositeRecipe",
     "ControlQueries",
     "DataAccess",
     "DataStoreUnavailableError",
@@ -108,6 +111,7 @@ __all__ = [
     "EvaluationResults",
     "FileWriter",
     "GenerateTasks",
+    "HarnessEvolutionRecipe",
     "HostedSampleWorkers",
     "KeepInactive",
     "LoadAdmission",
