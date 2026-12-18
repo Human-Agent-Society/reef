@@ -8,16 +8,19 @@ The base classes of this kind: ``Samples``, ``SampleStage``, ``RecordSet``, ``Re
 ``SampleRequests``, ``Jobs``.
 """
 
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.core.config import Settings
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference, PluginSettings
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.index import RecordLink
 from reef.observability.base import ExperimentLogger
 from reef.samples.base import NoSamples, ReadyUnit, SampleRequests, Samples, SampleStage, SetResult
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.distill import DemonstrationSamples, StudentSequenceSamples
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generator.inputs import record_document
 from reef.samples.grid import GridSamples
-from reef.samples.reports import ReportSamples
+from reef.samples.reports import ReportContext, ReportSamples, SkippedReport, report_score
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.samples.sets import RecordSet, RecordSetUnit
 from reef.samples.sft import SFTSamples
@@ -67,6 +70,7 @@ __all__ = [
     "RecordReader",
     "RecordSet",
     "RecordSetUnit",
+    "ReportContext",
     "ReportSamples",
     "SFTJobData",
     "SFTSamples",
@@ -78,6 +82,7 @@ __all__ = [
     "SetResult",
     "Settings",
     "SiblingDemonstrationJobData",
+    "SkippedReport",
     "StoredTask",
     "StudentSequenceSamples",
     "TaskCandidate",
@@ -86,5 +91,9 @@ __all__ = [
     "TaskReads",
     "TaskStoreError",
     "TaskStoreReads",
+    "TeacherContextReport",
     "TrainTaskJobData",
+    "WeightTrainingRecipe",
+    "record_document",
+    "report_score",
 ]

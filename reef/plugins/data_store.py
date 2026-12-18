@@ -10,13 +10,15 @@ The base classes of this kind: ``DataStore``, ``SegmentStore``, ``TaskFileStore`
 """
 
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations.data import MAX_ITEMS_PER_CREATE
 from reef.core.evaluation.calls import EvaluationCallTotals
 from reef.core.messages import Message
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
+from reef.core.work.data import check_owner
 from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
-from reef.storage.data.item_kinds import TaskFilesReference
+from reef.storage.data.item_kinds import TASK_PARTITION_PREFIX, TaskFilesReference, copied_record, task_partition
 from reef.storage.data.items import (
     DeletedItem,
     ItemConflictError,
@@ -28,29 +30,52 @@ from reef.storage.data.items import (
     StoredItem,
 )
 from reef.storage.data.job_data import JobDataReader, JobDataRef, LocalJobData, SampleBatches
-from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, SegmentStore
-from reef.storage.data.sets import ScenarioHold, SetNotFoundError, StoredSet
+from reef.storage.data.metadata import created_metadata, patched_metadata
+from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, SegmentStore, directory_key, segment_lines
+from reef.storage.data.sets import ScenarioHold, SetNotFoundError, StoredSet, held_sets
 from reef.storage.data.store import DataStore, MemoryDataStore
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection
 from reef.storage.data.tasks import (
+    MAX_TASK_FILE_BYTES,
+    MAX_TASK_FILES,
+    FilesDigest,
     LocalTaskFileStore,
     TaskConflictError,
+    TaskDirectoryDigest,
     TaskFilesNotFoundError,
     TaskFileStore,
     TaskStoreError,
+    files_digest,
+    task_directory_digest,
+    task_file_order,
+    task_limit_errors,
 )
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.data_service import DataServiceCredentials
+from reef.storage.scenario.record_items import (
+    RunCallStore,
+    evaluation_call_item,
+    record_item,
+    run_call_summary,
+    run_session_trajectories,
+)
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 
 __all__ = [
+    "MAX_ITEMS_PER_CREATE",
+    "MAX_QUERY_LIMIT",
+    "MAX_TASK_FILES",
+    "MAX_TASK_FILE_BYTES",
+    "TASK_PARTITION_PREFIX",
     "CollectionNotFoundError",
     "DataServiceCredentials",
     "DataStore",
     "DeletedItem",
     "Dispatcher",
     "EvaluationCallTotals",
+    "FilesDigest",
     "ItemConflictError",
     "ItemGroup",
     "ItemNotFoundError",
@@ -72,6 +97,7 @@ __all__ = [
     "PostgresDataStore",
     "RecordLink",
     "RecordLoss",
+    "RunCallStore",
     "SQLiteDataStore",
     "SampleBatches",
     "ScenarioArchivedError",
@@ -85,9 +111,26 @@ __all__ = [
     "StoredSet",
     "TaskCollection",
     "TaskConflictError",
+    "TaskDirectoryDigest",
     "TaskFileStore",
     "TaskFilesNotFoundError",
     "TaskFilesReference",
     "TaskStoreError",
     "TrainingJob",
+    "check_owner",
+    "copied_record",
+    "created_metadata",
+    "directory_key",
+    "evaluation_call_item",
+    "files_digest",
+    "held_sets",
+    "patched_metadata",
+    "record_item",
+    "run_call_summary",
+    "run_session_trajectories",
+    "segment_lines",
+    "task_directory_digest",
+    "task_file_order",
+    "task_limit_errors",
+    "task_partition",
 ]

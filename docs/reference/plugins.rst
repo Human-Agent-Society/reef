@@ -23,7 +23,10 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 6
    * - `evaluation`_
      - The evaluation of an artifact: the templates of its tasks, the run of one rollout, and what a deployment reads from each trial.
-     - 4
+     - 2
+   * - `harness`_
+     - A harness and its rollout: the adapter of an agent, the tree of a harness, and what runs one rollout of a task.
+     - 2
    * - `inference_runtime`_
      - A serving runtime: what answers the model calls of a scenario and serves its artifacts.
      - 9
@@ -91,9 +94,17 @@ Import from ``reef.plugins.artifact_backend``.
 
 ``DirectoryFiles``, ``DirectorySource``, ``GitLFSRepositoryBackendFactory``, ``Repository``, ``S3Reader``.
 
-**Classes that the signatures name**
+**Functions**
 
-``Artifact``, ``ComponentEntry``, ``ConfiguredPlugin``, ``FileDownload``, ``Plugin``, ``PluginReference``, ``RepositoryBackendContext``, ``SnapshotComponents``, ``SnapshotRef``, ``StoredFiles``.
+``add_signed_download``, ``artifact_components``, ``artifact_directory``, ``content_metadata``, ``is_signed_download``, ``read_reference``, ``scenario_metadata_for``, ``signed_download_url``, ``training_starts_of``, ``with_training_starts``.
+
+**Other classes and values**
+
+``Artifact``, ``ArtifactSources``, ``BaseRoot``, ``ComponentEntry``, ``ConfiguredPlugin``, ``FileDownload``, ``HuggingFaceRevision``, ``Plugin``, ``PluginReference``, ``RepositoryBackendContext``, ``SnapshotComponents``, ``SnapshotRef``, ``StoredFiles``.
+
+**Constants**
+
+``ARTIFACT_ID_METADATA_KEY``, ``BASE_FILE``, ``REFERENCE_FILE``, ``REPOSITORY_FILES``, ``SCENARIO_METADATA_KEY``, ``ArtifactKind``.
 
 **Errors**
 
@@ -119,9 +130,17 @@ Import from ``reef.plugins.control_policies``.
 
 ``FileWriter``, ``S3Writer``, ``ScenarioLimits``.
 
-**Classes that the signatures name**
+**Functions**
 
-``ConfiguredPlugin``, ``LoadAdmission``, ``LoadedScenario``, ``Plugin``, ``PluginReference``.
+``atif_agent``, ``atif_messages``, ``exchange_messages``, ``flatten_content``, ``make_trajectory``, ``normalize_tool_call``, ``recorded_template_arguments``, ``trajectory_calls``, ``trajectory_tools``.
+
+**Other classes and values**
+
+``ArchiveWriters``, ``ConfiguredPlugin``, ``LoadAdmission``, ``LoadedScenario``, ``Plugin``, ``PluginReference``.
+
+**Constants**
+
+``CONVERSATION_FIELDS``, ``KINDS``.
 
 **Errors**
 
@@ -153,9 +172,17 @@ Import from ``reef.plugins.data_store``.
 
 ``Dispatcher``, ``LocalJobData``, ``LocalTaskFileStore``, ``MemoryDataStore``, ``PostgresDataStore``, ``SQLiteDataStore``.
 
-**Classes that the signatures name**
+**Functions**
 
-``DeletedItem``, ``EvaluationCallTotals``, ``ItemGroup``, ``ItemUse``, ``JobDataRef``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``RecordLink``, ``RecordLoss``, ``SampleBatches``, ``ScenarioHold``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``TaskCollection``, ``TaskFilesReference``, ``TrainingJob``.
+``check_owner``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
+
+**Other classes and values**
+
+``DeletedItem``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemGroup``, ``ItemUse``, ``JobDataRef``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``RecordLink``, ``RecordLoss``, ``RunCallStore``, ``SampleBatches``, ``ScenarioHold``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``TaskCollection``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TrainingJob``.
+
+**Constants**
+
+``MAX_ITEMS_PER_CREATE``, ``MAX_QUERY_LIMIT``, ``MAX_TASK_FILES``, ``MAX_TASK_FILE_BYTES``, ``TASK_PARTITION_PREFIX``.
 
 **Errors**
 
@@ -174,22 +201,56 @@ Import from ``reef.plugins.evaluation``.
   Abstract: ``build_for_version``.
 - ``TrialObserver``: Reads each trial of the evaluation service before the worker removes its directory.
   Abstract: ``observe``.
+
+**Built-in classes to build on or to select**
+
+``DockerfileTemplateBuilder``.
+
+**Functions**
+
+``build_task_template``, ``ensure_template``, ``run_while_held``.
+
+**Other classes and values**
+
+``AlwaysActivate``, ``ConfiguredPlugin``, ``EvaluationReads``, ``EvaluationResults``, ``EvaluationTrial``, ``LocalCandidateEndpoints``, ``ModelCalls``, ``NeverActivate``, ``Plugin``, ``PluginReference``, ``PreparedImage``, ``ReefEvalLab``, ``RolloutRow``, ``TaskImages``, ``TaskLab``, ``TreeHarness``.
+
+**Constants**
+
+``HARBOR_E2B_ENVIRONMENT``, ``SERVICE_FAILURE_SHARE``, ``TEMPLATE_BUILD_SLOTS``.
+
+**Errors**
+
+``PluginConfigError``, ``ScenarioLimitReachedError``, ``TaskRolloutError``, ``TemplateNotPreparedError``.
+
+harness
+-------
+
+Reef builds the harness of an agent from a tree of files (``HarnessTree``) with the adapter of the agent (``get_adapter``, ``AdapterDescriptor``), and runs a rollout of a Harbor task with it in a ``TaskLab``. The model calls of the run go through an ``AgentGateway``, which keeps their budget and their record (``ModelCalls``, ``RunCalls``). A deployment that runs agents of its own, or its own sessions with an agent, uses these parts.
+
+Import from ``reef.plugins.harness``.
+
+**Base classes to implement**
+
 - ``TaskLab``: What runs one rollout of a Harbor task under one agent: reef-eval's Lab, behind an interface a test can stand in for.
   Abstract: ``build_environment``, ``run``.
 - ``ModelCalls``: A budget of model calls, their record, and the live activity of what calls them.
   Abstract: ``note``, ``record``, ``spend``.
 
-**Built-in classes to build on or to select**
+**Functions**
 
-``DockerfileTemplateBuilder``, ``ReefEvalLab``.
+``get_adapter``, ``headless_argv``, ``headless_env``, ``render_tree``, ``trial_directory``, ``trial_exception_type``, ``validate_tree``, ``write_rendered``.
 
-**Classes that the signatures name**
+**Other classes and values**
 
-``ConfiguredPlugin``, ``EvaluationTrial``, ``Plugin``, ``PluginReference``, ``RolloutRow``.
+``AdapterDescriptor``, ``AgentGateway``, ``CallWriters``, ``HarnessTree``, ``ModelBinding``, ``RolloutRow``, ``RunCalls``, ``TaskRolloutRunner``.
+
+**Constants**
+
+``DEFAULT_CONTEXT_WINDOW``, ``DEFAULT_MAX_OUTPUT_TOKENS``, ``PLACEHOLDER``.
 
 **Errors**
 
-``PluginConfigError``, ``TaskRolloutError``.
+``DescriptorError``, ``ModelBindingError``, ``RenderError``, ``TaskRunError``, ``TrajectoryKeepError``, ``TreeLayoutError``.
 
 inference_runtime
 -----------------
@@ -223,17 +284,21 @@ Import from ``reef.plugins.inference_runtime``.
 
 ``ArtifactRequestHeaders``, ``FixedEngineClients``, ``HttpInferenceHandler``, ``InferenceProxyRuntime``, ``ProviderRequestHeaders``, ``SGLangInferenceHandler``.
 
-**Functions that a plugin calls**
+**Functions**
 
-``redeploying``, ``report_startup``, ``reporting_startup``, ``serving_evaluation``, ``serving_work``, ``stopping``.
+``new_runtime_load_id_incarnation``, ``payload_provider``, ``redeploying``, ``report_startup``, ``reporting_startup``, ``serving_evaluation``, ``serving_work``, ``sse_failure``, ``stopping``, ``upstream_limit``.
 
-**Classes that the signatures name**
+**Other classes and values**
 
-``Artifact``, ``ArtifactRepository``, ``ComponentEntry``, ``ConfiguredFactory``, ``EngineReplica``, ``EngineReplicaLoad``, ``EngineReplicas``, ``InferenceAdmissionController``, ``InferenceAdmissionHandle``, ``InferenceArtifact``, ``InferenceStream``, ``Message``, ``Plugin``, ``PluginReference``, ``PolicyModel``, ``ProviderConnections``, ``ServedArtifact``, ``SnapshotComponents``, ``SnapshotRef``, ``StartupReport``, ``StartupStep``, ``StartupSteps``, ``WeightFiles``.
+``Artifact``, ``ArtifactRepository``, ``ComponentEntry``, ``ConfiguredFactory``, ``EngineReplica``, ``EngineReplicaLoad``, ``EngineReplicas``, ``InferenceAdmissionController``, ``InferenceAdmissionHandle``, ``InferenceArtifact``, ``InferenceStream``, ``Message``, ``Plugin``, ``PluginReference``, ``PolicyModel``, ``ProviderConnections``, ``RuntimeLoadId``, ``ServedArtifact``, ``SnapshotComponents``, ``SnapshotRef``, ``StartupReport``, ``StartupStep``, ``StartupSteps``, ``UpstreamLimit``, ``WeightFiles``.
+
+**Constants**
+
+``CONTEXT_WINDOW_ENV``, ``INFERENCE_ABORT_ERROR``, ``MAX_OUTPUT_TOKENS_ENV``, ``REQUEST_SESSION_KEY``, ``EngineState``.
 
 **Errors**
 
-``ArtifactConflictError``, ``ArtifactError``, ``ArtifactMaterializationError``, ``ArtifactNotFoundError``, ``ArtifactPublicationError``, ``ArtifactSourceError``, ``InferenceOwnerLostError``, ``PluginConfigError``, ``RuntimeContractError``, ``RuntimeLoadMismatchError``, ``StartupFailedError``, ``StartupStoppedError``.
+``ArtifactConflictError``, ``ArtifactError``, ``ArtifactMaterializationError``, ``ArtifactNotFoundError``, ``ArtifactPublicationError``, ``ArtifactSourceError``, ``InferenceOwnerLostError``, ``InternalError``, ``PluginConfigError``, ``RuntimeConfigError``, ``RuntimeContractError``, ``RuntimeLoadMismatchError``, ``StartupFailedError``, ``StartupStoppedError``, ``UpstreamStatusError``.
 
 recipe_host
 -----------
@@ -265,9 +330,17 @@ Import from ``reef.plugins.recipe_host``.
 
 ``Activate``, ``CallModel``, ``GenerateTasks``, ``KeepInactive``, ``LogMetrics``, ``MakeNamedSample``, ``MakeSamples``, ``MarkStale``, ``ProcessTrajectories``, ``PutState``, ``RecipeChannel``, ``RequestSamples``, ``RequestTraining``, ``SaveTaskResults``, ``SkipRecords``, ``SocketConnection``, ``StartEvaluation``, ``StartJob``, ``StorePublishedTasks``, ``WithdrawSamples``, ``WriteTaskDocuments``.
 
-**Classes that the signatures name**
+**Functions**
+
+``check_source``, ``check_source_digest``, ``source_digest``.
+
+**Other classes and values**
 
 ``DataServiceCredentials``, ``DataServiceReads``, ``ExperimentLogger``, ``GenerationSettings``, ``GenerationState``, ``Jobs``, ``JobsSettings``, ``ListedSample``, ``NamedStage``, ``PipelineContext``, ``PipelineSettings``, ``PipelineSpec``, ``Plugin``, ``PluginReference``, ``PluginSettings``, ``ReadyUnit``, ``RecipeFacts``, ``RecipeProgress``, ``RecordLink``, ``RecordReader``, ``RecordSet``, ``RecordSetUnit``, ``SampleListing``, ``SampleRequests``, ``SampleStage``, ``SampleSummary``, ``Samples``, ``ServedArtifacts``, ``ServiceSampleListing``, ``ServiceTaskReads``, ``ServiceTaskStoreReads``, ``SetResult``, ``Settings``, ``StoredTask``, ``TaskCandidate``, ``TaskReads``, ``TaskStoreReads``.
+
+**Constants**
+
+``FRAME_TIMEOUT_SECONDS``, ``MAX_SOURCE_BYTES``.
 
 **Errors**
 
@@ -301,9 +374,13 @@ Import from ``reef.plugins.samples``.
 
 ``DatasetJobData``, ``DemonstrationSamples``, ``DistillJobData``, ``FinishedRunSamples``, ``GeneratedTaskJobData``, ``GeneratedTaskSamples``, ``GridSamples``, ``InferenceSamples``, ``NoJobData``, ``NoSamples``, ``ReportSamples``, ``SFTJobData``, ``SFTSamples``, ``ScoredRolloutSamples``, ``SiblingDemonstrationJobData``, ``StudentSequenceSamples``, ``TrainTaskJobData``.
 
-**Classes that the signatures name**
+**Functions**
 
-``ExperimentLogger``, ``GenerationState``, ``JobsSettings``, ``ListedSample``, ``PipelineContext``, ``Plugin``, ``PluginReference``, ``PluginSettings``, ``ReadyUnit``, ``RecordLink``, ``SampleListing``, ``SetResult``, ``Settings``, ``StoredTask``, ``TaskCandidate``, ``TaskReads``, ``TaskStoreReads``.
+``record_document``, ``report_score``.
+
+**Other classes and values**
+
+``ExperimentLogger``, ``GenerationState``, ``JobsSettings``, ``ListedSample``, ``PipelineContext``, ``Plugin``, ``PluginReference``, ``PluginSettings``, ``ReadyUnit``, ``RecordLink``, ``ReportContext``, ``SampleListing``, ``SetResult``, ``Settings``, ``SkippedReport``, ``StoredTask``, ``TaskCandidate``, ``TaskReads``, ``TaskStoreReads``, ``TeacherContextReport``, ``WeightTrainingRecipe``.
 
 **Errors**
 
@@ -329,13 +406,21 @@ Import from ``reef.plugins.sandbox``.
 
 ``KillOnTimeoutE2BEnvironment``.
 
-**Classes that the signatures name**
+**Functions**
 
-``AgentEnvTemplates``, ``ColdSandbox``, ``TemplateState``.
+``is_capacity_refusal``, ``is_missing_snapshot``, ``remote_executor``, ``remote_root``.
+
+**Other classes and values**
+
+``AgentEnvTemplates``, ``ColdSandbox``, ``E2BExecutor``, ``E2BSession``, ``ProcessScope``, ``TemplateState``.
+
+**Constants**
+
+``CAPACITY_ERROR_CODE``, ``CURRENT_PROCESS_SCOPE``, ``SANDBOX_MARGIN_S``, ``SANDBOX_MAX_TIMEOUT_S``, ``TRANSIENT_STATUSES``, ``TUNNEL_PORT_BASE``.
 
 **Errors**
 
-``AgentEnvBuildError``, ``AliasConflictError``, ``ColdSandboxError``, ``HandoffRecordError``, ``SandboxCreateError``, ``TemplateBuildDeferredError``, ``TransientBuildError``.
+``AgentEnvBuildError``, ``AliasConflictError``, ``ColdSandboxError``, ``HandoffRecordError``, ``ProgramLaunchError``, ``SandboxCapacityError``, ``SandboxCreateError``, ``SandboxRequestError``, ``SandboxUnavailableError``, ``TemplateBuildDeferredError``, ``TransientBuildError``.
 
 scenario_storage
 ----------------
@@ -375,7 +460,7 @@ Import from ``reef.plugins.scenario_storage``.
 
 ``MemoryTrainingState``, ``SampleStore``, ``ServiceSampleListing``, ``ServiceTaskReads``, ``ServiceTaskStoreReads``.
 
-**Classes that the signatures name**
+**Other classes and values**
 
 ``AppendResult``, ``ArtifactEvaluationRequest``, ``ArtifactSelection``, ``CommitRecord``, ``DataStore``, ``DeletedItem``, ``EvaluationCallTotals``, ``EvaluationCollection``, ``EvaluationRecipeCall``, ``GenerationState``, ``ItemGroup``, ``ItemUse``, ``JobDataReader``, ``JobDataRef``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``ListedSample``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``, ``RecordLink``, ``RecordLoss``, ``ScenarioHold``, ``ScenarioSettings``, ``SegmentLine``, ``SegmentStore``, ``ServingConfig``, ``SnapshotRef``, ``StoredEvaluation``, ``StoredItem``, ``StoredRecord``, ``StoredSample``, ``StoredSet``, ``StoredTask``, ``TaskCandidate``, ``TaskCollection``, ``TaskFileStore``, ``TaskFilesReference``, ``TrainerSamples``, ``TrainingJob``.
 
@@ -397,13 +482,21 @@ Import from ``reef.plugins.task_generator``.
 - ``GeneratorState``: The durable state of the task generator of one scenario: documents by key, and saved directories.
   Abstract: ``files``, ``keys``, ``read``, ``remove``, ``save_files``, ``write``.
 
-**Classes that the signatures name**
+**Functions**
+
+``oracle_check``, ``read_harbor_task``, ``task_instruction``, ``write_harbor_task``.
+
+**Other classes and values**
 
 ``FailedTask``, ``HarborTask``, ``HeldOutTask``, ``Plugin``, ``PluginReference``, ``RejectedTask``, ``RolledOutTask``, ``TaskValidationResult``.
 
+**Constants**
+
+``GeneratedTaskResult``.
+
 **Errors**
 
-``HarborTaskConflictError``, ``HarborTaskError``, ``PluginConfigError``.
+``HarborTaskConflictError``, ``HarborTaskError``, ``OracleUnavailableError``, ``PluginConfigError``.
 
 training_backend
 ----------------
@@ -427,13 +520,21 @@ Import from ``reef.plugins.training_backend``.
 
 ``InProcessTrainingDeployment``.
 
-**Classes that the signatures name**
+**Functions**
 
-``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``JobStatus``, ``Message``, ``RootSource``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TrainingJob``.
+``atif_agent``, ``atif_messages``, ``deep_merge``, ``exchange_messages``, ``flatten_content``, ``job_data_key``, ``job_data_kind``, ``job_data_samples``, ``job_runtime_env``, ``job_task_files``, ``make_trajectory``, ``normalize_tool_call``, ``objective_family``, ``primary_reward``, ``read_job_data``, ``recorded_template_arguments``, ``rendered_job_data``, ``saved_rollout_id``, ``single_job_arguments``, ``start_single_job``, ``trained_turns``, ``trajectory_calls``, ``trajectory_tools``, ``write_job_data``.
+
+**Other classes and values**
+
+``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``JobStatus``, ``Message``, ``RootSource``, ``SaveRoot``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SlimeJobParameters``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TeacherRequest``, ``TinkerArtifact``, ``TinkerSamplerWeights``, ``TokenizerChatTemplate``, ``TrainingJob``.
+
+**Constants**
+
+``CONVERSATION_FIELDS``, ``JOB_DATA_PREFIX``, ``MANIFEST``, ``SAMPLES_FILE``.
 
 **Errors**
 
-``ArtifactConflictError``, ``ArtifactError``, ``ArtifactMaterializationError``, ``ArtifactNotFoundError``, ``ArtifactPublicationError``, ``ArtifactSourceError``, ``JobCheckPendingError``, ``JobFailedWithMetricsError``.
+``ArtifactConflictError``, ``ArtifactError``, ``ArtifactMaterializationError``, ``ArtifactNotFoundError``, ``ArtifactPublicationError``, ``ArtifactSourceError``, ``DeployConfigError``, ``JobCheckPendingError``, ``JobFailedWithMetricsError``.
 
 work_queue
 ----------
@@ -461,9 +562,17 @@ Import from ``reef.plugins.work_queue``.
 
 ``DataExportRequest``, ``DataWorker``, ``DeletedScenarioFollower``, ``EvaluationRollout``, ``EvaluationRolloutWorker``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``MemoryDataStore``, ``PostgresDataStore``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``SetToMake``, ``StartupReport``, ``TaskTemplateWorker``, ``TrainingJob``, ``TrainingRequest``.
 
-**Classes that the signatures name**
+**Functions**
 
-``NewWork``, ``WorkItem``, ``WorkLogLine``.
+``instance_id``, ``rollout_of``, ``transfer_json``.
+
+**Other classes and values**
+
+``EvaluationCall``, ``EvaluationCallSummary``, ``NewWork``, ``WorkItem``, ``WorkLogLine``.
+
+**Constants**
+
+``DATA_EXPORT_KIND``, ``DATA_EXPORT_KIND_CONTRACT``, ``DATA_QUEUE``, ``EVALUATIONS_CONTRACT``, ``EVALUATIONS_QUEUE``, ``EVALUATION_ROLLOUT_KIND_CONTRACT``, ``TASK_TEMPLATE_KIND``.
 
 **Errors**
 
