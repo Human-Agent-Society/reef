@@ -12,8 +12,9 @@ own builds them the same way. A plugin does not need this module: it needs the m
   database in the form that the stores take.
 - The application: ``build_app`` gives the HTTP application of the services that a process runs, and
   ``build_dispatcher`` the ``Dispatcher`` behind it. ``service_application`` is an application with Reef's
-  middleware for routes of the deployment. ``get_dispatcher`` and ``own_dispatcher`` read the dispatcher of an
-  application, and ``LoadedScenario`` is one scenario that it holds.
+  middleware for routes of the deployment. ``get_dispatcher`` reads the dispatcher of an application.
+  ``own_dispatcher`` makes an application close a dispatcher when the application cleans up, also after a start
+  that failed. ``LoadedScenario`` is one scenario that a dispatcher holds.
 - The services and their workers: ``SERVICE_NAMES``, ``ServiceSet`` and ``ServiceWorkers`` say which services a
   process runs and hold their background workers. ``DataWorker`` and ``DataExport`` are the worker of the data
   queue and its export.
