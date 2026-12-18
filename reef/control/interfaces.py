@@ -11,6 +11,8 @@ from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.recipe_calls import TrajectoryProcessor
 from reef.control.operations.scenario_files import artifact_directory
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.directed import Directed
 from reef.control.recipe.host import (
     FRAME_TIMEOUT_SECONDS,
     ProcessHost,
@@ -52,6 +54,8 @@ from reef.control.recipe.interface.decisions import (
     WriteTaskDocuments,
 )
 from reef.control.recipe.interface.events import RecipeEvent
+from reef.control.recipe.research import AutoResearcher, TrainAndScore
+from reef.control.recipe.rounds import Rounds
 from reef.control.recipe.sources import (
     MAX_SOURCE_BYTES,
     RecipeSourceError,
@@ -74,10 +78,12 @@ __all__ = [
     "AnswerPendingError",
     "ArchiveWriter",
     "ArchiveWriters",
+    "AutoResearcher",
     "CallModel",
     "ControlQueries",
     "DataStoreUnavailableError",
     "DeletedScenarioFollower",
+    "Directed",
     "Dispatcher",
     "EvaluationReads",
     "EvaluationResults",
@@ -111,6 +117,7 @@ __all__ = [
     "RecipeSources",
     "RequestSamples",
     "RequestTraining",
+    "Rounds",
     "S3Writer",
     "SampleSet",
     "SampleSummary",
@@ -122,7 +129,9 @@ __all__ = [
     "StartEvaluation",
     "StartJob",
     "StorePublishedTasks",
+    "TrainAndScore",
     "TrajectoryProcessor",
+    "WeightTrainingRecipe",
     "WithdrawSamples",
     "WriteTaskDocuments",
     "artifact_directory",

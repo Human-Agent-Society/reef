@@ -42,6 +42,8 @@ from reef.core.http.web import service_application
 from reef.core.messages import Message
 from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference, PluginSettings
 from reef.core.records_types import RecordLoss
+from reef.core.reports.scored_rollout import ScoredRolloutReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.serving import ServedArtifact
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
@@ -132,12 +134,14 @@ __all__ = [
     "ScenarioDeletedError",
     "ScenarioLimitReachedError",
     "ScenarioNotFoundError",
+    "ScoredRolloutReport",
     "ServedArtifact",
     "ServiceUnavailableError",
     "ServingConfig",
     "Settings",
     "SnapshotComponents",
     "SnapshotRef",
+    "TeacherContextReport",
     "TeacherRequest",
     "TrainingStartRefusedError",
     "UpstreamLimit",

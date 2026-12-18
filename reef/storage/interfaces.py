@@ -82,7 +82,7 @@ from reef.storage.scenario.samples import (
     TrainingState,
 )
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore, ScenarioStoreConflictError
-from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.setup import postgres_url
 
 __all__ = [
@@ -116,6 +116,7 @@ __all__ = [
     "LocalJobData",
     "LocalTaskFileStore",
     "NewItem",
+    "PostgresDataStore",
     "RecordConflictError",
     "RecordStore",
     "RunCallStore",
