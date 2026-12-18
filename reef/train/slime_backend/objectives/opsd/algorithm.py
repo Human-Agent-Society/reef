@@ -8,11 +8,15 @@ checks the backend's arguments, and shapes each sample into the row that the wor
 the teacher sequence beside them, and the sample's weight. The base class ``DistillAlgorithm`` holds that part,
 which OPSD shares with SDFT, SDPO and OPD. This module imports no torch.
 
-The samples class decides the target of each sample (``reef.samples.distill.HintSamples``), and the row carries
-the decision:
+The algorithm makes no hint. A sample comes with the request that its teacher reads (``extra.reef.teacher``,
+``TeacherRequest``), or without one, and the row carries that:
 
-- a failed attempt: the teacher sequence holds the hint, and the weight is 1;
-- a solved attempt: the teacher sequence is the student's own sequence, and the weight is the anchor weight.
+- a sample with a teacher request: the teacher sequence holds the hint. The platform's ``hint`` operator of
+  sample processing writes such a request for a failed attempt;
+- a sample without one: the teacher sequence is the student's own sequence. A solved attempt is such a sample,
+  and so is a failed attempt that got no hint.
+
+The workers give each sample its weight from its score (``worker.outcome_weights``).
 
 The loss runs on the GPU workers, in the two functions of ``worker.py`` that the class names in ``before_train``
 and ``loss``.
@@ -20,17 +24,22 @@ and ``loss``.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from typing import Any
 
+from reef.core.job_data import TrajectorySample
 from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings
+from reef.train.slime_backend.objectives.distill.algorithm import distill_sample_row
 
 
 @dataclass(frozen=True)
 class OpsdSettings(DistillAlgorithmSettings):
     """OPSD's defaults, parsed from the ``--opsd-*`` flags.
 
-    Values: the fields of ``DistillAlgorithmSettings``, with ``teacher`` always ``self``, and ``anchor_checkpoint``,
-    a path string that may be empty. The constructor refuses other values.
+    Values: the fields of ``DistillAlgorithmSettings``, with ``teacher`` always ``self``; ``anchor_checkpoint``, a
+    path string that may be empty; ``success_reward_threshold``, a finite number; and ``anchor_weight``, a finite
+    number, 0 or more. The constructor refuses other values.
     Purpose: ``OpsdAlgorithm`` parses a job's ``algorithm_options`` with it, and the workers read each value as
     ``args.distill_<name>``.
 
@@ -52,6 +61,11 @@ class OpsdSettings(DistillAlgorithmSettings):
     skip_response_tokens: int = 0
     #: The checkpoint of the weights that score the solved attempts; empty selects the model of the scenario.
     anchor_checkpoint: str = ""
+    #: An attempt at or above this score is solved.
+    success_reward_threshold: float = 1.0
+    #: The weight in the loss of a solved attempt, which distils the weights of the start. A failed attempt with a
+    #: hint keeps the weight of its row, and a failed attempt without a hint has the weight 0.
+    anchor_weight: float = 0.1
 
     def __post_init__(self) -> None:
         # The base class checks a separate teacher's checkpoint, so OPSD refuses the teacher first.
@@ -60,6 +74,11 @@ class OpsdSettings(DistillAlgorithmSettings):
         super().__post_init__()
         if not isinstance(self.anchor_checkpoint, str):
             raise ValueError("opsd anchor_checkpoint must be a path string")
+        threshold, weight = self.success_reward_threshold, self.anchor_weight
+        if isinstance(threshold, bool) or not isinstance(threshold, int | float) or not math.isfinite(threshold):
+            raise ValueError("opsd success_reward_threshold must be a finite number")
+        if isinstance(weight, bool) or not isinstance(weight, int | float) or not math.isfinite(weight) or weight < 0:
+            raise ValueError("opsd anchor_weight must be a finite number, 0 or more")
 
 
 class OpsdAlgorithm(DistillAlgorithm):
@@ -85,6 +104,14 @@ class OpsdAlgorithm(DistillAlgorithm):
     before_train = "reef.train.slime_backend.objectives.opsd.worker:opsd_actor_pre_train"
     # GPU workers, at each optimizer step: the divergence between each sample's teacher and the student.
     loss = "reef.train.slime_backend.objectives.opsd.worker:opsd_loss"
+
+    def shape_sample_row(self, sample: TrajectorySample) -> list[Any]:
+        """The row of ``sample``, as ``distill_sample_row`` shapes it. A sample without a teacher request has no
+        teacher sequence: its teacher reads the student's own sequence, so the anchor scores it."""
+        row = distill_sample_row(sample)
+        if not row[5]:
+            row[5] = list(row[1])
+        return row
 
 
 __all__ = ["OpsdAlgorithm", "OpsdSettings"]

@@ -5,12 +5,11 @@ when it starts. Before a worker trains the samples of a job, it calls ``opsd_act
 samples. It then calls ``opsd_loss`` for each micro-batch of each optimizer step, with the logits of the training
 forward pass.
 
-A sample holds two token sequences. The samples class gives their requests (``reef.samples.distill.HintSamples``),
-and the training service renders them:
+A sample holds two token sequences, which the training service renders:
 
 - the student's sequence: the request, then the student's replies;
-- the teacher sequence. For a failed attempt it is the request with the hint, then the same reply tokens. For a
-  solved attempt it is the student's own sequence.
+- the teacher sequence. For a sample with a teacher request it is that request, which holds the hint, then the
+  same reply tokens. For a sample without one it is the student's own sequence.
 
 Two sets of weights score the teacher sequences, and the teacher sequence of a sample selects its set:
 
@@ -23,8 +22,9 @@ only the worker's memory holds: the anchor loads the base model, and the self-te
 beside the checkpoints (``KeptCopy``).
 
 So a failed attempt moves the student toward what the model does with the hint, and a solved attempt holds the
-student at what the model did before training. The weight of each sample comes with its row: 1 for a failed
-attempt, the anchor weight for a solved one.
+student at what the model did before training. The score of a sample gives its weight (``outcome_weights``):
+the weight of its row for a sample with a hint, the anchor weight for a solved attempt, and 0 for a failed attempt
+without a hint, which has no target.
 
 Each step below is a function of ``reef.train.slime_backend.objectives.distill``, which holds the tensor-parallel
 details. For score centering, which is outside the method, the loss calls the library's function.
@@ -36,7 +36,7 @@ import functools
 import logging
 import os
 from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -247,6 +247,28 @@ def anchor_samples(rollout_data: dict[str, Any]) -> list[bool]:
     ]
 
 
+def outcome_weights(
+    row_weights: Sequence[float],
+    rewards: Sequence[float],
+    anchored: Sequence[bool],
+    *,
+    success_reward_threshold: float,
+    anchor_weight: float,
+) -> list[float]:
+    """The weight in the loss of each sample, from the weight of its row, its score and its teacher.
+
+    - A sample with a hint (not ``anchored``): the weight of its row, which is 1 without a weight of its own.
+    - A solved attempt, ``anchored`` and with a score of ``success_reward_threshold`` or more: the row's weight
+      times ``anchor_weight``.
+    - A failed attempt without a hint, ``anchored`` and below the threshold: 0. It has no target: the weights of
+      the start would hold the model at an attempt that failed.
+    """
+    return [
+        float(weight) * (1.0 if not is_anchor else anchor_weight if float(reward) >= success_reward_threshold else 0.0)
+        for weight, reward, is_anchor in zip(row_weights, rewards, anchored, strict=True)
+    ]
+
+
 def score_samples(
     actor: Any,
     rollout_data: dict[str, Any],
@@ -305,7 +327,8 @@ def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
     ``OpsdAlgorithm.before_train`` names this function. ``rollout_data`` holds the worker's samples. The function
     adds the teacher's rows of each sample (``distill_teacher_topk_ids`` and the two other keys of the top-K
     representation, or ``distill_teacher_log_probs`` with ``top-k`` 0), and ``opsd_anchor_samples``: 1.0 for each
-    sample that the anchor scored, else 0.0. ``ValueError``: a sample has no teacher sequence.
+    sample that the anchor scored, else 0.0. It sets each sample's weight in the loss from its score
+    (``outcome_weights``). ``ValueError``: a sample has no teacher sequence.
     """
     if not rollout_data.get("teacher_tokens"):
         raise ValueError("every distill sample must carry teacher_tokens")
@@ -326,10 +349,18 @@ def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
     #    is kept in a file, so the worker of the next job goes on from it.
     self_teacher = process_self_teacher(actor.args, settings)
 
-    # 3. The samples whose teacher sequence is the student's own are the solved attempts: the anchor scores them.
-    #    The self-teacher scores the other samples, whose teacher sequence holds the hint.
+    # 3. The samples whose teacher sequence is the student's own have no hint: the anchor scores them. The
+    #    self-teacher scores the other samples, whose teacher sequence holds the hint. Of the samples without a
+    #    hint, only the solved attempts have a weight in the loss.
     anchored = anchor_samples(rollout_data)
     rollout_data[ANCHOR_SAMPLES_KEY] = [float(is_anchor) for is_anchor in anchored]
+    rollout_data["distill_sample_weights"] = outcome_weights(
+        rollout_data["distill_sample_weights"],
+        rollout_data["rewards"],
+        anchored,
+        success_reward_threshold=float(actor.args.distill_success_reward_threshold),
+        anchor_weight=float(actor.args.distill_anchor_weight),
+    )
     hinted_indices = [index for index, is_anchor in enumerate(anchored) if not is_anchor]
     anchor_indices = [index for index, is_anchor in enumerate(anchored) if is_anchor]
 
@@ -343,7 +374,7 @@ def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
             self_teacher.switch_in(actor)
             self_teacher.switch_out(actor)
 
-    # 5. One forward pass on the anchor's weights over the solved attempts' own sequences. After the passes the
+    # 5. One forward pass on the anchor's weights over the own sequences of the samples without a hint. After the passes the
     #    model holds the trained weights again.
     with timer("opsd_anchor"):
         score_samples(actor, rollout_data, anchor_indices, anchor, settings)

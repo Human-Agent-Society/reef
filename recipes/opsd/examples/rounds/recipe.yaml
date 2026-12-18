@@ -1,0 +1,58 @@
+# OPSD in rounds, on the Reef platform. Each round:
+#   1. the newest artifact attempts the rollout tasks, without a hint;
+#   2. the hint operator of sample processing gives each failed attempt a hint, which only its teacher reads;
+#   3. one job with the opsd algorithm trains the round's attempts from the round's artifact.
+# Replace M0 with the ID of the artifact to improve, the task names with tasks of the scenario's evaluation
+# split, terminus-2 with your harness, and <a stronger model> with a model of the platform's LLM gateway.
+# Step 2 needs a deployment with a trajectory processor that has the hint operator: the Reef platform has it,
+# and reef serve alone has not.
+recipe:
+  implementation: reef.control.recipe:WeightTrainingRecipe
+  report: reef.core.reports:TeacherContextReport
+  config:
+    training-mode: manual
+    job-parameter-kinds: [trajectory]
+    job-parameters: {objective: sft}
+  jobs: {job-samples: 1}
+pipeline:
+  samples: {module: reef.samples.sft:SFTSamples}
+  jobs: {module: reef.train.jobs.sft:SFTJobData}
+recipes:
+  opsd:
+    protocol: reef.recipe/v1
+    entrypoint: reef.control.recipe.rounds:Rounds.run
+    config:
+      start_artifact_id: M0
+      harness: {name: terminus-2}
+      rollout:
+        task_names: [task-1, task-2]
+        rollouts_per_task: 4
+      # On-policy: each round trains its own attempts from the artifact that made them. The rounds score on the
+      # rollout tasks, so a round has one evaluation.
+      rollout_with: newest
+      data_policy: this_round
+      max_rounds: 5
+      set_prefix: opsd
+      process:
+        steps:
+          # A failed attempt gets a hint in the request that its teacher reads. A solved attempt and a failed
+          # attempt for which the model wrote no usable hint stay as they are.
+          - operator: hint
+            params:
+              model: <a stronger model>
+              solved_score: 1.0
+      parameters:
+        objective: opsd
+        algorithm_options:
+          # A sample with a hint has the weight 1, and a solved attempt this weight. A failed attempt without a
+          # hint has the weight 0.
+          anchor-weight: 0.1
+          success-reward-threshold: 1.0
+          teacher-update-rate: 0.01
+        options:
+          # A long attempt counts by its tokens.
+          calculate-per-token-loss: true
+run_policy:
+  entrypoints: [opsd]
+  kinds: [evaluate, process, train]
+  isolated_training: true

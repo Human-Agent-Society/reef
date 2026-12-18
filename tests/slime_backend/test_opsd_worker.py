@@ -406,3 +406,30 @@ def test_a_worker_imports_the_two_functions_that_the_class_names() -> None:
     assert (
         args.reef_actor_pre_train_hook_path == "reef.train.slime_backend.objectives.opsd.worker.opsd_actor_pre_train"
     )
+
+
+@pytest.mark.unit
+def test_the_score_of_a_sample_gives_its_weight_in_the_loss() -> None:
+    # A sample with a hint keeps the weight of its row. A sample without one is solved at the threshold or above,
+    # and has the anchor weight; below the threshold it has no target.
+    weights = worker.outcome_weights(
+        [1.0, 2.0, 1.0, 1.0, 2.0],
+        [0.0, 1.0, 1.0, 0.5, 0.4],
+        [False, False, True, True, True],
+        success_reward_threshold=0.5,
+        anchor_weight=0.25,
+    )
+    assert weights == [1.0, 2.0, 0.25, 0.25, 0.0]
+
+
+@pytest.mark.unit
+def test_the_pass_before_a_step_sets_the_weight_of_each_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = OpsdSettings(top_k=2, anchor_weight=0.2)
+    fresh_worker(monkeypatch)
+    # The scores of a step's samples are 0, 1 and 0. In the first step the second sample has no hint and is
+    # solved. In the second step no sample has a hint, so the two failed attempts have no target.
+    run = two_step_teacher_passes(
+        monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, (mixed_batch(), solved_batch())
+    )
+    assert run.first["distill_sample_weights"] == [1.0, 0.2, 1.0]
+    assert run.second["distill_sample_weights"] == [0.0, 0.2, 0.0]

@@ -109,6 +109,8 @@ def step_batch() -> dict[str, Any]:
         "teacher_tokens": [torch.tensor([6, 5, 2, 3]), torch.tensor([3, 4, 1, 2]), torch.tensor([2, 6, 3])],
         "response_lengths": [2, 1, 1],
         "loss_masks": [torch.ones(2), torch.ones(1), torch.ones(1)],
+        "rewards": [0.0, 1.0, 0.0],
+        "distill_sample_weights": [1.0, 1.0, 1.0],
     }
 
 
