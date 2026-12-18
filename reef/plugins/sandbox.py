@@ -9,6 +9,7 @@ The base classes of this kind: ``AttemptSandboxes``, ``SandboxHandoff``, ``Prepa
 """
 
 from reef.core.errors import InternalError
+from reef.core.work.images import IMAGE_REFERENCE, PreparedImage
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.agentenv.build import (
     TRANSIENT_STATUSES,
@@ -40,7 +41,6 @@ from reef.execution.sandbox.e2b.trial import (
     task_template_alias,
 )
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
-from reef.execution.sandbox.prepared_images import IMAGE_REFERENCE, PreparedImage
 from reef.execution.sandbox.process import (
     SANDBOX_CAPACITY_ERRORS,
     ProgramLaunchError,
