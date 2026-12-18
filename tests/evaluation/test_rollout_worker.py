@@ -2348,6 +2348,12 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
         "trial_exception": "AgentTimeoutError",
         "truncated_calls": 2,
     }
+    hinted = RolloutResult(RolloutScore(0.5), None, truncated_calls=0, extra_instructions=("Read the lock file.",))
+    assert hinted.to_json()["extra_instructions"] == ["Read the lock file."]
+    assert RolloutResult.from_json(hinted.to_json()) == hinted
+    assert RolloutResult.from_json(scored.to_json()).extra_instructions == ()
+    with pytest.raises(MessageError, match="extra_instructions"):
+        RolloutResult.from_json({**scored.to_json(), "extra_instructions": [""]})
     for refused in (True, -1, "2"):
         with pytest.raises(MessageError, match="truncated_calls"):
             RolloutResult.from_json({"score": 1.0, "truncated_calls": refused})

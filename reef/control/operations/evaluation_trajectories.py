@@ -158,7 +158,9 @@ def attempt_trajectories(
     When that attempt includes another conversation, single-turn auxiliary title-generation conversations without tools
     receive ``scored=False`` and no reward, while required tool-less roles and subagents keep the rollout reward. Each
     trajectory's ``extra.reef.evaluation`` identifies the evaluation, task, task index, repeat, attempt, caller,
-    conversation and scoring status. Conversation numbers start at zero within each attempt. Use
+    conversation and scoring status. For a finished rollout that added texts after the task's instruction, it also
+    has ``extra_instructions``, the list of these texts (``RolloutResult.extra_instructions``), on each agent
+    trajectory of the final attempt. Conversation numbers start at zero within each attempt. Use
     ``iter_attempt_trajectories`` to read one conversation at a time.
     """
     return list(
@@ -236,6 +238,13 @@ def iter_attempt_trajectories(
                 "conversation": conversation,
                 "scored": scored,
             }
+            if (
+                caller == "agent"
+                and result is not None
+                and result.extra_instructions
+                and attempt == item.attempt_count
+            ):
+                evaluation["extra_instructions"] = list(result.extra_instructions)
             extra = trajectory["extra"]
             yield {**trajectory, "extra": {**extra, "reef": {**extra["reef"], "evaluation": evaluation}}}
 

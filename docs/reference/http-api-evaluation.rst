@@ -365,7 +365,9 @@ empty when the queue no longer holds the rollout. Each trajectory has ``extra.re
        ``{evaluation_id, task, task_index, repeat, attempt, caller, conversation, scored}``. ``scored`` is true
        exactly when the conversation carries a numeric reward, including zero; a failed score gives
        ``scored: false``. A verifier trajectory has ``file`` in place of ``conversation``, no reward, and
-       ``scored: false``.
+       ``scored: false``. An agent trajectory of the last attempt also has ``extra_instructions`` when the rollout
+       added text after the task's instruction: the list of these texts, in the order the agent received them. A
+       task adds the text of its ``extra_instructions.md`` file.
 
 **Errors:**
 

@@ -317,12 +317,16 @@ class RolloutResult(Message):
       (``TRUNCATED_FINISH_REASONS``), among the calls of the attempt that the worker gave to the store: those that the
       attempt's ``agent_calls`` counts. Missing reads as null: the result is older than these two keys, so how its trial
       ended is unknown, and its null ``trial_exception`` does not mean "no error".
+    - ``extra_instructions`` (list of strings): the texts that the rollout added after the task's instruction, in the
+      order the agent received them (``TaskRollout.extra_instructions``). Present only when the rollout added one.
+      Missing reads as an empty list.
 
     Values: ``truncated_calls`` is None or an integer from 0. If ``truncated_calls`` is None, ``trial_exception`` is
-    None too.
+    None too. ``extra_instructions`` is a tuple of non-empty strings.
 
     Purpose: the evaluation service's ``EvaluationRolloutWorker`` stores it; control reads the score to end the
-    evaluation and counts the last two keys beside it, and the rollout routes show all five keys as they are stored.
+    evaluation and counts ``trial_exception`` and ``truncated_calls`` beside it, the rollout routes show the keys as
+    they are stored, and the trajectories of the rollout carry ``extra_instructions``.
     """
 
     score: RolloutScore
@@ -330,10 +334,15 @@ class RolloutResult(Message):
     error: str | None = None
     trial_exception: str | None = None
     truncated_calls: int | None = None
+    extra_instructions: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.score, RolloutScore):
             raise TypeError("score is a RolloutScore")
+        if not isinstance(self.extra_instructions, tuple) or any(
+            not isinstance(text, str) or not text for text in self.extra_instructions
+        ):
+            raise TypeError("extra_instructions is a tuple of non-empty strings")
         if self.rewards is not None and not isinstance(self.rewards, Mapping):
             raise TypeError("rewards is a mapping or None")
         if self.error is not None and not isinstance(self.error, str):
@@ -349,13 +358,16 @@ class RolloutResult(Message):
             raise ValueError("truncated_calls is at least 0")
 
     def to_json(self) -> dict[str, JsonValue]:
-        return {
+        value: dict[str, JsonValue] = {
             "score": self.score.to_json(),
             "rewards": None if self.rewards is None else dict(self.rewards),
             "error": self.error,
             "trial_exception": self.trial_exception,
             "truncated_calls": self.truncated_calls,
         }
+        if self.extra_instructions:
+            value["extra_instructions"] = list(self.extra_instructions)
+        return value
 
     @classmethod
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
@@ -368,7 +380,20 @@ class RolloutResult(Message):
         truncated_calls = read_optional_int(value, "truncated_calls")
         if truncated_calls is None and trial_exception is not None:
             raise MessageError("truncated_calls: a result with a trial_exception has truncated_calls")
-        return cls(score, read_optional_object(value, "rewards"), reason, trial_exception, truncated_calls)
+        stored_instructions = value.get("extra_instructions", [])
+        if not isinstance(stored_instructions, list):
+            raise MessageError("extra_instructions: a list of non-empty strings")
+        extra_instructions = [text for text in stored_instructions if isinstance(text, str) and text]
+        if len(extra_instructions) != len(stored_instructions):
+            raise MessageError("extra_instructions: a list of non-empty strings")
+        return cls(
+            score,
+            read_optional_object(value, "rewards"),
+            reason,
+            trial_exception,
+            truncated_calls,
+            tuple(extra_instructions),
+        )
 
 
 @dataclass(frozen=True)

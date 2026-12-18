@@ -1921,6 +1921,14 @@
               "type": "null"
             }
           ]
+        },
+        "extra_instructions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
         }
       },
       "required": [
