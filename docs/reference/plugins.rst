@@ -408,15 +408,15 @@ Import from ``reef.plugins.sandbox``.
 
 **Functions**
 
-``build_task_templates``, ``dockerfile_with_copy_modes``, ``is_capacity_refusal``, ``is_missing_snapshot``, ``remote_executor``, ``remote_root``, ``task_environments``, ``task_template_alias``.
+``build_task_templates``, ``dockerfile_with_copy_modes``, ``e2b_trial_environment``, ``environment_config``, ``is_capacity_refusal``, ``is_missing_snapshot``, ``remote_executor``, ``remote_root``, ``task_environments``, ``task_template_alias``.
 
 **Other classes and values**
 
-``AgentEnvTemplates``, ``ColdSandbox``, ``E2BExecutor``, ``E2BSession``, ``E2BTrialEnvironment``, ``ProcessScope``, ``TemplateState``.
+``AgentEnvTemplates``, ``ColdSandbox``, ``E2BExecutor``, ``E2BSession``, ``E2BTrialEnvironment``, ``PreparedImage``, ``ProcessScope``, ``TemplateState``.
 
 **Constants**
 
-``CAPACITY_ERROR_CODE``, ``CAPACITY_WAIT_SHARE``, ``CURRENT_PROCESS_SCOPE``, ``IMAGE_REFERENCE``, ``SANDBOX_MARGIN_S``, ``SANDBOX_MAX_TIMEOUT_S``, ``TRANSIENT_STATUSES``, ``TUNNEL_PORT_BASE``.
+``CAPACITY_ERROR_CODE``, ``CAPACITY_WAIT_SHARE``, ``CURRENT_PROCESS_SCOPE``, ``E2B_TRIAL_ENVIRONMENT_VARIABLE``, ``IMAGE_REFERENCE``, ``SANDBOX_CAPACITY_ERRORS``, ``SANDBOX_MARGIN_S``, ``SANDBOX_MAX_TIMEOUT_S``, ``TRANSIENT_STATUSES``, ``TUNNEL_PORT_BASE``.
 
 **Errors**
 
