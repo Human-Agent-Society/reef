@@ -1,4 +1,5 @@
-"""Tools for the tests of code on Reef: a recipe, a recipe file of a deployment, and a Slime save root.
+"""Tools for the tests of code on Reef: a recipe, a recipe file of a deployment, a task generator, and a Slime
+save root.
 
 A test imports from the modules of this package, and production code does not. The tools start no server, model or
 GPU. Each tool is a whole operation for a test, such as "load this recipe file". A name of another module is not a
@@ -10,6 +11,9 @@ tool: the package lists none.
 
 - ``recipes`` — ``mounted_recipe``: the recipe of a recipe file on a deployment's settings, loaded as control
   loads a mounted recipe. A deployment's test checks its recipe files with it.
+- ``generated_tasks`` — ``run_generation``, ``generated_task_store`` and ``generator_state``: one generation of
+  the generated-task stage with a task generator, in a task store on files. A deployment's test of its generator
+  uses them.
 - ``slime`` — ``complete_rollout`` and ``continues_rollout``: a save root of the Slime backend that holds a saved
   rollout, and the backend's answer to a save root that a process restored. The test of a process that runs one
   Slime job uses them.
