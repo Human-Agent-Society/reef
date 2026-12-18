@@ -50,10 +50,13 @@ from reef.inference.http import (
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.inference.startup import (
     StartupFailedError,
+    StartupReporter,
     StartupStoppedError,
     redeploying,
     report_startup,
+    reporting_startup,
     serving_evaluation,
+    serving_work,
     stopping,
 )
 
@@ -92,6 +95,7 @@ __all__ = [
     "RuntimeRegistry",
     "SGLangInferenceHandler",
     "StartupFailedError",
+    "StartupReporter",
     "StartupStep",
     "StartupSteps",
     "StartupStoppedError",
@@ -102,7 +106,9 @@ __all__ = [
     "parse_full_weight_name",
     "redeploying",
     "report_startup",
+    "reporting_startup",
     "serving_evaluation",
+    "serving_work",
     "stopping",
     "upstream_limit",
 ]
