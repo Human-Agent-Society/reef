@@ -54,8 +54,9 @@ async def run_generation(
     generator the results that it has not received (``TaskGenerator.record_results``), as for each job. The result
     says whether the generation is complete, with its tasks or the error of the attempt.
 
-    A store keeps each generation. A second call with the same ``generation`` on the same store does not ask the
-    generator again: it returns the saved generation. Give each generation of one store its own number.
+    A store keeps each generation. A second call with the same ``generation`` on the same store continues the saved
+    generation: a complete one comes back and the generator is not asked again, and one whose attempt failed is
+    tried again from what the store holds. Give each generation of one store its own number.
     ``TypeError``: the worker gave another kind of result, which no generation job gives.
     """
     runner = GenerationRunner(
