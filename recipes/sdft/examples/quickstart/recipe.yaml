@@ -5,9 +5,9 @@
 # training host.
 model: ~/models/Qwen2.5-1.5B-Instruct
 recipe:
-  implementation: reef.control.recipe:WeightTrainingRecipe
+  implementation: reef.control.interfaces:WeightTrainingRecipe
   # A report holds one model call and its demonstration, as metadata.teacher_context.
-  report: reef.core.reports:TeacherContextReport
+  report: reef.core.interfaces:TeacherContextReport
   config:
     job-parameters:
       # Slime's built-in sdft algorithm trains each job.
@@ -40,4 +40,4 @@ recipe:
 pipeline:
   # Each report becomes one sample; the teacher reads the request with the demonstration added.
   samples:
-    module: reef.samples.distill:DemonstrationSamples
+    module: reef.samples.interfaces:DemonstrationSamples

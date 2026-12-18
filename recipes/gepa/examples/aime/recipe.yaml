@@ -9,7 +9,7 @@
 # The model that the scenario serves and its runs call.
 model: ${REEF_MODEL}
 recipe:
-  implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
+  implementation: reef.control.interfaces:HarnessEvolutionRecipe
 
   config:
     evolution:

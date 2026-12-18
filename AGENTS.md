@@ -88,6 +88,12 @@ package, to find the owner of a change.
   the same pull request and say so under Compatibility. To remove one, first
   move its users. `tests/contributing/test_package_interfaces.py` checks the
   shape of these modules.
+- A file outside `reef/` names a Reef class in a `module:Class` reference
+  through the interface of its package, such as
+  `reef.samples.interfaces:SFTSamples`. This holds for the documents, the
+  recipes and the workflows. List a built-in class that a user selects by
+  reference in the interface of its package.
+  `tests/contributing/test_class_references.py` checks the references.
 - A package imports only from its own layer and from the layers below, at any
   scope. Fix an import that goes up by moving the shared code down, not by
   moving the import into a function.

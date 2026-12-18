@@ -25,9 +25,9 @@ weight recipe, the report type, and the algorithm that trains each job:
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe:WeightTrainingRecipe
+     implementation: reef.control.interfaces:WeightTrainingRecipe
      # A report holds one model call and its demonstration, as metadata.teacher_context.
-     report: reef.core.reports:TeacherContextReport
+     report: reef.core.interfaces:TeacherContextReport
      config:
        job-parameters:
          # Slime's built-in sdft algorithm trains each job.
@@ -40,7 +40,7 @@ The ``pipeline`` section names the samples class, which makes the sample of each
    pipeline:
      # Each report becomes one sample; the teacher reads the request with the demonstration added.
      samples:
-       module: reef.samples.distill:DemonstrationSamples
+       module: reef.samples.interfaces:DemonstrationSamples
 
 - control: the report holds the demonstration as its ``teacher_context``; its references name the one model call
   that the demonstration answers.
@@ -255,9 +255,9 @@ settings:
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe:WeightTrainingRecipe
+     implementation: reef.control.interfaces:WeightTrainingRecipe
      # A report holds one model call and its demonstration, as metadata.teacher_context.
-     report: reef.core.reports:TeacherContextReport
+     report: reef.core.interfaces:TeacherContextReport
      config:
        job-parameters:
          # Slime's built-in sdft algorithm trains each job.
@@ -290,7 +290,7 @@ settings:
    pipeline:
      # Each report becomes one sample; the teacher reads the request with the demonstration added.
      samples:
-       module: reef.samples.distill:DemonstrationSamples
+       module: reef.samples.interfaces:DemonstrationSamples
 
 Start Reef. In a second terminal, mount the recipe file on the client's scenario and run the client:
 

@@ -43,7 +43,7 @@ from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.service.worker import JobQueueComponent
 
 OPENCLAWRL_RECIPE = "recipes.openclawrl.recipe:OpenClawRLRecipe"
-WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
+WEIGHT_TRAINING_RECIPE = "reef.control.interfaces:WeightTrainingRecipe"
 
 
 def test_configured_handler_rejects_a_function() -> None:
@@ -190,7 +190,7 @@ def test_a_recipe_file_preserves_the_activation_section() -> None:
 
 @pytest.mark.unit
 def test_a_recipe_file_reads_the_pipeline_section() -> None:
-    section = {"samples": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"rounds": 1}}}
+    section = {"samples": {"module": "reef.samples.interfaces:GeneratedTaskSamples", "config": {"rounds": 1}}}
 
     recipe = recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "pipeline": section})
 
@@ -327,7 +327,7 @@ def test_build_dispatcher_passes_recipe_settings_to_a_dotted_reference(stub_repo
     dispatcher = build(tmp_path, **settings)
 
     recipe = load(
-        recipe="reef.control.recipe.harness:HarnessEvolutionRecipe", recipe_config=evolution_config(), **settings
+        recipe="reef.control.interfaces:HarnessEvolutionRecipe", recipe_config=evolution_config(), **settings
     )
     assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.adapter == "pi"
     # The dispatcher's live objects hold the jobs queue's view; the training workers hold the component that the
@@ -376,10 +376,10 @@ def test_the_pipeline_section_reaches_the_recipe() -> None:
     generator = {"module": "tests.control.recipe.test_generated_tasks:ScriptedGenerator", "config": {"count": 1}}
     pipeline = {
         "samples": {
-            "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
+            "module": "reef.samples.interfaces:GeneratedTaskSamples",
             "config": {"generator": generator},
         },
-        "jobs": {"module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData"},
+        "jobs": {"module": "reef.train.interfaces:GeneratedTaskJobData"},
     }
 
     # The recipe trains task jobs, so its jobs carry the training component's rollout settings.
@@ -433,7 +433,7 @@ def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured
         inference_num_gpus=1,
         tensor_parallel_size=1,
         inference_remote={"url": "http://inference:8000"},
-        inference_handler_factory="reef.inference.engines.sglang.chat:SGLangInferenceHandler",
+        inference_handler_factory="reef.inference.interfaces:SGLangInferenceHandler",
         inference_handler_config={"tool_call_parser": "qwen25"},
     )
     backend = training_deployment_for("slime")
@@ -948,7 +948,7 @@ def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, c
     # The campaign's scenario mounts the recipe file beside the deployment file.
     recipe = recipe_object((deploy.PROJECT_ROOT / config_path).with_name("recipe.yaml"))
     mounted = mounted_recipe_settings(recipe)
-    assert mounted.recipe == "reef.control.recipe:WeightTrainingRecipe"
+    assert mounted.recipe == "reef.control.interfaces:WeightTrainingRecipe"
     parameters = recipe["config"]["job-parameters"]
     assert parameters["objective"] == "opd"
     objective = parameters["algorithm_options"]

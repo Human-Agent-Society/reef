@@ -4,8 +4,8 @@
 # The model that the scenario serves and Tinker trains a LoRA of.
 model: Qwen/Qwen3-8B
 recipe:
-  implementation: reef.control.recipe:WeightTrainingRecipe
-  report: reef.core.reports:ScoredRolloutReport
+  implementation: reef.control.interfaces:WeightTrainingRecipe
+  report: reef.core.interfaces:ScoredRolloutReport
   config:
     job_parameters:
       # The algorithm that trains the rollouts. Replace this reference with a TinkerAlgorithm that you provide,
@@ -53,6 +53,6 @@ recipe:
 # of generated tasks a task job.
 pipeline:
   samples:
-    module: reef.samples.generated_tasks:GeneratedTaskSamples
+    module: reef.samples.interfaces:GeneratedTaskSamples
   jobs:
-    module: reef.train.jobs.generated_tasks:GeneratedTaskJobData
+    module: reef.train.interfaces:GeneratedTaskJobData

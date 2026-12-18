@@ -68,7 +68,7 @@ For the native benchmark runner and a no-learning baseline, see the
 
 ## Configuration
 
-`recipe.implementation: reef.control.recipe.harness:HarnessEvolutionRecipe` selects Reef's harness recipe, and
+`recipe.implementation: reef.control.interfaces:HarnessEvolutionRecipe` selects Reef's harness recipe, and
 `recipe.config.evolution.method.module: ace` the built-in method. The report, the samples and the jobs are the harness
 recipe's defaults. The method refuses an adapter whose tree takes no `rules.md`. The
 [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
@@ -88,7 +88,7 @@ Recipe file ([`recipe.yaml`](examples/recipe.yaml),
   check; `compare` publishes only a playbook that scores better on fixed tasks. Both need `tasks` and a `scorer`. A
   rejected job keeps its playbook in `state/`.
 - `recipe.jobs.job-samples`: the reported runs of one job (1).
-- `pipeline.samples.module: reef.samples.traces:InferenceSamples`: learn from recorded traffic without reports.
+- `pipeline.samples.module: reef.samples.interfaces:InferenceSamples`: learn from recorded traffic without reports.
 
 Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
 

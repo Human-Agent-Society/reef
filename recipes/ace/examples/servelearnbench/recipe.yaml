@@ -3,7 +3,7 @@
 model: ${REEF_MODEL:?}
 
 recipe:
-  implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
+  implementation: reef.control.interfaces:HarnessEvolutionRecipe
   config:
     # run.py requests one training step for each serving episode.
     training_mode: manual

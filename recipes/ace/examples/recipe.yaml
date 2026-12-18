@@ -6,7 +6,7 @@ model: ${ACE_MODEL:?}
 recipe:
   # The harness evolution recipe runs Reef's built-in method ace, and keeps each valid playbook without running a
   # task (evolution.evaluation.policy: none).
-  implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
+  implementation: reef.control.interfaces:HarnessEvolutionRecipe
 
   config:
     evolution:

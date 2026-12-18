@@ -106,8 +106,8 @@ model.
 .. code:: json
 
    {
-     "implementation": "reef.control.recipe:WeightTrainingRecipe",
-     "report": "reef.core.reports:ScoredRolloutReport",
+     "implementation": "reef.control.interfaces:WeightTrainingRecipe",
+     "report": "reef.core.interfaces:ScoredRolloutReport",
      "config": {
        "job-parameters": {
          "objective": "sao",
@@ -116,7 +116,7 @@ model.
      },
      "jobs": {"job-samples": 128},
      "algorithm": {"max-artifact-lag": 18},
-     "pipeline": {"samples": {"module": "reef.samples.scored_rollout:ScoredRolloutSamples"}}
+     "pipeline": {"samples": {"module": "reef.samples.interfaces:ScoredRolloutSamples"}}
    }
 
 What Reef checks
@@ -193,8 +193,8 @@ This recipe file (``recipe.yaml``) trains with SDFT, Slime's built-in ``sdft`` a
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe:WeightTrainingRecipe
-     report: reef.core.reports:TeacherContextReport
+     implementation: reef.control.interfaces:WeightTrainingRecipe
+     report: reef.core.interfaces:TeacherContextReport
      config:
        job-parameters:
          objective: sdft
@@ -206,7 +206,7 @@ This recipe file (``recipe.yaml``) trains with SDFT, Slime's built-in ``sdft`` a
        job-samples: 4
    pipeline:
      samples:
-       module: reef.samples.distill:DemonstrationSamples
+       module: reef.samples.interfaces:DemonstrationSamples
 
 Each key names the recipe's attribute that it configures (`Write a recipe <../../developer-guide/write-a-recipe.rst>`__).
 To send backend parameters with every job, such as ``save_interval``, set ``recipe.config.job-parameters``
@@ -277,7 +277,7 @@ A recipe trains a component that the deployment declares:
 Composite recipes
 -----------------
 
-Use ``reef.control.recipe.composite:CompositeRecipe`` to train both components in one scenario. Each entry in
+Use ``reef.control.interfaces:CompositeRecipe`` to train both components in one scenario. Each entry in
 ``recipe.config.components`` is named after its component and needs an ``implementation`` and a ``config``:
 
 - a weight recipe under ``weights``;
@@ -293,7 +293,7 @@ on the composite itself. All components share a model and a training mode. Set
 Harness evolution
 -----------------
 
-A harness recipe, such as ``reef.control.recipe.harness:HarnessEvolutionRecipe`` or a class of the cookbook, sets how it
+A harness recipe, such as ``reef.control.interfaces:HarnessEvolutionRecipe`` or a class of the cookbook, sets how it
 evolves the harness in ``recipe.config.evolution``: the method, the seed tree, the limits of the jobs and the
 evaluation. Control gives these settings to each job of the recipe.
 
@@ -306,7 +306,7 @@ This recipe file (``recipe.yaml``) evolves a harness with GEPA. The `recipe file
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
+     implementation: reef.control.interfaces:HarnessEvolutionRecipe
      config:
        evolution:
          seed: seed
@@ -418,20 +418,20 @@ a single weight trainer, durable commit history and a backend that supports ``sf
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe:WeightTrainingRecipe
-     report: reef.core.reports:TeacherContextReport
+     implementation: reef.control.interfaces:WeightTrainingRecipe
+     report: reef.core.interfaces:TeacherContextReport
      config:
        training-mode: manual
        job-parameter-kinds: [trajectory]
        job-parameters: {objective: sft}
      jobs: {job-samples: 1}
    pipeline:
-     samples: {module: reef.samples.sft:SFTSamples}
-     jobs: {module: reef.train.jobs.sft:SFTJobData}
+     samples: {module: reef.samples.interfaces:SFTSamples}
+     jobs: {module: reef.train.interfaces:SFTJobData}
    recipes:
      fit:
        protocol: reef.recipe/v1
-       entrypoint: reef.control.recipe:WeightTrainingRecipe.run
+       entrypoint: reef.control.interfaces:WeightTrainingRecipe.run
        config:
          job-parameters: {objective: sft}
    run_policy:
@@ -515,7 +515,7 @@ This mount allows evaluations. For training, use a weight trainer as in
    recipes:
      review:
        protocol: reef.recipe/v1
-       entrypoint: reef.control.recipe.directed:Directed.run
+       entrypoint: reef.control.interfaces:Directed.run
        config: {max_steps: 4, kinds: [evaluate]}
 
 The ``pipeline`` section

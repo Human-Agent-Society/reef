@@ -38,6 +38,7 @@ from reef.inference.contracts import (
     new_runtime_load_id_incarnation,
     parse_full_weight_name,
 )
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import (
     ArtifactRequestHeaders,
     HttpInferenceHandler,
@@ -92,6 +93,7 @@ __all__ = [
     "RuntimeLoadId",
     "RuntimeLoadMismatchError",
     "RuntimeRegistry",
+    "SGLangInferenceHandler",
     "StartupFailedError",
     "StartupReporter",
     "StartupStep",

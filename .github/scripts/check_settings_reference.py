@@ -149,7 +149,7 @@ DEPLOYMENT_FILE_SECTIONS = (
             Table(
                 "storage.artifact-sources[].config",
                 S3ReaderSettings,
-                "With ``module: reef.artifact.sources:S3Reader``.",
+                "With ``module: reef.artifact.interfaces:S3Reader``.",
             ),
         ),
     ),
@@ -286,7 +286,7 @@ RECIPE_FILE_SECTIONS = (
     Section(
         "Harness evolution",
         (),
-        "The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:HarnessEvolutionRecipe``: what each job "
+        "The keys of ``recipe.config.evolution`` for ``reef.control.interfaces:HarnessEvolutionRecipe``: what each job "
         "of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.",
         (
             Table("recipe.config.evolution", EvolutionSettings),
@@ -294,7 +294,7 @@ RECIPE_FILE_SECTIONS = (
             Table(
                 "recipe.config.evolution.method.config",
                 AgentMethodSettings,
-                "With ``method.module: reef.train.harness_backend.agent.method:AgentMethod``.",
+                "With ``method.module: reef.train.interfaces:AgentMethod``.",
             ),
             Table("recipe.config.evolution.method.config", ACESettings, "With the built-in ``method.module: ace``."),
             Table("recipe.config.evolution.method.config", GEPASettings, "With the built-in ``method.module: gepa``."),

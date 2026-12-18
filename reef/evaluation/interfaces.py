@@ -5,6 +5,7 @@ that the import below names. Reef's own code imports from there, not from here.
 """
 
 from reef.evaluation.activation import AlwaysActivate, NeverActivate, activation_reference, build_activation_rule
+from reef.evaluation.harness.scoring import VerifierRewardScorer
 from reef.evaluation.service.calls import SERVICE_FAILURE_SHARE
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness
@@ -24,6 +25,7 @@ __all__ = [
     "TaskTemplateWorker",
     "TreeHarness",
     "TrialObserver",
+    "VerifierRewardScorer",
     "activation_reference",
     "build_activation_rule",
     "run_while_held",

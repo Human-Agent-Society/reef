@@ -230,7 +230,7 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
    ``storage.data-store.config.schema`` : string : reef_data
        SQL schema of the data store's tables.
 
-**storage.artifact-sources[].config.** With ``module: reef.artifact.sources:S3Reader``.
+**storage.artifact-sources[].config.** With ``module: reef.artifact.interfaces:S3Reader``.
 
 .. container:: config
 
@@ -973,7 +973,7 @@ Recipe selection, artifact activation and pipeline stages.
 Harness evolution
 ~~~~~~~~~~~~~~~~~
 
-The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:HarnessEvolutionRecipe``: what each job of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.
+The keys of ``recipe.config.evolution`` for ``reef.control.interfaces:HarnessEvolutionRecipe``: what each job of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.
 
 **recipe.config.evolution.**
 
@@ -1055,7 +1055,7 @@ The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:Harnes
    ``recipe.config.evolution.evaluation.max-collected-per-client`` : integer : 5
        The most prompts collection adds per tagged client (the x-reef-tag-client tag, else the session tag); 0 sets no per-client limit. Untagged traffic has no per-client limit.
 
-**recipe.config.evolution.method.config.** With ``method.module: reef.train.harness_backend.agent.method:AgentMethod``.
+**recipe.config.evolution.method.config.** With ``method.module: reef.train.interfaces:AgentMethod``.
 
 .. container:: config
 

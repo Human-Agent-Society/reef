@@ -212,7 +212,7 @@ mount of an object store does not. A repository on Hugging Face:
 
    storage:
      artifact-backend:
-       module: reef.artifact.git_lfs:GitLFSRepositoryBackendFactory
+       module: reef.artifact.interfaces:GitLFSRepositoryBackendFactory
        config:
          repository: https://huggingface.co/org/my-versions
          refs: branches-and-tags
@@ -233,7 +233,7 @@ database share the schema ``reef_data``. To give a deployment its own schema:
 
    storage:
      data-store:
-       module: reef.storage.sql.data.store:PostgresDataStore
+       module: reef.storage.sql.interfaces:PostgresDataStore
        config:
          database_url: ${REEF_DATA_DATABASE_URL}
          schema: reef_data_acme
