@@ -232,11 +232,9 @@ database share the schema ``reef_data``. To give a deployment its own schema:
 .. code:: yaml
 
    storage:
-     data-store:
-       module: reef.plugins.data_store:PostgresDataStore
-       config:
-         database_url: ${REEF_DATA_DATABASE_URL}
-         schema: reef_data_acme
+     data-store: postgres
+     data-database-url: ${REEF_DATA_DATABASE_URL}
+     data-database-schema: reef_data_acme
 
 Once content is in segments, keep ``storage.segment-backend`` set, or Reef cannot read it.
 

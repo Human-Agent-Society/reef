@@ -451,8 +451,9 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
     """The data store that ``storage.data_store`` names, sharing ``task_files`` without owning it, and owning the
     segment store of ``storage.segment_backend``.
 
-    Unset follows ``storage.record_backend``: ``postgres`` uses ``storage.record_database_url`` and the schema
-    ``reef_data``, and ``sqlite`` uses ``sqlite``, in ``<agent_record_dir>/data``.
+    Unset follows ``storage.record_backend``. ``postgres`` uses ``storage.data_database_url``, or
+    ``storage.record_database_url`` when that is unset, with ``storage.data_database_schema``. ``sqlite`` keeps the
+    items in ``<agent_record_dir>/data``.
     """
     directory = Path(settings.agent_record_dir)
     choice = settings.data_store
@@ -466,24 +467,17 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
     try:
         if choice == "postgres":
             return PostgresDataStore(
-                _require_non_empty(settings.record_database_url, "reef.record_database_url"),
+                _require_non_empty(
+                    settings.data_database_url or settings.record_database_url, "storage.data_database_url"
+                ),
                 task_files,
+                schema=settings.data_database_schema,
                 segments=segments,
                 job_directories=job_directories,
                 job_directory_ttl_seconds=ttl_seconds,
                 job_data_writers=writers,
             )
-        if choice == "sqlite":
-            return SQLiteDataStore(directory / "data", task_files, segments, job_directories, ttl_seconds, writers)
-        reference = DataStore.reference(choice, setting="storage.data_store")
-        return DataStore.referenced_class(reference).from_config(
-            reference.config,
-            directory=directory,
-            task_files=task_files,
-            segments=segments,
-            job_directory_ttl_seconds=ttl_seconds,
-            job_data_writers=writers,
-        )
+        return SQLiteDataStore(directory / "data", task_files, segments, job_directories, ttl_seconds, writers)
     except BaseException:
         # The data store owns the segment store after it exists. Until then, this code closes it.
         if segments is not None:

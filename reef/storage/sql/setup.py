@@ -85,9 +85,10 @@ DEAD_SERVER_PARAMETERS = {
 }
 
 
-def postgres_url(database_url: str) -> URL:
+def postgres_url(database_url: str, setting: str = "record_database_url") -> URL:
     """Validate a PostgreSQL URL and select psycopg 3 without exposing credentials. The URL gets each
-    ``DEAD_SERVER_PARAMETERS`` value that it does not set."""
+    ``DEAD_SERVER_PARAMETERS`` value that it does not set. An invalid URL raises ``ValueError``, which names
+    ``setting`` and not the URL."""
     try:
         url = make_url(database_url)
         if url.drivername not in {"postgres", "postgresql", "postgresql+psycopg"}:
@@ -96,7 +97,7 @@ def postgres_url(database_url: str) -> URL:
         if url.port is not None and not 0 < url.port < 65536:
             raise ValueError
     except (TypeError, ValueError, AttributeError, ArgumentError):
-        raise ValueError("record_database_url must be a PostgreSQL URL using psycopg 3") from None
+        raise ValueError(f"{setting} must be a PostgreSQL URL using psycopg 3") from None
     defaults = {name: value for name, value in DEAD_SERVER_PARAMETERS.items() if name not in url.query}
     return url.set(drivername="postgresql+psycopg").update_query_dict(defaults)
 

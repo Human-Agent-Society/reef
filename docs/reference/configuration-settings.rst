@@ -152,8 +152,14 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
    ``storage.record-backend`` : string : sqlite
        Scenario storage backend: sqlite or postgres (storage.record-database-url).
 
-   ``storage.data-store`` : plugin : unset
-       Data store of the deployment's items: sqlite, postgres, or a DataStore plugin reference. Unset follows storage.record-backend; postgres needs storage.record-backend postgres and uses its URL with the schema reef_data.
+   ``storage.data-store`` : string : unset
+       Data store of the deployment's items: sqlite or postgres. Unset follows storage.record-backend. postgres uses storage.data-database-url, or storage.record-database-url when that is unset.
+
+   ``storage.data-database-url`` : string : unset
+       PostgreSQL connection URL of the data store. Unset uses storage.record-database-url.
+
+   ``storage.data-database-schema`` : string : reef_data
+       PostgreSQL schema of the data store's tables.
 
    ``storage.coordination-backend`` : string : unset
        Coordination tables of the services: sqlite (one host) or postgres (storage.record-database-url). Unset follows storage.record-backend.
@@ -209,16 +215,6 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
 
    ``storage.artifact-backend.config.token-env`` : string : unset
        The environment variable of a token that authorizes an https:// repository, such as HF_TOKEN.
-
-**storage.data-store.config.** With ``module: postgres``.
-
-.. container:: config
-
-   ``storage.data-store.config.database-url`` : string : required
-       PostgreSQL connection URL.
-
-   ``storage.data-store.config.schema`` : string : reef_data
-       SQL schema of the data store's tables.
 
 **storage.artifact-sources[].config.** With ``module: reef.plugins.artifact_backend:S3Reader``.
 

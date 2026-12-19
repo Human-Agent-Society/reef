@@ -12,7 +12,7 @@ of each plug point except the activation rule. The recipe file holds that one, s
 (`The recipe file <../user-guide/recipes/recipe-file.rst>`__).
 
 .. figure:: ../assets/production-interfaces-light.svg
-   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
+   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
 
 .. list-table::
    :header-rows: 1
@@ -56,8 +56,7 @@ of each plug point except the activation rule. The recipe file holds that one, s
      - Every service
      - ``storage``
      - SQLite, PostgreSQL, a Git LFS repository, local directories
-     - ``ScenarioStorage``, ``ConfigurableRepositoryBackendFactory``, ``DataStore``, ``SegmentStore``,
-       ``TaskFileStore``
+     - ``ConfigurableRepositoryBackendFactory``, ``SegmentStore``, ``TaskFileStore``
 
 Each section below has the same five parts, in this order:
 
@@ -1219,14 +1218,6 @@ hosts must all reach the same ones.
      - ``ConfigurableRepositoryBackendFactory`` (`repository.py <../../reef/artifact/repository.py>`__)
      - ``config``, and ``context`` with ``work_dir`` and ``cache_dir``
      - ``InMemoryRepositoryBackend`` (`memory.py <../../reef/artifact/memory.py>`__)
-   * - ``storage.record-backend``
-     - ``ScenarioStorage`` (`store.py <../../reef/storage/scenario/store.py>`__)
-     - ``config``, ``directory``, ``task_files`` and ``data``
-     - ``SQLiteScenarioStorage`` (`sqlite.py <../../reef/storage/sql/scenario/sqlite.py>`__)
-   * - ``storage.data-store``
-     - ``DataStore`` (`store.py <../../reef/storage/data/store.py>`__)
-     - ``config``, ``directory``, ``task_files`` and ``segments``
-     - ``SQLiteDataStore`` (`data.py <../../reef/storage/sql/data/store.py>`__)
    * - ``storage.segment-backend``
      - ``SegmentStore`` (`segments.py <../../reef/storage/data/segments.py>`__)
      - ``config`` and ``directory``, a local directory for the segments or for a cache
@@ -1236,10 +1227,8 @@ hosts must all reach the same ones.
      - ``config`` and ``directory``, the value of ``storage.task-file-dir``
      - ``LocalTaskFileStore``, in the same file
 
-A ``DataStore`` of your own imports its base, the item values and their errors from ``reef.plugins.data_store``.
-The definitions live beside the base: the item values and ``ITEM_KINDS`` in ``reef.storage.data.items``,
-the sets and their errors in ``reef.storage.data.sets``, the metadata rules in ``reef.storage.data.metadata``,
-and the checks of a read's arguments in ``reef.storage.data.queries``.
+Reef keeps the records, commits and settings of the scenarios (``storage.record-backend``) and the data items
+(``storage.data-store``) in its own SQLite or PostgreSQL storage; no class of a deployment takes their place.
 
 The artifact backend is the store that an object store such as S3 or GCS replaces. Its members:
 
@@ -1323,15 +1312,15 @@ own takes the mapping form, with ``module`` and ``config``.
      - Default
    * - ``storage.record-backend``
      - Records, commits and the settings of each scenario
-     - ``sqlite``, ``postgres``, or a ``ScenarioStorage`` class
+     - ``sqlite``, ``postgres`` (``storage.record-database-url``)
      - ``sqlite``
    * - ``storage.coordination-backend``
      - The work queues, the served versions and the control lease
      - ``sqlite``, ``postgres``
-     - Follows ``record-backend``. A ``ScenarioStorage`` class of your own requires this key.
+     - Follows ``record-backend``
    * - ``storage.data-store``
      - The data items: records, trajectories, tasks, artifacts
-     - ``sqlite``, ``postgres``, or a ``DataStore`` class
+     - ``sqlite``, ``postgres`` (``storage.data-database-url``, else ``storage.record-database-url``)
      - Follows ``record-backend``
    * - ``storage.artifact-backend``
      - The versions: the files of each artifact
