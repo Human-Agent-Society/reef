@@ -943,6 +943,7 @@ def test_an_evaluation_keeps_at_most_its_max_concurrent_rollouts_in_the_queue(tm
             page = await running.json()
             assert len(page["rollouts"]) == 1 and page["rollouts"][0]["score"] is None
             assert ("assigned", "running") in states_seen
+            assert ("finished",) in states_seen
             assert page["task_means"] == {"0": 1.0}
             queue.items = read_items
             scored(second, 0.0)

@@ -196,7 +196,7 @@ def test_items_filter_by_states_and_validate_states(open_coordination):
         item.id for item in (first, second, third) if item.id != assigned.id
     }
     assert [item.id for item in queue.items("jobs", id_prefix="rollout:e1:", states=("running",))] == []
-    for bad in ((), "queued", b"queued", ("queued", "unknown")):
+    for bad in ((), "queued", b"queued", ("queued", "unknown"), [["queued"]]):
         with pytest.raises(ValueError):
             queue.items("jobs", states=bad)
 

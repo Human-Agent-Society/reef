@@ -259,14 +259,18 @@ class EvaluationReads:
             total = len(matching_positions)
             positions = matching_positions[offset : offset + limit]
             if filtered_states is not None and positions:
-                page_tasks = sorted({index for index, _ in positions})
-                mean_ids = [
-                    rollout_item_id(evaluation_id, index, repeat) for index in page_tasks for repeat in range(per_task)
-                ]
+                page_task_set = {index for index, _ in positions}
+                if "finished" in filtered_states:
+                    mean_source = items or ()
+                else:
+                    # Query existing finished items instead of synthesizing rollouts_per_task absent IDs.
+                    mean_source = self.results.rollouts(evaluation_id, scenario, payload=False, states=("finished",))
                 scores = {}
-                for item in self.rollout_items_by_id(mean_ids):
+                for item in mean_source:
                     if item.scenario == scenario and item.state == "finished" and not rollout_waits(item):
-                        scores.setdefault(item_position(item.id)[1], []).append(rollout_result(item).score)
+                        index = item_position(item.id)[1]
+                        if index in page_task_set:
+                            scores.setdefault(index, []).append(rollout_result(item).score)
                 means = {index: mean_score(values) for index, values in scores.items()}
         page_ids = {rollout_item_id(evaluation_id, index, repeat) for index, repeat in positions}
         views = self.rollout_views(

@@ -470,12 +470,15 @@ def check_states(states: object) -> tuple[str, ...]:
     """Raise ValueError unless ``states`` is a non-empty collection of known work states."""
     if isinstance(states, (str, bytes)) or not isinstance(states, Collection):
         raise ValueError("states must be a non-empty collection of work states")
-    values = tuple(dict.fromkeys(states))
-    if not values:
+    seen: list[str] = []
+    for state in states:
+        if not isinstance(state, str) or state not in WORK_STATES:
+            raise ValueError("unknown work state")
+        if state not in seen:
+            seen.append(state)
+    if not seen:
         raise ValueError("states must be a non-empty collection of work states")
-    if any(state not in WORK_STATES for state in values):
-        raise ValueError("unknown work state")
-    return values
+    return tuple(seen)
 
 
 def check_prefix_state_counts(queue: str, scenario: str, kind: str, id_prefix: str, marker: str) -> None:
