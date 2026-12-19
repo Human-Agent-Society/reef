@@ -7,8 +7,7 @@ through an ``InferenceHandler`` to the engine that serves it. A deployment names
 test of a runtime, gives that context with ``serving_work`` and ``reporting_startup``.
 
 The base classes of this kind: ``InferenceRuntime``, ``RuntimeFactory``, ``InferenceHandler``,
-``RequestHeadersFactory``, ``EngineClients``, ``InferenceEngine``, ``AdapterEngine``, ``InferenceBackend``,
-``StartupReporter``.
+``RequestHeadersFactory``, ``StartupReporter``.
 """
 
 from reef.artifact.artifact import (
@@ -42,8 +41,6 @@ from reef.core.work.inference import StartupReport
 from reef.inference.api.streaming import sse_failure
 from reef.inference.contracts import (
     REQUEST_SESSION_KEY,
-    AdapterEngine,
-    EngineClients,
     EngineReplica,
     EngineReplicaLoad,
     EngineReplicas,
@@ -52,8 +49,6 @@ from reef.inference.contracts import (
     InferenceAdmissionController,
     InferenceAdmissionHandle,
     InferenceArtifact,
-    InferenceBackend,
-    InferenceEngine,
     InferenceHandler,
     InferenceOwnerLostError,
     InferenceRuntime,
@@ -93,7 +88,6 @@ __all__ = [
     "INFERENCE_ABORT_ERROR",
     "MAX_OUTPUT_TOKENS_ENV",
     "REQUEST_SESSION_KEY",
-    "AdapterEngine",
     "Artifact",
     "ArtifactConflictError",
     "ArtifactError",
@@ -105,7 +99,6 @@ __all__ = [
     "ArtifactSourceError",
     "ComponentEntry",
     "ConfiguredFactory",
-    "EngineClients",
     "EngineReplica",
     "EngineReplicaLoad",
     "EngineReplicas",
@@ -115,8 +108,6 @@ __all__ = [
     "InferenceAdmissionController",
     "InferenceAdmissionHandle",
     "InferenceArtifact",
-    "InferenceBackend",
-    "InferenceEngine",
     "InferenceHandler",
     "InferenceOwnerLostError",
     "InferenceProxyRuntime",
