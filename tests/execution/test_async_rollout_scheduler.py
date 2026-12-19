@@ -281,3 +281,81 @@ def test_gather_children_immediate_cancel_and_post_drain_closed_guard() -> None:
         assert scheduler3._session is None
 
     asyncio.run(run())
+
+
+def test_drain_does_not_recancel_cleanup_handles_reentrant_child_and_concurrent_drains() -> None:
+    async def run() -> None:
+        # Admitted child already cancelled by drain can run sandbox cleanup without a second cancel.
+        scheduler = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+        cleanup_steps: list[str] = []
+        started = asyncio.Event()
+
+        async def child_with_cleanup() -> None:
+            async def slow_op() -> None:
+                started.set()
+                await asyncio.sleep(10.0)
+
+            async def cleanup_op() -> None:
+                cleanup_steps.append("start")
+                await asyncio.sleep(0.02)
+                cleanup_steps.append("done")
+
+            try:
+                await scheduler.run_sandbox(slow_op)
+            finally:
+                await scheduler.run_sandbox(cleanup_op)
+
+        async def parent() -> None:
+            await asyncio.gather(child_with_cleanup())
+
+        task = scheduler.submit(parent())
+        await started.wait()
+        assert await scheduler.drain(0.03, cancel_timeout_seconds=1.0) is False
+        assert cleanup_steps == ["start", "done"]
+        await asyncio.gather(task, return_exceptions=True)
+
+        # Child that re-admits work before drain resumes does not end the grace wait early.
+        scheduler2 = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+        completed_ops: list[int] = []
+        child_tasks: list[asyncio.Task[None]] = []
+        child_started = asyncio.Event()
+
+        async def looping_child() -> None:
+            for index in range(3):
+
+                async def op(i: int = index) -> None:
+                    child_started.set()
+                    await asyncio.sleep(0.03)
+                    completed_ops.append(i)
+
+                await scheduler2.run_sandbox(op)
+
+        async def parent2() -> None:
+            child_tasks.append(asyncio.create_task(looping_child()))
+
+        task2 = scheduler2.submit(parent2())
+        await child_started.wait()
+        assert task2.done()
+        assert await scheduler2.drain(1.0) is True
+        assert completed_ops == [0, 1, 2]
+        await asyncio.gather(*child_tasks)
+
+        # Overlapping drain() calls both wake when tracked work finishes instead of waiting for grace timeout.
+        scheduler3 = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+
+        async def short_op() -> None:
+            await asyncio.sleep(0.03)
+
+        t_short = scheduler3.submit_sandbox(short_op)
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        drain_one = asyncio.create_task(scheduler3.drain(2.0))
+        await asyncio.sleep(0)
+        drain_two = asyncio.create_task(scheduler3.drain(2.0))
+        results = await asyncio.gather(drain_one, drain_two)
+        elapsed = loop.time() - t0
+        assert results == [True, True]
+        assert elapsed < 0.5
+        assert t_short.done()
+
+    asyncio.run(run())

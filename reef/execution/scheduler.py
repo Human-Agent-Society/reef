@@ -73,7 +73,7 @@ class AsyncRolloutScheduler:
         self._draining = False
         self._cancelling = False
         self._closed = False
-        self._idle_event: asyncio.Event | None = None
+        self._idle_waiters: set[asyncio.Event] = set()
         self._active_sandboxes = 0
         self._active_model_calls = 0
         self._queued_sandboxes = 0
@@ -146,13 +146,25 @@ class AsyncRolloutScheduler:
 
     def _add_task(self, task: asyncio.Task[Any]) -> None:
         self._tasks.add(task)
-        if self._cancelling:
+        if self._cancelling and task.cancelling() == 0:
             task.cancel()
 
     def _discard_task(self, task: asyncio.Task[Any]) -> None:
         self._tasks.discard(task)
-        if not self._tasks and self._idle_event is not None:
-            self._idle_event.set()
+        if not self._tasks:
+            for waiter in self._idle_waiters:
+                waiter.set()
+
+    async def _wait_until_idle(self, seconds: float, idle_event: asyncio.Event) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + seconds
+        while self._tasks:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            idle_event.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(idle_event.wait(), timeout=remaining)
 
     def _task_done(self, task: asyncio.Task[Any]) -> None:
         self._discard_task(task)
@@ -285,22 +297,19 @@ class AsyncRolloutScheduler:
         cancel_timeout = _require_non_negative_finite(cancel_timeout_seconds, "cancel_timeout_seconds")
         self.begin_drain()
         drained_cleanly = True
+        idle_event = asyncio.Event()
+        self._idle_waiters.add(idle_event)
         try:
-            idle_event = asyncio.Event()
-            self._idle_event = idle_event
-            if self._tasks:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(idle_event.wait(), timeout=grace)
+            await self._wait_until_idle(grace, idle_event)
             if self._tasks:
                 drained_cleanly = False
                 self._cancelling = True
                 for task in list(self._tasks):
-                    task.cancel()
-                if self._tasks:
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(idle_event.wait(), timeout=cancel_timeout)
+                    if task.cancelling() == 0:
+                        task.cancel()
+                await self._wait_until_idle(cancel_timeout, idle_event)
         finally:
-            self._idle_event = None
+            self._idle_waiters.discard(idle_event)
             self._closed = True
             await self.close()
         return drained_cleanly
