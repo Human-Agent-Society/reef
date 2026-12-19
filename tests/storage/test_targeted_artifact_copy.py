@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from reef.core.messages import MessageError
-from reef.core.work.data import ARTIFACT_COPY_KIND, ArtifactCopyRequest
+from reef.core.work.data import ARTIFACT_COPY_KIND, ArtifactCopyRequest, check_owner
 from reef.data.worker import ArtifactCopy, copy_scenario_artifacts
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.artifact_items import artifact_copy_key, request_artifact_copy
@@ -162,3 +162,7 @@ def test_artifact_copy_request_normalizes_duplicates_and_http_admission_key() ->
     assert artifact_copy_key("scen", ("a", "b,c")) != artifact_copy_key("scen", ("a,b", "c"))
     multi_digest = artifact_copy_key("scen", ("a", "b")).rsplit(":", 1)[-1]
     assert artifact_copy_key("scen", ("a", "b")) != artifact_copy_key("scen", (multi_digest,))
+    assert artifact_copy_key("scen", ("a1",)) != artifact_copy_key("scen:id:a1")
+    assert artifact_copy_key("scen", ("a", "b")) != artifact_copy_key(f"scen:set:{multi_digest}")
+    with pytest.raises(ValueError):
+        check_owner("scen/id:a1")
