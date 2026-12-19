@@ -340,4 +340,4 @@ def test_a_scenarios_records_and_its_trainers_never_read_its_evaluation_calls(it
     assert item_records.trajectory("math", "e1:0:0:1:0") == ()
     assert item_records.trajectory("math", "call-1") == ("call-1",)
     assert used_records(data, "acme", "code")[1] == () and used_record(data, "acme", "code", call.item_id) is None
-    assert data.scenarios_with_records("acme") == ("math",)
+    assert tuple(data.record_watermarks("acme")) == ("math",)

@@ -27,13 +27,14 @@ from typing import Any
 from reef.core.job_data import TaskFiles
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
+from reef.storage.data.deleted_items import DeletedItems
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
-from reef.storage.data.items import DeletedItem, ItemGroup, ItemKind, ItemNotFoundError, ItemUse, NewItem, StoredItem
+from reef.storage.data.items import ItemGroup, ItemKind, ItemNotFoundError, ItemUse, NewItem, StoredItem
 from reef.storage.data.job_directories import JobDirectories
 from reef.storage.data.metadata import RolloutCallTotals, check_item_id, check_owner, created_metadata, group_value
 from reef.storage.data.queries import MAX_QUERY_LIMIT, check_groups, check_sets
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, StoredSet, held_sets
-from reef.storage.data.task_collections import TaskCollection
+from reef.storage.data.task_collections import TaskCollectionStore
 from reef.storage.data.tasks import FILES_DIGEST_PATTERN, TaskFileStore
 
 logger = logging.getLogger(__name__)
@@ -119,12 +120,11 @@ class DataStore(ABC):
     * ``holding_scenarios(owner, kind, names)`` returns the scenarios that hold one of the sets ``names`` of
       ``kind``, in name order. A write that changes the items of a set wakes them.
     * ``last_use_sequence(owner, scenario)`` returns the sequence of the newest use by ``scenario``, or 0.
-    * ``scenarios_with_records(owner)`` returns each scenario that uses a record item of ``owner``. A durable reader of record items keeps one cursor for each: a
-      ``sequence`` orders the items of one scenario, and it does not order the items of several (RFC #1219).
-    * ``record_watermarks(owner)`` maps each scenario of ``scenarios_with_records(owner)`` to the largest item
+    * ``record_watermarks(owner)`` maps each scenario that uses a record item of ``owner`` to the largest item
       ``sequence`` of the record items that it uses: the ``last_sequence(owner, kind="record", scenario=...)`` of each,
-      in one read. A reader that keeps a cursor for each scenario queries only the scenarios whose watermark is past
-      its cursor (RFC #1842).
+      in one read. A durable reader of record items keeps one cursor for each scenario, because a ``sequence``
+      orders the items of one scenario and not those of several (RFC #1219). It queries only the scenarios whose
+      watermark is past its cursor (RFC #1842).
     * ``update(owner, item_ids, patch)`` applies one JSON merge patch to the metadata of each item, all or none
       (``patched_metadata``). An unknown ID is an ``ItemNotFoundError``. It returns the updated items, without content.
     * ``replace_task(owner, item_id, files)`` gives the task item ``item_id`` new files. ``files`` is a task
@@ -148,21 +148,8 @@ class DataStore(ABC):
       keeps the removed item, with its sequence, metadata and content, as a deleted item of ``owner`` with the time
       of the delete (``DeletedItem``). No read, query, set, group, use or record link has a deleted item. An owner
       has at most one deleted item for each ID: a delete purges the deleted item with the same ID first. A
-      ``create`` can store a new item with the ID of a deleted item.
-    * ``deleted_items(owner, kind, before, limit)`` returns the deleted items of ``owner``, of ``kind`` when it is
-      given, by item sequence newest first: those with ``sequence < before`` when ``before`` is given, at most
-      ``limit``.
-    * ``read_deleted(owner, item_ids)`` returns the deleted item of each ID of ``item_ids`` that has one, each once,
-      in the order given.
-    * ``restore(owner, item_ids)`` makes each deleted item of ``item_ids`` an item again, all or none, and returns
-      the items without content. An item comes back with its sequence, metadata, digest and content, and gets the
-      uses that its metadata gives: its own ``scenarios`` and the holds of its sets. Each use gets a new use
-      sequence, so a trainer reads the item again. An ID without a deleted item is an ``ItemNotFoundError``, and an
-      ID that the owner stores as an item is an ``ItemConflictError``; nothing changes then.
-    * ``purge(owner, item_id)`` removes the deleted item ``item_id`` for good and returns True, or returns False
-      when there is none.
-    * ``purge_deleted(time)`` purges each deleted item, across owners, deleted before ``time``, and returns their
-      number.
+      ``create`` can store a new item with the ID of a deleted item. ``deleted_items`` reads, restores and purges
+      them (``DeletedItems``).
     * ``delete_scenario(owner, scenario)`` removes ``scenario`` from the uses of each item of ``owner``, also from
       the record items that it made, and returns the number of items that named it. It ends the scenario's holds
       of benchmarks too. It also ends the scenario's generation. The archive
@@ -198,14 +185,10 @@ class DataStore(ABC):
     * ``groups(owner, kind, key, before, limit)`` groups the items of ``owner`` and ``kind`` by the string under
       ``key`` in their metadata (``ItemGroup``). It returns the groups whose ``first_sequence`` is below ``before``,
       when given, newest first, at most ``limit``.
-    * ``collections(owner)`` returns the ``TaskCollection`` values of ``owner``, in name order.
-      ``write_collection(owner, collection)`` stores ``collection``, in place of the one with its name if there is one.
-      ``delete_collection(owner, name)`` removes it and returns True, or returns False for an unknown name. No
-      collection operation changes an item. The store keeps each collection as it is given; the service checks that
-      the collections of an owner name each other without a cycle (``reef.control.operations.collections``).
+    * ``task_collections`` keeps the collections of task items of each owner (``TaskCollectionStore``).
     * ``maintain()`` does the store's periodic work: it deletes the job data directories that no job used for their
       time to live (``JobDirectories.delete_unused``), purges the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or
-      earlier (``purge_deleted``), and a subclass can do more, such as moving content into segments. It changes no
+      earlier (``DeletedItems.purge_before``), and a subclass can do more, such as moving content into segments. It changes no
       item. The data service calls it every few minutes.
 
     ``job_directories`` keeps the data directory of each training job (``JobDirectories``).
@@ -358,9 +341,6 @@ class DataStore(ABC):
     def last_use_sequence(self, owner: str, scenario: str) -> int: ...
 
     @abstractmethod
-    def scenarios_with_records(self, owner: str) -> tuple[str, ...]: ...
-
-    @abstractmethod
     def record_watermarks(self, owner: str) -> dict[str, int]: ...
 
     @abstractmethod
@@ -374,23 +354,6 @@ class DataStore(ABC):
 
     @abstractmethod
     def delete(self, owner: str, item_id: str) -> bool: ...
-
-    @abstractmethod
-    def deleted_items(
-        self, owner: str, *, kind: ItemKind | None = None, before: int | None = None, limit: int = MAX_QUERY_LIMIT
-    ) -> tuple[DeletedItem, ...]: ...
-
-    @abstractmethod
-    def read_deleted(self, owner: str, item_ids: Sequence[str]) -> tuple[DeletedItem, ...]: ...
-
-    @abstractmethod
-    def restore(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]: ...
-
-    @abstractmethod
-    def purge(self, owner: str, item_id: str) -> bool: ...
-
-    @abstractmethod
-    def purge_deleted(self, time: float) -> int: ...
 
     @abstractmethod
     def delete_scenario(self, owner: str, scenario: str) -> int: ...
@@ -448,15 +411,6 @@ class DataStore(ABC):
 
     @abstractmethod
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]: ...
-
-    @abstractmethod
-    def collections(self, owner: str) -> tuple[TaskCollection, ...]: ...
-
-    @abstractmethod
-    def write_collection(self, owner: str, collection: TaskCollection) -> None: ...
-
-    @abstractmethod
-    def delete_collection(self, owner: str, name: str) -> bool: ...
 
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:
         """Map each requested benchmark to the IDs of its current task items.
@@ -544,10 +498,14 @@ class DataStore(ABC):
         purge the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or earlier."""
         now = time.time()
         self.job_directories.delete_unused(now - self.job_directories.ttl_seconds)
-        self.purge_deleted(now - DELETED_ITEM_TTL_SECONDS)
+        self.deleted_items.purge_before(now - DELETED_ITEM_TTL_SECONDS)
 
     #: The job data directories of the store.
     job_directories: JobDirectories
+    #: The deleted items of the store.
+    deleted_items: DeletedItems
+    #: The collections of task items of the store.
+    task_collections: TaskCollectionStore
     #: The task file store, which keeps the directory of each task item.
     task_files: TaskFileStore
 

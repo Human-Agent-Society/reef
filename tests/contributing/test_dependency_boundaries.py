@@ -353,8 +353,10 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.tasks",
             "reef.storage.data.training_job",
         ),
+        "reef.storage.data.deleted_items": ("reef.storage.data.items", "reef.storage.data.queries"),
         "reef.storage.data.store": (
             "reef.core",
+            "reef.storage.data.deleted_items",
             "reef.storage.data.item_kinds",
             "reef.storage.data.items",
             "reef.storage.data.job_directories",

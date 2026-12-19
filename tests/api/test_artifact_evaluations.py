@@ -1939,7 +1939,7 @@ def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(tmp_path
             assert replay.status == 202 and (await replay.json())["evaluation_id"] == evaluation["evaluation_id"]
 
             assert dispatcher.data_store.delete("s", "sort")
-            assert dispatcher.data_store.purge("s", "sort")
+            assert dispatcher.data_store.deleted_items.purge("s", "sort")
             first_template = await take(TASK_TEMPLATE_KIND, "add")
             queue.finish(EVALUATIONS_QUEUE, first_template.id, "w", {})
             versions = await client.get(f"{route}/{evaluation['evaluation_id']}", headers=AUTH)

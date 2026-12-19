@@ -25,7 +25,6 @@ from reef.storage.data.sets import (
     existing_set,
     held_sets,
 )
-from reef.storage.data.task_collections import TaskCollection
 from reef.storage.sql.data.database import SQLDataDatabase
 
 #: The name of the lock that serializes the writes of the holds of an owner and of the benchmarks of its items. No
@@ -140,33 +139,6 @@ class ItemSets:
             for benchmark, item_id in connection.execute(statement):
                 found[benchmark].add(item_id)
         return found
-
-    def collections(self, owner: str) -> tuple[TaskCollection, ...]:
-        check_owner(owner)
-        table = self.database.collections_table
-        statement = select(table.c.collection_json).where(table.c.owner == owner).order_by(table.c.name)
-        with self.database.transaction(read_only=True) as connection:
-            return tuple(
-                TaskCollection.from_json(json.loads(value)) for value in connection.execute(statement).scalars()
-            )
-
-    def write_collection(self, owner: str, collection: TaskCollection) -> None:
-        check_owner(owner)
-        table = self.database.collections_table
-        with self.database.transaction() as connection:
-            connection.execute(delete(table).where(table.c.owner == owner, table.c.name == collection.name))
-            connection.execute(
-                insert(table).values(
-                    owner=owner, name=collection.name, collection_json=canonical_json(collection.to_json())
-                )
-            )
-
-    def delete_collection(self, owner: str, name: str) -> bool:
-        check_owner(owner)
-        table = self.database.collections_table
-        with self.database.transaction() as connection:
-            removed = connection.execute(delete(table).where(table.c.owner == owner, table.c.name == name))
-            return removed.rowcount > 0
 
     def set_count(self, connection: Connection, owner: str, kind: str, name: str) -> int:
         """The number of items of ``owner`` in the set ``name`` of ``kind``."""

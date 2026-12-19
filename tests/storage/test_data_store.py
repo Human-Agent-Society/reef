@@ -669,7 +669,7 @@ def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, t
     assert store.benchmark_item_ids("acme", ["full", "lite"]) == {"full": set(), "lite": {"sort"}}
     assert store.delete("acme", "sort")
     assert store.benchmark_item_ids("acme", ["lite"]) == {"lite": set()}
-    assert store.restore("acme", ["sort"])
+    assert store.deleted_items.restore("acme", ["sort"])
     assert store.benchmark_item_ids("acme", ["lite"]) == {"lite": {"sort"}}
     for benchmarks in ("lite", ["lite", "lite"], [""], [1]):
         with pytest.raises(ValueError, match="benchmarks"):
@@ -682,14 +682,14 @@ def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, t
 
 def test_an_owner_stores_replaces_and_removes_its_collections(store):
     coding = TaskCollection("coding", benchmarks=("lite", "full"))
-    store.write_collection("acme", coding)
-    store.write_collection("acme", TaskCollection("all", collections=("coding",), average="benchmark"))
-    assert store.collections("acme") == (TaskCollection("all", (), ("coding",), "benchmark"), coding)
-    assert store.collections("globex") == ()
-    store.write_collection("acme", TaskCollection("coding", benchmarks=("lite",)))
-    assert [collection.benchmarks for collection in store.collections("acme")] == [(), ("lite",)]
-    assert store.delete_collection("acme", "coding") and not store.delete_collection("acme", "coding")
-    assert [collection.name for collection in store.collections("acme")] == ["all"]
+    store.task_collections.write("acme", coding)
+    store.task_collections.write("acme", TaskCollection("all", collections=("coding",), average="benchmark"))
+    assert store.task_collections.read_all("acme") == (TaskCollection("all", (), ("coding",), "benchmark"), coding)
+    assert store.task_collections.read_all("globex") == ()
+    store.task_collections.write("acme", TaskCollection("coding", benchmarks=("lite",)))
+    assert [collection.benchmarks for collection in store.task_collections.read_all("acme")] == [(), ("lite",)]
+    assert store.task_collections.delete("acme", "coding") and not store.task_collections.delete("acme", "coding")
+    assert [collection.name for collection in store.task_collections.read_all("acme")] == ["all"]
 
 
 def test_a_collection_has_its_benchmarks_and_those_of_the_collections_it_names():
@@ -875,7 +875,7 @@ def test_record_links_place_each_call_in_its_trajectory_and_skip_deleted_ancesto
         "coding/retry-2": RecordLink("coding/call-1", entries[2]),
     }
     # A restored ancestor is linked again.
-    store.restore("acme", ["coding/call-2"])
+    store.deleted_items.restore("acme", ["coding/call-2"])
     assert store.record_links("acme", ["coding/call-3", "coding/call-2"]) == {
         "coding/call-2": RecordLink("coding/call-1", entries[2]),
         "coding/call-3": RecordLink("coding/call-2", entries[3]),
@@ -1044,7 +1044,7 @@ def test_removing_a_scenario_drops_all_its_uses_and_keeps_the_items(store):
         (made.item_id, {"review": "train"}),
         ("t1", {"review": "train"}),
     ]
-    assert store.scenarios_with_records("acme") == ("review",)
+    assert tuple(store.record_watermarks("acme")) == ("review",)
     assert store.delete_scenario("acme", "coding") == 0
     assert store.delete_scenario("globex", "review") == 0
 
@@ -1064,13 +1064,13 @@ def test_a_deleted_item_leaves_every_read_until_a_restore_brings_it_back(store):
     assert store.sets("acme", "trajectory_set") == ()
     assert uses_of(store, "coding", kind="trajectory") == uses_of(store, "review", kind="trajectory") == []
     assert store.delete("acme", "t1") is False
-    (deleted,) = store.deleted_items("acme")
+    (deleted,) = store.deleted_items.page("acme")
     assert deleted.item == replace(kept, inserted=False)
     assert started <= deleted.deleted_at <= time.time()
-    assert store.read_deleted("acme", ["t1", "t0", "t1"]) == (deleted,)
-    assert store.deleted_items("globex") == ()
+    assert store.deleted_items.read("acme", ["t1", "t0", "t1"]) == (deleted,)
+    assert store.deleted_items.page("globex") == ()
 
-    (restored,) = store.restore("acme", ["t1"])
+    (restored,) = store.deleted_items.restore("acme", ["t1"])
     assert restored == replace(kept, inserted=False)
     assert store.read("acme", "t1").content["steps"][0]["message"] == "one"
     assert [item.item_id for item in store.query("acme")] == ["t0", "t1"]
@@ -1078,7 +1078,7 @@ def test_a_deleted_item_leaves_every_read_until_a_restore_brings_it_back(store):
     # Each use comes back with a new sequence, so a trainer reads the item again.
     assert uses_of(store, "coding", after=last_use, kind="trajectory") == [("t1", "train", None)]
     assert uses_of(store, "review", kind="trajectory") == [("t1", "train", "week-1")]
-    assert store.deleted_items("acme") == ()
+    assert store.deleted_items.page("acme") == ()
 
 
 def test_a_restore_is_all_or_none_and_refuses_an_id_without_a_deleted_item_or_with_a_stored_item(store):
@@ -1086,19 +1086,19 @@ def test_a_restore_is_all_or_none_and_refuses_an_id_without_a_deleted_item_or_wi
     store.delete("acme", "t1")
     store.delete("acme", "t2")
     with pytest.raises(ItemNotFoundError, match="no deleted item 'gone'"):
-        store.restore("acme", ["t1", "gone"])
+        store.deleted_items.restore("acme", ["t1", "gone"])
     with pytest.raises(ItemNotFoundError):
-        store.restore("globex", ["t1"])
+        store.deleted_items.restore("globex", ["t1"])
     # A create can use the ID of a deleted item, and the deleted item cannot come back then.
     store.create("acme", [trajectory("t2", "new")])
     with pytest.raises(ItemConflictError, match="'t2'"):
-        store.restore("acme", ["t1", "t2"])
+        store.deleted_items.restore("acme", ["t1", "t2"])
     assert store.read("acme", "t1") is None
-    assert [deleted.item.item_id for deleted in store.deleted_items("acme")] == ["t2", "t1"]
+    assert [deleted.item.item_id for deleted in store.deleted_items.page("acme")] == ["t2", "t1"]
     # A second delete of an ID keeps only the newer deleted item.
     store.delete("acme", "t2")
-    assert [deleted.item.item_id for deleted in store.deleted_items("acme")] == ["t2", "t1"]
-    store.restore("acme", ["t2"])
+    assert [deleted.item.item_id for deleted in store.deleted_items.page("acme")] == ["t2", "t1"]
+    store.deleted_items.restore("acme", ["t2"])
     assert store.read("acme", "t2").content["steps"][0]["message"] == "new"
 
 
@@ -1107,43 +1107,43 @@ def test_deleted_items_page_newest_first_by_kind(store):
     store.create("acme", [trajectory("t1"), made, trajectory("t2"), trajectory("t3")])
     for item_id in ("t2", made.item_id, "t1", "t3"):
         store.delete("acme", item_id)
-    listed = store.deleted_items("acme")
+    listed = store.deleted_items.page("acme")
     assert [deleted.item.item_id for deleted in listed] == ["t3", "t2", made.item_id, "t1"]
     assert all(isinstance(deleted, DeletedItem) and deleted.item.content is None for deleted in listed)
-    assert [deleted.item.item_id for deleted in store.deleted_items("acme", kind="record")] == [made.item_id]
-    page = store.deleted_items("acme", kind="trajectory", limit=2)
+    assert [deleted.item.item_id for deleted in store.deleted_items.page("acme", kind="record")] == [made.item_id]
+    page = store.deleted_items.page("acme", kind="trajectory", limit=2)
     assert [deleted.item.item_id for deleted in page] == ["t3", "t2"]
-    after = store.deleted_items("acme", kind="trajectory", before=page[-1].item.sequence)
+    after = store.deleted_items.page("acme", kind="trajectory", before=page[-1].item.sequence)
     assert [deleted.item.item_id for deleted in after] == ["t1"]
     for arguments in ({"kind": "note"}, {"before": 0}, {"limit": 0}, {"limit": 1001}):
         with pytest.raises(ValueError):
-            store.deleted_items("acme", **arguments)
+            store.deleted_items.page("acme", **arguments)
 
 
 def test_a_purge_ends_a_deleted_item_and_maintain_purges_the_old_ones(store, monkeypatch):
     store.create("acme", [trajectory("t1"), trajectory("t2"), trajectory("t3")])
     for item_id in ("t1", "t2", "t3"):
         store.delete("acme", item_id)
-    assert store.purge("acme", "t1") is True
-    assert store.purge("acme", "t1") is False
-    assert store.purge("globex", "t2") is False
+    assert store.deleted_items.purge("acme", "t1") is True
+    assert store.deleted_items.purge("acme", "t1") is False
+    assert store.deleted_items.purge("globex", "t2") is False
     with pytest.raises(ItemNotFoundError):
-        store.restore("acme", ["t1"])
-    assert store.purge_deleted(time.time() - 3600) == 0
+        store.deleted_items.restore("acme", ["t1"])
+    assert store.deleted_items.purge_before(time.time() - 3600) == 0
     store.maintain()
-    assert [deleted.item.item_id for deleted in store.deleted_items("acme")] == ["t3", "t2"]
+    assert [deleted.item.item_id for deleted in store.deleted_items.page("acme")] == ["t3", "t2"]
     monkeypatch.setattr(data_module, "DELETED_ITEM_TTL_SECONDS", -1.0)
     store.maintain()
-    assert store.deleted_items("acme") == ()
+    assert store.deleted_items.page("acme") == ()
 
 
 def test_the_archive_of_a_scenario_removes_it_from_deleted_items(store):
     store.create("acme", [trajectory("t1", scenarios={"coding": "train", "review": "train"})])
     store.delete("acme", "t1")
     assert store.delete_scenario("acme", "coding") == 0
-    (deleted,) = store.deleted_items("acme")
+    (deleted,) = store.deleted_items.page("acme")
     assert deleted.item.scenarios == {"review": "train"}
-    store.restore("acme", ["t1"])
+    store.deleted_items.restore("acme", ["t1"])
     assert uses_of(store, "coding", kind="trajectory") == []
     assert uses_of(store, "review", kind="trajectory") == [("t1", "train", None)]
 
@@ -1211,16 +1211,6 @@ def test_pruning_deletes_the_oldest_record_items_and_counts_the_loss(store):
     assert node_counts(store)[0] == 0
 
 
-def test_the_store_lists_the_scenarios_with_record_items(store):
-    assert store.scenarios_with_records("acme") == ()
-    store.create("acme", calls(1))
-    store.create("acme", [NewItem("t", ATIF, {"kind": "trajectory", "scenarios": {"other": "train"}})])
-    assert store.scenarios_with_records("acme") == ("coding",)
-    store.update("acme", ["coding/call-1"], {"scenarios": {"reader": "train"}})
-    assert store.scenarios_with_records("acme") == ("coding", "reader")
-    assert store.scenarios_with_records("globex") == ()
-
-
 def test_the_record_watermarks_are_the_last_record_sequence_of_each_scenario(store):
     assert store.record_watermarks("acme") == {}
     first, second = store.create("acme", calls(1, 2))
@@ -1231,8 +1221,7 @@ def test_the_record_watermarks_are_the_last_record_sequence_of_each_scenario(sto
     watermarks = store.record_watermarks("acme")
     assert watermarks == {"coding": second.sequence, "reader": first.sequence}
     assert watermarks == {
-        scenario: store.last_sequence("acme", kind="record", scenario=scenario)
-        for scenario in store.scenarios_with_records("acme")
+        scenario: store.last_sequence("acme", kind="record", scenario=scenario) for scenario in watermarks
     }
     assert store.query("acme", kind="record", scenario="reader", after=watermarks["reader"]) == ()
     assert store.record_watermarks("globex") == {}
@@ -1383,7 +1372,7 @@ def test_a_parent_released_after_the_read_is_no_parent(postgres_config, tmp_path
             found = candidates(self, connection, new_nodes)
             # Another writer releases the node of call-1 between this read and the write.
             other.delete("acme", "coding/call-1")
-            other.purge("acme", "coding/call-1")
+            other.deleted_items.purge("acme", "coding/call-1")
             return found
 
         monkeypatch.setattr(TrajectoryNodes, "candidates", read_then_release)
@@ -1415,14 +1404,14 @@ def test_an_owner_keeps_a_node_while_a_record_item_needs_its_messages(open_durab
         # A deleted record keeps its node until the purge.
         store.delete("acme", "coding/call-3")
         assert node_counts(store) == (3 + 1, 2 + 2 + 1 + 1)
-        assert store.purge("acme", "coding/call-3")
+        assert store.deleted_items.purge("acme", "coding/call-3")
         assert node_counts(store) == (2 + 1, 2 + 1 + 1)
         # call-2 continues call-1, so call-1's node stays while call-2 is stored.
         store.delete("acme", "coding/call-1")
-        store.purge("acme", "coding/call-1")
+        store.deleted_items.purge("acme", "coding/call-1")
         assert store.read("acme", "coding/call-2").content == calls(2)[0].content
         store.delete("acme", "coding/call-2")
-        store.purge("acme", "coding/call-2")
+        store.deleted_items.purge("acme", "coding/call-2")
         assert node_counts(store) == (1, 1)
 
 
@@ -1813,7 +1802,7 @@ def test_the_store_adds_up_the_calls_of_each_rollout_as_they_are_written(store):
     assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0)]) == {
         (1, 0): totals((1, "agent", 2, 1, 3, 2), (1, "verifier", 1, 0, 7, 0))
     }, "a deleted call leaves its totals, and an attempt without a call has none"
-    store.restore("acme", [first[2].item_id])
+    store.deleted_items.restore("acme", [first[2].item_id])
     assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0)]) == {(1, 0): rollout_one}
 
 
@@ -1833,7 +1822,7 @@ def test_a_store_counts_the_calls_that_it_kept_before_it_kept_their_totals(open_
         later = rollout_call(1, 1, 3)
         store.create("acme", [later])
         assert not store.call_totals.fill_call_totals(0.0), "a fill stops after a page when its time is up"
-        assert store.delete("acme", later.item_id) and store.restore("acme", [later.item_id])
+        assert store.delete("acme", later.item_id) and store.deleted_items.restore("acme", [later.item_id])
         assert store.call_totals.fill_call_totals(60.0)
         assert store.rollout_call_totals("acme", "coding", "e1", None) == {
             (1, 0): totals((1, "agent", 4, 0, 12, 8)),
