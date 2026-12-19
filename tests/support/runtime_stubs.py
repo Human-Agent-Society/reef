@@ -304,11 +304,12 @@ class StubInferenceRuntime(InferenceRuntime):
 class StubFacts(TrainingBackendFacts):
     """The facts of the test component ``component``: each member answers from the component itself.
 
-    ``job_defaults`` is the component's, as a backend's facts and its component state the same defaults.
-    ``default_start`` is ``component.stub_default_start()``, ``check_root_start`` raises exactly when
-    ``component.root_start`` raises, and ``check_import_start`` exactly when ``component.import_start`` raises.
-    A test gives the value to ``LiveObjects.training_facts`` beside the component, as a deployment's assembly
-    gives the facts of the backend's configuration.
+    The data members are the component's when the value is made. ``job_defaults`` is the component's, as a
+    backend's facts and its component state the same defaults. ``default_start`` is
+    ``component.stub_default_start()``, ``check_root_start`` raises exactly when ``component.root_start`` raises,
+    and ``check_import_start`` exactly when ``component.import_start`` raises. A test gives the value to
+    ``LiveObjects.training_facts`` beside the component, as a deployment's assembly gives the facts of the
+    backend's configuration.
     """
 
     def __init__(self, component: StubTrainingComponent, spec: ComponentSpec | None = None) -> None:
@@ -316,26 +317,17 @@ class StubFacts(TrainingBackendFacts):
             raise TypeError("StubFacts states the facts of a StubTrainingComponent")
         self.component = component
         self.spec = ComponentSpec() if spec is None else spec
+        self.name = component.name
+        self.artifact_format = component.artifact_format
+        self.shares_scenarios = component.shares_scenarios
+        self.concurrent_jobs = component.concurrent_jobs
+        self.algorithm_backend = component.algorithm_backend
+        self.builtin_algorithms = component.builtin_algorithms
+        self.start_files = component.start_files
 
     def component_spec(self) -> ComponentSpec:
         """The component that ``spec`` declares; the default declares none of its parts."""
         return self.spec
-
-    @property
-    def name(self) -> str:
-        return self.component.name
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return self.component.artifact_format
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return self.component.shares_scenarios
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return self.component.concurrent_jobs
 
     @property
     def default_start_inputs(self) -> Mapping[str, str]:
@@ -349,18 +341,6 @@ class StubFacts(TrainingBackendFacts):
 
     def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
         return self.component.job_defaults(kind)
-
-    @property
-    def algorithm_backend(self) -> str | None:
-        return self.component.algorithm_backend
-
-    @property
-    def builtin_algorithms(self) -> frozenset[str] | None:
-        return self.component.builtin_algorithms
-
-    @property
-    def start_files(self) -> tuple[str, ...] | None:
-        return self.component.start_files
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         self.component.root_start(root)
@@ -377,32 +357,18 @@ class DeclaredFacts(TrainingBackendFacts):
     scenario's recipe trains nothing. The default start is ``start``; every root and import passes the checks.
     """
 
+    artifact_format = None
+    shares_scenarios = True
+    concurrent_jobs = False
+    builtin_algorithms = frozenset()
+    start_files = None
+
     def __init__(
         self, spec: ComponentSpec | None = None, start: DefaultStart | None = None, *, name: str = "declared"
     ) -> None:
         self.spec = ComponentSpec() if spec is None else spec
         self.start = DefaultStart() if start is None else start
-        self.backend_name = name
-
-    @property
-    def name(self) -> str:
-        return self.backend_name
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return None
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return True
-
-    @property
-    def builtin_algorithms(self) -> frozenset[str]:
-        return frozenset()
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return False
+        self.name = name
 
     @property
     def default_start_inputs(self) -> Mapping[str, str]:
@@ -416,10 +382,6 @@ class DeclaredFacts(TrainingBackendFacts):
 
     def component_spec(self) -> ComponentSpec:
         return self.spec
-
-    @property
-    def start_files(self) -> None:
-        return None
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         return None

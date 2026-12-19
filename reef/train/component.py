@@ -180,12 +180,38 @@ class TrainingBackendFacts(ABC):
     (``TrainingComponentFactory.facts``). Making a value starts no process, opens no connection and imports no
     training framework or service SDK. Each concrete type checks its fields when a value is made.
 
+    Data: a concrete type sets each of the members below to a value of its annotated type and of the domain that
+    the list states. It sets a member as a class attribute when all its values have the same one. When its
+    settings decide a member, it sets the member when a value is made. ``check_data`` checks these members where a
+    value enters Reef.
+
+    - ``name``: the non-empty backend name that jobs for the component carry.
+    - ``artifact_format``: the weight files that each saved checkpoint's snapshot holds, or None when an engine
+      loads none.
+    - ``shares_scenarios``: whether jobs of several scenarios can run on the component.
+    - ``concurrent_jobs``: whether several jobs of one scenario can run at the same time.
+    - ``builtin_algorithms``: the names of the backend's built-in algorithms, or None. Each name is non-empty and
+      has no ``:``. A job's ``objective`` can give each name. A job names any other algorithm by the
+      ``package.module:Name`` reference of its class, which the backend imports when it checks the job. A backend
+      that runs no weight algorithm states an empty set. None is for a backend whose names depend on each job and
+      that checks a job's ``objective`` only when it admits the job, such as a backend whose jobs each name their
+      own training image. There is no default: a default would refuse every name, such as ``sft``, of a backend
+      that forgot to state them.
+    - ``start_files``: the non-empty paths, relative to the trainer's component of a snapshot, of the only files
+      that ``check_root_start`` and ``check_import_start`` read; None when they read the whole component. An empty
+      tuple means that the checks read no file. A named file that the component does not have is missing from the
+      directory, as it would be from a whole copy.
+    - ``algorithm_backend``: the non-empty ``WeightAlgorithm.backend`` key of the algorithm classes that the
+      backend runs, or None, the default, for a backend that runs only its built-in algorithms.
+    - ``trains_scenario_models``: whether the backend trains each scenario from the model that the scenario names
+      (``model_start``). False, the default: every scenario starts from the model of the backend's configuration.
+
     Relation to the component: let ``component`` be the backend's ``TrainingComponent`` of the same settings. Then
     ``name``, ``artifact_format``, ``shares_scenarios`` and ``concurrent_jobs`` equal the component's,
     ``parameters_schema(kind)`` equals ``component.parameters_schema(kind)``, ``check_root_start(root)`` raises
     exactly when ``component.root_start(root)`` raises, and ``check_import_start(artifact_dir)`` exactly when
-    ``component.import_start(artifact_dir)`` raises, each with the same message. ``builtin_algorithms``, when it is
-    not None, holds exactly the names, without ``:``, that the component resolves as a job's ``objective``
+    ``component.import_start(artifact_dir)`` raises, each with the same message. ``builtin_algorithms``, when it
+    is not None, holds exactly the names that the component resolves as a job's ``objective``
     (``reef.train.objectives.resolve_algorithm``). The component holds a value and answers these members from it,
     and the facts read the built-in names from the table that the component resolves them with, so the two cannot
     differ. Only the facts state the default start: the component has no ``default_start`` and no
@@ -195,37 +221,76 @@ class TrainingBackendFacts(ABC):
 
     A member reads at most the settings, the files that a caller hands it (``check_root_start`` reads the root
     snapshot's files), and local paths that the settings name. ``check_root_start`` and ``check_import_start``
-    read no file of a start but those that ``start_files`` names, so control fetches only those. No member writes a file, calls the backend's service
-    or needs a running component. What needs one stays on ``TrainingComponent`` and runs in the training service:
-    the start of a job (``root_start``, ``import_start``), ``check_remote_artifact``, ``check_task_jobs``,
-    ``check_job``, ``changed_parts`` and the jobs themselves.
+    read no file of a start but those that ``start_files`` names, so control fetches only those. No member writes
+    a file, calls the backend's service or needs a running component. What needs one stays on
+    ``TrainingComponent`` and runs in the training service: the start of a job (``root_start``, ``import_start``),
+    ``check_remote_artifact``, ``check_task_jobs``, ``check_job``, ``changed_parts`` and the jobs themselves.
 
     Purpose: control builds no training component. The scenario factory writes the root snapshot of a new scenario
     from ``default_start`` and checks an item root with ``check_root_start`` (``reef.control.scenario.live_objects``).
     Control's view of the jobs queue (``reef.train.service.worker.JobQueueComponent``) answers a trainer from the facts
-    and asks the training service for the rest. The inference service reads ``artifact_format``.
+    and asks the training service for the rest. The inference service reads ``artifact_format``. Control refuses a
+    recipe whose jobs name an algorithm by a name that is not in ``builtin_algorithms`` when it mounts the recipe
+    (``reef.control.scenario.live_objects.check_recipe_objects``); with None it checks no name at mount. Control
+    gives each job of a weight recipe the reference of the recipe's class of the ``algorithm_backend`` key as its
+    ``objective`` (``WeightTrainingRecipe.parameters_by_kind``), and refuses a recipe that has no such class. Control
+    makes local only the ``start_files`` of a start before it calls the two checks (``ScenarioRoot.files``,
+    ``reef.train.service.worker.JobQueueComponent``), so a check of weights fetches no weight file.
     """
 
-    @property
-    @abstractmethod
-    def name(self) -> str:
-        """The backend name that jobs for the component carry (``TrainingComponent.name``)."""
+    name: str
+    artifact_format: ArtifactFormat | None
+    shares_scenarios: bool
+    concurrent_jobs: bool
+    builtin_algorithms: frozenset[str] | None
+    start_files: tuple[str, ...] | None
+    algorithm_backend: str | None = None
+    trains_scenario_models: bool = False
 
-    @property
-    @abstractmethod
-    def artifact_format(self) -> ArtifactFormat | None:
-        """The weight files that each saved checkpoint's snapshot holds, or None when an engine loads none
-        (``TrainingComponent.artifact_format``)."""
+    def check_data(self) -> None:
+        """Raise ``TypeError`` naming the type and the member when a data member is missing or outside its domain.
 
-    @property
-    @abstractmethod
-    def shares_scenarios(self) -> bool:
-        """Whether jobs of several scenarios can run on the component (``TrainingComponent.shares_scenarios``)."""
-
-    @property
-    @abstractmethod
-    def concurrent_jobs(self) -> bool:
-        """Whether several jobs of one scenario can run at the same time (``TrainingComponent.concurrent_jobs``)."""
+        Every place where a value enters Reef calls it: ``training_backend_facts``, ``LiveObjects``,
+        ``TrainingArtifactLayout`` and ``JobQueueComponent``. A missing member then fails there, not when a
+        caller first reads it.
+        """
+        owner = type(self).__name__
+        try:
+            name, artifact_format, builtin_algorithms, start_files, algorithm_backend = (
+                self.name,
+                self.artifact_format,
+                self.builtin_algorithms,
+                self.start_files,
+                self.algorithm_backend,
+            )
+            flags = {
+                "shares_scenarios": self.shares_scenarios,
+                "concurrent_jobs": self.concurrent_jobs,
+                "trains_scenario_models": self.trains_scenario_models,
+            }
+        except AttributeError as exc:
+            raise TypeError(f"{owner} sets no data member {exc.name}") from exc
+        if not isinstance(name, str) or not name:
+            raise TypeError(f"{owner}.name must be a non-empty string, got {name!r}")
+        if artifact_format is not None and not isinstance(artifact_format, ArtifactFormat):
+            raise TypeError(f"{owner}.artifact_format must be an ArtifactFormat or None, got {artifact_format!r}")
+        for flag, value in flags.items():
+            if not isinstance(value, bool):
+                raise TypeError(f"{owner}.{flag} must be a bool, got {value!r}")
+        if builtin_algorithms is not None and (
+            not isinstance(builtin_algorithms, frozenset)
+            or not all(isinstance(each, str) and each and ":" not in each for each in builtin_algorithms)
+        ):
+            raise TypeError(
+                f"{owner}.builtin_algorithms must be None or a frozenset of non-empty names without ':', "
+                f"got {builtin_algorithms!r}"
+            )
+        if start_files is not None and (
+            not isinstance(start_files, tuple) or not all(isinstance(path, str) and path for path in start_files)
+        ):
+            raise TypeError(f"{owner}.start_files must be None or a tuple of non-empty paths, got {start_files!r}")
+        if algorithm_backend is not None and (not isinstance(algorithm_backend, str) or not algorithm_backend):
+            raise TypeError(f"{owner}.algorithm_backend must be None or a non-empty string, got {algorithm_backend!r}")
 
     @property
     @abstractmethod
@@ -245,14 +310,6 @@ class TrainingBackendFacts(ABC):
         (``reef.artifact.sources.REFERENCE_FILE``), and no weight file. The backend's component starts a
         scenario's first job from a root that holds these files (``TrainingComponent.root_start``).
         """
-
-    @property
-    def trains_scenario_models(self) -> bool:
-        """Whether the backend trains each scenario from the model that the scenario names (``model_start``).
-
-        False, the default: every scenario starts from the model of the backend's configuration.
-        """
-        return False
 
     def model_start(self, model: str) -> DefaultStart:
         """The default start of a scenario that names ``model``: as ``default_start``, with ``model`` in place of
@@ -295,45 +352,6 @@ class TrainingBackendFacts(ABC):
         of the job's ID (``JobLoop.job_id``).
         """
         return {}
-
-    @property
-    def algorithm_backend(self) -> str | None:
-        """The ``WeightAlgorithm.backend`` key of the algorithm classes that the backend runs, or None for a backend
-        that runs only its built-in algorithms. The default is None.
-
-        Purpose: a weight recipe names the class of its algorithm for each backend. Control gives each job the
-        reference of the class of this key as its ``objective`` (``WeightTrainingRecipe.parameters_by_kind``), and
-        refuses a recipe that has no such class (``reef.control.scenario.live_objects.check_recipe_objects``). A
-        recipe that names its algorithm by a name needs it in ``builtin_algorithms``.
-        """
-        return None
-
-    @property
-    @abstractmethod
-    def builtin_algorithms(self) -> frozenset[str] | None:
-        """The names of the backend's built-in algorithms: each name, without ``:``, that a job's ``objective`` can
-        give; or None for a backend whose names depend on each job and that checks a job's ``objective`` only when it
-        admits the job, such as a backend whose jobs each name their own training image. A job names any other
-        algorithm by the ``package.module:Name`` reference of its class, which the backend imports when it checks
-        the job. A backend that runs no weight algorithm states an empty set.
-
-        Purpose: control refuses a recipe whose jobs name another algorithm by a name when it mounts the recipe
-        (``reef.control.scenario.live_objects.check_recipe_objects``), so the error comes before any job uses data.
-        With None, control checks no name at mount. Every backend states its names, or None: a default would refuse
-        every name, such as ``sft``, of a backend that forgot to state them.
-        """
-
-    @property
-    @abstractmethod
-    def start_files(self) -> tuple[str, ...] | None:
-        """The paths, relative to the trainer's component of a snapshot, of the only files that
-        ``check_root_start`` and ``check_import_start`` read; None when they read the whole component.
-
-        Control makes local only these files of a start before it calls the two checks
-        (``ScenarioRoot.files``, ``reef.train.service.worker.JobQueueComponent``), so a check of weights fetches no
-        weight file. A named file that the component does not have is missing from the directory, as it would be
-        from a whole copy. An empty tuple means that the checks read no file.
-        """
 
     @abstractmethod
     def check_root_start(self, root: ScenarioRoot) -> None:
@@ -640,6 +658,7 @@ class TrainingArtifactLayout(ArtifactLayout):
     def __post_init__(self) -> None:
         if not isinstance(self.facts, TrainingBackendFacts):
             raise TypeError(f"facts must be TrainingBackendFacts, got {type(self.facts).__name__}")
+        self.facts.check_data()
         if self.remote is not None and not isinstance(self.remote, TrainingComponent):
             raise TypeError(f"remote must be a TrainingComponent or None, got {type(self.remote).__name__}")
 
@@ -707,6 +726,7 @@ def training_backend_facts(
     facts = factory.facts(factory.parse_config(config, values), model_path, values)
     if not isinstance(facts, TrainingBackendFacts):
         raise TypeError(f"training component type {reference!r} must state TrainingBackendFacts")
+    facts.check_data()
     return facts
 
 

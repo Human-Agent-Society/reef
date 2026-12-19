@@ -17,7 +17,6 @@ from reef.artifact.files import ArtifactFiles
 from reef.artifact.repository import DefaultStart
 from reef.core.errors import ConfigError
 from reef.core.values import JsonValue
-from reef.core.weight_layout import ArtifactFormat
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
 from reef.harness.sync import HarnessFiles, HarnessLayout
@@ -38,11 +37,13 @@ class HarnessFacts(TrainingBackendFacts):
 
     The members are those of ``TrainingBackendFacts``. A snapshot is a tree, so ``artifact_format`` is None. The
     component keeps the state of each scenario component apart, so scenarios share it; the jobs of one scenario
-    run one at a time. The backend declares no parameters schema. ``check_tree(tree)`` raises ``ValueError`` for a
-    tree that fails the adapter's validation; ``tree_in(directory)`` is the checked tree of the snapshot in
-    ``directory``, its text files without the repository's own files (``TextFileTree``). ``default_start`` is
-    the empty tree: the seed tree belongs to the recipe, and a scenario starts from the recipe's
-    (``HarnessEvolutionRecipe.default_start``). ``check_root_start`` and
+    run one at a time. The backend runs no weight algorithm, so ``builtin_algorithms`` is empty: its methods are
+    ``BUILTIN_METHODS``, which a harness recipe checks when it loads. The checks read the whole tree, which is
+    text, so ``start_files`` is None. The backend declares no parameters schema. ``check_tree(tree)`` raises
+    ``ValueError`` for a tree that fails the adapter's validation; ``tree_in(directory)`` is the checked tree of
+    the snapshot in ``directory``, its text files without the repository's own files (``TextFileTree``).
+    ``default_start`` is the empty tree: the seed tree belongs to the recipe, and a scenario starts from the
+    recipe's (``HarnessEvolutionRecipe.default_start``). ``check_root_start`` and
     ``check_import_start`` accept files that are a tree that passes ``check_tree``. ``check_artifact`` accepts
     files that decode as such a tree, with nothing left to check on a service.
 
@@ -51,6 +52,13 @@ class HarnessFacts(TrainingBackendFacts):
     """
 
     descriptor: AdapterDescriptor
+
+    name = HARNESS_COMPONENT
+    artifact_format = None
+    shares_scenarios = True
+    concurrent_jobs = False
+    builtin_algorithms = frozenset()
+    start_files = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.descriptor, AdapterDescriptor):
@@ -65,22 +73,6 @@ class HarnessFacts(TrainingBackendFacts):
         except DescriptorError as exc:
             raise ConfigError(str(exc)) from exc
         return cls(descriptor)
-
-    @property
-    def name(self) -> str:
-        return HARNESS_COMPONENT
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return None
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return True
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return False
 
     @property
     def default_start_inputs(self) -> Mapping[str, str]:
@@ -111,17 +103,6 @@ class HarnessFacts(TrainingBackendFacts):
         tree = HarnessTree(dict(TextFileTree().read_files(Artifact.local(directory)) or {}))
         self.check_tree(tree)
         return tree
-
-    @property
-    def builtin_algorithms(self) -> frozenset[str]:
-        """Empty: the harness backend runs no weight algorithm. Its methods are ``BUILTIN_METHODS``, which a harness
-        recipe checks when it loads."""
-        return frozenset()
-
-    @property
-    def start_files(self) -> None:
-        """None: the checks read the whole harness tree, which is text."""
-        return None
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         self.tree_in(root.local_directory())

@@ -503,9 +503,7 @@ def test_a_provider_deployment_without_a_model_creates_only_scenarios_that_name_
 class ModelFacts(StubFacts):
     """The facts of a stub backend that trains each scenario from the model that the scenario names."""
 
-    @property
-    def trains_scenario_models(self) -> bool:
-        return True
+    trains_scenario_models = True
 
     def model_start(self, model: str) -> DefaultStart:
         return DefaultStart(inputs={**self.default_start_inputs, MODEL_INPUT: model})

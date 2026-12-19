@@ -137,6 +137,8 @@ class LiveObjects:
                 raise TypeError(f"{name}_component must be a TrainingComponent, got {type(component).__name__}")
             if facts is not None and not isinstance(facts, TrainingBackendFacts):
                 raise TypeError(f"{name}_facts must be TrainingBackendFacts, got {type(facts).__name__}")
+            if facts is not None:
+                facts.check_data()
             if component is None:
                 continue
             if facts is None:

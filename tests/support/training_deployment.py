@@ -85,21 +85,13 @@ class LocalDeployment(InProcessTrainingDeployment):
 class LocalFacts(TrainingBackendFacts):
     """The facts of ``LocalRuntime``, which are those of a ``StubTrainingComponent`` with its defaults."""
 
-    @property
-    def name(self):
-        return "stub"
-
-    @property
-    def artifact_format(self):
-        return FULL_WEIGHTS
-
-    @property
-    def shares_scenarios(self):
-        return False
-
-    @property
-    def concurrent_jobs(self):
-        return False
+    name = "stub"
+    artifact_format = FULL_WEIGHTS
+    shares_scenarios = False
+    concurrent_jobs = False
+    algorithm_backend = "slime"
+    builtin_algorithms = frozenset(SLIME_ALGORITHMS)
+    start_files = ()
 
     @property
     def default_start_inputs(self):
@@ -110,18 +102,6 @@ class LocalFacts(TrainingBackendFacts):
 
     def parameters_schema(self, kind):
         return None
-
-    @property
-    def algorithm_backend(self):
-        return "slime"
-
-    @property
-    def builtin_algorithms(self):
-        return frozenset(SLIME_ALGORITHMS)
-
-    @property
-    def start_files(self):
-        return ()
 
     def check_root_start(self, root):
         return None

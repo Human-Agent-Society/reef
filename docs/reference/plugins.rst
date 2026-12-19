@@ -274,8 +274,10 @@ Import from ``reef.plugins.recipe_host``.
   Abstract: ``start``.
 - ``ProcessHost``: A host that runs each recipe in a process of its own, which it reaches through a ``RecipeConnection``.
   Abstract: ``connect``.
+  Data to set: ``timeout_seconds``.
 - ``RecipeConnection``: The duplex stream to one recipe: the frames that control reads (``reader``) and writes (``writer``).
   Abstract: ``alive``, ``close``.
+  Data to set: ``reader``, ``writer``.
 - ``RecipeSources``: The recipe sources of a deployment, each by its digest (``source_digest``).
   Abstract: ``contains``, ``from_config``, ``get``, ``put``.
 
@@ -413,7 +415,8 @@ Import from ``reef.plugins.training_backend``.
 - ``TrainingComponentFactory``: Build the training component that a training deployment's component config describes.
   Abstract: ``__call__``, ``facts``.
 - ``TrainingBackendFacts``: What a training backend states about itself from its configuration alone, without a training component.
-  Abstract: ``artifact_format``, ``builtin_algorithms``, ``check_import_start``, ``check_root_start``, ``concurrent_jobs``, ``default_start``, ``default_start_inputs``, ``name``, ``parameters_schema``, ``shares_scenarios``, ``start_files``.
+  Abstract: ``check_import_start``, ``check_root_start``, ``default_start``, ``default_start_inputs``, ``parameters_schema``.
+  Data to set: ``name``, ``artifact_format``, ``shares_scenarios``, ``concurrent_jobs``, ``builtin_algorithms``, ``start_files``.
 - ``TrainingDeployment``: Lightweight integration definition; preparation never allocates model resources.
   Abstract: ``component_config``, ``prepare``.
 

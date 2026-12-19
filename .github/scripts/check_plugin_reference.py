@@ -12,6 +12,7 @@ the docstring of a class that it lists. Without ``--write`` the script checks th
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import importlib
 import inspect
 import pkgutil
@@ -125,9 +126,18 @@ def render() -> str:
         for base in by_role["bases"]:
             value = getattr(module, base)
             methods = sorted(value.__abstractmethods__)
+            # A data member that the base annotates without a value: a subclass sets it. A dataclass takes its
+            # fields in its constructor instead.
+            data = (
+                []
+                if dataclasses.is_dataclass(value)
+                else [name for name in inspect.get_annotations(value) if name not in vars(value)]
+            )
             lines.append(f"- ``{base}``: {summary(value)}")
             if methods:
                 lines.append(f"  Abstract: {', '.join(f'``{method}``' for method in methods)}.")
+            if data:
+                lines.append(f"  Data to set: {', '.join(f'``{name}``' for name in data)}.")
         lines.append("")
         for heading, role in (
             ("Built-in classes to build on or to select", "builtins"),

@@ -276,6 +276,71 @@ def test_every_factory_states_its_facts_and_stating_them_builds_no_component(tmp
         training_backend_facts({"type": LOCAL_FACTORY}, model_path="m", environ={})
 
 
+class DataFacts(TrainingBackendFacts):
+    """Facts that set every data member and answer no start: a test changes one member at a time."""
+
+    name = "data"
+    artifact_format = None
+    shares_scenarios = False
+    concurrent_jobs = False
+    builtin_algorithms = frozenset({"sft"})
+    start_files = None
+
+    @property
+    def default_start_inputs(self):
+        return {}
+
+    def default_start(self):
+        raise NotImplementedError
+
+    def parameters_schema(self, kind):
+        return None
+
+    def check_root_start(self, root):
+        return None
+
+    def check_import_start(self, artifact_dir):
+        return None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("member", "value", "message"),
+    [
+        ("shares_scenarios", "yes", "Broken.shares_scenarios must be a bool"),
+        ("builtin_algorithms", frozenset({"pkg:Name"}), "Broken.builtin_algorithms must be None or a frozenset"),
+        ("name", "", "Broken.name must be a non-empty string"),
+        ("artifact_format", "full", "Broken.artifact_format must be an ArtifactFormat"),
+        ("start_files", ["a"], "Broken.start_files must be None or a tuple"),
+        ("algorithm_backend", "", "Broken.algorithm_backend must be None or a non-empty string"),
+    ],
+)
+def test_facts_whose_data_member_is_outside_its_domain_are_refused_where_they_enter(member, value, message):
+    DataFacts().check_data()
+    broken = type("Broken", (DataFacts,), {member: value})
+    with pytest.raises(TypeError, match=message):
+        TrainingArtifactLayout(broken())
+
+
+@pytest.mark.unit
+def test_facts_that_miss_a_data_member_are_refused_where_they_enter():
+    class Broken(TrainingBackendFacts):
+        # Every member but builtin_algorithms, which has no default.
+        name = "broken"
+        artifact_format = None
+        shares_scenarios = False
+        concurrent_jobs = False
+        start_files = None
+        default_start_inputs = DataFacts.default_start_inputs
+        default_start = DataFacts.default_start
+        parameters_schema = DataFacts.parameters_schema
+        check_root_start = DataFacts.check_root_start
+        check_import_start = DataFacts.check_import_start
+
+    with pytest.raises(TypeError, match="Broken sets no data member builtin_algorithms"):
+        TrainingArtifactLayout(Broken())
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "metrics",

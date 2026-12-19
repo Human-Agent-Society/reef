@@ -157,9 +157,7 @@ def job(job_id: str, **parameters: Any) -> TrainingJob:
 class StepFacts(LocalFacts):
     """The facts of ``StepComponent``; ``check_import_start`` refuses a directory named ``refused``."""
 
-    @property
-    def name(self) -> str:
-        return "steps"
+    name = "steps"
 
     def check_import_start(self, artifact_dir: Path) -> None:
         if artifact_dir.name == "refused":
