@@ -164,6 +164,7 @@ def test_train_from_retries_rotate_once_and_tracker_errors_do_not_fail_storage(t
     first = training_record()
 
     def operation_record(commit_number: int, operation: str, snapshot: SnapshotRef) -> CommitRecord:
+        selection = ArtifactSelection({"weights": snapshot.revision})
         return CommitRecord(
             scenario="math",
             commit_number=commit_number,
@@ -173,7 +174,9 @@ def test_train_from_retries_rotate_once_and_tracker_errors_do_not_fail_storage(t
             high_water_sequence=0,
             high_water_offset=0,
             operation=operation,
-            selection=ArtifactSelection({"weights": snapshot.revision}),
+            # A restore record lists the artifacts of the complete selection that it restores.
+            components=selection.artifact_ids if operation == "restore" else None,
+            selection=selection,
         )
 
     start = operation_record(2, "train_from", seed)
@@ -183,11 +186,13 @@ def test_train_from_retries_rotate_once_and_tracker_errors_do_not_fail_storage(t
         store.append_commit(expected_commit_number=1, commit=start)
         # An activation of another artifact moves what serves and leaves the training run and its start alone.
         store.append_commit(expected_commit_number=2, commit=operation_record(3, "activate", first.snapshot))
-        store.append_commit(expected_commit_number=3, commit=training_record(4))
+        # A restore of an earlier selection also moves only what serves: it is no step of the training run.
+        store.append_commit(expected_commit_number=3, commit=operation_record(4, "restore", seed))
+        store.append_commit(expected_commit_number=4, commit=training_record(5))
         # Retrying an earlier step after a later one must not move tracking backwards.
         store.append_commit(expected_commit_number=0, commit=first)
         observer.reports.flush()
-        assert len(store.history()) == 4
+        assert len(store.history()) == 5
         assert [(event.context.run_segment, event.context.run_step) for event in tracker.events] == [(0, 0), (2, 0)]
         (event,) = tracker.starts
         assert event.run_segment == 0 and event.commit_number == 2
