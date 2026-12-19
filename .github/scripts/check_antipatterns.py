@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Check Reef source for high-risk anti-patterns: unsafe extractall() and blocking time.sleep() in async def."""
+
+from __future__ import annotations
+
+import ast
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE_ROOT = ROOT / "reef"
+UNSAFE_EXTRACT_FILTERS = (None, "fully_trusted")
+
+
+@dataclass(frozen=True, order=True)
+class Finding:
+    path: str
+    line: int
+    column: int
+    message: str
+
+    def diagnostic(self) -> str:
+        return f"{self.path}:{self.line}:{self.column}: {self.message}"
+
+
+def _unsafe_extractall(node: ast.Call) -> bool:
+    if not isinstance(node.func, ast.Attribute) or node.func.attr != "extractall":
+        return False
+    for keyword in node.keywords:
+        if keyword.arg == "filter":
+            return isinstance(keyword.value, ast.Constant) and keyword.value.value in UNSAFE_EXTRACT_FILTERS
+    return True
+
+
+def _is_time_sleep(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "sleep"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "time"
+    )
+
+
+def _direct_time_sleeps(func: ast.AsyncFunctionDef) -> list[ast.AST]:
+    found: list[ast.AST] = []
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            return
+        if _is_time_sleep(node):
+            found.append(node)
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    for statement in func.body:
+        visit(statement)
+    return found
+
+
+def inspect_source(source: str, path: str) -> list[Finding]:
+    tree = ast.parse(source, filename=path)
+    findings: list[Finding] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _unsafe_extractall(node):
+            findings.append(
+                Finding(
+                    path,
+                    node.lineno,
+                    node.col_offset + 1,
+                    "extractall() must pass a safe filter= (not None or 'fully_trusted')",
+                )
+            )
+        elif isinstance(node, ast.AsyncFunctionDef):
+            findings.extend(
+                Finding(
+                    path,
+                    call.lineno,
+                    call.col_offset + 1,
+                    "time.sleep() inside async def blocks the event loop; use await asyncio.sleep()",
+                )
+                for call in _direct_time_sleeps(node)
+            )
+    return sorted(findings)
+
+
+def inspect_file(path: Path) -> list[Finding]:
+    relative_path = path.relative_to(ROOT).as_posix()
+    try:
+        return inspect_source(path.read_text(encoding="utf-8"), relative_path)
+    except (SyntaxError, UnicodeDecodeError) as error:
+        print(f"{relative_path}: cannot inspect file: {error}")
+        return [Finding(relative_path, 1, 1, "unparseable")]
+
+
+def main() -> int:
+    findings = [finding for path in sorted(SOURCE_ROOT.rglob("*.py")) for finding in inspect_file(path)]
+    if findings:
+        for finding in findings:
+            print(finding.diagnostic())
+        print("Anti-pattern policy failed.")
+        return 1
+
+    print("Anti-pattern policy passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
