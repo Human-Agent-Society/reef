@@ -14,7 +14,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - Base classes
    * - `artifact_backend`_
      - An artifact backend: where the versions of a model or a harness are kept, and how an artifact is read and checked.
-     - 5
+     - 4
    * - `control_policies`_
      - The policies that a deployment gives control: admission of scenarios, processing of trajectories, and export archives.
      - 3
@@ -52,7 +52,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
 artifact_backend
 ----------------
 
-Reef publishes each new version of a scenario's artifact to a ``RepositoryBackend``, which an ``ArtifactBackend`` gives for each scenario. A deployment names its ``ArtifactBackend`` class in ``storage.artifact_backend``. ``StagedSnapshotRepositoryBackend`` is the base of a backend on an object store: it keeps a local cache and publishes each version in one step. ``ArtifactSourceReader`` opens the files of an import (``storage.artifact_sources``) as ``SourceFiles``.
+Reef publishes each new version of a scenario's artifact to a ``RepositoryBackend``, which an ``ArtifactBackend`` gives for each scenario. A deployment names its ``ArtifactBackend`` class in ``storage.artifact_backend``. A ``RepositoryBackend`` stores a new version first, and moves its head to the version (``commit_snapshot``) after the scenario's commit history holds it. ``ArtifactSourceReader`` opens the files of an import (``storage.artifact_sources``) as ``SourceFiles``.
 
 Import from ``reef.plugins.artifact_backend``.
 
@@ -61,8 +61,6 @@ Import from ``reef.plugins.artifact_backend``.
 - ``ArtifactBackend``: Where a deployment keeps the versions of each scenario's artifact: a deployment names its class in ``storage.artifact_backend``.
   Abstract: ``build_backend``, ``from_config``, ``has_archived_registration``.
 - ``RepositoryBackend``: Durable storage bound to one scenario repository.
-  Abstract: ``artifact_content``, ``artifact_snapshot``, ``bind_artifact_id``, ``current``, ``discard_all_content``, ``discard_content``, ``materialize``, ``materialize_content``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``, ``store_content``.
-- ``StagedSnapshotRepositoryBackend``: Optional storage contract for publication followed by head promotion.
   Abstract: ``artifact_content``, ``artifact_snapshot``, ``bind_artifact_id``, ``commit_snapshot``, ``current``, ``discard_all_content``, ``discard_content``, ``materialize``, ``materialize_content``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``, ``store_content``.
 - ``ArtifactSourceReader``: Opens the files that a URI names, for an artifact import (RFC #980).
   Abstract: ``open``, ``schemes``.

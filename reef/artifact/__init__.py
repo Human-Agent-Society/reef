@@ -35,16 +35,12 @@ model (``reef.artifact.base_root``). A new scenario of a backend that trains a
 base model starts from a base root, which the backend's facts write
 (``TrainingBackendFacts.default_start``).
 
-Backends used with a scenario commit history must subclass
-``StagedSnapshotRepositoryBackend``. ``publish`` must accept
-``advance_head=False`` and persist resolvable bytes without advancing its head.
-After the scenario commit history is durable, ``commit_snapshot(ref, expected_parent=...)``
-advances that pointer. It must be idempotent when ``ref`` is already current and
-reject an unrelated head. A failed pointer update is repaired from the commit history
-on restart; the pointer never overrides committed scenario state. The memory
-and Git LFS backends implement this contract. Backends without this capability
-are rejected before scenario creation or recovery when a commit history is configured.
-They remain usable without a commit history.
+Every backend publishes a snapshot in two steps. ``publish(advance_head=False)``
+stores resolvable files and metadata without moving the head. After the scenario
+commit history holds the snapshot, ``commit_snapshot(ref, expected_parent=...)``
+moves the head to it. The call changes nothing when ``ref`` is the head already,
+and it rejects an unrelated head. A failed head move is repaired from the commit
+history on restart; the head never overrides committed scenario state.
 
 Every backend also holds stored content: named file trees that are no snapshot.
 The training service stores the files of a checkpoint with ``store_content``, and
@@ -76,7 +72,6 @@ from reef.artifact.repository import (
     Repository,
     RepositoryBackend,
     RepositoryBackendContext,
-    StagedSnapshotRepositoryBackend,
     StoredFiles,
 )
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
@@ -139,7 +134,6 @@ __all__ = [
     "SnapshotNotRestorableError",
     "SnapshotRef",
     "SourceFiles",
-    "StagedSnapshotRepositoryBackend",
     "StoredFiles",
     "base_root_of",
     "compose_snapshot",

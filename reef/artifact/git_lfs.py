@@ -41,12 +41,7 @@ from reef.artifact.git_lfs_workspace import (
     local_directory,
     write_fresh,
 )
-from reef.artifact.repository import (
-    ArtifactBackend,
-    RepositoryBackendContext,
-    StagedSnapshotRepositoryBackend,
-    StoredFiles,
-)
+from reef.artifact.repository import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 
@@ -177,7 +172,7 @@ class ArtifactManifest:
             raise ArtifactSourceError(f"invalid artifact manifest at {version}") from exc
 
 
-class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
+class GitLFSRepositoryBackend(RepositoryBackend):
     """The snapshots of one scenario in a Git LFS repository.
 
     The scenario's ref names its head. ``register`` pushes the scenario's root snapshot, a commit with no parent, to

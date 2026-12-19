@@ -1273,8 +1273,8 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - Yes
      - Reef reads or binds the ID of an artifact
      - The stored version that the ID names
-   * - ``StagedSnapshotRepositoryBackend.commit_snapshot``
-     - Yes, for a scenario with a commit history
+   * - ``RepositoryBackend.commit_snapshot``
+     - Yes
      - After the scenario commits a version that was published without moving the head
      - Nothing
 

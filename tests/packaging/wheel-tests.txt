@@ -2,7 +2,7 @@ tests/artifact/test_peft_validator.py
 tests/artifact/test_reef_artifacts.py
 tests/artifact/test_reef_git_lfs.py
 tests/artifact/test_snapshot_components.py
-tests/artifact/test_repository_backend_capabilities.py
+tests/artifact/test_custom_repository_backend.py
 tests/artifact/test_scenario_components.py
 tests/contributing/test_contributor_docs.py
 tests/contributing/test_dependency_boundaries.py

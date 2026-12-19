@@ -133,8 +133,6 @@ class ScenarioCommitter:
     ) -> None:
         if not isinstance(commit_number, int) or commit_number < 0:
             raise ValueError("commit_number must be non-negative")
-        if store.durable:
-            artifacts.repository.require_staged_commit_support()
         if not trainers:
             raise ValueError("a scenario commits through at least one trainer")
         #: The name of the scenario whose commits this committer orders; its errors name it.
