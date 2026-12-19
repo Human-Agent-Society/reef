@@ -25,11 +25,7 @@ from pathlib import Path
 from threading import Lock, RLock, Thread, current_thread
 from typing import Any
 
-from reef.artifact.repository import (
-    CachedRepositoryBackendFactory,
-    EnumerableRepositoryBackendFactory,
-    RepositoryBackendFactory,
-)
+from reef.artifact.repository import ArtifactBackend
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory
@@ -111,7 +107,7 @@ class ScenarioRegistry:
 
     def __init__(
         self,
-        backend_factory: RepositoryBackendFactory,
+        backend_factory: ArtifactBackend,
         *,
         live: LiveObjects | None = None,
         local_artifact_dir: Path | None = None,
@@ -285,9 +281,7 @@ class ScenarioRegistry:
         The adapter is the recipe's, so a scenario still loading or one whose
         preload failed names it too; a recipe with no harness names none.
         """
-        registered: tuple[str, ...] = ()
-        if isinstance(self._backend_factory, EnumerableRepositoryBackendFactory):
-            registered = self._backend_factory.list_registrations()
+        registered = self._backend_factory.list_registrations()
         with self._lock:
             loaded = dict(self._scenarios)
         adapter = harness_adapter(self._scenario_factory.live)
@@ -590,27 +584,23 @@ class ScenarioRegistry:
     def require_archivable(self) -> None:
         """Raise ``NotImplementedError`` when the repository backend cannot archive a scenario's registration, so a
         delete refuses before it changes anything."""
-        factory = self._backend_factory
-        if not isinstance(factory, CachedRepositoryBackendFactory) or not factory.archives_registrations:
+        if not self._backend_factory.archives_registrations:
             raise NotImplementedError("this repository backend cannot archive a scenario")
 
     def archive_registration(self, scenario: str) -> tuple[str, ...]:
         """Move the scenario's durable registration aside and forget its cached backend; what was archived. The
         archived registration marks the scenario deleted (``was_deleted``)."""
-        factory = self._backend_factory
-        if not isinstance(factory, CachedRepositoryBackendFactory) or not factory.archives_registrations:
-            raise NotImplementedError("this repository backend cannot archive a scenario")
-        return factory.archive_registration(scenario)
+        self.require_archivable()
+        return self._backend_factory.archive_registration(scenario)
 
     def was_deleted(self, scenario: str) -> bool:
         """Whether a delete archived the scenario's registration
-        (``CachedRepositoryBackendFactory.has_archived_registration``). It stays true for good."""
-        factory = self._backend_factory
-        return isinstance(factory, CachedRepositoryBackendFactory) and factory.has_archived_registration(scenario)
+        (``ArtifactBackend.has_archived_registration``). It stays true for good."""
+        return self._backend_factory.has_archived_registration(scenario)
 
     def drop_deleted(self, scenario: str) -> bool:
         """When ``was_deleted(scenario)``, close its loaded instance, if any, drop its backend and its local state
-        (``RepositoryBackendFactory.forget_scenario``), and return True; else change nothing and return False. A
+        (``ArtifactBackend.forget_scenario``), and return True; else change nothing and return False. A
         process that does not run control calls it."""
         if not self.was_deleted(scenario):
             return False
@@ -624,7 +614,7 @@ class ScenarioRegistry:
 
     def drop_deleted_local_scenarios(self) -> None:
         """``drop_deleted`` for every scenario of which the backend factory keeps something in this process
-        (``RepositoryBackendFactory.local_scenarios``), such as a clone that an earlier run left."""
+        (``ArtifactBackend.local_scenarios``), such as a clone that an earlier run left."""
         for scenario in self._backend_factory.local_scenarios():
             self.drop_deleted(scenario)
 
@@ -738,11 +728,7 @@ class ScenarioRegistry:
 
     def check_creation(self, scenario: str) -> None:
         """Ask admission whether the new ``scenario`` may be created. If admission refuses it, the error propagates."""
-        if isinstance(self._backend_factory, EnumerableRepositoryBackendFactory):
-            registered_count = len(self._backend_factory.list_registrations())
-        else:
-            with self._lock:
-                registered_count = len(self._scenarios)
+        registered_count = len(self._backend_factory.list_registrations())
         try:
             self.admission.check_creation(scenario, registered_count=registered_count)
         except ReefError as exc:

@@ -8,7 +8,7 @@ import pytest
 from aiohttp import web
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 
-from reef.artifact import GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
+from reef.artifact import GitLFSArtifactBackend, InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher
@@ -161,7 +161,9 @@ def test_service_app_cleanup_closes_its_owned_runtime_once(monkeypatch, tmp_path
             runtime=runtime, training_component=component, training_facts=StubFacts(component)
         ),
     )
-    monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", lambda *args, **kwargs: lambda name: object())
+    monkeypatch.setattr(
+        GitLFSArtifactBackend, "from_config", lambda *args, **kwargs: InMemoryRepositoryBackend.factory()
+    )
 
     async def run():
         app = assembly.build_app(ServiceSettings(agent_record_dir=str(tmp_path)))
@@ -184,7 +186,9 @@ def test_failed_service_assembly_releases_its_runtime(monkeypatch, tmp_path):
             runtime=runtime, training_component=component, training_facts=StubFacts(component)
         ),
     )
-    monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", lambda *args, **kwargs: lambda name: object())
+    monkeypatch.setattr(
+        GitLFSArtifactBackend, "from_config", lambda *args, **kwargs: InMemoryRepositoryBackend.factory()
+    )
     with pytest.raises(ValueError, match="training must be an object"):
         assembly.build_dispatcher(ServiceSettings(agent_record_dir=str(tmp_path), training_settings="invalid"))
     assert events == ["close component", "shutdown runtime"]

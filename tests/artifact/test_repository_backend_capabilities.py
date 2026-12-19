@@ -4,15 +4,13 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+from tests.support.artifact_backend_plugin import FixedArtifactBackend
 
 from reef.artifact import (
     Artifact,
     ArtifactPublicationError,
-    EnumerableRepositoryBackendFactory,
     InMemoryRepositoryBackend,
-    RegistrationAwareRepositoryBackendFactory,
     RepositoryBackend,
-    RepositoryBackendFactory,
     SnapshotRef,
     StagedSnapshotRepositoryBackend,
 )
@@ -93,34 +91,6 @@ class StagedBackend(UndeclaredStagedBackend, StagedSnapshotRepositoryBackend):
     pass
 
 
-def test_factory_capabilities_are_declared_independently(tmp_path):
-    backend = InMemoryRepositoryBackend("math")
-
-    class BasicFactory(RepositoryBackendFactory):
-        def __call__(self, scenario):
-            return backend
-
-    class RegistrationFactory(BasicFactory, RegistrationAwareRepositoryBackendFactory):
-        def has_registration(self, scenario):
-            return scenario == "math"
-
-    class ListingFactory(BasicFactory, EnumerableRepositoryBackendFactory):
-        def list_registrations(self):
-            return ("math",)
-
-    basic = BasicFactory()
-    assert basic("math") is backend
-    assert not isinstance(basic, RegistrationAwareRepositoryBackendFactory)
-    assert not isinstance(basic, EnumerableRepositoryBackendFactory)
-    assert isinstance(RegistrationFactory(), RegistrationAwareRepositoryBackendFactory)
-    assert not isinstance(RegistrationFactory(), EnumerableRepositoryBackendFactory)
-    assert isinstance(ListingFactory(), EnumerableRepositoryBackendFactory)
-    assert not isinstance(ListingFactory(), RegistrationAwareRepositoryBackendFactory)
-    cached = InMemoryRepositoryBackend.factory()
-    assert isinstance(cached, RegistrationAwareRepositoryBackendFactory)
-    assert isinstance(cached, EnumerableRepositoryBackendFactory)
-
-
 @pytest.mark.parametrize("backend_type", [BasicBackend, UndeclaredStagedBackend])
 @pytest.mark.parametrize("registered", [False, True])
 def test_commit_history_rejects_basic_backend_before_reading_or_changing_registration(
@@ -129,7 +99,7 @@ def test_commit_history_rejects_basic_backend_before_reading_or_changing_registr
     backend = backend_type(InMemoryRepositoryBackend("math"))
     if registered:
         dispatcher = build_default_dispatcher(
-            backend_factory=lambda name: backend,
+            backend_factory=FixedArtifactBackend(backend),
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),
         )
@@ -143,7 +113,7 @@ def test_commit_history_rejects_basic_backend_before_reading_or_changing_registr
         pytest.fail("unsupported backend must be rejected before registration or recovery")
 
     dispatcher = build_default_dispatcher(
-        backend_factory=lambda name: backend,
+        backend_factory=FixedArtifactBackend(backend),
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
     )
@@ -161,7 +131,7 @@ def test_basic_backend_remains_usable_without_commit_log(tmp_path):
     backend = BasicBackend(InMemoryRepositoryBackend("math"))
     for _ in range(2):
         dispatcher = build_default_dispatcher(
-            backend_factory=lambda name: backend,
+            backend_factory=FixedArtifactBackend(backend),
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),
         )
@@ -182,7 +152,7 @@ def test_custom_staged_backend_can_create_and_recover_scenario_with_commit_log(t
     backend = StagedBackend(InMemoryRepositoryBackend("math"))
     for _ in range(2):
         dispatcher = build_default_dispatcher(
-            backend_factory=lambda name: backend,
+            backend_factory=FixedArtifactBackend(backend),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=memory_coordination(),
         )

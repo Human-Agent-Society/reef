@@ -1,13 +1,12 @@
 """An artifact backend: where the versions of a model or a harness are kept, and how an artifact is read and checked.
 
-Reef publishes each new version of a scenario's artifact to a ``RepositoryBackend``, which a
-``ConfigurableRepositoryBackendFactory`` gives for each scenario. A deployment names its factory in
-``storage.artifact_backend``. ``CachedRepositoryBackendFactory`` and ``StagedSnapshotRepositoryBackend`` are the bases of
-a backend on an object store: they keep a local cache and publish each version in one step.
+Reef publishes each new version of a scenario's artifact to a ``RepositoryBackend``, which an
+``ArtifactBackend`` gives for each scenario. A deployment names its ``ArtifactBackend`` class in
+``storage.artifact_backend``. ``StagedSnapshotRepositoryBackend`` is the base of a backend on an object store: it
+keeps a local cache and publishes each version in one step.
 ``ArtifactSourceReader`` opens the files of an import (``storage.artifact_sources``) as ``SourceFiles``.
 
-The base classes of this kind: ``ConfigurableRepositoryBackendFactory``, ``RepositoryBackend``,
-``CachedRepositoryBackendFactory``, ``StagedSnapshotRepositoryBackend``, ``ArtifactSourceReader``, ``SourceFiles``.
+The base classes of this kind: ``ArtifactBackend``, ``RepositoryBackend``, ``StagedSnapshotRepositoryBackend``, ``ArtifactSourceReader``, ``SourceFiles``.
 """
 
 from reef.artifact.artifact import (
@@ -28,17 +27,13 @@ from reef.artifact.artifact import (
 )
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import ArtifactFiles, DirectoryFiles
-from reef.artifact.git_lfs import GitLFSRepositoryBackendFactory
+from reef.artifact.git_lfs import GitLFSArtifactBackend
 from reef.artifact.repository import (
-    CachedRepositoryBackendFactory,
-    ConfigurableRepositoryBackendFactory,
-    EnumerableRepositoryBackendFactory,
+    ArtifactBackend,
     FileDownload,
-    RegistrationAwareRepositoryBackendFactory,
     Repository,
     RepositoryBackend,
     RepositoryBackendContext,
-    RepositoryBackendFactory,
     StagedSnapshotRepositoryBackend,
     StoredFiles,
 )
@@ -67,6 +62,7 @@ __all__ = [
     "REPOSITORY_FILES",
     "SCENARIO_METADATA_KEY",
     "Artifact",
+    "ArtifactBackend",
     "ArtifactConflictError",
     "ArtifactError",
     "ArtifactFiles",
@@ -79,24 +75,19 @@ __all__ = [
     "ArtifactSourceReader",
     "ArtifactSources",
     "BaseRoot",
-    "CachedRepositoryBackendFactory",
     "ComponentEntry",
-    "ConfigurableRepositoryBackendFactory",
     "ConfiguredPlugin",
     "DirectoryFiles",
     "DirectorySource",
-    "EnumerableRepositoryBackendFactory",
     "FileDownload",
-    "GitLFSRepositoryBackendFactory",
+    "GitLFSArtifactBackend",
     "HuggingFaceRevision",
     "Plugin",
     "PluginConfigError",
     "PluginReference",
-    "RegistrationAwareRepositoryBackendFactory",
     "Repository",
     "RepositoryBackend",
     "RepositoryBackendContext",
-    "RepositoryBackendFactory",
     "S3Reader",
     "SnapshotComponents",
     "SnapshotRef",

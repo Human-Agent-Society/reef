@@ -26,7 +26,7 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.stored_checkpoints import store_checkpoints
 
-from reef.artifact import CachedRepositoryBackendFactory, InMemoryRepositoryBackend
+from reef.artifact import ArtifactBackend, InMemoryRepositoryBackend
 from reef.artifact.artifact import SnapshotRef
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
@@ -261,7 +261,7 @@ class _SAOComponent(StubTrainingComponent):
         )
 
 
-def _repository(tmp_path: Path) -> CachedRepositoryBackendFactory:
+def _repository(tmp_path: Path) -> ArtifactBackend:
     return InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
 
 
@@ -270,7 +270,7 @@ def _sao_dispatcher(
     recipe: WeightTrainingRecipe,
     live: LiveObjects,
     *,
-    repository: CachedRepositoryBackendFactory | None = None,
+    repository: ArtifactBackend | None = None,
     agent_dir: Path | None = None,
 ) -> Dispatcher:
     return Dispatcher(

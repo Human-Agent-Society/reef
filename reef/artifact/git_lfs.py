@@ -42,8 +42,7 @@ from reef.artifact.git_lfs_workspace import (
     write_fresh,
 )
 from reef.artifact.repository import (
-    CachedRepositoryBackendFactory,
-    ConfigurableRepositoryBackendFactory,
+    ArtifactBackend,
     RepositoryBackendContext,
     StagedSnapshotRepositoryBackend,
     StoredFiles,
@@ -236,10 +235,10 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         cache_dir: Path,
         refs: RefLayout = REEF_REFS,
         git_config: Mapping[str, str] | None = None,
-    ) -> GitLFSRepositoryBackendFactory:
+    ) -> GitLFSArtifactBackend:
         """A factory of scenario backends over one repository."""
         check_tools()
-        return GitLFSRepositoryBackendFactory(
+        return GitLFSArtifactBackend(
             cls,
             repository,
             work_dir=work_dir,
@@ -652,7 +651,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
     def discard_content(self, name: str) -> None:
         """Delete the content's ref, and mark its cache entry discarded (``mark_discarded``). The discard removes
         no file: the LFS objects that only this content held, and its cache entry, stay until control's sweep
-        removes them (``GitLFSRepositoryBackendFactory.reclaim_discarded``)."""
+        removes them (``GitLFSArtifactBackend.reclaim_discarded``)."""
         ref_name = self.content_ref(name)
         with self._workspace.lock:
             commit = self._workspace.ls_remote(ref_name)
@@ -684,7 +683,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
     def mark_discarded(self, commits: Collection[str]) -> None:
         """Write the marker ``<commit>.discarded`` beside each cache entry of the discarded content ``commits``.
         Another process that shares the cache directory can still read the entry, so the discard does not remove
-        it: a later sweep does (``GitLFSRepositoryBackendFactory.reclaim_discarded``)."""
+        it: a later sweep does (``GitLFSArtifactBackend.reclaim_discarded``)."""
         for commit in commits:
             if (self.cache_dir / commit).is_dir():
                 (self.cache_dir / f"{commit}{DISCARDED_SUFFIX}").touch()
@@ -820,7 +819,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
 
 @dataclass(frozen=True)
 class GitLFSSettings(PluginSettings):
-    """The config of ``GitLFSRepositoryBackendFactory``."""
+    """The config of ``GitLFSArtifactBackend``."""
 
     repository: str = config_option(help="The Git repository: a local path, created on first use, or a remote URL.")
     refs: str = config_option(
@@ -841,7 +840,7 @@ class GitLFSSettings(PluginSettings):
             raise ValueError(f"refs must be one of {sorted(REF_LAYOUTS)}, got {self.refs!r}")
 
 
-class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, ConfigurableRepositoryBackendFactory):
+class GitLFSArtifactBackend(ArtifactBackend):
     """Scenario backends over one Git LFS repository; ``storage.artifact_backend: git_lfs`` selects it."""
 
     def __init__(
@@ -885,7 +884,7 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
             git_config=git_config,
         )
 
-    def _build_backend(self, scenario: str) -> GitLFSRepositoryBackend:
+    def build_backend(self, scenario: str) -> GitLFSRepositoryBackend:
         encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
         return self._backend_type(
             scenario,
@@ -896,7 +895,7 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
             git_config=self._git_config,
         )
 
-    def _has_persisted_registration(self, scenario: str) -> bool:
+    def has_persisted_registration(self, scenario: str) -> bool:
         if isinstance(self._repository, Path) and not self._repository.exists():
             return False
         encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
@@ -912,7 +911,7 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
         """Only a local bare repository can be renamed in place."""
         return isinstance(self._repository, Path)
 
-    def _archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
+    def archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
         """Rename the scenario's ref into the layout's ``archived/<scenario>/<time>`` and drop its work clone.
 
         The commits stay reachable under the archived ref, so nothing the
@@ -1041,7 +1040,7 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
         )
         return bool(output)
 
-    def _list_persisted_registrations(self) -> tuple[str, ...]:
+    def persisted_registrations(self) -> tuple[str, ...]:
         if isinstance(self._repository, Path) and not self._repository.exists():
             return ()
         output = GitClient(self._work_dir / ".registration-check", self._git_config).run(

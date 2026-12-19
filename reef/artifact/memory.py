@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from threading import RLock
+from typing import Any, Self
 
 from reef.artifact.artifact import (
     ARTIFACT_ID_METADATA_KEY,
@@ -20,7 +21,12 @@ from reef.artifact.artifact import (
 )
 from reef.artifact.composite import link_or_copy
 from reef.artifact.files import directory_checksum
-from reef.artifact.repository import CachedRepositoryBackendFactory, StagedSnapshotRepositoryBackend, StoredFiles
+from reef.artifact.repository import (
+    ArtifactBackend,
+    RepositoryBackendContext,
+    StagedSnapshotRepositoryBackend,
+    StoredFiles,
+)
 
 
 class _InMemoryStorage:
@@ -63,8 +69,8 @@ class InMemoryRepositoryBackend(StagedSnapshotRepositoryBackend):
         self._metadata: dict[str, object] | None = None
 
     @classmethod
-    def factory(cls, *, directory: Path | None = None) -> CachedRepositoryBackendFactory:
-        return _InMemoryRepositoryBackendFactory(cls, directory)
+    def factory(cls, *, directory: Path | None = None) -> ArtifactBackend:
+        return _InMemoryArtifactBackend(cls, directory)
 
     def resolve_snapshot(self, revision: str) -> SnapshotRef:
         ref = self._storage.refs.get(revision)
@@ -256,7 +262,15 @@ class InMemoryRepositoryBackend(StagedSnapshotRepositoryBackend):
             self._metadata = dict(self._storage.metadata[ref.revision])
 
 
-class _InMemoryRepositoryBackendFactory(CachedRepositoryBackendFactory):
+class _InMemoryArtifactBackend(ArtifactBackend):
+    """Scenario backends whose store lives in this process; ``InMemoryRepositoryBackend.factory`` makes one. The
+    config may name a ``directory`` that holds the snapshot files."""
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any], *, context: RepositoryBackendContext) -> Self:
+        directory = config.get("directory")
+        return cls(InMemoryRepositoryBackend, None if directory is None else Path(directory))
+
     def __init__(self, backend_type: type[InMemoryRepositoryBackend], directory: Path | None) -> None:
         super().__init__()
         self._backend_type = backend_type
@@ -266,13 +280,13 @@ class _InMemoryRepositoryBackendFactory(CachedRepositoryBackendFactory):
         #: The backend that this factory built for each scenario: the store of its snapshots and content.
         self.built: dict[str, InMemoryRepositoryBackend] = {}
 
-    def _build_backend(self, scenario: str) -> InMemoryRepositoryBackend:
+    def build_backend(self, scenario: str) -> InMemoryRepositoryBackend:
         backend = self._backend_type(scenario, directory=self._directory)
         self.built[scenario] = backend
         return backend
 
     def archive_registration(self, scenario: str) -> tuple[str, ...]:
-        """Archive as ``CachedRepositoryBackendFactory.archive_registration`` does, and keep the scenario's backend
+        """Archive as ``ArtifactBackend.archive_registration`` does, and keep the scenario's backend
         with no head (``InMemoryRepositoryBackend.forget_head``): the backend is the only holder of the scenario's
         stored content, so a later ``discard_all_content`` of the deleted scenario finds it."""
         archived = super().archive_registration(scenario)
@@ -288,7 +302,7 @@ class _InMemoryRepositoryBackendFactory(CachedRepositoryBackendFactory):
         with self._lock:
             self.built.pop(scenario, None)
 
-    def _archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
+    def archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
         self.archived.add(scenario)
         return ()
 

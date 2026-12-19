@@ -212,7 +212,7 @@ mount of an object store does not. A repository on Hugging Face:
 
    storage:
      artifact-backend:
-       module: reef.plugins.artifact_backend:GitLFSRepositoryBackendFactory
+       module: reef.plugins.artifact_backend:GitLFSArtifactBackend
        config:
          repository: https://huggingface.co/org/my-versions
          refs: branches-and-tags

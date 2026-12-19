@@ -25,7 +25,7 @@ from tests.support.harness_jobs import head_of, objects_of
 from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 
-from reef.artifact import Artifact, CachedRepositoryBackendFactory, InMemoryRepositoryBackend
+from reef.artifact import Artifact, ArtifactBackend, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
@@ -47,10 +47,10 @@ from reef.train.types import JobData, TrainingCommit
 
 #: The repository of each test directory, so that a dispatcher that a test opens again finds its snapshots, as a
 #: restarted service finds its artifact store.
-REPOSITORIES: dict[Path, CachedRepositoryBackendFactory] = {}
+REPOSITORIES: dict[Path, ArtifactBackend] = {}
 
 
-def harness_repository(tmp_path: Path) -> CachedRepositoryBackendFactory:
+def harness_repository(tmp_path: Path) -> ArtifactBackend:
     """The in-memory repository under ``tmp_path``, the same one at each call; a new scenario's root snapshot holds
     the recipe's seed tree."""
     if tmp_path not in REPOSITORIES:

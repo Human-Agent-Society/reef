@@ -16,8 +16,8 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.artifact import (
     ArtifactNotFoundError,
     ArtifactPublicationError,
+    GitLFSArtifactBackend,
     GitLFSRepositoryBackend,
-    GitLFSRepositoryBackendFactory,
     InMemoryRepositoryBackend,
 )
 from reef.artifact.base_root import MODEL_INPUT
@@ -214,7 +214,7 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
     assert value.get_or_create_scenario("delivery", allow_implicit_creation=False) is created
     assert cleanup_items(value, "delivery") == []
     monkeypatch.undo()
-    assert not GitLFSRepositoryBackendFactory(
+    assert not GitLFSArtifactBackend(
         GitLFSRepositoryBackend,
         "https://example.invalid/artifacts.git",
         work_dir=tmp_path / "w",

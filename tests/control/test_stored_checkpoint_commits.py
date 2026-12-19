@@ -22,10 +22,10 @@ from tests.support.component_trainers import (
 
 from reef.artifact import (
     Artifact,
+    ArtifactBackend,
     ArtifactNotFoundError,
     GitLFSRepositoryBackend,
     InMemoryRepositoryBackend,
-    RepositoryBackendFactory,
 )
 from reef.artifact.artifact import ArtifactValidator
 from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
@@ -65,7 +65,7 @@ CHECKED_HARNESS = ComponentSpec(files=TextFileTree(), validator=RefuseUnvetted()
 def control(
     tmp_path: Path,
     recipe: Recipe | None = None,
-    backends: RepositoryBackendFactory | None = None,
+    backends: ArtifactBackend | None = None,
     harness_spec: ComponentSpec | None = None,
     live: LiveObjects | None = None,
 ) -> Iterator[Scenario]:
@@ -103,7 +103,7 @@ def checkpoint(directory: Path, files: dict[str, bytes]) -> Path:
     return directory
 
 
-def git_backends(tmp_path: Path, name: str) -> RepositoryBackendFactory:
+def git_backends(tmp_path: Path, name: str) -> ArtifactBackend:
     """The artifact store of one service: its own work and cache directories over the shared repository."""
     return GitLFSRepositoryBackend.factory(
         tmp_path / "artifacts.git", work_dir=tmp_path / name / "work", cache_dir=tmp_path / name / "cache"

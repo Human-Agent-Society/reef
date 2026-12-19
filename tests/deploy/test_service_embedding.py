@@ -11,7 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_backend_plugin import MemoryArtifactBackend
 from tests.support.inference import wait_for_inference
 
-from reef.artifact import GitLFSRepositoryBackendFactory, RepositoryBackendContext, git_lfs
+from reef.artifact import GitLFSArtifactBackend, RepositoryBackendContext, git_lfs
 from reef.config.layout import translate_layout
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
@@ -54,7 +54,7 @@ def no_git_lfs(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(*args, **kwargs):
         raise AssertionError("a plugin artifact backend must not build Git LFS")
 
-    monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", refuse)
+    monkeypatch.setattr(GitLFSArtifactBackend, "from_config", refuse)
     monkeypatch.setattr(git_lfs, "check_tools", refuse)
 
 
@@ -127,7 +127,7 @@ def test_service_config_reads_the_artifact_backend_from_the_storage_section() ->
         ({"artifact_backend": "s3"}, "git_lfs or 'package.module:ClassName'"),
         (
             {"artifact_backend": "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage"},
-            "ConfigurableRepositoryBackendFactory",
+            "ArtifactBackend",
         ),
         ({"artifact_backend": MEMORY_BACKEND, "artifact_repository": "/srv/artifacts.git"}, "requires"),
     ],

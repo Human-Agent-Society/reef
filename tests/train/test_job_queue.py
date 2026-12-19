@@ -13,17 +13,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.job_data import job_data_ref
 from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
-from reef.artifact import (
-    Artifact,
-    ArtifactError,
-    GitLFSRepositoryBackend,
-    InMemoryRepositoryBackend,
-    RepositoryBackendFactory,
-)
+from reef.artifact import Artifact, ArtifactBackend, ArtifactError, GitLFSRepositoryBackend, InMemoryRepositoryBackend
 from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.repository import StoredFiles
 from reef.control.scenario.live_objects import DeploymentChecks
@@ -193,7 +188,7 @@ def wait_for(status: Callable[[], JobStatus], state: str) -> JobStatus:
     raise AssertionError(f"the job never reached {state}")
 
 
-def registered_backends(directory: Path) -> RepositoryBackendFactory:
+def registered_backends(directory: Path) -> ArtifactBackend:
     """In-memory artifact stores under ``directory`` in which the jobs' scenario ``s`` exists: the training worker
     runs no job of a scenario that has no registration."""
     backends = InMemoryRepositoryBackend.factory(directory=directory)
@@ -989,17 +984,21 @@ def test_content_that_a_worker_stored_and_could_not_record_goes_with_the_jobs_it
     worker.stop()
 
 
-class FailingBackends(RepositoryBackendFactory):
+class FailingBackends(TestArtifactBackend):
     """Opens the artifact stores of ``backends``, and raises for the scenario ``down``, as a plugin's backend can
     raise any error."""
 
-    def __init__(self, backends: RepositoryBackendFactory) -> None:
+    def __init__(self, backends: ArtifactBackend) -> None:
+        super().__init__()
         self.backends = backends
         self.down = True
 
     def __call__(self, scenario: str):
         if scenario == "down" and self.down:
             raise ConnectionError("the artifact store did not answer")
+        return super().__call__(scenario)
+
+    def build_backend(self, scenario: str):
         return self.backends(scenario)
 
 
@@ -1102,8 +1101,8 @@ def test_a_job_check_of_a_scenario_waits_for_the_archive_of_the_scenario_before_
 
 @pytest.mark.unit
 def test_the_sweep_opens_no_artifact_store_for_a_job_that_stored_nothing(tmp_path):
-    class NoStore(RepositoryBackendFactory):
-        def __call__(self, scenario: str):
+    class NoStore(TestArtifactBackend):
+        def build_backend(self, scenario: str):
             raise AssertionError("a job with no stored content needs no artifact store")
 
     queue = memory_coordination(lease_seconds=30).work_queue

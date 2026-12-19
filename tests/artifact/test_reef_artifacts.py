@@ -4,11 +4,11 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.artifact_backend_plugin import TestArtifactBackend
 from reef.artifact import (
     Artifact,
     ArtifactConflictError,
     ArtifactSnapshotChain,
-    CachedRepositoryBackendFactory,
     HuggingFaceSource,
     InMemoryRepositoryBackend,
     Repository,
@@ -117,20 +117,17 @@ def test_in_memory_repository_registers_materializes_and_publishes(tmp_path: Pat
 
 @pytest.mark.unit
 def test_repository_factory_caches_registration_misses() -> None:
-    class RegistrationProbeFactory(CachedRepositoryBackendFactory):
+    class RegistrationProbeFactory(TestArtifactBackend):
         def __init__(self) -> None:
             super().__init__()
             self.probes = 0
 
-        def _build_backend(self, scenario: str) -> RepositoryBackend:
+        def build_backend(self, scenario: str) -> RepositoryBackend:
             raise AssertionError(f"unexpected backend construction for {scenario}")
 
-        def _has_persisted_registration(self, scenario: str) -> bool:
+        def has_persisted_registration(self, scenario: str) -> bool:
             del scenario
             self.probes += 1
-            return False
-
-        def has_archived_registration(self, scenario: str) -> bool:
             return False
 
     factory = RegistrationProbeFactory()

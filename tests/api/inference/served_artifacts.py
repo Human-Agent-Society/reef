@@ -6,7 +6,7 @@ from tests.support.artifact_versions import ImportingComponent, ImportingInferen
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
 
-from reef.artifact import InMemoryRepositoryBackend, RepositoryBackendFactory
+from reef.artifact import ArtifactBackend, InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.inference.contracts import InferenceHandler
@@ -54,7 +54,7 @@ class NamedComponent(ImportingComponent):
 
 def serving_dispatcher(
     tmp_path, inference_type: type[NamedInference] = NamedInference
-) -> tuple[Dispatcher, NamedComponent, RepositoryBackendFactory]:
+) -> tuple[Dispatcher, NamedComponent, ArtifactBackend]:
     """The dispatcher of ``tests.support.artifact_versions.dispatcher`` whose runtime serves under a model name."""
     component = NamedComponent(tmp_path / "exported", inference_type)
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")

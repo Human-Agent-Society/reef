@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
-from reef.artifact.repository import ConfigurableRepositoryBackendFactory
+from reef.artifact.repository import ArtifactBackend
 from reef.artifact.sources import ArtifactSourceReader
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.recipe.host import RECIPE_HOSTS, RecipeHost
@@ -342,12 +342,12 @@ class ServiceSettings:
         public_path=("inference", "retry_timeout_s"),
         help="Retry deadline for a routed request, in seconds. Unset takes inference.timeout-s.",
     )
-    #: ``git_lfs``, or a ``ConfigurableRepositoryBackendFactory`` plugin: ``package.module:ClassName`` or module
+    #: ``git_lfs``, or an ``ArtifactBackend`` plugin: ``package.module:ClassName`` or module
     #: and config.
     artifact_backend: str | Mapping[str, Any] = config_option(
         "git_lfs",
         public_path=("storage", "artifact_backend"),
-        help="Artifact backend: git_lfs, or a ConfigurableRepositoryBackendFactory plugin reference.",
+        help="Artifact backend: git_lfs, or an ArtifactBackend plugin reference.",
     )
     artifact_repository: str = config_option(
         ".reef/artifacts.git",
@@ -801,7 +801,7 @@ class ServiceSettings:
         if self.artifact_backend != "git_lfs":
             if isinstance(self.artifact_backend, str) and ":" not in self.artifact_backend:
                 raise ValueError("storage.artifact_backend must be git_lfs or 'package.module:ClassName'")
-            ConfigurableRepositoryBackendFactory.reference(self.artifact_backend, setting="storage.artifact_backend")
+            ArtifactBackend.reference(self.artifact_backend, setting="storage.artifact_backend")
             if self.artifact_repository != ".reef/artifacts.git":
                 raise ValueError(
                     "storage.artifact_repository requires storage.artifact_backend: git_lfs; "
