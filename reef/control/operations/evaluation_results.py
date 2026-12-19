@@ -920,6 +920,7 @@ class EvaluationResults:
         if not tracked:
             self.activate(scenario, retry[0], tries=retry[1], order=retry[3])
             return
+        validated = False
         try:
             with self.dispatcher.locked_scenario(scenario) as current:
                 pending = {
@@ -936,10 +937,30 @@ class EvaluationResults:
                         self.pending_activation_evaluations.pop(activation_key, None)
                 if not still_tracked:
                     return
+                validated = True
                 self.activate(scenario, retry[0], tries=retry[1], order=retry[3])
         except ScenarioNotFoundError:
             with self.due_settles_lock:
                 self.pending_activation_evaluations.pop(activation_key, None)
+        except InternalError:
+            raise
+        except Exception:
+            if not validated:
+                # Requeue on a temporary marker-read failure so activation resumes without a Control restart.
+                logger.exception("could not validate pending activation %s of %s", retry[0].artifact_id, scenario)
+                component_key = (scenario, retry[0].component)
+                with self.due_settles_lock:
+                    if activation_key not in self.due_activations and retry[3] >= self.activated_orders.get(
+                        component_key, 0
+                    ):
+                        self.due_activations[activation_key] = (
+                            retry[0],
+                            retry[1],
+                            time.time() + ACTIVATION_RETRY_SECONDS,
+                            retry[3],
+                        )
+                return
+            raise
 
     def activate(self, scenario: str, request: ArtifactEvaluationRequest, *, tries: int = 0, order: int = 0) -> None:
         """Activate the evaluated artifact. While a training result waits for its commit, the activation is refused:

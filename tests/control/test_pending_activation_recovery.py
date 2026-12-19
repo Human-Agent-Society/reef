@@ -283,3 +283,48 @@ def test_reopened_evaluation_drops_queued_activation_retry(tmp_path: Path, monke
     results.activate_due(activation_key, retry)
     assert calls == ["a1"]
     assert activation_key not in results.pending_activation_evaluations
+
+
+def test_transient_marker_read_failure_requeues_activation_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    dispatcher.create_scenario("s")
+    results = EvaluationResults(dispatcher)
+    req = _request("a1")
+
+    with dispatcher.locked_scenario("s") as current:
+        current.set_activation_rule(EvaluatedActivation(0.5))
+        current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
+        assert results.end(current, "e1", req, result=_result(0.8), error=None) is True
+
+    calls: list[str] = []
+
+    def defer(scenario: str, artifact_id: str, component: str) -> None:
+        raise CommitPendingError("waiting")
+
+    monkeypatch.setattr(dispatcher.serving, "activate", defer)
+    results.activate("s", req)
+    activation_key = ("s", req.component, req.artifact_id)
+    retry = results.due_activations.pop(activation_key)
+
+    with dispatcher.locked_scenario("s") as current:
+        real_pending = current.store.evaluations.pending_activations
+        monkeypatch.setattr(
+            current.store.evaluations,
+            "pending_activations",
+            lambda: (_ for _ in ()).throw(RuntimeError("store offline")),
+        )
+        results.activate_due(activation_key, retry)
+        assert activation_key in results.due_activations
+        assert activation_key in results.pending_activation_evaluations
+
+        # Once marker reads recover, the requeued retry completes activation and clears both maps.
+        requeued = results.due_activations.pop(activation_key)
+        monkeypatch.setattr(current.store.evaluations, "pending_activations", real_pending)
+        monkeypatch.setattr(dispatcher.serving, "activate", lambda s, a, c: calls.append(a))
+        results.activate_due(activation_key, requeued)
+
+    assert calls == ["a1"]
+    assert activation_key not in results.due_activations
+    assert activation_key not in results.pending_activation_evaluations
