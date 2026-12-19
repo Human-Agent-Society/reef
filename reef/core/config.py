@@ -379,8 +379,9 @@ class ConfiguredFactory(ABC):
     kind: str
     #: The name of the ``type`` value in errors.
     SETTING: ClassVar[str] = "factory type"
-    #: Built-in names, each to a ``package.module:name`` reference, so that reading the table imports nothing.
-    BUILTINS: ClassVar[Mapping[str, str]] = {}
+    #: Built-in names, each to a class or to a ``package.module:name`` reference, so that reading the table imports
+    #: nothing.
+    BUILTINS: ClassVar[Mapping[str, type | str]] = {}
 
     @classmethod
     def named(cls, kind: str) -> Self:
@@ -391,14 +392,9 @@ class ConfiguredFactory(ABC):
         """
         from reef.core.plugins import PluginConfigError, plugin_class_reference
 
-        reference = str(plugin_class_reference(kind, builtins=cls.BUILTINS, setting=cls.SETTING))
-        module_name, separator, attribute = reference.partition(":")
-        if not separator or not module_name or not attribute:
-            raise PluginConfigError(f"{cls.SETTING} {reference!r} must be 'package.module:ClassName'")
-        try:
-            candidate = getattr(importlib.import_module(module_name), attribute)
-        except (ImportError, AttributeError) as exc:
-            raise PluginConfigError(f"cannot import {cls.SETTING} {reference!r}: {exc}") from exc
+        selected: type | str = plugin_class_reference(kind, builtins=cls.BUILTINS, setting=cls.SETTING)
+        reference = kind if isinstance(selected, type) else selected
+        candidate = selected if isinstance(selected, type) else cls._import(selected)
         if isinstance(candidate, type) and issubclass(candidate, cls):
             if inspect.isabstract(candidate):
                 raise PluginConfigError(f"{cls.SETTING} {reference!r} names an abstract class")
@@ -408,6 +404,20 @@ class ConfiguredFactory(ABC):
                 f"{cls.SETTING} {reference!r} must name a class that inherits {cls.__name__}, or an instance of it"
             )
         return candidate
+
+    @classmethod
+    def _import(cls, reference: str) -> object:
+        """The object that ``package.module:name`` names. ``PluginConfigError`` for another syntax or a failed
+        import."""
+        from reef.core.plugins import PluginConfigError
+
+        module_name, separator, attribute = reference.partition(":")
+        if not separator or not module_name or not attribute:
+            raise PluginConfigError(f"{cls.SETTING} {reference!r} must be 'package.module:ClassName'")
+        try:
+            return getattr(importlib.import_module(module_name), attribute)
+        except (ImportError, AttributeError) as exc:
+            raise PluginConfigError(f"cannot import {cls.SETTING} {reference!r}: {exc}") from exc
 
     def config_type(self) -> type | None:
         """Return this adapter's settings dataclass, or None when the factory reads the section as it is.
