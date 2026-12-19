@@ -41,6 +41,14 @@ class _DeadThread:
         return None
 
 
+class _LiveThread:
+    def is_alive(self) -> bool:
+        return True
+
+    def join(self, timeout: float | None = None) -> None:
+        return None
+
+
 def _make_worker(tmp_path, *, slots: int = 1) -> _NoopQueueWorker:
     database = SQLiteCoordinationDatabase(tmp_path / f"work-{time.monotonic_ns()}.sqlite3")
     queue = SQLWorkQueue(database, max_attempts={"evaluations": 2})
@@ -68,15 +76,13 @@ def test_worker_health_tracks_poll_lease_and_thread_liveness(tmp_path) -> None:
     worker.begin_stop()
     assert worker.is_healthy() is True
 
-    # Stale poll age is flagged while running.
+    # Stale poll age is flagged while running (use a stub live thread to avoid poll-loop races).
     worker2 = _make_worker(tmp_path)
-    worker2.start()
-    try:
-        assert worker2.is_healthy(max_poll_age_seconds=5.0) is True
-        worker2.last_poll_at = time.monotonic() - 10.0
-        assert worker2.is_healthy(max_poll_age_seconds=1.0) is False
-    finally:
-        worker2.stop()
+    worker2.thread = _LiveThread()  # type: ignore[assignment]
+    worker2.last_poll_at = time.monotonic()
+    assert worker2.is_healthy(max_poll_age_seconds=5.0) is True
+    worker2.last_poll_at = time.monotonic() - 10.0
+    assert worker2.is_healthy(max_poll_age_seconds=1.0) is False
 
 
 def test_graceful_drain_waits_within_deadline_and_validates_argument(tmp_path) -> None:
@@ -104,6 +110,46 @@ def test_graceful_drain_waits_within_deadline_and_validates_argument(tmp_path) -
     group.stop(grace_seconds=2.0)
     releaser.join(timeout=2.0)
     assert len(worker.finished_items) == 1
+    assert worker.item_threads == []
+
+
+def test_drain_calls_begin_stop_and_retains_timed_out_workers(tmp_path) -> None:
+    class _TrackingWorker(_NoopQueueWorker):
+        def __init__(self, queue: SQLWorkQueue):
+            super().__init__(queue, slots=2)
+            self.begin_stop_calls = 0
+
+        def begin_stop(self) -> None:
+            self.begin_stop_calls += 1
+            super().begin_stop()
+
+    worker = _TrackingWorker(
+        SQLWorkQueue(
+            SQLiteCoordinationDatabase(tmp_path / f"work-{time.monotonic_ns()}.sqlite3"),
+            max_attempts={"evaluations": 2},
+        )
+    )
+    worker.queue.append(NewWork("evaluations", "item-1", "scenario-1", "rollout", {"task": "t1"}))
+    group = ServiceWorkers()
+    group.add(worker)
+
+    # Direct drain() invokes begin_stop() before waiting.
+    assert worker.drain(0.1) is True
+    assert worker.begin_stop_calls == 1
+
+    # Reset and run a blocked item so drain times out.
+    worker.stopped.clear()
+    assert worker.run_once() is True
+    assert worker.started_item.wait(timeout=2.0)
+
+    with pytest.raises(TimeoutError, match="did not drain"):
+        group.stop(grace_seconds=0.05)
+    assert worker in group.workers
+
+    # Unblocking lets a subsequent stop() finish cleanup and empty the group.
+    worker.release_item.set()
+    group.stop()
+    assert group.workers == []
     assert worker.item_threads == []
 
 

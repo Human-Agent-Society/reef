@@ -249,6 +249,7 @@ class QueueWorker(ServiceWorker):
         self.free_slots = threading.BoundedSemaphore(slots)
         #: The threads of the items in progress, when the worker has more than one slot.
         self.item_threads: list[threading.Thread] = []
+        self._item_threads_lock = threading.Lock()
         self.stopped = threading.Event()
         self.thread: threading.Thread | None = None
         self.last_poll_at: float | None = None
@@ -276,9 +277,10 @@ class QueueWorker(ServiceWorker):
 
     def is_healthy(self, *, max_poll_age_seconds: float | None = None) -> bool:
         """Return False if a started worker thread died or its poll loop exceeded ``max_poll_age_seconds``."""
-        if self.thread is None or self.stopped.is_set():
+        thread = self.thread
+        if thread is None or self.stopped.is_set():
             return True
-        if not self.thread.is_alive():
+        if not thread.is_alive():
             return False
         if max_poll_age_seconds is not None and self.last_poll_at is not None:
             return (time.monotonic() - self.last_poll_at) <= max_poll_age_seconds
@@ -287,8 +289,9 @@ class QueueWorker(ServiceWorker):
     def health_snapshot(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
         """Report thread liveness and monotonic poll/lease ages for ``/healthz`` probes."""
         now = time.monotonic()
-        started = self.thread is not None
-        alive = self.thread.is_alive() if self.thread is not None else False
+        thread = self.thread
+        started = thread is not None
+        alive = thread.is_alive() if thread is not None else False
         poll_age = None if self.last_poll_at is None else round(max(0.0, now - self.last_poll_at), 3)
         lease_age = None if self.last_lease_at is None else round(max(0.0, now - self.last_lease_at), 3)
         return {
@@ -316,28 +319,37 @@ class QueueWorker(ServiceWorker):
             or grace_seconds < 0
         ):
             raise ValueError(f"grace_seconds must be a finite non-negative number, got {grace_seconds!r}")
-        self.stopped.set()
+        self.begin_stop()
         deadline = time.monotonic() + float(grace_seconds)
-        if self.thread is not None:
-            self.thread.join(timeout=max(0.0, deadline - time.monotonic()))
-            if not self.thread.is_alive():
+        worker_thread = self.thread
+        if worker_thread is not None:
+            worker_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if not worker_thread.is_alive():
                 self.thread = None
-        remaining_threads: list[threading.Thread] = []
-        for thread in self.item_threads:
+        with self._item_threads_lock:
+            threads = list(self.item_threads)
+        for thread in threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
-            if thread.is_alive():
-                remaining_threads.append(thread)
-        self.item_threads = remaining_threads
-        return self.thread is None and not self.item_threads
+        with self._item_threads_lock:
+            self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
+            has_running_items = bool(self.item_threads)
+        return self.thread is None and not has_running_items
 
     def stop(self) -> None:
-        self.stopped.set()
-        if self.thread is not None:
-            self.thread.join()
+        self.begin_stop()
+        worker_thread = self.thread
+        if worker_thread is not None:
+            worker_thread.join()
             self.thread = None
-        for thread in self.item_threads:
-            thread.join()
-        self.item_threads = []
+        while True:
+            with self._item_threads_lock:
+                threads = list(self.item_threads)
+                if not threads:
+                    break
+            for thread in threads:
+                thread.join()
+            with self._item_threads_lock:
+                self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
 
     def run(self) -> None:
         while not self.stopped.is_set():
@@ -381,11 +393,12 @@ class QueueWorker(ServiceWorker):
         if self.slots == 1:
             self.run_in_slot(item)
             return True
-        self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
         thread = threading.Thread(
             target=self.run_in_slot, args=(item,), name=f"reef-{self.worker_id}-{item.id}", daemon=True
         )
-        self.item_threads.append(thread)
+        with self._item_threads_lock:
+            self.item_threads = [existing for existing in self.item_threads if existing.is_alive()]
+            self.item_threads.append(thread)
         thread.start()
         return True
 
@@ -576,6 +589,7 @@ class ServiceWorkers:
             workers, self.workers, self.started = list(self.workers), [], False
         deadline = None if grace_seconds is None else time.monotonic() + float(grace_seconds)
         errors: list[BaseException] = []
+        timed_out: list[ServiceWorker] = []
         for worker in reversed(workers):
             try:
                 worker.begin_stop()
@@ -587,10 +601,18 @@ class ServiceWorkers:
                     drained = worker.drain(max(0.0, deadline - time.monotonic()))
                     if drained:
                         worker.stop()
+                    else:
+                        timed_out.append(worker)
+                        errors.append(
+                            TimeoutError(f"worker {worker.worker_id} did not drain within {grace_seconds} seconds")
+                        )
                 else:
                     worker.stop()
             except BaseException as exc:
                 errors.append(exc)
+        if timed_out:
+            with self.lock:
+                self.workers = list(reversed(timed_out)) + self.workers
         if errors:
             raise errors[0]
 
