@@ -4,11 +4,9 @@
 service deletes an abandoned sandbox instead of pausing it. It also keeps the file modes of a task's
 ``COPY --chmod``, which E2B's Dockerfile parser ignores (:func:`dockerfile_with_copy_modes`). A subclass changes how
 the template is built and how the sandbox is created through the methods that the class names as its extension
-points. ``KillOnTimeoutE2BEnvironment`` (:mod:`reef.execution.sandbox.agentenv.trial`) is the subclass for an
-AgentENV deployment, and the class that the shared ``environment_config`` selects for Reef's Harbor rollouts and
-generator checks, through the ``import_path`` that saved trial configs keep,
-``reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment``. A standalone Harbor trial that selects only ``e2b`` uses
-Harbor's own class.
+points, and a deployment selects its subclass with ``REEF_E2B_TRIAL_ENVIRONMENT`` (``e2b_trial_environment``). The
+shared ``environment_config`` puts the class in the config of Reef's Harbor rollouts and generator checks. A
+standalone Harbor trial that selects only ``e2b`` uses Harbor's own class.
 
 This module can load without the optional E2B SDK. Opening a sandbox requires the SDK; the Harbor subclass also
 requires Harbor 0.25, installed through ``reef-infra[e2b]``.
@@ -73,7 +71,7 @@ SYSTEMD_TMP_CLEANUP_WAIT = (
     'case "$state" in running|degraded) break;; esac; '
     '[ "$(date +%s)" -ge "$end" ] && break; sleep 1; done; fi'
 )
-#: The seconds that ``KillOnTimeoutE2BEnvironment.start`` gives ``SYSTEMD_TMP_CLEANUP_WAIT``.
+#: The seconds that ``E2BTrialEnvironment.start`` gives ``SYSTEMD_TMP_CLEANUP_WAIT``.
 SYSTEMD_TMP_CLEANUP_WAIT_SECONDS = 150
 
 
@@ -556,9 +554,14 @@ async def build_task_template(task_path: Path) -> str:
     return await build_task_templates(import_class(e2b_trial_environment(os.environ)), task_path)
 
 
+#: The name of ``E2BTrialEnvironment`` in the trial configs that Reef saved before the class got its own name.
+KillOnTimeoutE2BEnvironment = E2BTrialEnvironment
+
+
 __all__ = [
     "COPY_MODES_TEMPLATE_SUFFIX",
     "E2BTrialEnvironment",
+    "KillOnTimeoutE2BEnvironment",
     "TemplateNotPreparedError",
     "build_task_template",
     "build_task_templates",

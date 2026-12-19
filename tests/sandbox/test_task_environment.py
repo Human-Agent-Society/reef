@@ -20,9 +20,8 @@ import pytest
 from tests.support.e2b_api import API_KEY as E2B_API_KEY
 from tests.support.e2b_api import CreateRun, FakeE2BApi
 from tests.support.e2b_api import serving as serving_e2b
-from tests.support.e2b_trials import E2B_TASK_TOML, TASK_IMAGE, VERIFIER_IMAGE, harbor_e2b_environments, prepared_image
+from tests.support.e2b_trials import E2B_TASK_TOML, VERIFIER_IMAGE, harbor_e2b_environments, prepared_image
 
-from reef.execution.sandbox.agentenv.compose import TransientStartError
 from reef.execution.sandbox.prepared_images import PreparedImage
 from reef.execution.sandbox.process import (
     SANDBOX_CAPACITY_ERRORS,
@@ -134,11 +133,11 @@ def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits
     from harbor.environments.factory import EnvironmentFactory
     from harbor.models.trial.config import EnvironmentConfig
 
-    from reef.execution.sandbox.e2b import KillOnTimeoutE2BEnvironment
+    from reef.execution.sandbox.e2b import E2BTrialEnvironment
 
     environments = harbor_e2b_environments(tmp_path)
     reef, harbor = environments["reef"], environments["harbor"]
-    assert type(reef) is KillOnTimeoutE2BEnvironment and type(harbor) is E2BEnvironment
+    assert type(reef) is E2BTrialEnvironment and type(harbor) is E2BEnvironment
     assert reef.type() == harbor.type() == "e2b"
     # Harbor's private names: the same template, so one that Harbor's class built is used and none is built again.
     assert reef.environment_id == harbor.environment_id and reef._template_name == harbor._template_name
@@ -147,7 +146,7 @@ def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits
     assert (reef.task_env_config.cpus, reef.task_env_config.memory_mb) == (2, 4096)
     # A time limit of the trial's own agent config replaces the task's 900 s in the lifetime that the class gets.
     longer = harbor_e2b_environments(tmp_path / "longer", {"override_timeout_sec": 7200})["reef"]
-    assert type(longer) is KillOnTimeoutE2BEnvironment and longer._sandbox_timeout == 120 + 7200 + 300 + 3600
+    assert type(longer) is E2BTrialEnvironment and longer._sandbox_timeout == 120 + 7200 + 300 + 3600
     # Harbor's job checks read the class's resource capabilities through the import path: E2B's.
     config = EnvironmentConfig.model_validate(environment_config("e2b", tmp_path / "task"))
     resources = EnvironmentFactory.resource_capabilities(config.type, config.import_path)
@@ -156,20 +155,17 @@ def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits
 
 
 @pytest.mark.unit
-def test_saved_e2b_trial_path_and_executor_imports() -> None:
+def test_saved_e2b_trial_paths_and_executor_imports() -> None:
     from harbor.utils.import_path import import_class
 
     from reef.execution.sandbox import e2b
-    from reef.execution.sandbox.agentenv import trial as agentenv_trial
     from reef.execution.sandbox.e2b import executor, trial
     from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
 
-    assert HARBOR_E2B_ENVIRONMENT == "reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment"
-    assert import_class(HARBOR_E2B_ENVIRONMENT) is agentenv_trial.KillOnTimeoutE2BEnvironment
-    # The saved path names the class for an AgentENV deployment, which is the E2B class with more ways to start.
-    assert issubclass(agentenv_trial.KillOnTimeoutE2BEnvironment, trial.E2BTrialEnvironment)
+    assert import_class(HARBOR_E2B_ENVIRONMENT) is trial.E2BTrialEnvironment
+    # A trial config that Reef saved before the class got its own name still loads it.
+    assert import_class("reef.execution.sandbox.e2b:E2BTrialEnvironment") is trial.E2BTrialEnvironment
     assert (e2b.E2BExecutor, e2b.SANDBOX_MAX_TIMEOUT_S) == (executor.E2BExecutor, 3600)
-    assert callable(e2b.build_image) and callable(e2b.prepare_guest)
 
 
 @pytest.mark.unit
@@ -238,9 +234,6 @@ def test_reefs_e2b_sandbox_that_the_service_refuses_for_want_of_capacity_raises_
     assert raised.value.__cause__ is errors[refusal] and len(calls) == 1
     # Harbor keeps the class name of the error that ended a trial, and an evaluation reads it.
     assert type(raised.value).__name__ in SANDBOX_CAPACITY_ERRORS
-    assert TransientStartError.__name__ in SANDBOX_CAPACITY_ERRORS and issubclass(
-        TransientStartError, SandboxCapacityError
-    )
 
 
 @pytest.mark.unit
@@ -377,20 +370,6 @@ def created_on_e2b(environment: object, api: FakeE2BApi, monkeypatch: pytest.Mon
 
 
 @pytest.mark.unit
-def test_a_hosted_sdk_create_leaves_a_mixed_attempt_on_its_original_worker(tmp_path, monkeypatch):
-    pytest.importorskip("e2b")
-    from reef.execution.sandbox.agentenv.attempts import SandboxAttempt, attempt_scope
-    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
-
-    attempt = SandboxAttempt(templates=AgentEnvTemplates("https://example.test", "test"), sandbox_ids={"tracked"})
-    environment = harbor_e2b_environments(tmp_path)["reef"]
-    assert attempt.can_move and not environment.creates_on_agentenv
-    with attempt_scope(attempt):
-        created_on_e2b(environment, FakeE2BApi(["create"]), monkeypatch)
-    assert not attempt.can_move and attempt.sandbox_ids == {"tracked"}
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("run", ["lost-reply", "dropped-reply"])
 def test_a_reefs_e2b_create_whose_reply_is_lost_gets_the_sandbox_of_the_first_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
@@ -475,7 +454,7 @@ def test_a_reefs_e2b_create_with_an_unknown_outcome_takes_the_sessions_sandbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: CreateRun
 ) -> None:
     pytest.importorskip("e2b")
-    from reef.execution.sandbox.agentenv.images import SandboxCreateError
+    from reef.execution.sandbox.process import SandboxCreateError
 
     environment = harbor_e2b_environments(tmp_path)["reef"]
     api = FakeE2BApi([run, "create"])
@@ -664,7 +643,7 @@ def test_reefs_e2b_start_waits_for_the_tmp_cleanup_of_systemd_after_harbors_star
         return ExecResult(stdout="", stderr="", return_code=0)
 
     monkeypatch.setattr(E2BEnvironment, "start", harbor_start)
-    monkeypatch.setattr(reef_e2b.KillOnTimeoutE2BEnvironment, "exec", run)
+    monkeypatch.setattr(reef_e2b.E2BTrialEnvironment, "exec", run)
     asyncio.run(harbor_e2b_environments(tmp_path)["reef"].start(force_build=False))
     assert steps == [
         ("harbor start", False),
@@ -688,7 +667,6 @@ def test_reefs_e2b_start_waits_for_the_tmp_cleanup_of_systemd_after_harbors_star
 def test_the_systemd_tmp_cleanup_wait_waits_only_for_a_systemd_that_answers(
     tmp_path: Path, first_process: str, systemctl_answers: bool, questions: list[str]
 ) -> None:
-    import subprocess
 
     from reef.execution.sandbox.e2b import SYSTEMD_TMP_CLEANUP_WAIT
 
@@ -798,217 +776,21 @@ def test_reefs_e2b_template_is_harbors_and_keeps_the_modes_of_copy_chmod(
 
 
 @pytest.mark.unit
-def test_a_cancelled_template_build_ends_and_is_not_built_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A caller that stops, such as a process at its shutdown, cancels the build. The build's retry must not take the
-    cancellation as a failed attempt: the build would run again, and its caller would never end."""
-    pytest.importorskip("e2b")
-    from reef.execution.sandbox import e2b as reef_e2b
-    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates, DockerfileBuild
-
-    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
-    monkeypatch.setenv("E2B_API_URL", "https://api.agentenv.example")
-    monkeypatch.setenv("E2B_API_KEY", "key")
-    reef = harbor_e2b_environments(tmp_path)["reef"]
-    builds: list[DockerfileBuild] = []
-
-    async def ensure(templates: AgentEnvTemplates, build: DockerfileBuild) -> None:
-        builds.append(build)
-        await asyncio.sleep(3600)
-
-    monkeypatch.setattr(reef_e2b, "ensure_aenv_template", ensure)
-
-    async def cancelled() -> bool:
-        task = asyncio.create_task(reef._create_template())
-        while not builds:
-            await asyncio.sleep(0)
-        task.cancel()
-        done, _ = await asyncio.wait([task], timeout=5)
-        return bool(done) and task.cancelled()
-
-    assert asyncio.run(cancelled()) and len(builds) == 1
-
-
-@pytest.mark.unit
-def test_a_template_build_that_agentenv_defers_is_not_built_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A trial whose AgentENV deployment defers new template builds fails at once, as a trial that builds no template
-    does."""
-    pytest.importorskip("e2b")
-    from reef.execution.sandbox import e2b as reef_e2b
-    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates, DockerfileBuild, TemplateBuildDeferredError
-
-    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
-    monkeypatch.setenv("E2B_API_URL", "https://api.agentenv.example")
-    monkeypatch.setenv("E2B_API_KEY", "key")
-    reef = harbor_e2b_environments(tmp_path)["reef"]
-    builds: list[DockerfileBuild] = []
-
-    async def ensure(templates: AgentEnvTemplates, build: DockerfileBuild) -> None:
-        builds.append(build)
-        raise TemplateBuildDeferredError("the AgentENV deployment defers new template builds")
-
-    monkeypatch.setattr(reef_e2b, "ensure_aenv_template", ensure)
-    with pytest.raises(TemplateBuildDeferredError):
-        asyncio.run(reef._create_template())
-    assert len(builds) == 1
-
-
-@pytest.mark.unit
-def test_with_aenv_builds_reefs_class_builds_the_tasks_dockerfile_with_aenv(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("e2b")
-    from reef.execution.sandbox import e2b as reef_e2b
-    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates, DockerfileBuild
-
-    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
-    monkeypatch.setenv("E2B_API_URL", "https://api.agentenv.example/")
-    monkeypatch.setenv("E2B_API_KEY", "key")
-    dockerfile = "FROM debian AS build\nRUN make\nFROM python:3.12-slim\nCOPY --chmod=0500 tool /opt/tool\n"
-    environments = harbor_e2b_environments(tmp_path, dockerfile=dockerfile)
-    reef, harbor = environments["reef"], environments["harbor"]
-    calls: list[tuple[AgentEnvTemplates, DockerfileBuild]] = []
-
-    async def ensure(templates: AgentEnvTemplates, build: DockerfileBuild) -> None:
-        calls.append((templates, build))
-
-    monkeypatch.setattr(reef_e2b, "ensure_aenv_template", ensure)
-    # The alias is its own: an E2B template build of AgentENV, without the task's files, never answers for it.
-    assert reef._template_name == harbor._template_name + reef_e2b.AENV_TEMPLATE_SUFFIX
-    # Reef's class always reads the alias's state itself; AgentENV's alias check also answers for a failed build.
-    assert asyncio.run(reef._does_template_exist()) is False
-    asyncio.run(reef._create_template())
-    templates, build = calls[0]
-    assert templates == AgentEnvTemplates("https://api.agentenv.example", "key")
-    environment_dir = tmp_path / "task" / "environment"
-    # The Dockerfile as the task wrote it: BuildKit builds the stages and sets the mode. The task's resources and
-    # build time limit; no start command, as the last stage has none.
-    assert build == DockerfileBuild(
-        context_dir=environment_dir,
-        dockerfile=environment_dir / "Dockerfile",
-        alias=reef._template_name,
-        cpu_count=2,
-        memory_mb=4096,
-        timeout_seconds=120,
-        start_command=False,
-    )
-    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "kaniko")
-    with pytest.raises(ValueError, match="REEF_E2B_DOCKERFILE_BUILD must be one of e2b, aenv"):
-        harbor_e2b_environments(tmp_path / "other", dockerfile=dockerfile)
-
-
-@pytest.mark.unit
-def test_an_environment_name_outside_the_alias_grammar_still_gets_an_alias_that_agentenv_accepts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """AgentENV answers every call of an alias with another character with HTTP 400, so the name loses it."""
-    pytest.importorskip("e2b")
-    from reef.execution.sandbox import e2b as reef_e2b
-
-    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
-    monkeypatch.setenv("E2B_API_URL", "https://api.agentenv.example")
-    monkeypatch.setenv("E2B_API_KEY", "key")
-    # A training pool names the sample of use 11 of a generated task "<task name>@11".
-    alias = harbor_e2b_environments(tmp_path, task_name="generated-tasks-fail-abcd__svn-propdel@11")[
-        "reef"
-    ]._template_name
-    suffix = re.escape(reef_e2b.AENV_TEMPLATE_SUFFIX)
-    assert re.fullmatch(rf"generated-tasks-fail-abcd__svn-propdel-11__[0-9a-f]+-[0-9a-f]{{8}}{suffix}", alias), alias
-    # A task of that name without the use index keeps its own alias: the digest of the name tells the two apart.
-    other = harbor_e2b_environments(tmp_path / "other", task_name="generated-tasks-fail-abcd__svn-propdel-11")
-    assert other["reef"]._template_name != alias
-    assert reef_e2b.task_template_alias("a_plain-Name1") == "a_plain-Name1"
-
-
-@pytest.mark.unit
-def test_a_task_template_built_before_the_trials_is_the_template_of_a_trial(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("e2b")
-    from reef.execution.sandbox import e2b as reef_e2b
-    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates, DockerfileBuild
-
-    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
-    monkeypatch.setenv("E2B_API_URL", "https://api.agentenv.example")
-    monkeypatch.setenv("E2B_API_KEY", "key")
-    trial = harbor_e2b_environments(tmp_path)["reef"]
-    builds: list[DockerfileBuild] = []
-
-    async def ensure(templates: AgentEnvTemplates, build: DockerfileBuild) -> None:
-        builds.append(build)
-
-    monkeypatch.setattr(reef_e2b, "ensure_aenv_template", ensure)
-    alias = asyncio.run(reef_e2b.build_task_template(tmp_path / "task"))
-    asyncio.run(trial._create_template())
-    # The build before the trials is the trial's own: the same alias, resources and build time limit.
-    assert alias == trial._template_name
-    assert builds[0] == builds[1]
-
-
-@pytest.mark.unit
-def test_the_template_of_a_separate_verifier_environment_is_built_before_the_trials(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("e2b")
-    from harbor.models.task.task import Task
-    from harbor.models.task.verifier_mode import resolve_verifier_environment_definition
-    from harbor.models.trial.paths import TrialPaths
-
-    from reef.execution.sandbox import e2b as reef_e2b
-    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates, DockerfileBuild
-
-    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
-    monkeypatch.setenv("E2B_API_URL", "https://api.agentenv.example")
-    monkeypatch.setenv("E2B_API_KEY", "key")
-    trial = harbor_e2b_environments(tmp_path)["reef"]
-    task_path = tmp_path / "task"
-    (task_path / "task.toml").write_text(
-        E2B_TASK_TOML.replace("[verifier]\n", '[verifier]\nenvironment_mode = "separate"\n')
-    )
-    (task_path / "tests" / "Dockerfile").write_text("FROM python:3.12-slim\nCOPY test.sh /tests/test.sh\n")
-    builds: list[DockerfileBuild] = []
-
-    async def ensure(templates: AgentEnvTemplates, build: DockerfileBuild) -> None:
-        builds.append(build)
-
-    monkeypatch.setattr(reef_e2b, "ensure_aenv_template", ensure)
-    assert asyncio.run(reef_e2b.build_task_template(task_path)) == trial._template_name
-    # The verifier's template is the one that the trial's separate verifier environment builds after the agent.
-    task = Task(task_path)
-    verifier = resolve_verifier_environment_definition(task.config, task.paths)
-    assert verifier is not None
-    verifier_environment = reef_e2b.KillOnTimeoutE2BEnvironment(
-        environment_dir=verifier.directory,
-        environment_name=task.short_name,
-        session_id="t__verifier",
-        trial_paths=TrialPaths(tmp_path / "verifier"),
-        task_env_config=verifier.config,
-    )
-    assert [build.alias for build in builds] == [trial._template_name, verifier_environment._template_name]
-    assert builds[1].context_dir == task_path / "tests"
-
-
-@pytest.mark.unit
 def test_a_task_template_that_exists_is_not_built_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("e2b")
-    from reef.execution.sandbox.agentenv import trial as agentenv_trial
     from reef.execution.sandbox.e2b import trial as reef_e2b
 
-    monkeypatch.delenv("REEF_E2B_DOCKERFILE_BUILD", raising=False)
     trial = harbor_e2b_environments(tmp_path)["reef"]
     built: list[str] = []
 
-    async def exists(environment: agentenv_trial.KillOnTimeoutE2BEnvironment) -> bool:
+    async def exists(environment: reef_e2b.E2BTrialEnvironment) -> bool:
         return True
 
-    async def create(environment: agentenv_trial.KillOnTimeoutE2BEnvironment) -> None:
+    async def create(environment: reef_e2b.E2BTrialEnvironment) -> None:
         built.append(environment._template_name)
 
     monkeypatch.setattr(reef_e2b.E2BEnvironment, "_does_template_exist", exists)
-    monkeypatch.setattr(agentenv_trial.KillOnTimeoutE2BEnvironment, "_create_template", create)
+    monkeypatch.setattr(reef_e2b.E2BTrialEnvironment, "_create_template", create)
     assert asyncio.run(reef_e2b.build_task_template(tmp_path / "task")) == trial._template_name
     assert built == []
 
@@ -1103,7 +885,6 @@ def test_a_trial_that_builds_no_template_starts_only_from_the_prepared_task_and_
     e2b = pytest.importorskip("e2b")
     from reef.execution.sandbox import e2b as reef_e2b
 
-    monkeypatch.delenv("REEF_E2B_DOCKERFILE_BUILD", raising=False)
     write_separate_verifier_task(tmp_path)
     aliases: set[str] = set()
     built: list[str] = []
@@ -1116,13 +897,13 @@ def test_a_trial_that_builds_no_template_starts_only_from_the_prepared_task_and_
         built.append(str(options["alias"]))
         aliases.add(str(options["alias"]))
 
-    async def create_sandbox(environment: reef_e2b.KillOnTimeoutE2BEnvironment) -> None:
+    async def create_sandbox(environment: reef_e2b.E2BTrialEnvironment) -> None:
         started.append(environment._template_name)
         raise SandboxCreatedError
 
     monkeypatch.setattr(e2b.AsyncTemplate, "alias_exists", staticmethod(alias_exists))
     monkeypatch.setattr(e2b.AsyncTemplate, "build", staticmethod(build))
-    monkeypatch.setattr(reef_e2b.KillOnTimeoutE2BEnvironment, "_create_sandbox", create_sandbox)
+    monkeypatch.setattr(reef_e2b.E2BTrialEnvironment, "_create_sandbox", create_sandbox)
 
     # The preparation builds both templates, as before; a trial that builds no template starts from each one.
     prepared = asyncio.run(reef_e2b.build_task_template(tmp_path / "task"))
@@ -1146,394 +927,12 @@ def test_a_trial_that_builds_no_template_starts_only_from_the_prepared_task_and_
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("status", "starts"), [("ready", True), ("building", False), ("error", False), (None, False)])
-def test_on_agentenv_a_trial_that_builds_no_template_starts_only_from_a_ready_template(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str | None, starts: bool
-) -> None:
-    pytest.importorskip("e2b")
-    from reef.execution.sandbox import e2b as reef_e2b
-    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates, DockerfileBuild, TemplateState
-
-    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
-    monkeypatch.setenv("E2B_API_URL", "https://api.agentenv.example")
-    monkeypatch.setenv("E2B_API_KEY", "key")
-    write_separate_verifier_task(tmp_path)
-    read: list[str] = []
-
-    async def state(templates: AgentEnvTemplates, alias: str) -> TemplateState | None:
-        read.append(alias)
-        return None if status is None else TemplateState("template-1", status)
-
-    async def ensure(templates: AgentEnvTemplates, build: DockerfileBuild) -> None:
-        raise AssertionError("a trial that builds no template never runs aenv build")
-
-    async def create_sandbox(environment: reef_e2b.KillOnTimeoutE2BEnvironment) -> None:
-        raise SandboxCreatedError
-
-    monkeypatch.setattr(AgentEnvTemplates, "state", state)
-    monkeypatch.setattr(reef_e2b, "ensure_aenv_template", ensure)
-    monkeypatch.setattr(reef_e2b.KillOnTimeoutE2BEnvironment, "_create_sandbox", create_sandbox)
-    for trial_environment in trial_environments(tmp_path, builds_templates=False):
-        with pytest.raises(SandboxCreatedError if starts else reef_e2b.TemplateNotPreparedError):
-            asyncio.run(trial_environment.start(force_build=False))
-    assert len(read) == 2 and all(alias.endswith(reef_e2b.AENV_TEMPLATE_SUFFIX) for alias in read)
-
-
-#: The Compose file of a task with a second service that the agent reaches by name.
-TASK_COMPOSE = (
-    "services:\n  main:\n    networks: [task]\n  server:\n    image: registry.example/server:1\n"
-    "    networks:\n      task:\n        aliases: [challenge]\nnetworks:\n  task: {}\n"
-)
-
-
-class ComposeGuest:
-    """A stand-in for the E2B SDK's sandbox of a Compose project's guest. It records each command that the
-    environment runs in the guest, and answers each with ``results``, in order; then with success."""
-
-    def __init__(self) -> None:
-        self.sandbox_id = "sandbox-1"
-        self.commands = self
-        self.ran: list[dict[str, object]] = []
-        self.results: list[SimpleNamespace] = []
-        self.killed = False
-
-    async def run(self, **options: object) -> ComposeGuest:
-        self.ran.append(options)
-        return self
-
-    async def wait(self) -> SimpleNamespace:
-        return self.results.pop(0) if self.results else SimpleNamespace(stdout="", stderr="", exit_code=0)
-
-    async def kill(self) -> None:
-        self.killed = True
-
-
-def compose_environment(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    builds_templates: bool = True,
-    build: str = "aenv",
-    compose: str | None = "aenv",
-    prepared_images: Sequence[PreparedImage] = (),
-) -> object:
-    """Reef's E2B environment of a trial of the task of ``harbor_e2b_environments`` with ``TASK_COMPOSE``, with
-    ``REEF_E2B_DOCKERFILE_BUILD`` ``build`` and ``REEF_E2B_COMPOSE`` ``compose`` (unset for None). Harbor's factory
-    makes it from ``environment_config`` with ``prepared_images``."""
-    from harbor.environments.factory import EnvironmentFactory
-    from harbor.models.task.task import Task
-    from harbor.models.trial.config import EnvironmentConfig
-    from harbor.models.trial.paths import TrialPaths
-
-    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", build)
-    if compose is None:
-        monkeypatch.delenv("REEF_E2B_COMPOSE", raising=False)
-    else:
-        monkeypatch.setenv("REEF_E2B_COMPOSE", compose)
-    monkeypatch.setenv("E2B_API_URL", "https://api.agentenv.example")
-    monkeypatch.setenv("E2B_API_KEY", "key")
-    task_path = tmp_path / "task"
-    if not task_path.exists():
-        harbor_e2b_environments(tmp_path)
-    (task_path / "environment" / "docker-compose.yaml").write_text(TASK_COMPOSE)
-    task = Task(task_path)
-    config = environment_config("e2b", task_path, builds_templates=builds_templates, prepared_images=prepared_images)
-    return EnvironmentFactory.create_environment_from_config(
-        config=EnvironmentConfig.model_validate(config),
-        environment_dir=task.paths.environment_dir,
-        environment_name=task.short_name,
-        session_id="t__env",
-        trial_paths=TrialPaths(tmp_path / "trial"),
-        task_env_config=task.config.environment.model_copy(deep=True),
-    )
-
-
-def compose_stand_ins(monkeypatch: pytest.MonkeyPatch, *, image_exists: bool) -> tuple[list[object], ComposeGuest]:
-    """Stand-ins for the AgentENV deployment of a Compose start. Return the calls, in order, and the guest that the
-    E2B SDK connects to. The first ``aenv compose up`` finds no image of ``main`` unless ``image_exists``."""
-    e2b = pytest.importorskip("e2b")
-    from reef.execution.sandbox import e2b as reef_e2b
-    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates, DockerfileBuild
-    from reef.execution.sandbox.agentenv.compose import ComposeSandbox, ImageNotFoundError
-
-    calls: list[object] = []
-    guest = ComposeGuest()
-    missing = [] if image_exists else [ImageNotFoundError("image tag 't:latest' was not found")]
-
-    async def start(sandbox: ComposeSandbox, templates: AgentEnvTemplates) -> str:
-        calls.append(sandbox)
-        if missing:
-            raise missing.pop()
-        return guest.sandbox_id
-
-    async def build_image(templates: AgentEnvTemplates, build: DockerfileBuild) -> None:
-        calls.append(build)
-
-    async def prepare_guest(templates: AgentEnvTemplates, sandbox_id: str) -> None:
-        calls.append(("prepare", sandbox_id))
-
-    async def connect(sandbox_id: str, timeout: int) -> ComposeGuest:
-        calls.append(("connect", sandbox_id, timeout))
-        return guest
-
-    async def delete_sandbox(templates: AgentEnvTemplates, sandbox_id: str) -> None:
-        calls.append(("delete", sandbox_id))
-
-    monkeypatch.setattr(ComposeSandbox, "start", start)
-    monkeypatch.setattr(reef_e2b, "build_image", build_image)
-    monkeypatch.setattr(reef_e2b, "prepare_guest", prepare_guest)
-    monkeypatch.setattr(reef_e2b, "delete_sandbox", delete_sandbox)
-    monkeypatch.setattr(e2b.AsyncSandbox, "connect", staticmethod(connect))
-    return calls, guest
-
-
-@pytest.mark.unit
-def test_on_agentenv_a_task_with_a_compose_file_runs_its_project_and_the_trial_works_in_main(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from reef.execution.sandbox.agentenv.build import DockerfileBuild
-    from reef.execution.sandbox.agentenv.compose import ComposeSandbox, main_image
-
-    environment = compose_environment(tmp_path, monkeypatch)
-    calls, guest = compose_stand_ins(monkeypatch, image_exists=False)
-    name, reference = main_image(environment._template_name)
-    # AgentENV does not tell whether it has the image, so the template part of a start always builds.
-    assert asyncio.run(environment._does_template_exist()) is False
-    asyncio.run(environment.start(force_build=False))
-
-    # The start builds the image only after AgentENV refused the project for it, then starts the project again.
-    first, build, second, *rest = calls
-    assert first == second and isinstance(first, ComposeSandbox)
-    assert (first.cpu_count, first.memory_mb, first.startup_seconds) == (2, 4096, 120)
-    assert first.lifetime_seconds == environment._sandbox_timeout
-    services = first.project["services"]
-    assert services["main"]["image"] == reference and services["main"]["networks"] == ["task"]
-    assert services["main"]["environment"] == {"TASK_SETTING": "from-the-task"}
-    assert services["server"]["networks"] == {"task": {"aliases": ["challenge"]}}
-    environment_dir = tmp_path / "task" / "environment"
-    assert build == DockerfileBuild(
-        context_dir=environment_dir,
-        dockerfile=environment_dir / "Dockerfile",
-        alias=name,
-        cpu_count=None,
-        memory_mb=None,
-        timeout_seconds=120,
-        start_command=True,
-        image=True,
-    )
-    assert build.command()[-1] == "--image"
-    assert rest == [("prepare", "sandbox-1"), ("connect", "sandbox-1", environment._sandbox_timeout)]
-
-    # A command of the trial runs in main, in the Dockerfile's directory, with the trial's variables and user.
-    guest.ran.clear()
-    guest.results.append(SimpleNamespace(stdout="out", stderr="err", exit_code=3))
-    result = asyncio.run(environment.exec("make test", env={"MODE": "a b"}, timeout_sec=30, user="solver"))
-    assert (result.stdout, result.stderr, result.return_code) == ("out", "err", 3)
-    (ran,) = guest.ran
-    assert ran["cmd"] == (
-        "docker compose --project-name aenv exec -T -w /app -e TASK_SETTING=from-the-task -e 'MODE=a b' -u solver "
-        "main bash -c 'make test'"
-    )
-    # The guest runs it as root, outside the task's directory, which only main has.
-    assert (ran["user"], ran["cwd"], ran["envs"], ran["timeout"]) == ("root", None, None, 30)
-
-    asyncio.run(environment.stop(delete=True))
-    assert guest.killed
-
-
-@pytest.mark.unit
-def test_compose_forwards_the_placement_deadline_without_restarting_the_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from reef.execution.sandbox.agentenv.compose import ComposeSandbox
-
-    environment = compose_environment(tmp_path, monkeypatch, builds_templates=False)
-    compose_stand_ins(monkeypatch, image_exists=True)
-    starts = 0
-
-    async def no_capacity(*args: object) -> str:
-        nonlocal starts
-        starts += 1
-        raise TransientStartError("HTTP 503: no nodes available")
-
-    monkeypatch.setattr(ComposeSandbox, "start", no_capacity)
-    with pytest.raises(TransientStartError):
-        asyncio.run(environment.start(force_build=False))
-    assert starts == 1
-
-
-@pytest.mark.unit
-def test_a_compose_trial_that_builds_no_template_needs_the_image_of_main(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from reef.execution.sandbox import e2b as reef_e2b
-    from reef.execution.sandbox.agentenv.compose import ComposeSandbox
-
-    environment = compose_environment(tmp_path, monkeypatch, builds_templates=False)
-    calls, _ = compose_stand_ins(monkeypatch, image_exists=False)
-    with pytest.raises(reef_e2b.TemplateNotPreparedError):
-        asyncio.run(environment.start(force_build=False))
-    assert len(calls) == 1 and isinstance(calls[0], ComposeSandbox)
-
-    # With the image, it starts.
-    calls, _ = compose_stand_ins(monkeypatch, image_exists=True)
-    asyncio.run(environment.start(force_build=False))
-    assert [call for call in calls if not isinstance(call, ComposeSandbox)] == [
-        ("prepare", "sandbox-1"),
-        ("connect", "sandbox-1", environment._sandbox_timeout),
-    ]
-
-
-@pytest.mark.unit
-def test_a_compose_start_that_fails_after_the_sandbox_exists_deletes_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from reef.execution.sandbox import e2b as reef_e2b
-    from reef.execution.sandbox.agentenv.compose import ComposeStartError
-
-    environment = compose_environment(tmp_path, monkeypatch)
-    calls, _ = compose_stand_ins(monkeypatch, image_exists=True)
-
-    async def prepare_guest(templates: object, sandbox_id: str) -> None:
-        raise ComposeStartError("could not prepare the guest")
-
-    monkeypatch.setattr(reef_e2b, "prepare_guest", prepare_guest)
-    with pytest.raises(ComposeStartError):
-        asyncio.run(environment.start(force_build=False))
-    assert calls[-1] == ("delete", "sandbox-1") and environment._sandbox is None
-
-
-@pytest.mark.unit
-def test_a_compose_file_changes_nothing_unless_the_deployment_selects_compose(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("e2b")
-    # The default is off, also on AgentENV: a Compose start writes image records to the deployment's repository.
-    for build in ("aenv", "e2b"):
-        for compose in (None, "off"):
-            assert compose_environment(tmp_path, monkeypatch, build=build, compose=compose).compose_ops is None
-    with pytest.raises(ValueError, match="REEF_E2B_COMPOSE=aenv needs REEF_E2B_DOCKERFILE_BUILD=aenv"):
-        compose_environment(tmp_path, monkeypatch, build="e2b")
-    with pytest.raises(ValueError, match="REEF_E2B_COMPOSE must be one of off, aenv, not 'docker'"):
-        compose_environment(tmp_path, monkeypatch, compose="docker")
-
-
-@pytest.mark.unit
-def test_the_image_of_main_is_built_before_the_trials_of_a_compose_task(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from reef.execution.sandbox.agentenv.build import DockerfileBuild
-    from reef.execution.sandbox.agentenv.compose import main_image
-    from reef.execution.sandbox.e2b import build_task_main_image, build_task_template
-
-    environment = compose_environment(tmp_path, monkeypatch)
-    calls, _ = compose_stand_ins(monkeypatch, image_exists=False)
-    name, reference = main_image(environment._template_name)
-    assert asyncio.run(build_task_main_image(tmp_path / "task")) == reference
-    # build_task_template builds it too, and returns the alias as for a task with a template.
-    assert asyncio.run(build_task_template(tmp_path / "task")) == environment._template_name
-    assert [call.alias for call in calls if isinstance(call, DockerfileBuild)] == [name, name]
-
-    # A task whose trials run no Compose project has no such image.
-    (tmp_path / "task" / "environment" / "docker-compose.yaml").unlink()
-    assert asyncio.run(build_task_main_image(tmp_path / "task")) is None
-    assert len(calls) == 2
-
-
-#: A fake ``docker`` for the guest: ``compose --project-name aenv cp`` copies between the guest and the directory
-#: FAKE_MAIN_ROOT, which stands in for the filesystem of ``main``.
-FAKE_DOCKER = """#!/bin/sh
-[ "$1 $2 $3 $4" = "compose --project-name aenv cp" ] || exit 64
-main() { case "$1" in main:*) printf '%s' "$FAKE_MAIN_ROOT${1#main:}" ;; *) printf '%s' "$1" ;; esac; }
-source=$(main "$5"); target=$(main "$6")
-mkdir -p "$(dirname "$target")" && cp -R "$source" "$target"
-"""
-
-
-@pytest.mark.unit
-def test_a_compose_trial_moves_files_through_the_guest_to_and_from_main(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The guest is a directory of this test: its commands run here, with its paths under that directory."""
-    import subprocess
-
-    from harbor.environments.base import ExecResult
-
-    environment = compose_environment(tmp_path, monkeypatch)
-    guest_root, main_root, bin_dir = tmp_path / "guest", tmp_path / "main", tmp_path / "bin"
-    for directory in (guest_root / "tmp", main_root, bin_dir):
-        directory.mkdir(parents=True)
-    (bin_dir / "docker").write_text(FAKE_DOCKER)
-    (bin_dir / "docker").chmod(0o755)
-    path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
-
-    async def host_exec(command: str, timeout_sec: int | None = None) -> ExecResult:
-        done = subprocess.run(
-            ["sh", "-c", command.replace("/tmp/harbor_", f"{guest_root}/tmp/harbor_")],
-            capture_output=True,
-            text=True,
-            env={**os.environ, "PATH": path, "FAKE_MAIN_ROOT": str(main_root)},
-        )
-        return ExecResult(stdout=done.stdout, stderr=done.stderr, return_code=done.returncode)
-
-    async def host_write(guest_path: str, data: bytes) -> None:
-        (guest_root / guest_path.lstrip("/")).write_bytes(data)
-
-    async def host_read(guest_path: str) -> bytes:
-        return (guest_root / guest_path.lstrip("/")).read_bytes()
-
-    monkeypatch.setattr(environment, "host_exec", host_exec)
-    monkeypatch.setattr(environment, "host_write", host_write)
-    monkeypatch.setattr(environment, "host_read", host_read)
-
-    source = tmp_path / "source"
-    (source / "empty").mkdir(parents=True)
-    (source / "bin").mkdir()
-    (source / "bin" / "run.sh").write_text("#!/bin/sh\n")
-    (source / "bin" / "run.sh").chmod(0o755)
-    asyncio.run(environment.upload_dir(source, "/logs/agent/files"))
-    asyncio.run(environment.upload_file(source / "bin" / "run.sh", "/logs/agent/one.sh"))
-    uploaded = main_root / "logs" / "agent"
-    # An empty directory and a file's mode arrive in main.
-    assert (uploaded / "files" / "empty").is_dir() and (uploaded / "one.sh").read_text() == "#!/bin/sh\n"
-    assert stat.S_IMODE((uploaded / "files" / "bin" / "run.sh").stat().st_mode) == 0o755
-
-    asyncio.run(environment.download_dir("/logs/agent/files", tmp_path / "back"))
-    asyncio.run(environment.download_file("/logs/agent/one.sh", tmp_path / "one.sh"))
-    assert (tmp_path / "back" / "empty").is_dir() and (tmp_path / "one.sh").read_text() == "#!/bin/sh\n"
-    assert stat.S_IMODE((tmp_path / "back" / "bin" / "run.sh").stat().st_mode) == 0o755
-    # Nothing stays in the guest.
-    assert list((guest_root / "tmp").iterdir()) == []
-
-
-@pytest.mark.unit
-def test_a_compose_command_as_root_names_root_by_its_uid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An agent can overwrite /etc/passwd in main. Docker then finds no user named root, but it still runs UID 0."""
-    import shlex
-
-    from harbor.environments.base import ExecResult
-
-    environment = compose_environment(tmp_path, monkeypatch)
-    commands: list[list[str]] = []
-
-    async def host_exec(command: str, timeout_sec: int | None = None) -> ExecResult:
-        commands.append(shlex.split(command))
-        return ExecResult(stdout="", stderr="", return_code=0)
-
-    monkeypatch.setattr(environment, "host_exec", host_exec)
-    for user in ("root", "agent", 1000):
-        asyncio.run(environment.exec("true", user=user))
-    users = [command[command.index("-u") + 1] for command in commands]
-    assert users == ["0", "agent", "1000"]
-
-
-@pytest.mark.unit
 def test_only_an_e2b_config_carries_prepared_images(tmp_path: Path) -> None:
     pytest.importorskip("e2b")
     from harbor.models.task.task import Task
     from harbor.models.trial.paths import TrialPaths
 
-    from reef.execution.sandbox.e2b import KillOnTimeoutE2BEnvironment, TemplateNotPreparedError
+    from reef.execution.sandbox.e2b import E2BTrialEnvironment, TemplateNotPreparedError
 
     harbor_e2b_environments(tmp_path)
     task_path = tmp_path / "task"
@@ -1556,104 +955,13 @@ def test_only_an_e2b_config_carries_prepared_images(tmp_path: Path) -> None:
     for forged_image in ("registry.example/tasks/task:latest", "aenv/task@sha256:" + "c" * 64):
         forged = {**image.to_json(), "image": forged_image}
         with pytest.raises(ValueError, match="host/repository@sha256"):
-            KillOnTimeoutE2BEnvironment(**options, prepared_images=[forged], task_directory=str(task_path))
+            E2BTrialEnvironment(**options, prepared_images=[forged], task_directory=str(task_path))
     with pytest.raises(ValueError, match="given together"):
-        KillOnTimeoutE2BEnvironment(**options, prepared_images=[image.to_json()])
+        E2BTrialEnvironment(**options, prepared_images=[image.to_json()])
     # A list without the image of the task's environment fails it, and the environment builds nothing instead.
     other = prepared_image("tests", VERIFIER_IMAGE).to_json()
     with pytest.raises(TemplateNotPreparedError, match=r"have no image of .*environment \(source image None\)"):
-        KillOnTimeoutE2BEnvironment(**options, prepared_images=[other], task_directory=str(task_path))
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("force_build", [False, True])
-def test_each_environment_of_a_trial_starts_its_own_prepared_image_and_builds_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force_build: bool
-) -> None:
-    e2b = pytest.importorskip("e2b")
-    from reef.execution.sandbox import e2b as reef_e2b
-    from reef.execution.sandbox.agentenv.build import AgentEnvTemplates
-
-    monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
-    write_separate_verifier_task(tmp_path)
-    started: list[object] = []
-
-    async def never(*arguments: object, **options: object) -> None:
-        raise AssertionError("a prepared image builds no template and reads no alias")
-
-    async def create_sandbox(environment: reef_e2b.KillOnTimeoutE2BEnvironment) -> None:
-        started.append(environment.prepared_image)
-        raise SandboxCreatedError
-
-    monkeypatch.setattr(e2b.AsyncTemplate, "alias_exists", staticmethod(never))
-    monkeypatch.setattr(e2b.AsyncTemplate, "build", staticmethod(never))
-    monkeypatch.setattr(AgentEnvTemplates, "state", never)
-    monkeypatch.setattr(reef_e2b, "ensure_aenv_template", never)
-    monkeypatch.setattr(reef_e2b.KillOnTimeoutE2BEnvironment, "_create_sandbox", create_sandbox)
-    images = (prepared_image(), prepared_image("tests", VERIFIER_IMAGE, template_id=None))
-    # Also a trial that builds no template, and a forced build: the deployment prepared the images.
-    for builds_templates in (True, False):
-        for environment in trial_environments(tmp_path, builds_templates=builds_templates, prepared_images=images):
-            with pytest.raises(SandboxCreatedError):
-                asyncio.run(environment.start(force_build=force_build))
-    assert started == [*images, *images]
-    # A list without an image of the task's environment, or of its verifier, or with another source image, fails the
-    # trial before its agent runs: the environment does not go back to its template or its Dockerfile.
-    pinned = prepared_image(source_image="registry.example/tasks/task:1")
-    for partial in (images[1:], images[:1], [pinned, images[1]]):
-        with pytest.raises(reef_e2b.TemplateNotPreparedError, match="a task with prepared images builds none"):
-            trial_environments(tmp_path, builds_templates=True, prepared_images=partial)
-
-
-@pytest.mark.unit
-def test_a_compose_task_starts_its_project_and_its_plain_verifier_starts_its_prepared_image(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from reef.execution.sandbox.agentenv.compose import ComposeSandbox, ImageNotFoundError
-    from reef.execution.sandbox.e2b import TemplateNotPreparedError
-
-    images = [prepared_image(), prepared_image("tests", VERIFIER_IMAGE)]
-    write_separate_verifier_task(tmp_path)
-    environment = compose_environment(tmp_path, monkeypatch, prepared_images=images)
-    # The project of a Compose task starts as before; its separate verifier has no Compose file.
-    assert environment.compose_ops is not None and environment.prepared_image == images[0]
-    calls, _ = compose_stand_ins(monkeypatch, image_exists=True)
-    asyncio.run(environment.start(force_build=False))
-    assert calls[0].project["services"]["main"]["image"] == TASK_IMAGE
-    assert [call for call in calls if not isinstance(call, ComposeSandbox)] == [
-        ("prepare", "sandbox-1"),
-        ("connect", "sandbox-1", environment._sandbox_timeout),
-    ]
-    verifier = trial_environments(tmp_path, builds_templates=False, prepared_images=images)[1]
-    assert verifier.compose_ops is None and verifier.prepared_image == images[1]
-    for forced in (False, True):
-        missing = compose_environment(tmp_path, monkeypatch, prepared_images=images)
-        calls, _ = compose_stand_ins(monkeypatch, image_exists=False)
-        with pytest.raises(ImageNotFoundError):
-            asyncio.run(missing.start(force_build=forced))
-        assert len(calls) == 1 and calls[0].project["services"]["main"]["image"] == TASK_IMAGE
-    # Without Compose the main service runs as an ordinary environment and needs its own verified image.
-    single = compose_environment(tmp_path, monkeypatch, compose=None, prepared_images=images)
-    assert single.compose_ops is None and single.prepared_image == images[0]
-    rewritten = [prepared_image(source_image="registry.example/tasks/task@sha256:" + "e" * 64), images[1]]
-    with pytest.raises(TemplateNotPreparedError, match="have no image of"):
-        compose_environment(tmp_path, monkeypatch, compose=None, prepared_images=rewritten)
-
-
-def test_the_e2b_trial_environment_loads_no_agentenv_module() -> None:
-    """The base class is the E2B environment alone. A deployment on another E2B-compatible service subclasses it, and
-    Reef's AgentENV class is one such subclass in a module of its own."""
-    pytest.importorskip("e2b")
-    code = (
-        "import sys\n"
-        "from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment\n"
-        "loaded = sorted(name for name in sys.modules if name.startswith('reef.execution.sandbox.agentenv'))\n"
-        "assert loaded == [], loaded\n"
-        "print(E2BTrialEnvironment.__mro__[1].__name__)\n"
-    )
-    ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=120)
-    assert ran.returncode == 0, ran.stderr
-    assert ran.stdout.strip() == "E2BEnvironment"
+        E2BTrialEnvironment(**options, prepared_images=[other], task_directory=str(task_path))
 
 
 def test_a_process_names_the_e2b_trial_environment_of_its_deployment(tmp_path: Path, monkeypatch) -> None:

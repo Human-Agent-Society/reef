@@ -38,7 +38,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 7
    * - `sandbox`_
      - The sandboxes of a rollout: how a deployment tracks them and takes them over when a worker stops.
-     - 3
+     - 2
    * - `scenario_storage`_
      - The storage of one scenario: its records, commits, tasks, training state and evaluations.
      - 12
@@ -399,28 +399,22 @@ Import from ``reef.plugins.sandbox``.
   Abstract: ``move_requested``, ``record``, ``stop``.
 - ``SandboxHandoff``: Optional provider interface for tracking a rollout's sandboxes and recovering them after a worker exits.
   Abstract: ``attempt``, ``recover``.
-- ``PreparedImageHost``: A trial environment whose sandbox starts from a prepared image on AgentENV (``start_prepared_image``).
-  Abstract: ``attach_sandbox``, ``cold_sandbox``, ``command_passes``, ``discard_sandbox``, ``start_command``, ``start_from_template``.
-
-**Built-in classes to build on or to select**
-
-``KillOnTimeoutE2BEnvironment``.
 
 **Functions**
 
-``build_task_templates``, ``dockerfile_with_copy_modes``, ``e2b_trial_environment``, ``environment_config``, ``is_capacity_refusal``, ``is_missing_snapshot``, ``remote_executor``, ``remote_root``, ``task_environments``, ``task_template_alias``.
+``build_task_templates``, ``dockerfile_with_copy_modes``, ``e2b_trial_environment``, ``environment_config``, ``remote_executor``, ``remote_root``, ``task_environments``, ``task_template_alias``.
 
 **Other classes and values**
 
-``AgentEnvTemplates``, ``ColdSandbox``, ``E2BExecutor``, ``E2BSession``, ``E2BTrialEnvironment``, ``PreparedImage``, ``ProcessScope``, ``TemplateState``.
+``E2BExecutor``, ``E2BSession``, ``E2BTrialEnvironment``, ``PreparedImage``, ``ProcessScope``.
 
 **Constants**
 
-``CAPACITY_ERROR_CODE``, ``CAPACITY_WAIT_SHARE``, ``CURRENT_PROCESS_SCOPE``, ``E2B_TRIAL_ENVIRONMENT_VARIABLE``, ``IMAGE_REFERENCE``, ``SANDBOX_CAPACITY_ERRORS``, ``SANDBOX_MARGIN_S``, ``SANDBOX_MAX_TIMEOUT_S``, ``TRANSIENT_STATUSES``, ``TUNNEL_PORT_BASE``.
+``CAPACITY_WAIT_SHARE``, ``CURRENT_PROCESS_SCOPE``, ``E2B_TRIAL_ENVIRONMENT_VARIABLE``, ``IMAGE_REFERENCE``, ``SANDBOX_CAPACITY_ERRORS``, ``SANDBOX_MARGIN_S``, ``SANDBOX_MAX_TIMEOUT_S``, ``TUNNEL_PORT_BASE``.
 
 **Errors**
 
-``AgentEnvBuildError``, ``AliasConflictError``, ``ColdSandboxError``, ``HandoffRecordError``, ``InternalError``, ``ProgramLaunchError``, ``SandboxCapacityError``, ``SandboxCreateError``, ``SandboxRequestError``, ``SandboxUnavailableError``, ``TemplateBuildDeferredError``, ``TemplateNotPreparedError``, ``TransientBuildError``.
+``HandoffRecordError``, ``InternalError``, ``ProgramLaunchError``, ``SandboxCapacityError``, ``SandboxCreateError``, ``SandboxRequestError``, ``SandboxUnavailableError``, ``TemplateNotPreparedError``.
 
 scenario_storage
 ----------------

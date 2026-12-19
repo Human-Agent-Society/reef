@@ -494,7 +494,7 @@ def test_harness_training_backend_does_not_require_gpu_dependencies() -> None:
 def test_public_service_assembly_and_local_execution_do_not_load_cloud_sandbox_providers() -> None:
     _assert_isolated_import(
         "import sys\n"
-        "providers = ('reef.execution.sandbox.agentenv', 'reef.execution.sandbox.e2b', 'reef.execution.sandbox.modal')\n"
+        "providers = ('reef.execution.sandbox.e2b', 'reef.execution.sandbox.modal')\n"
         "sys.modules.update(dict.fromkeys(providers))\n"
         "from reef.deploy.server.startup import build_dispatcher\n"
         "from reef.execution.sandbox.config import REMOTE_EXECUTORS, build_executor, selects_remote_executor\n"
@@ -504,11 +504,10 @@ def test_public_service_assembly_and_local_execution_do_not_load_cloud_sandbox_p
     )
 
 
-def test_the_e2b_program_executor_loads_without_the_agentenv_support_or_the_harbor_trial() -> None:
+def test_the_e2b_program_executor_loads_without_the_harbor_trial() -> None:
     # A deployment that runs programs on hosted E2B selects only the executor; trials load the rest on first use.
     _assert_isolated_import(
         "import sys\n"
-        "sys.modules['reef.execution.sandbox.agentenv'] = None\n"
         "from reef.execution.sandbox.config import REMOTE_EXECUTORS, remote_executor_class\n"
         "from reef.execution.sandbox.e2b import E2BExecutor\n"
         "assert REMOTE_EXECUTORS['e2b'] is E2BExecutor is remote_executor_class('e2b', setting='sandbox')\n"
@@ -521,11 +520,9 @@ def test_e2b_keeps_its_package_exports_and_module_aliases() -> None:
 
     from reef.execution.sandbox import e2b
 
-    for alias in ("build", "compose"):
-        assert getattr(e2b, alias) is import_module(f"reef.execution.sandbox.agentenv.{alias}")
     for alias in ("executor", "trial"):
         assert getattr(e2b, alias) is import_module(f"reef.execution.sandbox.e2b.{alias}")
-    assert "build_image" not in e2b.__all__ and e2b.build_image is e2b.build.build_image
+    assert e2b.E2BTrialEnvironment is e2b.trial.E2BTrialEnvironment
 
 
 def test_executor_config_and_the_e2b_module_do_not_require_the_e2b_package() -> None:
@@ -534,9 +531,9 @@ def test_executor_config_and_the_e2b_module_do_not_require_the_e2b_package() -> 
         "import sys\n"
         "sys.modules['e2b'] = None\n"
         "from reef.execution.sandbox.config import REMOTE_EXECUTORS, build_executor, remote_executor\n"
-        "from reef.execution.sandbox.e2b import E2BExecutor, KillOnTimeoutE2BEnvironment\n"
+        "from reef.execution.sandbox.e2b import E2BExecutor, E2BTrialEnvironment\n"
         "from reef.execution.sandbox.process import LocalExecutor, SandboxUnavailableError\n"
-        "assert REMOTE_EXECUTORS['e2b'] is E2BExecutor and KillOnTimeoutE2BEnvironment.type() == 'e2b'\n"
+        "assert REMOTE_EXECUTORS['e2b'] is E2BExecutor and E2BTrialEnvironment.type() == 'e2b'\n"
         "assert isinstance(build_executor({'provider': 'none'}), LocalExecutor)\n"
         "executor = remote_executor('e2b', {'e2b_template': 'custom'}, {'E2B_API_KEY': 'key'})\n"
         "assert isinstance(executor, E2BExecutor) and executor.template == 'custom'\n"
@@ -555,7 +552,6 @@ def test_executor_config_and_the_modal_executor_do_not_require_the_modal_package
     _assert_isolated_import(
         "import sys\n"
         "sys.modules.update(dict.fromkeys(('modal', 'e2b')))\n"
-        "import reef.execution.sandbox.agentenv\n"
         "import reef.execution.sandbox.e2b\n"
         "import reef.execution.sandbox.modal\n"
         "from reef.execution.sandbox.config import REMOTE_EXECUTORS, remote_executor\n"
@@ -574,38 +570,7 @@ def test_executor_config_and_the_modal_executor_do_not_require_the_modal_package
     )
 
 
-def test_the_agentenv_build_and_compose_helpers_load_without_the_e2b_package() -> None:
-    # Reef's E2B trials use these helpers on AgentENV, but the helpers need neither the E2B SDK nor the trial module.
-    _assert_isolated_import(
-        "import sys\n"
-        "sys.modules['e2b'] = None\n"
-        "from reef.execution.sandbox.agentenv.build import AgentEnvTemplates, DockerfileBuild, dockerfile_build\n"
-        "from reef.execution.sandbox.agentenv.compose import ComposeSandbox, TransientStartError, compose_mode\n"
-        "from reef.execution.sandbox.agentenv.images import ColdSandbox\n"
-        "assert (dockerfile_build({}), compose_mode({})) == ('e2b', 'off')\n"
-        "assert AgentEnvTemplates and DockerfileBuild and ComposeSandbox and TransientStartError and ColdSandbox\n"
-        "assert 'reef.execution.sandbox.e2b.trial' not in sys.modules\n"
-    )
-
-
-def test_shared_trial_code_reads_prepared_images_without_a_provider_adapter() -> None:
-    # Evaluation, Harbor rollouts, training and the shared task environment config read prepared task images through
-    # their shared contract. Only a provider's trial environment imports the provider's adapter.
-    shared = [
-        path
-        for package in ("reef/deploy/server", "reef/data", "reef/evaluation", "reef/harness", "reef/train")
-        for path in sorted((REPO_ROOT / package).rglob("*.py"))
-    ]
-    shared += [REPO_ROOT / "reef/execution/sandbox/task_environment.py"]
-    offenders: list[str] = []
-    for path in shared:
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
-        offenders.extend(
-            f"{path.relative_to(REPO_ROOT)} -> {target}"
-            for target in _imports_of(imported, "reef.execution.sandbox.agentenv")
-        )
-    assert offenders == []
+def test_prepared_images_need_no_provider_or_other_reef_module() -> None:
     # A template can be decoded without any provider or other Reef module.
     descriptor = REPO_ROOT / "reef/core/work/images.py"
     dependencies = _imported_modules(ast.parse(descriptor.read_text(encoding="utf-8")), package="reef.core.work")
