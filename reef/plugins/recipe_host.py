@@ -1,12 +1,12 @@
 """A recipe and where it runs: the algorithm of one scenario, and the process or Pod that holds it.
 
-Control gives each event of a scenario to its recipe (``RecipeAlgorithm``) and carries out the decisions that the
-recipe returns. A ``RecipeHost`` says where each recipe runs: in control's process, in a child process, or, for a
+Control gives each event of a scenario (``RecipeEvent``) to its recipe (``RecipeAlgorithm``) and carries out the
+decisions (``RecipeDecision``) that the recipe returns; the recipe reads the scenario through ``ControlQueries``. A ``RecipeHost`` says where each recipe runs: in control's process, in a child process, or, for a
 ``ProcessHost`` of a deployment, in a process that the deployment starts and reaches through a ``RecipeConnection``.
 ``RecipeSources`` keeps the source of each mounted recipe.
 
-The base classes of this kind: ``RecipeHost``, ``ProcessHost``, ``RecipeConnection``, ``RecipeSources``,
-``RecipeAlgorithm``, ``RecipeEvent``, ``RecipeDecision``, ``ControlQueries``.
+The base classes of this kind: ``RecipeAlgorithm``, ``RecipeHost``, ``ProcessHost``, ``RecipeConnection``,
+``RecipeSources``.
 """
 
 from reef.control.recipe.composite import CompositeRecipe

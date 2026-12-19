@@ -1,14 +1,13 @@
 """An artifact backend: where the versions of a model or a harness are kept, and how an artifact is read and checked.
 
 Reef publishes each new version of a scenario's artifact to a ``RepositoryBackend``, which a
-``RepositoryBackendFactory`` gives for each scenario. A deployment names its factory in ``storage.artifact_backend``.
-``ArtifactSourceReader`` opens the files of an import, and ``ArtifactLayout`` and ``ArtifactValidator`` say which
-artifacts a component takes.
+``ConfigurableRepositoryBackendFactory`` gives for each scenario. A deployment names its factory in
+``storage.artifact_backend``. ``CachedRepositoryBackendFactory`` and ``StagedSnapshotRepositoryBackend`` are the bases of
+a backend on an object store: they keep a local cache and publish each version in one step.
+``ArtifactSourceReader`` opens the files of an import (``storage.artifact_sources``) as ``SourceFiles``.
 
-The base classes of this kind: ``RepositoryBackend``, ``RepositoryBackendFactory``, ``CachedRepositoryBackendFactory``,
-``ConfigurableRepositoryBackendFactory``, ``EnumerableRepositoryBackendFactory``,
-``RegistrationAwareRepositoryBackendFactory``, ``StagedSnapshotRepositoryBackend``, ``ArtifactRepository``,
-``ArtifactFiles``, ``FileTree``, ``ArtifactLayout``, ``ArtifactValidator``, ``ArtifactSourceReader``, ``SourceFiles``.
+The base classes of this kind: ``ConfigurableRepositoryBackendFactory``, ``RepositoryBackend``,
+``CachedRepositoryBackendFactory``, ``StagedSnapshotRepositoryBackend``, ``ArtifactSourceReader``, ``SourceFiles``.
 """
 
 from reef.artifact.artifact import (
@@ -22,14 +21,12 @@ from reef.artifact.artifact import (
     ArtifactPublicationError,
     ArtifactRepository,
     ArtifactSourceError,
-    ArtifactValidator,
     artifact_components,
     content_metadata,
     training_starts_of,
     with_training_starts,
 )
 from reef.artifact.base_root import BASE_FILE, BaseRoot
-from reef.artifact.components import ArtifactLayout, FileTree
 from reef.artifact.files import ArtifactFiles, DirectoryFiles
 from reef.artifact.git_lfs import GitLFSRepositoryBackendFactory
 from reef.artifact.repository import (
@@ -74,7 +71,6 @@ __all__ = [
     "ArtifactError",
     "ArtifactFiles",
     "ArtifactKind",
-    "ArtifactLayout",
     "ArtifactMaterializationError",
     "ArtifactNotFoundError",
     "ArtifactPublicationError",
@@ -82,7 +78,6 @@ __all__ = [
     "ArtifactSourceError",
     "ArtifactSourceReader",
     "ArtifactSources",
-    "ArtifactValidator",
     "BaseRoot",
     "CachedRepositoryBackendFactory",
     "ComponentEntry",
@@ -92,7 +87,6 @@ __all__ = [
     "DirectorySource",
     "EnumerableRepositoryBackendFactory",
     "FileDownload",
-    "FileTree",
     "GitLFSRepositoryBackendFactory",
     "HuggingFaceRevision",
     "Plugin",

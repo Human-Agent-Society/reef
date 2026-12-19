@@ -6,8 +6,7 @@ write items through it. ``TaskFileStore`` keeps the directories of tasks, and ``
 keep outside their rows: implement them for another object store. ``DataServiceCredentials`` gives the tokens of the
 data service's reads.
 
-The base classes of this kind: ``SegmentStore``, ``TaskFileStore``, ``DataServiceCredentials``, ``ScenarioUses``,
-``JobDataReader``.
+The base classes of this kind: ``SegmentStore``, ``TaskFileStore``, ``DataServiceCredentials``.
 """
 
 from reef.control.dispatcher import Dispatcher

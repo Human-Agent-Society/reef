@@ -14,13 +14,13 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - Base classes
    * - `artifact_backend`_
      - An artifact backend: where the versions of a model or a harness are kept, and how an artifact is read and checked.
-     - 14
+     - 6
    * - `control_policies`_
      - The policies that a deployment gives control: admission of scenarios, processing of trajectories, and export archives.
      - 3
    * - `data_store`_
      - The data of a deployment: its items, and the files and segments beside them.
-     - 5
+     - 3
    * - `evaluation`_
      - The evaluation of an artifact: the templates of its tasks, the run of one rollout, and what a deployment reads from each trial.
      - 2
@@ -29,10 +29,10 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 2
    * - `inference_runtime`_
      - A serving runtime: what answers the model calls of a scenario and serves its artifacts.
-     - 9
+     - 5
    * - `recipe_host`_
      - A recipe and where it runs: the algorithm of one scenario, and the process or Pod that holds it.
-     - 8
+     - 5
    * - `samples`_
      - A samples class and a jobs class: how the records of a scenario become samples, and samples become jobs.
      - 7
@@ -47,41 +47,25 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 4
    * - `work_queue`_
      - The work queues between the services, their messages, and the workers that take their items.
-     - 6
+     - 1
 
 artifact_backend
 ----------------
 
-Reef publishes each new version of a scenario's artifact to a ``RepositoryBackend``, which a ``RepositoryBackendFactory`` gives for each scenario. A deployment names its factory in ``storage.artifact_backend``. ``ArtifactSourceReader`` opens the files of an import, and ``ArtifactLayout`` and ``ArtifactValidator`` say which artifacts a component takes.
+Reef publishes each new version of a scenario's artifact to a ``RepositoryBackend``, which a ``ConfigurableRepositoryBackendFactory`` gives for each scenario. A deployment names its factory in ``storage.artifact_backend``. ``CachedRepositoryBackendFactory`` and ``StagedSnapshotRepositoryBackend`` are the bases of a backend on an object store: they keep a local cache and publish each version in one step. ``ArtifactSourceReader`` opens the files of an import (``storage.artifact_sources``) as ``SourceFiles``.
 
 Import from ``reef.plugins.artifact_backend``.
 
 **Base classes to implement**
 
-- ``RepositoryBackend``: Durable storage bound to one scenario repository.
-  Abstract: ``artifact_content``, ``artifact_snapshot``, ``bind_artifact_id``, ``current``, ``discard_all_content``, ``discard_content``, ``materialize``, ``materialize_content``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``, ``store_content``.
-- ``RepositoryBackendFactory``: Gives the ``RepositoryBackend`` of each scenario: a call with a scenario name returns that scenario's backend.
-  Abstract: ``__call__``.
-- ``CachedRepositoryBackendFactory``: Own per-scenario backend caching instead of hiding it in a closure.
-  Abstract: ``_build_backend``, ``has_archived_registration``.
 - ``ConfigurableRepositoryBackendFactory``: A repository backend factory that a deployment names in ``storage.artifact_backend``.
   Abstract: ``__call__``, ``from_config``.
-- ``EnumerableRepositoryBackendFactory``: A factory that lists the stored scenarios.
-  Abstract: ``__call__``, ``list_registrations``.
-- ``RegistrationAwareRepositoryBackendFactory``: A factory that finds a stored scenario without making its backend.
-  Abstract: ``__call__``, ``has_registration``.
+- ``RepositoryBackend``: Durable storage bound to one scenario repository.
+  Abstract: ``artifact_content``, ``artifact_snapshot``, ``bind_artifact_id``, ``current``, ``discard_all_content``, ``discard_content``, ``materialize``, ``materialize_content``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``, ``store_content``.
+- ``CachedRepositoryBackendFactory``: Own per-scenario backend caching instead of hiding it in a closure.
+  Abstract: ``_build_backend``, ``has_archived_registration``.
 - ``StagedSnapshotRepositoryBackend``: Optional storage contract for publication followed by head promotion.
   Abstract: ``artifact_content``, ``artifact_snapshot``, ``bind_artifact_id``, ``commit_snapshot``, ``current``, ``discard_all_content``, ``discard_content``, ``materialize``, ``materialize_content``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``, ``store_content``.
-- ``ArtifactRepository``: Minimal repository capability needed by an artifact.
-  Abstract: ``materialize``.
-- ``ArtifactFiles``: The files of one artifact directory ``D``: a finite map from relative POSIX paths to bytes.
-  Abstract: ``paths``, ``read_bytes``, ``sha256``.
-- ``FileTree``: A client-readable file tree derived from an artifact.
-  Abstract: ``read_files``.
-- ``ArtifactLayout``: The directory layout of one component's artifacts, which an artifact import must meet (RFC #980).
-  Abstract: ``check``.
-- ``ArtifactValidator``: An admission check of the artifacts of one component of a scenario.
-  Abstract: ``validate``.
 - ``ArtifactSourceReader``: Opens the files that a URI names, for an artifact import (RFC #980).
   Abstract: ``open``, ``schemes``.
 - ``SourceFiles``: The files that an import's URI names, where the source keeps them.
@@ -89,7 +73,7 @@ Import from ``reef.plugins.artifact_backend``.
 
 **Built-in classes to build on or to select**
 
-``DirectoryFiles``, ``DirectorySource``, ``GitLFSRepositoryBackendFactory``, ``Repository``, ``S3Reader``.
+``DirectorySource``, ``GitLFSRepositoryBackendFactory``, ``S3Reader``.
 
 **Functions**
 
@@ -97,7 +81,7 @@ Import from ``reef.plugins.artifact_backend``.
 
 **Other classes and values**
 
-``Artifact``, ``ArtifactSources``, ``BaseRoot``, ``ComponentEntry``, ``ConfiguredPlugin``, ``FileDownload``, ``HuggingFaceRevision``, ``Plugin``, ``PluginReference``, ``RepositoryBackendContext``, ``SnapshotComponents``, ``SnapshotRef``, ``StoredFiles``.
+``Artifact``, ``ArtifactFiles``, ``ArtifactRepository``, ``ArtifactSources``, ``BaseRoot``, ``ComponentEntry``, ``ConfiguredPlugin``, ``DirectoryFiles``, ``EnumerableRepositoryBackendFactory``, ``FileDownload``, ``HuggingFaceRevision``, ``Plugin``, ``PluginReference``, ``RegistrationAwareRepositoryBackendFactory``, ``Repository``, ``RepositoryBackendContext``, ``RepositoryBackendFactory``, ``SnapshotComponents``, ``SnapshotRef``, ``StoredFiles``.
 
 **Constants**
 
@@ -154,14 +138,10 @@ Import from ``reef.plugins.data_store``.
   Abstract: ``archive``, ``close``, ``contains``, ``from_config``, ``path``, ``write``.
 - ``DataServiceCredentials``: Where a data service read of recipe code takes its bearer token.
   Abstract: ``credential``, ``from_config``.
-- ``ScenarioUses``: What a data write asks of the scenarios that its items name.
-  Abstract: ``check_use``, ``scenario_owner``.
-- ``JobDataReader``: Gives the local copies of what a job data reference names.
-  Abstract: ``job_directory``, ``job_task_paths``.
 
 **Built-in classes to build on or to select**
 
-``DataStore``, ``Dispatcher``, ``LocalJobData``, ``LocalTaskFileStore``, ``MemoryDataStore``, ``PostgresDataStore``, ``SQLiteDataStore``.
+``LocalTaskFileStore``.
 
 **Functions**
 
@@ -169,7 +149,7 @@ Import from ``reef.plugins.data_store``.
 
 **Other classes and values**
 
-``DeletedItem``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemGroup``, ``ItemUse``, ``JobDataRef``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``RecordLink``, ``RecordLoss``, ``RunCallStore``, ``SampleBatches``, ``ScenarioHold``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``TaskCollection``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TrainingJob``.
+``DataStore``, ``DeletedItem``, ``Dispatcher``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemGroup``, ``ItemUse``, ``JobDataReader``, ``JobDataRef``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``LocalJobData``, ``MemoryDataStore``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioUses``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``TaskCollection``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TrainingJob``.
 
 **Constants**
 
@@ -260,20 +240,12 @@ Import from ``reef.plugins.inference_runtime``.
   Abstract: ``inference``.
 - ``RequestHeadersFactory``: Produce request headers for one artifact-bound upstream call.
   Abstract: ``headers``.
-- ``EngineClients``: The handlers that reach the engines that ``served_models`` names.
-  Abstract: ``handler``.
-- ``InferenceEngine``: One inference engine as its control actor, backend and weight updaters see it.
-  Abstract: ``continue_generation``, ``flush_cache``, ``get_runtime_load_id``, ``get_url``, ``load_lora_adapter_from_disk``, ``pause_generation``, ``set_runtime_load_id``, ``shutdown``, ``unload_lora_adapter``, ``update_weights_from_disk``.
-- ``AdapterEngine``: Engine-side adapter operations the residency manager drives.
-  Abstract: ``load_adapter``, ``unload_adapter``.
-- ``InferenceBackend``: Receiver operations with acknowledged completion and no commit policy.
-  Abstract: ``abort``, ``inference_url``, ``initialize_version``, ``pause``, ``recover``, ``resume``, ``runtime_load_ids``, ``unload_adapter``.
 - ``StartupReporter``: Keeps the startup reports of one serving work (``StartupReport``).
   Abstract: ``add``.
 
 **Built-in classes to build on or to select**
 
-``ArtifactRequestHeaders``, ``FixedEngineClients``, ``HttpInferenceHandler``, ``InferenceProxyRuntime``, ``ProviderRequestHeaders``, ``SGLangInferenceHandler``.
+``ArtifactRequestHeaders``, ``HttpInferenceHandler``, ``InferenceProxyRuntime``, ``ProviderRequestHeaders``, ``SGLangInferenceHandler``.
 
 **Functions**
 
@@ -281,7 +253,7 @@ Import from ``reef.plugins.inference_runtime``.
 
 **Other classes and values**
 
-``Artifact``, ``ArtifactRepository``, ``ComponentEntry``, ``ConfiguredFactory``, ``EngineReplica``, ``EngineReplicaLoad``, ``EngineReplicas``, ``InferenceAdmissionController``, ``InferenceAdmissionHandle``, ``InferenceArtifact``, ``InferenceStream``, ``Message``, ``Plugin``, ``PluginReference``, ``PolicyModel``, ``ProviderConnections``, ``RuntimeLoadId``, ``ServedArtifact``, ``SnapshotComponents``, ``SnapshotRef``, ``StartupReport``, ``StartupStep``, ``StartupSteps``, ``UpstreamLimit``, ``WeightFiles``.
+``Artifact``, ``ArtifactRepository``, ``ComponentEntry``, ``ConfiguredFactory``, ``EngineReplica``, ``EngineReplicaLoad``, ``EngineReplicas``, ``FixedEngineClients``, ``InferenceAdmissionController``, ``InferenceAdmissionHandle``, ``InferenceArtifact``, ``InferenceStream``, ``Message``, ``Plugin``, ``PluginReference``, ``PolicyModel``, ``ProviderConnections``, ``RuntimeLoadId``, ``ServedArtifact``, ``SnapshotComponents``, ``SnapshotRef``, ``StartupReport``, ``StartupStep``, ``StartupSteps``, ``UpstreamLimit``, ``WeightFiles``.
 
 **Constants**
 
@@ -294,12 +266,14 @@ Import from ``reef.plugins.inference_runtime``.
 recipe_host
 -----------
 
-Control gives each event of a scenario to its recipe (``RecipeAlgorithm``) and carries out the decisions that the recipe returns. A ``RecipeHost`` says where each recipe runs: in control's process, in a child process, or, for a ``ProcessHost`` of a deployment, in a process that the deployment starts and reaches through a ``RecipeConnection``. ``RecipeSources`` keeps the source of each mounted recipe.
+Control gives each event of a scenario (``RecipeEvent``) to its recipe (``RecipeAlgorithm``) and carries out the decisions (``RecipeDecision``) that the recipe returns; the recipe reads the scenario through ``ControlQueries``. A ``RecipeHost`` says where each recipe runs: in control's process, in a child process, or, for a ``ProcessHost`` of a deployment, in a process that the deployment starts and reaches through a ``RecipeConnection``. ``RecipeSources`` keeps the source of each mounted recipe.
 
 Import from ``reef.plugins.recipe_host``.
 
 **Base classes to implement**
 
+- ``RecipeAlgorithm``: A recipe: control's algorithm for one scenario.
+  Abstract: ``automatic_job_samples``, ``close``, ``describe``, ``handle``, ``progress``, ``status``, ``trains_upload``.
 - ``RecipeHost``: Where the recipe of each trainer runs.
   Abstract: ``start``.
 - ``ProcessHost``: A host that runs each recipe in a process of its own, which it reaches through a ``RecipeConnection``.
@@ -308,18 +282,10 @@ Import from ``reef.plugins.recipe_host``.
   Abstract: ``alive``, ``close``.
 - ``RecipeSources``: The recipe sources of a deployment, each by its digest (``source_digest``).
   Abstract: ``contains``, ``from_config``, ``get``, ``put``.
-- ``RecipeAlgorithm``: A recipe: control's algorithm for one scenario.
-  Abstract: ``automatic_job_samples``, ``close``, ``describe``, ``handle``, ``progress``, ``status``, ``trains_upload``.
-- ``RecipeEvent``: One event of a scenario that control gives its recipe.
-  Abstract: ``fields_json``.
-- ``RecipeDecision``: One decision that a recipe gives control.
-  Abstract: ``fields_json``.
-- ``ControlQueries``: The reads that control answers for the recipe of one scenario, while the recipe handles an event.
-  Abstract: ``imported_tasks``, ``records``, ``running_job_ids``, ``sample_summaries``, ``samples``, ``served``, ``state``, ``untrained_samples``.
 
 **Built-in classes to build on or to select**
 
-``Activate``, ``CallModel``, ``GenerateTasks``, ``KeepInactive``, ``LogMetrics``, ``MakeNamedSample``, ``MakeSamples``, ``MarkStale``, ``ProcessTrajectories``, ``PutState``, ``RecipeChannel``, ``RequestSamples``, ``RequestTraining``, ``SaveTaskResults``, ``SkipRecords``, ``SocketConnection``, ``StartEvaluation``, ``StartJob``, ``StorePublishedTasks``, ``WithdrawSamples``, ``WriteTaskDocuments``.
+``RecipeChannel``, ``SocketConnection``.
 
 **Functions**
 
@@ -327,7 +293,7 @@ Import from ``reef.plugins.recipe_host``.
 
 **Other classes and values**
 
-``AutoResearcher``, ``CompositeRecipe``, ``DataServiceCredentials``, ``DataServiceReads``, ``Directed``, ``ExperimentLogger``, ``GenerationSettings``, ``GenerationState``, ``HarnessEvolutionRecipe``, ``Jobs``, ``JobsSettings``, ``ListedSample``, ``NamedStage``, ``PipelineContext``, ``PipelineSettings``, ``PipelineSpec``, ``Plugin``, ``PluginReference``, ``PluginSettings``, ``ReadyUnit``, ``RecipeFacts``, ``RecipeProgress``, ``RecordLink``, ``RecordReader``, ``RecordSet``, ``RecordSetUnit``, ``Rounds``, ``SampleListing``, ``SampleRequests``, ``SampleStage``, ``SampleSummary``, ``Samples``, ``Sequence``, ``ServedArtifacts``, ``ServiceSampleListing``, ``ServiceTaskReads``, ``ServiceTaskStoreReads``, ``SetResult``, ``Settings``, ``StoredTask``, ``TaskCandidate``, ``TaskReads``, ``TaskStoreReads``, ``TrainAndScore``.
+``Activate``, ``AutoResearcher``, ``CallModel``, ``CompositeRecipe``, ``ControlQueries``, ``DataServiceCredentials``, ``DataServiceReads``, ``Directed``, ``ExperimentLogger``, ``GenerateTasks``, ``GenerationSettings``, ``GenerationState``, ``HarnessEvolutionRecipe``, ``Jobs``, ``JobsSettings``, ``KeepInactive``, ``ListedSample``, ``LogMetrics``, ``MakeNamedSample``, ``MakeSamples``, ``MarkStale``, ``NamedStage``, ``PipelineContext``, ``PipelineSettings``, ``PipelineSpec``, ``Plugin``, ``PluginReference``, ``PluginSettings``, ``ProcessTrajectories``, ``PutState``, ``ReadyUnit``, ``RecipeDecision``, ``RecipeEvent``, ``RecipeFacts``, ``RecipeProgress``, ``RecordLink``, ``RecordReader``, ``RecordSet``, ``RecordSetUnit``, ``RequestSamples``, ``RequestTraining``, ``Rounds``, ``SampleListing``, ``SampleRequests``, ``SampleStage``, ``SampleSummary``, ``Samples``, ``SaveTaskResults``, ``Sequence``, ``ServedArtifacts``, ``ServiceSampleListing``, ``ServiceTaskReads``, ``ServiceTaskStoreReads``, ``SetResult``, ``Settings``, ``SkipRecords``, ``StartEvaluation``, ``StartJob``, ``StorePublishedTasks``, ``StoredTask``, ``TaskCandidate``, ``TaskReads``, ``TaskStoreReads``, ``TrainAndScore``, ``WithdrawSamples``, ``WriteTaskDocuments``.
 
 **Constants**
 
@@ -478,28 +444,18 @@ Import from ``reef.plugins.training_backend``.
 work_queue
 ----------
 
-The services of Reef talk only through queues: one service appends a work item, and a worker of another service takes it, runs it and writes its result. ``WorkQueue`` is the store of the queues. ``QueueWorker`` is a worker of some kinds of one queue, and ``ServiceWorker`` any background worker of a service. Each payload, result and progress entry is a ``Message``.
+The services of Reef talk only through queues: one service appends a work item, and a worker of another service takes it, runs it and writes its result. ``WorkQueue`` is Reef's store of the queues, in SQLite or PostgreSQL (``storage.coordination_backend``); a deployment's service appends and reads items through it. Implement a ``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a ``Message``.
 
 Import from ``reef.plugins.work_queue``.
 
 **Base classes to implement**
 
-- ``WorkQueue``: A set of work queues in one store.
-  Abstract: ``append``, ``append_log``, ``append_progress``, ``cancel``, ``cancel_items``, ``delete_final``, ``extend_lease``, ``fail``, ``finish``, ``give_back``, ``items``, ``locked_item``, ``read``, ``read_changes``, ``read_log``, ``relabel_failed``, ``request``, ``requeue_expired``, ``retry``, ``start``, ``take``, ``write_metadata``.
 - ``QueueWorker``: A worker that takes the items of some kinds from one queue and runs each one, until it stops.
   Abstract: ``run_item``.
-- ``ServiceWorker``: A worker that a service runs in the background until it stops.
-  Abstract: ``start``, ``stop``.
-- ``Message``: A typed JSON object whose public fields round-trip through to_json and from_json.
-  Abstract: ``from_json``, ``to_json``.
-- ``JobSource``: A job that can describe its inputs without serializing its reader or opening any files.
-  Abstract: ``job_payload``.
-- ``JobLoader``: Bind a message to a runtime job. Parsing a message alone never opens a directory.
-  Abstract: ``open_training_job``.
 
 **Built-in classes to build on or to select**
 
-``DataExportRequest``, ``DataWorker``, ``DeletedScenarioFollower``, ``EvaluationRollout``, ``EvaluationRolloutWorker``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``MemoryDataStore``, ``PostgresDataStore``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``SetToMake``, ``StartupReport``, ``TaskTemplateWorker``, ``TrainingJob``, ``TrainingRequest``.
+``DataWorker``, ``EvaluationRolloutWorker``, ``TaskTemplateWorker``.
 
 **Functions**
 
@@ -507,7 +463,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Other classes and values**
 
-``EvaluationCall``, ``EvaluationCallSummary``, ``NewWork``, ``WorkItem``, ``WorkLogLine``.
+``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``MemoryDataStore``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``ServiceWorker``, ``SetToMake``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkItem``, ``WorkLogLine``, ``WorkQueue``.
 
 **Constants**
 
