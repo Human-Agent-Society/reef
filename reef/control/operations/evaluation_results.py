@@ -830,17 +830,28 @@ class EvaluationResults:
             if current_state is not None and current_state.state == "queued":
                 evaluations.begin(evaluation_id)
             if result is not None:
-                finished = evaluations.finish(evaluation_id, result=result, finished_at=time.time())
-                self.keep_progress(current.name, evaluations, finished)
                 # A score with a harness from an item says nothing of the harness that the deployment serves.
                 # A candidate's publishing commit keeps it out of automatic activation, even after a restart
                 # or a change to the scenario's activation rule. Explicit evaluations still keep their scores.
                 if harness_item(request.harness) is None and not current.isolated_artifact(request.artifact_id):
-                    evaluated = ArtifactEvaluated(request.artifact_id, result, finished.mean_score)
+                    score_request = current_state.request if current_state is not None else request
+                    mean_score = (
+                        result.mean_score
+                        if score_request.collection is None
+                        else score_request.collection.mean_score(result.scores)
+                    )
+                    evaluated = ArtifactEvaluated(request.artifact_id, result, mean_score)
                     activates = isinstance(current.activation.handle(evaluated), Activate)
-                    if activates and finished.finished_at is not None:
-                        evaluations.mark_activation_pending(evaluation_id, finished.finished_at)
-                        self.remember_pending_activation(current.name, request, evaluation_id, finished.finished_at)
+                # Persist the end and the pending-activation marker in one transaction so a crash cannot lose it.
+                finished = evaluations.finish(
+                    evaluation_id,
+                    result=result,
+                    finished_at=time.time(),
+                    activation_pending=activates,
+                )
+                self.keep_progress(current.name, evaluations, finished)
+                if activates and finished.finished_at is not None:
+                    self.remember_pending_activation(current.name, request, evaluation_id, finished.finished_at)
             else:
                 failed = evaluations.fail(
                     evaluation_id,

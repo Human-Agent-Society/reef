@@ -242,8 +242,16 @@ class EvaluationStore(ABC):
         """Start a queued evaluation and return it, ``running``; ``EvaluationStateConflictError`` for any other."""
 
     @abstractmethod
-    def finish(self, evaluation_id: str, *, result: PolicyEvaluation, finished_at: float) -> StoredEvaluation:
-        """End a running evaluation with ``result`` and return it; ``EvaluationStateConflictError`` for any other."""
+    def finish(
+        self,
+        evaluation_id: str,
+        *,
+        result: PolicyEvaluation,
+        finished_at: float,
+        activation_pending: bool = False,
+    ) -> StoredEvaluation:
+        """End a running evaluation with ``result`` and return it; ``EvaluationStateConflictError`` for any other.
+        When ``activation_pending`` is True, record the pending activation marker in the same transaction."""
 
     @abstractmethod
     def fail(

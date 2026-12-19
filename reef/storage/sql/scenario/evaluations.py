@@ -355,7 +355,14 @@ class SQLEvaluationStore(KeyedEvaluationStore):
     def begin(self, evaluation_id: str) -> StoredEvaluation:
         return self.move(evaluation_id, ("queued",), state="running", finished_at=None, result_json=None, error=None)
 
-    def finish(self, evaluation_id: str, *, result: PolicyEvaluation, finished_at: float) -> StoredEvaluation:
+    def finish(
+        self,
+        evaluation_id: str,
+        *,
+        result: PolicyEvaluation,
+        finished_at: float,
+        activation_pending: bool = False,
+    ) -> StoredEvaluation:
         if not isinstance(result, PolicyEvaluation):
             raise TypeError("an evaluation finishes with a PolicyEvaluation")
         return self.move(
@@ -365,6 +372,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             finished_at=finished_at,
             result_json=json.dumps(result.to_json(), ensure_ascii=False, sort_keys=True),
             error=None,
+            activation_pending=activation_pending,
         )
 
     def fail(
@@ -420,6 +428,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         result_json: str | None,
         error: str | None,
         stop_reason: str | None = None,
+        activation_pending: bool = False,
     ) -> StoredEvaluation:
         """Move an evaluation in one of ``sources`` to ``state`` in one transaction, and return it as stored. The
         evaluation has ``stop_reason`` after the move, and no stop reason for None."""
@@ -445,6 +454,8 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             if self.pending_activations_table is not None:
                 pending = self.pending_activations_table
                 connection.execute(pending.delete().where(pending.c.sequence == row["sequence"]))
+                if activation_pending and state == "finished" and finished_at is not None:
+                    connection.execute(pending.insert().values(sequence=row["sequence"], finished_at=finished_at))
             if stop_reason is not None:
                 connection.execute(
                     reasons.insert().values(

@@ -187,3 +187,27 @@ def test_superseding_activation_clears_older_pending_activation(
     assert calls == ["a1", "a2"]
     with dispatcher.locked_scenario("s") as current:
         assert current.store.evaluations.pending_activations() == ()
+
+
+def test_end_persists_pending_activation_atomically_with_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    dispatcher.create_scenario("s")
+    results = EvaluationResults(dispatcher)
+    req_pass = _request("a-pass")
+    req_skip = _request("a-skip")
+
+    with dispatcher.locked_scenario("s") as current:
+        current.set_activation_rule(EvaluatedActivation(0.5))
+        current.store.evaluations.create(evaluation_id="e-pass", owner="u", request=req_pass, created_at=1.0)
+        current.store.evaluations.create(evaluation_id="e-skip", owner="u", request=req_skip, created_at=2.0)
+
+        def fail_separate_mark(evaluation_id: str, finished_at: float) -> bool:
+            raise AssertionError("mark_activation_pending must not be called separately from finish()")
+
+        monkeypatch.setattr(current.store.evaluations, "mark_activation_pending", fail_separate_mark)
+        assert results.end(current, "e-pass", req_pass, result=_result(0.8), error=None) is True
+        assert results.end(current, "e-skip", req_skip, result=_result(0.2), error=None) is False
+        pending = current.store.evaluations.pending_activations()
+        assert [entry.evaluation_id for entry in pending] == ["e-pass"]
