@@ -167,9 +167,10 @@ class WorkQueue(ABC):
 
         A worker can take an item when its ``kind`` is in ``kinds``, its ``available_at`` is not after ``now``,
         and every item with the same ``serial_key`` and a lower ``created_sequence`` is final. When ``fair_group``
-        is None, takes the eligible item with the lowest ``created_sequence``. When ``fair_group`` is ``"scenario"``
+        is None, takes the eligible item with the lowest queue order (``created_sequence``, or the requeue sequence
+        set by ``requeue_at_back``). When ``fair_group`` is ``"scenario"``
         or ``"id_prefix"`` (the substring before the first ``":"`` of ``item_id``), prefers the group with the fewest
-        ``assigned`` or ``running`` items in ``queue``, breaking ties by lowest ``created_sequence``. The item becomes
+        ``assigned`` or ``running`` items in ``queue``, breaking ties by lowest queue order. The item becomes
         ``assigned``, with ``worker_id``, ``lease_expires_at = now + lease_seconds``, and one more attempt. Its
         ``started_at`` becomes ``now`` when it has none, so it stays the time of the first take. A nonempty run_scope
         identifies the worker's local runs in this assignment (WorkItem.run_scope).
@@ -239,7 +240,8 @@ class WorkQueue(ABC):
     ) -> WorkItem:
         """End the held attempt with ``error``: the item becomes ``queued`` when ``retryable`` and it has attempts
         left, else ``failed``, ended at ``now``. When requeued, ``available_at`` (a finite time) delays the next take
-        and ``requeue_at_back=True`` moves the item to the back by assigning a new ``created_sequence``. ``metadata``
+        and ``requeue_at_back=True`` moves the item to the back of the queue order without changing
+        ``created_sequence``. ``metadata``
         sets those keys in the same change, in either state, so no other end of the attempt sets them. The queue
         reserves RUN_SCOPE for take: a ``metadata`` with it raises ValueError. Raise ``WorkLeaseLostError`` unless
         ``worker_id`` holds the item and, if specified, ``attempt`` equals its attempt count."""

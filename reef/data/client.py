@@ -464,7 +464,7 @@ class RemoteWorkQueue(WorkQueue):
         if metadata:
             body["metadata"] = dict(metadata)
         if available_at is not None:
-            body["available_at"] = available_at
+            body["available_at"] = utc_time(available_at)
         if requeue_at_back:
             body["requeue_at_back"] = True
         return self.response_item(self.request_json("POST", self.item_path(queue, item_id, "fail"), body))

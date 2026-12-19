@@ -554,8 +554,9 @@ class SQLWorkQueue(WorkQueue):
             dialect = connection.dialect.name
             if connection.execute(base_query.limit(1)).first() is None:
                 return None
+        order_sequence = func.coalesce(item.c.queue_sequence, item.c.created_sequence)
         if fair_group is None:
-            query = base_query.order_by(item.c.created_sequence).limit(1)
+            query = base_query.order_by(order_sequence).limit(1)
         else:
             active = self.table.alias("active")
             if fair_group == "scenario":
@@ -569,7 +570,7 @@ class SQLWorkQueue(WorkQueue):
                 .correlate(item)
                 .scalar_subquery()
             )
-            query = base_query.order_by(active_count, item.c.created_sequence).limit(1)
+            query = base_query.order_by(active_count, order_sequence).limit(1)
         if self.database.locks_rows:
             query = query.with_for_update(skip_locked=True, of=item)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
@@ -708,7 +709,7 @@ class SQLWorkQueue(WorkQueue):
             if again and available_at is not None:
                 changes["available_at"] = float(available_at)
             if again and requeue_at_back:
-                changes["created_sequence"] = counter.next()
+                changes["queue_sequence"] = counter.next()
             return self.write_item(connection, counter, item, moment, **changes)
 
     @queue_operation

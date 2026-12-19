@@ -101,6 +101,8 @@ class CoordinationDatabase(CoordinationResource):
             connection.exec_driver_sql(
                 f"ALTER TABLE {table_name} ADD COLUMN submission_mode VARCHAR(8) NOT NULL DEFAULT 'append'"
             )
+        if not any(column["name"] == "queue_sequence" for column in columns):
+            connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN queue_sequence BIGINT")
         # ``create_all`` makes the missing tables only: a work_item table that an earlier Reef made gets the later
         # indexes here.
         for index in self.tables.work_item.indexes:

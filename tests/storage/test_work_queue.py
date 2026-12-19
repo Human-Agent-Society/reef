@@ -1768,7 +1768,13 @@ def test_fail_supports_retry_delay_and_requeue_at_back(open_coordination):
     )
     assert failed.state == "queued"
     assert failed.available_at == 33
-    assert failed.created_sequence > second.created_sequence
+    assert failed.created_sequence == first.created_sequence
+    # Pending attempt logs still match the item's stable created_sequence after requeue_at_back.
+    from reef.storage.coordination.work_queue import WorkLogLine
+
+    line = WorkLogLine(0, 3.0, "ERROR", "worker", "temporary failure")
+    queue.append_log("jobs", "first", taken.attempt_count, [line], created_sequence=taken.created_sequence)
+    assert queue.read_log("jobs", "first", taken.attempt_count) == (line,)
     # Before available_at, only second is eligible.
     next_item = queue.take("jobs", "w1", ["job"], now=10)
     assert next_item is not None and next_item.id == "second"
@@ -1777,6 +1783,38 @@ def test_fail_supports_retry_delay_and_requeue_at_back(open_coordination):
     retry_item = queue.take("jobs", "w1", ["job"], now=33)
     assert retry_item is not None and retry_item.id == "first"
     assert first.created_sequence < second.created_sequence
+
+    # Even when both items are eligible at the same time, requeue_at_back moves the failed item behind newer work.
+    queue.append(NewWork("jobs", "third", "s1", "job", {}), now=40)
+    queue.append(NewWork("jobs", "fourth", "s1", "job", {}), now=41)
+    taken_third = queue.take("jobs", "w1", ["job"], now=42)
+    assert taken_third is not None and taken_third.id == "third"
+    failed_third = queue.fail(
+        "jobs", "third", "w1", "transient", retryable=True, now=43, claim=taken_third, requeue_at_back=True
+    )
+    assert failed_third.created_sequence == taken_third.created_sequence
+    assert queue.take("jobs", "w1", ["job"], now=44).id == "fourth"
+    assert queue.take("jobs", "w1", ["job"], now=45).id == "third"
+
+
+def test_requeue_at_back_preserves_serial_key_precedence(open_coordination):
+    queue = open_coordination().queue
+    first = queue.append(NewWork("jobs", "ser-1", "s1", "job", {}, serial_key="k"), now=0)
+    second = queue.append(NewWork("jobs", "ser-2", "s1", "job", {}, serial_key="k"), now=1)
+    independent = queue.append(NewWork("jobs", "other", "s1", "job", {}), now=2)
+    taken = queue.take("jobs", "w1", ["job"], now=3)
+    assert taken is not None and taken.id == "ser-1"
+    failed = queue.fail("jobs", "ser-1", "w1", "retry", retryable=True, now=4, claim=taken, requeue_at_back=True)
+    assert failed.created_sequence == first.created_sequence
+    assert first.created_sequence < second.created_sequence
+    # Independent work jumps ahead of the requeued item, while ser-2 remains blocked behind ser-1.
+    taken_other = queue.take("jobs", "w1", ["job"], now=5)
+    assert taken_other is not None and taken_other.id == independent.id
+    taken_retry = queue.take("jobs", "w1", ["job"], now=6)
+    assert taken_retry is not None and taken_retry.id == "ser-1"
+    queue.finish("jobs", "ser-1", "w1", {}, claim=taken_retry, now=7)
+    taken_second = queue.take("jobs", "w1", ["job"], now=8)
+    assert taken_second is not None and taken_second.id == "ser-2"
 
 
 def test_take_fair_group_prefers_group_with_fewest_active_items(open_coordination):
@@ -1816,15 +1854,16 @@ def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordinat
 
     queue = open_coordination().queue
     first = queue.append(NewWork("jobs", "e1:0", "s1", "job", {}), now=0)
-    second = queue.append(NewWork("jobs", "e2:0", "s1", "job", {}), now=1)
+    queue.append(NewWork("jobs", "e2:0", "s1", "job", {}), now=1)
     worker = FailingWorker(queue, "jobs", ["job"], worker_id="w1")
     before = time.time()
     assert worker.run_once() is True
     after_first = queue.read("jobs", "e1:0")
     assert after_first is not None and after_first.state == "queued"
     assert after_first.available_at >= before + 9.0
-    assert after_first.created_sequence > second.created_sequence
-    assert first.created_sequence < second.created_sequence
+    assert after_first.created_sequence == first.created_sequence
+    assert queue.take("jobs", "w2", ["job"], now=before + 60).id == "e2:0"
+    assert queue.take("jobs", "w2", ["job"], now=before + 60).id == "e1:0"
     assert worker.retry_delay(replace(after_first, attempt_count=1)) == 10.0
     assert worker.retry_delay(replace(after_first, attempt_count=2)) == 20.0
     assert worker.retry_delay(replace(after_first, attempt_count=3)) == 25.0

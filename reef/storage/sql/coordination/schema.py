@@ -118,6 +118,7 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("metadata_json", Text, nullable=False, server_default="{}"),
         Column("created_sequence", BigInteger, nullable=False, index=True),
         Column("changed_sequence", BigInteger, nullable=False, index=True),
+        Column("queue_sequence", BigInteger, nullable=True),
         PrimaryKeyConstraint("queue", "item_id"),
         # Each idle worker looks for a queued item (``take``) and for an expired lease (``requeue_expired``) several
         # times a second. Without these indexes each look reads every item of the queue, ended ones too.
