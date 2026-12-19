@@ -94,7 +94,7 @@ class TrainingStatus:
         if stepping_trainer.job_loop is not None:
             # The jobs the trainer waits on.
             state = JobLoopState.from_dict(stepping_trainer.state)
-            backend = stepping_trainer.job_loop.component.name
+            backend = stepping_trainer.job_loop.component.facts.name
             block["training_jobs"] = [{**job.to_dict(), "backend": backend} for job in state.jobs]
             block["finished_jobs"] = state.finished_jobs
         if runtime is not None and runtime.per_scenario_adapters:

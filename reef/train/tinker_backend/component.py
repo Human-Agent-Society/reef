@@ -34,9 +34,7 @@ from reef.core.evaluation import RolloutScores
 from reef.core.job_data import JobData, TaskSample, trajectories
 from reef.core.trajectory.rendering import needs_rendering, rendered_job_data
 from reef.core.values import JsonValue
-from reef.core.weight_layout import ArtifactFormat
 from reef.integration.tinker.checkpoint import MANIFEST
-from reef.storage.data.job_data import JobDataKind
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.learning_rate import learning_rate_metrics, resolve_learning_rate_schedule_state
@@ -108,10 +106,11 @@ class TinkerJobComponent(LocalJobComponent, ABC):
     job from such a start trains (``training_start``), which snapshots it imports, and what it looks up on the
     service for an import (``check_remote_artifact``).
 
-    ``facts`` are the backend's facts of the same model and settings (``TinkerServiceFacts``):
-    the name, the artifact format, the sharing of scenarios and jobs, the parameters schema and ``validated`` are
-    its answers. ``clients`` train and sample each job's model: the base model of the job's start.
+    ``facts`` are the backend's facts of the same model and settings (``TinkerServiceFacts``); the component
+    answers ``validated`` from them. ``clients`` train and sample each job's model: the base model of the job's start.
     """
+
+    facts: TinkerServiceFacts
 
     def __init__(
         self,
@@ -122,7 +121,6 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         facts: TinkerServiceFacts,
         score_centering: ScoreCentering | None = None,
     ) -> None:
-        self.facts = facts
         #: The deployment's model, or None when the deployment names none.
         self._model = base_model
         #: The score centering of this component's policy-gradient jobs, or None for none.
@@ -133,7 +131,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         self._root.mkdir(parents=True, exist_ok=True)
         #: The lock of ``state_dir``, which the process that runs the jobs holds (``start_jobs``); None until then.
         self._state_lock: TextIO | None = None
-        super().__init__(self._root / "jobs")
+        super().__init__(facts, self._root / "jobs")
         self._base = self._root / "base"
         #: Guards the writes of this process into ``base/``.
         self._base_lock = threading.Lock()
@@ -206,24 +204,8 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         return str(imported)
 
     @property
-    def name(self) -> str:
-        return self.facts.name
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return self.facts.artifact_format
-
-    @property
     def state_dir(self) -> Path:
         return self._root
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return self.facts.shares_scenarios
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return self.facts.concurrent_jobs
 
     @property
     def base_start(self) -> str:
@@ -270,12 +252,6 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         job_parameters = TinkerJobParameters.from_parameters(parameters, self._config)
         resolve_objective(job_parameters.objective).validate_scheduling(job_parameters.scheduling)
         return job_parameters
-
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
-        return self.facts.parameters_schema(kind)
-
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
-        return self.facts.job_defaults(kind)
 
     def check_job(self, job: TrainingJob) -> None:
         parameters = self.job_parameters(job.parameters)

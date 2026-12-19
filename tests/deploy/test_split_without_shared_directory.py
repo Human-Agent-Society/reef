@@ -229,7 +229,7 @@ def split(
                 control.job_directory_store,
                 training_backends,
                 checks=deployment_checks(live),
-                worker_id=f"split-training-jobs-{component.name}",
+                worker_id=f"split-training-jobs-{component.facts.name}",
                 local_artifact_dir=tmp_path / "training" / "staged",
                 poll_seconds=0.02,
             )
@@ -240,7 +240,7 @@ def split(
                 coordination.work_queue,
                 control.job_directory_store,
                 training_backends,
-                worker_id=f"split-training-checks-{component.name}",
+                worker_id=f"split-training-checks-{component.facts.name}",
                 local_artifact_dir=tmp_path / "training" / "staged",
                 poll_seconds=0.02,
             )
@@ -287,7 +287,7 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
     tmp_path: Path, real_lfs: None, samples_apart: bool
 ) -> None:
     component = SentinelWeights(tmp_path / "training" / "checkpoints")
-    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubFacts(component))
+    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=component.facts)
     # The inference service of this process is the reader of the weights; control's own steps are checked before
     # anything serves, with the services that load weights left out.
     with split(
@@ -587,7 +587,7 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
     runtime = StubInferenceRuntime()
     # The stub answers each call from the artifact that the call names, so it serves an artifact beside the active.
     runtime.answers_each_artifact = True
-    live = replace(control_live, runtime=runtime, training_facts=StubFacts(weights))
+    live = replace(control_live, runtime=runtime, training_facts=weights.facts)
     control_directory = tmp_path / "control"
     done: list[str] = []
 

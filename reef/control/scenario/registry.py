@@ -707,7 +707,7 @@ class ScenarioRegistry:
             # start and its runtime serves each scenario its own weights, such as its own adapter.
             shared = (
                 current.training_component is not None
-                and current.training_component.shares_scenarios
+                and current.training_component.facts.shares_scenarios
                 and current.runtime is not None
                 and current.runtime.shared_by_training_scenarios
             )

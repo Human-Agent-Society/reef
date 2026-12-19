@@ -102,20 +102,12 @@ def test_the_facts_of_a_config_answer_as_the_component_of_the_same_config(
         assert component.facts == facts
         # Each scenario trains in its own save root, one job at a time: scenarios share the component and take turns.
         assert facts.shares_scenarios and not facts.concurrent_jobs
-        assert (facts.name, facts.artifact_format, facts.shares_scenarios, facts.concurrent_jobs) == (
-            component.name,
-            component.artifact_format,
-            component.shares_scenarios,
-            component.concurrent_jobs,
-        )
         # The deployment names no model, so each scenario starts from a base root of the model that it names.
         with pytest.raises(ValueError, match="names no model"):
             facts.default_start()
         start = facts.model_start(MODEL)
         assert dict(start.files) == {BASE_FILE: BaseRoot(start.inputs).to_text()}
         assert start.inputs == {**facts.default_start_inputs, "model": MODEL}
-        for kind in ("trajectory", "task"):
-            assert facts.parameters_schema(kind) == component.parameters_schema(kind)
         answers = [
             (refusal(facts.check_root_start, root), refusal(component.root_start, root))
             for root in roots(tmp_path, facts)

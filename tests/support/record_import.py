@@ -4,13 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
-from tests.support.runtime_stubs import (
-    RecordedJob,
-    RecordingComponent,
-    StubFacts,
-    StubInferenceRuntime,
-    job_sized_stages,
-)
+from tests.support.runtime_stubs import RecordedJob, RecordingComponent, StubInferenceRuntime, job_sized_stages
 from tests.support.samples import made_task
 
 from reef.artifact import InMemoryRepositoryBackend
@@ -88,7 +82,7 @@ def dispatcher_for(tmp_path, recipe, live=None):
         live = replace(
             LiveObjects(runtime=StubInferenceRuntime()) if live is None else live,
             training_component=component,
-            training_facts=StubFacts(component),
+            training_facts=component.facts,
         )
     return Dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),

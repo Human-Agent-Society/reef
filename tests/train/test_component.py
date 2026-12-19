@@ -168,14 +168,14 @@ def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(t
     (adapter / ADAPTER_DIR).mkdir(parents=True)
     full_weights = StubTrainingComponent(artifact_format=ArtifactFormat("full"))
     with pytest.raises(ValueError, match=r"config\.json and weight files"):
-        StubFacts(full_weights).check_artifact(DirectoryFiles(full))
+        full_weights.facts.check_artifact(DirectoryFiles(full))
     (full / "config.json").write_text("{}")
     (full / "model-00001-of-00002.safetensors").write_bytes(b"w")
-    StubFacts(full_weights).check_artifact(DirectoryFiles(full))
+    full_weights.facts.check_artifact(DirectoryFiles(full))
 
     rank_8 = StubTrainingComponent(artifact_format=ArtifactFormat("adapter", 8, ("q_proj", "v_proj")))
     with pytest.raises(ValueError, match="holds a PEFT adapter in adapter/"):
-        StubFacts(rank_8).check_artifact(DirectoryFiles(adapter))
+        rank_8.facts.check_artifact(DirectoryFiles(adapter))
     (adapter / ADAPTER_DIR / "adapter_model.safetensors").write_bytes(b"a")
     for config, message in (
         ({"r": 16, "target_modules": ["q_proj"]}, "at most 8"),
@@ -184,15 +184,15 @@ def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(t
     ):
         (adapter / ADAPTER_DIR / "adapter_config.json").write_text(json.dumps(config))
         with pytest.raises(ValueError, match=message):
-            StubFacts(rank_8).check_artifact(DirectoryFiles(adapter))
+            rank_8.facts.check_artifact(DirectoryFiles(adapter))
     (adapter / ADAPTER_DIR / "adapter_config.json").write_text(json.dumps({"r": 4, "target_modules": ["q_proj"]}))
-    StubFacts(rank_8).check_artifact(DirectoryFiles(adapter))
+    rank_8.facts.check_artifact(DirectoryFiles(adapter))
     # ``("all",)`` takes any target modules.
-    StubFacts(StubTrainingComponent(artifact_format=ArtifactFormat("adapter", 8, ("all",)))).check_artifact(
+    StubTrainingComponent(artifact_format=ArtifactFormat("adapter", 8, ("all",))).facts.check_artifact(
         DirectoryFiles(adapter)
     )
     with pytest.raises(ValueError, match="takes no imported snapshots"):
-        StubFacts(StubTrainingComponent(artifact_format=None)).check_artifact(DirectoryFiles(full))
+        StubTrainingComponent(artifact_format=None).facts.check_artifact(DirectoryFiles(full))
 
 
 @pytest.mark.unit
@@ -231,18 +231,18 @@ def test_the_layout_asks_the_component_for_what_the_facts_leave_to_the_service(t
 @pytest.mark.parametrize("artifact_format", [ArtifactFormat("full"), ArtifactFormat("adapter", 8, ("q_proj",))])
 def test_a_base_root_is_admitted_exactly_for_the_default_start_that_it_names(tmp_path, artifact_format):
     component = StubTrainingComponent(artifact_format=artifact_format)
-    assert StubFacts(component).default_start_inputs == {"model": "stub"}
+    assert component.facts.default_start_inputs == {"model": "stub"}
     (tmp_path / BASE_FILE).write_text(BaseRoot({"model": "stub"}).to_text())
-    StubFacts(component).check_artifact(DirectoryFiles(tmp_path))
+    component.facts.check_artifact(DirectoryFiles(tmp_path))
     (tmp_path / BASE_FILE).write_text(BaseRoot({"model": "stub", "lora_rank": "8"}).to_text())
     with pytest.raises(ValueError, match=r"another default start than this deployment's \(lora_rank: '8', not None"):
-        StubFacts(component).check_artifact(DirectoryFiles(tmp_path))
+        component.facts.check_artifact(DirectoryFiles(tmp_path))
     (tmp_path / BASE_FILE).write_text(BaseRoot({"model": "other"}).to_text())
     with pytest.raises(ValueError, match="model: 'other', not 'stub'"):
-        StubFacts(component).check_artifact(DirectoryFiles(tmp_path))
+        component.facts.check_artifact(DirectoryFiles(tmp_path))
     (tmp_path / BASE_FILE).write_text("{}")
     with pytest.raises(ValueError, match=r"the object \{format, inputs\}"):
-        StubFacts(component).check_artifact(DirectoryFiles(tmp_path))
+        component.facts.check_artifact(DirectoryFiles(tmp_path))
 
 
 #: The factory of the stand-in backend of ``tests.support.training_deployment``.

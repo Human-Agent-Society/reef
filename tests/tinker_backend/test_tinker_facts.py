@@ -74,15 +74,9 @@ def refusal(check, root: ScenarioRoot) -> str | None:
 def assert_same_answers(
     facts: TrainingBackendFacts, component: TrainingComponent, roots: list[ScenarioRoot], accepted: list[bool]
 ) -> None:
-    """Every member of ``facts`` answers as ``component``; of ``roots``, both accept exactly the ``accepted`` ones."""
-    assert (facts.name, facts.artifact_format, facts.shares_scenarios, facts.concurrent_jobs) == (
-        component.name,
-        component.artifact_format,
-        component.shares_scenarios,
-        component.concurrent_jobs,
-    )
-    for kind in ("trajectory", "task"):
-        assert facts.parameters_schema(kind) == component.parameters_schema(kind)
+    """``component`` holds ``facts``, and of ``roots`` the facts and the component accept exactly the ``accepted``
+    ones, with the same refusals."""
+    assert component.facts == facts
     answers = [(refusal(facts.check_root_start, root), refusal(component.root_start, root)) for root in roots]
     assert [mine is None for mine, _ in answers] == accepted
     assert all(mine == theirs for mine, theirs in answers)

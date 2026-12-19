@@ -235,7 +235,7 @@ class DeletedScenarioCleanup:
             cancel_scenario_jobs(self.queue, scenario)
             self.backends(scenario).discard_all_content()
             self.backends.forget_scenario(scenario)
-            archives = [archive_item_id(scenario, component.name) for component in self.job_components]
+            archives = [archive_item_id(scenario, component.facts.name) for component in self.job_components]
             for component in self.job_components:
                 component.archive_scenario(scenario)
             for item_id in archives:

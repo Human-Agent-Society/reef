@@ -276,7 +276,7 @@ def test_a_task_job_samples_the_head_and_trains_score_centered_cispo(tmp_path, m
         component.submit(
             TrainingJob(
                 "job-0",
-                component.name,
+                component.facts.name,
                 component.base_start,
                 job_data_ref(JobData("d", (TaskSample(task, metadata={"task": {"name": "add"}}),))),
                 parameters,

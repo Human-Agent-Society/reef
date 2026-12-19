@@ -411,7 +411,8 @@ Import from ``reef.plugins.training_backend``.
 **Base classes to implement**
 
 - ``TrainingComponent``: A training backend that runs whole jobs with its framework's own training loop.
-  Abstract: ``artifact_format``, ``cancel``, ``import_start``, ``name``, ``status``, ``submit``.
+  Abstract: ``cancel``, ``import_start``, ``status``, ``submit``.
+  Data to set: ``facts``.
 - ``TrainingComponentFactory``: Build the training component that a training deployment's component config describes.
   Abstract: ``__call__``, ``facts``.
 - ``TrainingBackendFacts``: What a training backend states about itself from its configuration alone, without a training component.

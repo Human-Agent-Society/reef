@@ -495,27 +495,24 @@ process: the subclass names only its factory.
        ``parameters_schema(kind)``
      - Yes
      - Control and inference read what the backend is, without its component
-     - The same values as the component's members of the same names. The four values without arguments are
-       data, not methods: the facts class sets each as a class attribute, or when it makes a value
+     - What the backend is. The component holds equal facts as ``TrainingComponent.facts`` and states these
+       only there. The four values without arguments are data, not methods: the facts class sets each as a class
+       attribute, or when it makes a value
    * - ``TrainingBackendFacts.default_start_inputs``, ``default_start()``, ``start_files``,
        ``check_root_start(root)``, ``check_import_start(artifact_dir)``
      - Yes
      - Control makes the root version of a new scenario, and checks a start before a job trains from it
      - The files and the inputs of a new scenario's start; the files that the checks read (data, as ``name``
        is). A check raises exactly when the component's ``root_start`` or ``import_start`` would raise
-   * - ``TrainingComponent.name``, ``artifact_format``
+   * - ``TrainingComponent.facts``
      - Yes
      - Reef reads what the backend is and what its checkpoints hold
-     - The backend's name; the format of the weights, or ``None`` for checkpoints without weight files
+     - The ``TrainingBackendFacts`` of the component's settings, which the component gets when it is made
+       (``super().__init__(facts)``)
    * - ``TrainingComponent.submit(job)``, ``status(job_id)``, ``cancel(job_id)``
      - Yes
      - The training service runs a job, polls it, and stops it
      - ``status`` returns a ``JobStatus`` with the state and the saved checkpoints
-   * - ``TrainingComponent.shares_scenarios``, ``concurrent_jobs``, ``parameters_schema(kind)``,
-       ``job_defaults(kind)``
-     - No
-     - The training service places and submits jobs
-     - The same values as the facts' members. The defaults are ``False``, ``False``, ``None`` and no defaults
    * - ``TrainingComponent.run_scope``
      - No
      - Another worker takes a job that this worker lost, and this worker decides whether to cancel its local run

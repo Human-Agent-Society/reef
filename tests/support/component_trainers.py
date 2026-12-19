@@ -319,7 +319,7 @@ def two_trainer_live(
     return LiveObjects(
         runtime=StubInferenceRuntime(),
         training_component=training,
-        training_facts=None if training is None else StubFacts(training),
+        training_facts=None if training is None else training.facts,
         harness_component=harness,
         harness_facts=(
             None

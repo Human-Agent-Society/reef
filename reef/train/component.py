@@ -187,9 +187,15 @@ class TrainingBackendFacts(ABC):
 
     - ``name``: the non-empty backend name that jobs for the component carry.
     - ``artifact_format``: the weight files that each saved checkpoint's snapshot holds, or None when an engine
-      loads none.
-    - ``shares_scenarios``: whether jobs of several scenarios can run on the component.
-    - ``concurrent_jobs``: whether several jobs of one scenario can run at the same time.
+      loads none: only the backend's own serving runtime reads the snapshots (for example a Tinker manifest that
+      Tinker's sampler serves).
+    - ``shares_scenarios``: whether jobs of several scenarios can run on the component. True exactly when a job's
+      weights depend only on the job: its ``start``, data and parameters, and never on state that an earlier job
+      left in the component, such as weights held in memory. Then the scenario registry lets several training
+      scenarios share the component.
+    - ``concurrent_jobs``: whether several jobs of one scenario can run at the same time. True exactly when a job
+      depends only on its own ``start``, data and parameters, and never on a job that runs beside it or on
+      ``previous_job_id``. With False the trainer submits a job only when no other job of its scenario runs.
     - ``builtin_algorithms``: the names of the backend's built-in algorithms, or None. Each name is non-empty and
       has no ``:``. A job's ``objective`` can give each name. A job names any other algorithm by the
       ``package.module:Name`` reference of its class, which the backend imports when it checks the job. A backend
@@ -206,18 +212,17 @@ class TrainingBackendFacts(ABC):
     - ``trains_scenario_models``: whether the backend trains each scenario from the model that the scenario names
       (``model_start``). False, the default: every scenario starts from the model of the backend's configuration.
 
-    Relation to the component: let ``component`` be the backend's ``TrainingComponent`` of the same settings. Then
-    ``name``, ``artifact_format``, ``shares_scenarios`` and ``concurrent_jobs`` equal the component's,
-    ``parameters_schema(kind)`` equals ``component.parameters_schema(kind)``, ``check_root_start(root)`` raises
-    exactly when ``component.root_start(root)`` raises, and ``check_import_start(artifact_dir)`` exactly when
-    ``component.import_start(artifact_dir)`` raises, each with the same message. ``builtin_algorithms``, when it
-    is not None, holds exactly the names that the component resolves as a job's ``objective``
-    (``reef.train.objectives.resolve_algorithm``). The component holds a value and answers these members from it,
-    and the facts read the built-in names from the table that the component resolves them with, so the two cannot
-    differ. Only the facts state the default start: the component has no ``default_start`` and no
-    ``default_start_inputs``. ``default_start().inputs`` equals ``default_start_inputs``, and
-    ``component.root_start`` accepts a root that holds ``default_start()``: the component starts training from the
-    files that the facts write.
+    Relation to the component: let ``component`` be the backend's ``TrainingComponent`` of the same settings. It
+    holds a value equal to these facts as ``component.facts``, and states the backend's name, its snapshots'
+    format, ``shares_scenarios``, ``concurrent_jobs``, the parameters schema and the job defaults through it alone.
+    ``check_root_start(root)`` raises exactly when ``component.root_start(root)`` raises, and
+    ``check_import_start(artifact_dir)`` exactly when ``component.import_start(artifact_dir)`` raises, each with the
+    same message. ``builtin_algorithms``, when it is not None, holds exactly the names that the component resolves
+    as a job's ``objective`` (``reef.train.objectives.resolve_algorithm``): the facts read the built-in names from
+    the table that the component resolves them with, so the two cannot differ. Only the facts state the default
+    start: the component has no ``default_start`` and no ``default_start_inputs``. ``default_start().inputs``
+    equals ``default_start_inputs``, and ``component.root_start`` accepts a root that holds ``default_start()``:
+    the component starts training from the files that the facts write.
 
     A member reads at most the settings, the files that a caller hands it (``check_root_start`` reads the root
     snapshot's files), and local paths that the settings name. ``check_root_start`` and ``check_import_start``
@@ -329,7 +334,12 @@ class TrainingBackendFacts(ABC):
     @abstractmethod
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
         """The JSON Schema of the complete parameters of a job of ``kind`` samples, or None when the backend
-        declares none (``TrainingComponent.parameters_schema``)."""
+        declares none.
+
+        A job's parameters are the recipe's parameters of that kind with the request's merged in. The scenario
+        contract serves the schema, so a client can validate parameters against it. ``TrainingComponent.check_job``
+        still checks each job.
+        """
 
     def recipe_resources(self) -> Mapping[str, JsonValue]:
         """Public capacity limits for named recipes. Omit credentials and private job parameters."""
@@ -344,8 +354,7 @@ class TrainingBackendFacts(ABC):
         identity. The default declares none: a backend that reads its own defaults when it runs a job needs no
         value here.
 
-        The value is a function of the backend's settings, as ``parameters_schema`` is, so the facts state it and
-        the component answers the same.
+        The value is a function of the backend's settings, as ``parameters_schema`` is, so the facts state it.
 
         Purpose: the job loop merges the result under the parameters of each job that it submits
         (``reef.control.trainers.job_loop.JobLoop.submit``), so a job's parameters name every value that trains it. They stay out
@@ -432,6 +441,12 @@ class TrainingBackendFacts(ABC):
 class TrainingComponent(ABC):
     """A training backend that runs whole jobs with its framework's own training loop.
 
+    Values: ``facts`` are the ``TrainingBackendFacts`` of the component's settings, set when the component is made.
+    The constructor refuses a value that is no ``TrainingBackendFacts`` or that fails ``check_data``. The backend's
+    name, the format of its snapshots, whether it shares scenarios or runs jobs of one scenario at the same time, a
+    job's parameters schema and its default parameters are members of the facts alone: a caller reads
+    ``component.facts``.
+
     A component never learns which scenario a job is for: a job carries
     everything it trains (its start, data directory and parameters). ``submit`` records
     a job durably and returns; the job then runs in the background.
@@ -439,20 +454,13 @@ class TrainingComponent(ABC):
     restarted component resumes each unfinished job or reports it failed.
     """
 
-    @property
-    @abstractmethod
-    def name(self) -> str:
-        """The backend name that jobs for this component carry."""
+    facts: TrainingBackendFacts
 
-    @property
-    @abstractmethod
-    def artifact_format(self) -> ArtifactFormat | None:
-        """The weight files that each saved checkpoint's snapshot holds.
-
-        ``None`` means the snapshots hold no weight files that an engine
-        loads: only the backend's own serving runtime reads them (for
-        example a Tinker manifest that Tinker's sampler serves).
-        """
+    def __init__(self, facts: TrainingBackendFacts) -> None:
+        if not isinstance(facts, TrainingBackendFacts):
+            raise TypeError(f"facts must be TrainingBackendFacts, got {type(facts).__name__}")
+        facts.check_data()
+        self.facts = facts
 
     @property
     def run_scope(self) -> str | None:
@@ -488,29 +496,6 @@ class TrainingComponent(ABC):
             raise ValueError(f"artifact {artifact.ref.revision!r} has no local files to train from")
         return self.import_start(artifact.local_path)
 
-    @property
-    def shares_scenarios(self) -> bool:
-        """Whether jobs of several scenarios can run on this component.
-
-        True exactly when a job's weights depend only on the job: its
-        ``start``, data and parameters, and never on state that an earlier job
-        left in the component, such as weights held in memory. Then one
-        scenario's job never trains another scenario's weights, and the
-        scenario registry lets several training scenarios share the
-        component. The default is False.
-        """
-        return False
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        """Whether several jobs of one scenario can run on this component at the same time.
-
-        True exactly when a job depends only on its own ``start``, data and parameters, and never on a job that
-        runs beside it or on ``previous_job_id``. The default is False: the trainer then submits a job only when
-        no other job of its scenario runs.
-        """
-        return False
-
     def check_job(self, job: TrainingJob) -> None:
         """Raise ``ValueError`` for a job this component cannot train. The default accepts every job.
 
@@ -521,23 +506,6 @@ class TrainingComponent(ABC):
         """
         return
 
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
-        """The JSON Schema of the complete parameters of a job of ``kind`` samples, or None when it declares none.
-
-        A job's parameters are the recipe's parameters of that kind with the request's merged in. The default
-        declares none. The scenario contract serves the schema, so a client can validate parameters against it.
-        ``check_job`` still checks each job.
-        """
-        return None
-
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
-        """The component's own default parameters of a job of ``kind`` samples; an empty mapping for none.
-
-        It equals the ``job_defaults`` of the facts of the same settings, which defines the value
-        (``TrainingBackendFacts.job_defaults``). The default declares none.
-        """
-        return {}
-
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Raise ``ValueError`` unless the component can train jobs whose data are ``TaskSample`` values, with ``parameters``.
 
@@ -546,7 +514,7 @@ class TrainingComponent(ABC):
         any job. ``parameters`` are the recipe's parameters of a task job. The default refuses: the
         component trains trajectories only. ``check_job`` still checks each job.
         """
-        raise ValueError(f"the {self.name} training component trains no task jobs")
+        raise ValueError(f"the {self.facts.name} training component trains no task jobs")
 
     def check_remote_artifact(self, names: Mapping[str, JsonValue]) -> None:
         """Raise ``ValueError`` unless everything that ``names`` names resolves on the component's service.
@@ -555,7 +523,7 @@ class TrainingComponent(ABC):
         import. The training service calls it; the import is refused with the error's message. A backend whose
         facts return None for every artifact is never asked, so the default raises ``InternalError``.
         """
-        raise InternalError(f"the {self.name} training component checks no artifact on a service")
+        raise InternalError(f"the {self.facts.name} training component checks no artifact on a service")
 
     def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
         """The parts of the scenario component that ``checkpoint`` changed from ``start``, which the scenario's

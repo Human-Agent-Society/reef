@@ -357,7 +357,7 @@ def test_an_activation_rule_that_activates_nothing_keeps_the_checkpoint_from_ser
         assert record.checkpoint and not record.activated
         assert record.metrics["training_job"] == {
             "job_id": job.job_id,
-            "backend": component.name,
+            "backend": component.facts.name,
             "event": "checkpoint",
             "step": 0,
         }

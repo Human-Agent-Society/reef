@@ -142,7 +142,7 @@ def test_scenario_contract_route_serves_the_report_types_schema(tmp_path) -> Non
 
 def test_scenario_contract_serves_the_training_components_schema_by_sample_kind(tmp_path) -> None:
     class Declaring(StubTrainingComponent):
-        def parameters_schema(self, kind):
+        def stub_parameters_schema(self, kind):
             return {"title": kind} if kind == "task" else None
 
     dispatcher = _dispatcher(tmp_path)
@@ -457,7 +457,7 @@ def test_a_scenario_names_its_model_when_it_is_created(tmp_path) -> None:
 
 @pytest.mark.unit
 def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends_model(tmp_path) -> None:
-    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubFacts(StubTrainingComponent()))
+    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubTrainingComponent().facts)
     dispatcher = Dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
@@ -594,7 +594,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
     dispatcher = dispatcher_for(
         tmp_path,
         TestPolicyRecipe(),
-        live=LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubFacts(component)),
+        live=LiveObjects(runtime=StubInferenceRuntime(), training_facts=component.facts),
     )
     # No training service runs: the sweep stops waiting for its archive soon, and the test answers it below.
     dispatcher.sweeper.deletions.answer_seconds = 2.0
@@ -702,7 +702,7 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     value = dispatcher_for(
         tmp_path,
         TestPolicyRecipe(),
-        live=LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubFacts(component)),
+        live=LiveObjects(runtime=StubInferenceRuntime(), training_facts=component.facts),
     )
     value.sweeper.deletions.answer_seconds = 0.2
     assert value.get_or_create_scenario("math") is not None
@@ -711,7 +711,7 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     # No training service answers: the cleanup waits, and the next sweep tries again.
     assert [state for state, _ in cleanup_items(value, "math")] == ["failed"]
     (archive,) = value.queue.items(CHECKS_QUEUE, scenario="math")
-    assert archive.id == archive_item_id("math", component.name)
+    assert archive.id == archive_item_id("math", component.facts.name)
     # The training service fails the archive for good.
     taken = value.queue.take(CHECKS_QUEUE, "training", [archive.kind])
     value.queue.fail(CHECKS_QUEUE, taken.id, "training", "the directory did not move", retryable=False)

@@ -234,8 +234,8 @@ def train(component, inference, objective, scenario, sample, start=None):
     data = JobData("b", (item(sample),))
     parameters = {"objective": class_reference(type(objective))}
     start = component.base_start if start is None else start
-    job_id = job_id_for(component.name, start, data.to_dict()["samples"], parameters)
-    component.submit(TrainingJob(job_id, component.name, start, job_data_ref(data), parameters, scenario="s"))
+    job_id = job_id_for(component.facts.name, start, data.to_dict()["samples"], parameters)
+    component.submit(TrainingJob(job_id, component.facts.name, start, job_data_ref(data), parameters, scenario="s"))
     deadline = time.monotonic() + 10
     while (status := component.status(job_id)).state == "running":
         assert time.monotonic() < deadline
@@ -303,7 +303,7 @@ def test_the_factory_builds_the_component_and_serves_each_scenarios_adapter(
     try:
         assert isinstance(component, TinkerTrainingComponent) and isinstance(inference, AdapterServingRuntime)
         # A snapshot is its manifest; the engines load the adapter downloaded from its sampler path.
-        assert component.artifact_format is None
+        assert component.facts.artifact_format is None
         assert (seen["artifact_format"], seen["adapter_capacity"]) == (ENGINE_ADAPTERS.to_dict(), 3)
         math, served = train(component, inference, objective, "math", 0)
         assert [path.name for path in Path(math.artifact_path).iterdir()] == ["tinker-checkpoint.json"]

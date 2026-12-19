@@ -24,7 +24,6 @@ from tests.support.recipe_files import SDPO_MOUNT
 from tests.support.runtime_stubs import (
     VERSION_FILE,
     DeclaredFacts,
-    StubFacts,
     StubInferenceRuntime,
     StubTrainingComponent,
     live_objects,
@@ -155,13 +154,18 @@ def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(
     backend = assembly.build_artifact_backend(control_config)("math")
     backend.register(Artifact.local(root), metadata={})
     component = StubTrainingComponent(tmp_path / "checkpoints")
-    deployment = LiveObjects(training_component=component, training_facts=StubFacts(component))
+    deployment = LiveObjects(training_component=component, training_facts=component.facts)
     monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
     trajectory = policy_trajectory("sample", (1, 2), (1,), (-0.1,), 1.0, artifact_id="v1")
     coordination = assembly.open_service_coordination(config)
-    view = JobQueueComponent(StubFacts(component), coordination.work_queue)
+    view = JobQueueComponent(component.facts, coordination.work_queue)
     job = TrainingJob(
-        "one", component.name, component.base_start, job_data_ref(JobData("data", (trajectory,))), {}, scenario="math"
+        "one",
+        component.facts.name,
+        component.base_start,
+        job_data_ref(JobData("data", (trajectory,))),
+        {},
+        scenario="math",
     )
     # Control only asks: the job enters the queue after the training service checked it.
     with pytest.raises(JobCheckPendingError):
@@ -200,7 +204,7 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_stage: str
 ) -> None:
     component = StubTrainingComponent()
-    deployment = LiveObjects(training_component=component, training_facts=StubFacts(component))
+    deployment = LiveObjects(training_component=component, training_facts=component.facts)
     coordination = memory_coordination()
     monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
     monkeypatch.setattr(service_apps, "open_service_coordination", lambda settings: coordination)

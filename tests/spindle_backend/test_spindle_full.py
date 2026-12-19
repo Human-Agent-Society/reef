@@ -110,8 +110,8 @@ def train(component, start=None):
     )
     parameters = {"objective": f"{__name__}:Objective"}
     start = component.base_start if start is None else start
-    job_id = job_id_for(component.name, start, data.to_dict()["samples"], parameters)
-    component.submit(TrainingJob(job_id, component.name, start, job_data_ref(data), parameters, scenario="s"))
+    job_id = job_id_for(component.facts.name, start, data.to_dict()["samples"], parameters)
+    component.submit(TrainingJob(job_id, component.facts.name, start, job_data_ref(data), parameters, scenario="s"))
     deadline = time.monotonic() + 10
     while (status := component.status(job_id)).state == "running":
         assert time.monotonic() < deadline, status
@@ -124,7 +124,7 @@ def train(component, start=None):
 def test_the_base_is_a_reference_to_the_base_revision_and_a_job_from_it_starts_fresh(
     component, client, exporter, objective
 ):
-    assert component.artifact_format == ArtifactFormat("full")
+    assert component.facts.artifact_format == ArtifactFormat("full")
     base = component.facts.default_start()
     assert dict(base.files) == {REFERENCE_FILE: json.dumps(HuggingFaceRevision(MODEL, COMMIT).to_dict()) + "\n"}
     assert base.inputs == {"model": BASE, "service": SPINDLE}
