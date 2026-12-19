@@ -234,3 +234,49 @@ def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_artifact_endpoint_returns_503_when_closed_before_stream_headers() -> None:
+    import urllib.error
+
+    runtime = SimpleNamespace(serves_any_artifact=True)
+    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1")
+    endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
+    closed_called = False
+    released = False
+
+    async def closing_stream_answer(path: str, payload: dict):
+        nonlocal closed_called, released
+        endpoint.closed.set()
+
+        async def chunks():
+            yield b"data: never\n\n"
+
+        async def close_stream() -> None:
+            nonlocal closed_called
+            closed_called = True
+
+        def release() -> None:
+            nonlocal released
+            released = True
+
+        stream = SimpleNamespace(
+            status=200,
+            headers={"Content-Type": "text/event-stream"},
+            chunks=chunks(),
+            close=close_stream,
+        )
+        admission = SimpleNamespace(release=release)
+        return 200, OpenedStream(stream, admission)  # type: ignore[arg-type]
+
+    endpoint.answer = closing_stream_answer  # type: ignore[method-assign]
+    with endpoint:
+        try:
+            _post_json(endpoint.url, {"stream": True})
+            raise AssertionError("expected HTTPError 503")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 503
+            body = json.loads(exc.read())
+            assert "error" in body
+        assert closed_called
+        assert released

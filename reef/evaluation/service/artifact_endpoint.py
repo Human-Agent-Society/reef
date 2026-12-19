@@ -574,30 +574,41 @@ class ArtifactEndpoint:
                         result = call_future.result(timeout=3600.0)
                     except concurrent.futures.CancelledError:
                         with endpoint._inflight_lock:
-                            started = self._reply_started
-                        if not started:
+                            already_started = self._reply_started
+                            if not already_started:
+                                self._reply_started = True
+                        if not already_started:
                             self.reply(503, {"error": {"message": CLOSED_ERROR}})
                         return
                     except concurrent.futures.TimeoutError:
                         call_future.cancel()
                         with endpoint._inflight_lock:
-                            started = self._reply_started
-                        if not started:
+                            already_started = self._reply_started
+                            if not already_started:
+                                self._reply_started = True
+                        if not already_started:
                             self.reply(504, {"error": {"message": "the model call timed out"}})
                         else:
                             logger.warning("a stream of artifact %s timed out", endpoint.artifact.artifact_id)
                         return
                     except Exception as exc:
                         with endpoint._inflight_lock:
-                            started = self._reply_started
-                        if not started:
+                            already_started = self._reply_started
+                            if not already_started:
+                                self._reply_started = True
+                        if not already_started:
                             self.reply(
                                 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
                             )
                         return
                     if result is not None:
                         status, body = result
-                        self.reply(status, body)
+                        with endpoint._inflight_lock:
+                            already_started = self._reply_started
+                            if not already_started:
+                                self._reply_started = True
+                        if not already_started:
+                            self.reply(status, body)
                 finally:
                     with endpoint._inflight_lock:
                         if call_future is not None:
@@ -613,21 +624,23 @@ class ArtifactEndpoint:
                     if not isinstance(body, OpenedStream):
                         return status, body
                     try:
-                        await self.relay(body.stream)
+                        sent = await self.relay(body.stream)
                     finally:
                         await body.close()
+                    if not sent:
+                        return 503, {"error": {"message": CLOSED_ERROR}}
                     return None
                 finally:
                     REQUEST_PROVIDER_CONNECTIONS.reset(token)
 
-            async def relay(self, stream: InferenceStream) -> None:
+            async def relay(self, stream: InferenceStream) -> bool:
                 """Send ``stream`` as it comes: the engine's content type and bytes, unchanged. The answer has no length, so
                 it ends when the connection closes, as an HTTP/1.0 answer does. A chunk that the client cannot take,
                 or a rollout that ended, ends it early; so does a stream that fails, which the client reads as a cut
-                answer."""
+                answer. Returns False when shutdown or another branch claimed the response before headers were sent."""
                 with endpoint._inflight_lock:
-                    if endpoint.closed.is_set():
-                        return
+                    if endpoint.closed.is_set() or self._reply_started:
+                        return False
                     self._reply_started = True
                 self.send_response(stream.status)
                 headers = {name.lower(): value for name, value in stream.headers.items()}
@@ -638,7 +651,7 @@ class ArtifactEndpoint:
                 try:
                     async for chunk in stream.chunks:
                         if endpoint.closed.is_set():
-                            return
+                            return True
                         # Offload synchronous socket writes so a slow client cannot stall the shared event loop.
                         await asyncio.to_thread(self.wfile.write, chunk)
                 except Exception as exc:
@@ -651,6 +664,7 @@ class ArtifactEndpoint:
                     )
                 finally:
                     REQUEST_SESSION_KEY.reset(session)
+                return True
 
             def reply(self, status: int, body: Mapping[str, Any]) -> None:
                 data = json.dumps(body).encode()
