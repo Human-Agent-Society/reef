@@ -211,6 +211,10 @@ class TrainingState(ABC):
     def consumed_record_ids(self, trainer: str) -> frozenset[str]:
         """The records that the stages of ``trainer`` consumed."""
 
+    def consumed_record_ids_after(self, trainer: str, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
+        """Return ``(record_ids, next_sequence)`` for records consumed by ``trainer`` after ``after_sequence``."""
+        return self.consumed_record_ids(trainer), after_sequence
+
     @abstractmethod
     def consume_records(self, trainer: str, record_ids: Sequence[str]) -> None:
         """Mark ``record_ids`` consumed by the stages of ``trainer``; a consumed ID stays consumed."""
@@ -222,6 +226,8 @@ class MemoryTrainingState(TrainingState):
 
     def __init__(self) -> None:
         self.consumed: dict[str, set[str]] = {}
+        self._sequence = 0
+        self._log: dict[str, list[tuple[int, str]]] = {}
 
     def train_counts(self, sample_ids: Sequence[str]) -> dict[str, dict[str, int]]:
         return {}
@@ -229,8 +235,23 @@ class MemoryTrainingState(TrainingState):
     def consumed_record_ids(self, trainer: str) -> frozenset[str]:
         return frozenset(self.consumed.get(trainer, ()))
 
+    def consumed_record_ids_after(self, trainer: str, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
+        if after_sequence <= 0:
+            entries = self._log.get(trainer, ())
+            latest = entries[-1][0] if entries else 0
+            return self.consumed_record_ids(trainer), latest
+        entries = self._log.get(trainer, ())
+        latest = max(after_sequence, entries[-1][0]) if entries else after_sequence
+        return frozenset(record_id for sequence, record_id in entries if sequence > after_sequence), latest
+
     def consume_records(self, trainer: str, record_ids: Sequence[str]) -> None:
-        self.consumed.setdefault(trainer, set()).update(record_ids)
+        seen = self.consumed.setdefault(trainer, set())
+        log = self._log.setdefault(trainer, [])
+        for record_id in dict.fromkeys(record_ids):
+            if record_id not in seen:
+                seen.add(record_id)
+                self._sequence += 1
+                log.append((self._sequence, record_id))
 
 
 @dataclass(frozen=True)
@@ -592,6 +613,16 @@ class TrainerSamples:
             record_id
             for record_id in self.store.state.consumed_record_ids(self.trainer)
             if not record_id.startswith(ENDED_RECORD_PREFIX)
+        )
+
+    def consumed_record_ids_after(self, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
+        """Return ``(record_ids, next_sequence)`` for records consumed by ``trainer`` after ``after_sequence``."""
+        record_ids, next_sequence = self.store.state.consumed_record_ids_after(
+            self.trainer, after_sequence=after_sequence
+        )
+        return (
+            frozenset(record_id for record_id in record_ids if not record_id.startswith(ENDED_RECORD_PREFIX)),
+            next_sequence,
         )
 
     def end_records(self, record_ids: Iterable[str]) -> None:

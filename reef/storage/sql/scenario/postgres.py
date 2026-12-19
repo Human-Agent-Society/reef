@@ -40,7 +40,7 @@ from reef.storage.sql.scenario.evaluations import (
     evaluation_stop_reason_table,
     evaluation_table,
 )
-from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_table
+from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
 from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 from reef.storage.sql.tables import ScopedTable, batches
@@ -86,6 +86,7 @@ class PostgresRecordDatabase:
         )
         self.task_tables = task_tables(metadata, foreign_key="record_store.storage_id")
         self.stage_record_table = stage_record_table(metadata, foreign_key="record_store.storage_id")
+        self.stage_record_log_table = stage_record_log_table(metadata, foreign_key="record_store.storage_id")
         self.evaluation_table = evaluation_table(metadata, foreign_key="record_store.storage_id")
         self.evaluation_start_table = evaluation_start_table(metadata, foreign_key="record_store.storage_id")
         self.evaluation_digest_table = evaluation_digest_table(metadata)
@@ -260,6 +261,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
             self,
             ScopedTable(self._database.commit_table, scope=scope),
             ScopedTable(self._database.stage_record_table, scope=scope),
+            ScopedTable(self._database.stage_record_log_table, scope=scope),
         )
 
     def evaluation_store(self) -> SQLEvaluationStore:

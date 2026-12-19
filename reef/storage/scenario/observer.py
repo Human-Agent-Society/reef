@@ -91,6 +91,9 @@ class ObservedRecordStore(RecordStore):
     def count(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> int:
         return self._inner.count(scenario, request_type=request_type, after_sequence=after_sequence)
 
+    def has_records(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> bool:
+        return self._inner.has_records(scenario, request_type=request_type, after_sequence=after_sequence)
+
     def last_sequence(self, scenario: str) -> int:
         return self._inner.last_sequence(scenario)
 

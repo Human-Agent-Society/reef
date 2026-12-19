@@ -600,6 +600,22 @@ class ItemRecordStore(RecordStore):
             after=after_sequence,
         )
 
+    def has_records(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> bool:
+        if scenario != self.scenario:
+            return False
+        return bool(
+            self.data.query(
+                self.owner,
+                kind="record",
+                scenario=scenario,
+                origin=scenario,
+                request_type=None if request_type is None else request_type.value,
+                after=after_sequence,
+                limit=1,
+                content=False,
+            )
+        )
+
     def last_sequence(self, scenario: str) -> int:
         if scenario != self.scenario:
             return 0
