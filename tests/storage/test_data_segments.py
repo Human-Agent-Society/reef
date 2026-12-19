@@ -11,6 +11,7 @@ from tests.support.conversations import conversation
 
 from reef.config.settings import ServiceSettings
 from reef.deploy.server.startup import build_dispatcher
+from reef.storage.data import segments as segments_module
 from reef.storage.data.items import NewItem
 from reef.storage.data.segments import (
     LocalSegmentStore,
@@ -504,3 +505,26 @@ def test_cleanup_waits_for_a_postgres_reader_of_a_replaced_segment(postgres_conf
         assert reader.result(timeout=10).content == a.content
         assert cleanup.result(timeout=10) == 1
         assert store.read("acme", "t").content == b.content
+
+
+def test_a_local_directory_delete_moves_the_whole_directory_out_of_its_key_or_raises(tmp_path, monkeypatch):
+    """A failed delete keeps the directory and the use record of a job directory; a delete never leaves a part."""
+    store = LocalSegmentStore(tmp_path)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "job.json").write_text("{}")
+    store.write_directory("job-data/kept", source)
+    store.write_directory("job-data/gone", source)
+    store.delete_directory("job-data/missing")
+
+    def fail(*args, **kwargs):
+        raise PermissionError("cannot move the directory")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(segments_module.os, "replace", fail)
+        with pytest.raises(PermissionError):
+            store.delete_directory("job-data/kept")
+    assert store.read_directory_uri("job-data/kept") is not None
+    store.delete_directory("job-data/gone")
+    assert store.read_directory_uri("job-data/gone") is None
+    assert list((tmp_path / "directories" / ".deleted").iterdir()) == []

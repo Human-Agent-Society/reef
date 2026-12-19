@@ -1279,7 +1279,8 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - After the scenario commits a version that was published without moving the head
      - Nothing
 
-The segment store is the smallest of the five contracts. Its abstract methods, as the base class declares them:
+The segment store is the smallest of the five contracts. Its abstract methods for segments, as the base class
+declares them:
 
 .. code:: python
 
@@ -1291,6 +1292,11 @@ The segment store is the smallest of the five contracts. Its abstract methods, a
 
    @abstractmethod
    def delete(self, partition: str, segment_id: str) -> None: ...
+
+A segment store is also a ``DirectoryStore``: it keeps the data directories of training jobs. Its abstract methods
+for directories:
+
+.. code:: python
 
    @abstractmethod
    def read_directory_uri(self, key: str) -> str | None: ...

@@ -36,7 +36,14 @@ from reef.storage.data.job_directories import JobDirectories, JobDirectoryUses
 from reef.storage.data.metadata import created_metadata, patched_metadata
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.record_retention import RecordRetentionStore
-from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, SegmentStore, directory_key, segment_lines
+from reef.storage.data.segments import (
+    DirectoryStore,
+    SegmentLine,
+    SegmentNotFoundError,
+    SegmentStore,
+    directory_key,
+    segment_lines,
+)
 from reef.storage.data.sets import ScenarioHold, ScenarioHolds, SetNotFoundError, StoredSet, StoredSets, held_sets
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
@@ -78,6 +85,7 @@ __all__ = [
     "DataStore",
     "DeletedItem",
     "DeletedItems",
+    "DirectoryStore",
     "Dispatcher",
     "EvaluationCallTotalStore",
     "EvaluationCallTotals",

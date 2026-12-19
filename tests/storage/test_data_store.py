@@ -39,6 +39,7 @@ from reef.storage.data.items import (
     ScenarioArchivedError,
     StoredItem,
 )
+from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.sets import ScenarioHold
 from reef.storage.data.store import RecordLink
@@ -1603,14 +1604,14 @@ def test_refresh_after_expiration_scan_preserves_delayed_read(store, monkeypatch
 
 @pytest.mark.parametrize("by_rows", [False, True])
 def test_a_directory_published_before_an_error_remains_eligible_for_cleanup(store, monkeypatch, by_rows):
-    publish = store.job_directories.segments.write_directory
+    publish = store.job_directories.directories.write_directory
     written = []
 
     def publish_then_fail(key, source):
         written.append(publish(key, source))
         raise OSError("lost publication acknowledgement")
 
-    monkeypatch.setattr(store.job_directories.segments, "write_directory", publish_then_fail)
+    monkeypatch.setattr(store.job_directories.directories, "write_directory", publish_then_fail)
     monkeypatch.setattr(time, "time", lambda: 20.0)
     with pytest.raises(OSError, match="publication acknowledgement"):
         if by_rows:
@@ -2707,3 +2708,25 @@ def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):
             assert reader.scalar(select(store.items_table.c.item_id)) == "t"
             with closing(sqlite3.connect(tmp_path / "data-store.sqlite3", timeout=0)) as writer:
                 writer.execute("BEGIN IMMEDIATE")
+
+
+def test_a_job_directory_whose_delete_fails_stays_and_does_not_stop_the_others(store, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 10.0)
+    sample = policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0)
+    stuck = store.job_directories.write(JobData("s:data:1", (sample,)))
+    other = store.job_directories.write(JobData("s:data:2", (sample, sample)))
+    delete_directory = store.job_directories.directories.delete_directory
+
+    def fail_once_for_stuck(key):
+        if key.endswith(stuck.key):
+            raise PermissionError("cannot move the directory")
+        delete_directory(key)
+
+    monkeypatch.setattr(store.job_directories.directories, "delete_directory", fail_once_for_stuck)
+    assert store.job_directories.delete_unused(100.0) == 1
+    held = store.job_directories.directories.read_directory_uri
+    assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is not None and held(f"{JOB_DATA_PREFIX}/{other.key}") is None
+    # The stuck directory keeps its record, so the next cleanup tries again.
+    monkeypatch.setattr(store.job_directories.directories, "delete_directory", delete_directory)
+    assert store.job_directories.delete_unused(100.0) == 1
+    assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is None
