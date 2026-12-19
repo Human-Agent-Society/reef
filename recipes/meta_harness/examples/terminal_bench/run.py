@@ -115,21 +115,25 @@ def open_campaign(recipe: HarnessEvolutionRecipe, live: LiveObjects, directory: 
     """
     # The data store keeps the jobs' data directories on disk too, so a restarted campaign reads the job's data.
     data_store = SQLiteDataStore(directory / "reef-data", LocalTaskFileStore(directory / "task-files"))
-    return Dispatcher(
-        GitLFSRepositoryBackend.factory(
-            directory / "artifacts.git",
-            work_dir=directory / "artifact-work",
-            cache_dir=directory / "artifact-cache",
-        ),
-        live=dataclasses.replace(live, data_store=data_store),
-        scenario_storage=SQLiteScenarioStorage(directory / "reef-data"),
-        hold_local_cycles=True,
-        # The jobs queue is on disk, so a restarted campaign finds the job of its step.
-        coordination=open_coordination(
-            "sqlite", agent_record_dir=str(directory / "reef-data"), record_database_url=None
-        ),
-        recipes=FixedRecipe(recipe),
-    )
+    try:
+        return Dispatcher(
+            GitLFSRepositoryBackend.factory(
+                directory / "artifacts.git",
+                work_dir=directory / "artifact-work",
+                cache_dir=directory / "artifact-cache",
+            ),
+            live=dataclasses.replace(live, data_store=data_store),
+            scenario_storage=SQLiteScenarioStorage(directory / "reef-data"),
+            hold_local_cycles=True,
+            # The jobs queue is on disk, so a restarted campaign finds the job of its step.
+            coordination=open_coordination(
+                "sqlite", agent_record_dir=str(directory / "reef-data"), record_database_url=None
+            ),
+            recipes=FixedRecipe(recipe),
+        )
+    except BaseException:
+        data_store.close()
+        raise
 
 
 def steps_done(scenario: Scenario) -> int:

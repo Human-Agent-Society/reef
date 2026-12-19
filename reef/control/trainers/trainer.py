@@ -247,9 +247,9 @@ class Trainer:
         trains = job_loop is not None
         memory_store = None
         if samples is None and job_loop is not None:
-            # Without a scenario session, the samples are in memory. Their task files go to the store that the
-            # jobs' data directories name them in.
-            memory_store = memory_data_store(job_loop.data_store.task_files)
+            # Without a scenario session, the samples are in memory. Their task files and the jobs' data directories
+            # go to the store of the job loop, which the training worker reads.
+            memory_store = memory_data_store(job_loop.data_store)
             samples = memory_samples(scenario, memory_store).for_trainer("")
         try:
             # The trainer reads the links of its records from its stores; its stages read records again through
