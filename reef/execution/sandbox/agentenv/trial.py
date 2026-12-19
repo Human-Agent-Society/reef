@@ -381,12 +381,18 @@ class KillOnTimeoutE2BEnvironment(E2BTrialEnvironment, ComposeHost, PreparedImag
     )
     @override
     async def _create_sandbox(self) -> None:
-        """AgentENV handles placement within a single create request. On hosted E2B, a separate verifier may
-        retry a capacity refusal within its original startup budget."""
-        if self.creates_on_agentenv:
-            await self.create_sandbox_once(self.agentenv_create_deadline())
-            return
+        """As the base class: a separate verifier asks again after a capacity refusal, within its startup budget.
+        AgentENV waits for a worker within one create call, but it refuses at once when the fleet has no node to
+        give ("no nodes available"). A refusal leaves no sandbox, so a second call cannot make a second sandbox."""
         await self.create_sandbox_with_capacity_wait()
+
+    @override
+    def create_call_deadline(self, wait_ends_at: float) -> float:
+        """On AgentENV, each create call waits for placement until ``agentenv_create_deadline``. A later call of a
+        waiting verifier thus also ends before the startup limit."""
+        if self.creates_on_agentenv:
+            return self.agentenv_create_deadline()
+        return wait_ends_at
 
     def agentenv_create_deadline(self) -> float:
         """Reserve a share of the remaining startup time for attach and readiness after placement."""

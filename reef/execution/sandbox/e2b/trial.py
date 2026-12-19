@@ -202,7 +202,8 @@ class E2BTrialEnvironment(E2BEnvironment):
 
     Extension points, each a method that a subclass for another E2B-compatible service overrides:
     ``template_alias_suffix``, ``_does_template_exist``, ``build_template``, ``missing_template_text``,
-    ``start_sandbox``, ``discard_failed_start``, ``create_from_template`` and ``start_prepared``. A subclass that adds
+    ``start_sandbox``, ``discard_failed_start``, ``create_from_template``, ``start_prepared`` and
+    ``create_call_deadline``. A subclass that adds
     an error which must end a build or a create at once also overrides ``_create_template`` or ``_create_sandbox``
     with its own retry rule, and calls ``create_template_once`` or ``create_sandbox_with_capacity_wait``.
 
@@ -380,7 +381,7 @@ class E2BTrialEnvironment(E2BEnvironment):
         pause_seconds = VERIFIER_CAPACITY_FIRST_PAUSE_SECONDS
         while True:
             try:
-                await self.create_sandbox_once(wait_ends_at)
+                await self.create_sandbox_once(self.create_call_deadline(wait_ends_at))
                 return
             except SandboxCapacityError as exc:
                 if not verifier or time.monotonic() + pause_seconds > wait_ends_at:
@@ -388,6 +389,11 @@ class E2BTrialEnvironment(E2BEnvironment):
                 logger.info("verifier sandbox %s waits %.0f s for capacity: %s", self.session_id, pause_seconds, exc)
                 await asyncio.sleep(pause_seconds)
                 pause_seconds = min(2 * pause_seconds, VERIFIER_CAPACITY_MAX_PAUSE_SECONDS)
+
+    def create_call_deadline(self, wait_ends_at: float) -> float:
+        """The ``time.monotonic()`` time by which one create call of ``create_sandbox_with_capacity_wait`` ends. Here
+        it is ``wait_ends_at``, the end of the capacity wait."""
+        return wait_ends_at
 
     async def create_sandbox_once(self, create_deadline: float) -> None:
         """Ask the sandbox service for the sandbox once: from the prepared image when the environment has one, by the

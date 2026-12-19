@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import aiohttp
 import pytest
-from tests.support.agentenv import CAPACITY_REFUSAL, ColdAnswer, FakeAgentEnvApi, serving
+from tests.support.agentenv import CAPACITY_REFUSAL, TEMPLATE_SANDBOX, ColdAnswer, FakeAgentEnvApi, serving
 from tests.support.e2b_trials import TASK_IMAGE, harbor_e2b_environments, prepared_image
 
 from reef.execution.sandbox.agentenv.images import NETWORK_FIELDS, ColdSandboxError, SandboxCreateError
@@ -401,8 +401,7 @@ def test_a_template_start_that_fails_otherwise_never_starts_the_image_cold(
     [
         # The agent's environment does not ask again: its rollout goes back to the queue (EvaluationRolloutWorker).
         ("t__env", CAPACITY_REFUSAL, SandboxCapacityError, 1),
-        ("t__verifier__tests", CAPACITY_REFUSAL, SandboxCapacityError, 1),
-        ("t__verifier__tests", (429, {"message": "too many requests"}), SandboxCapacityError, 1),
+        ("t__env", (429, {"message": "too many requests"}), SandboxCapacityError, 1),
         # It never asks again after an answer that can leave a sandbox.
         ("t__verifier__tests", (503, "<html>503 Service Temporarily Unavailable</html>"), SandboxCreateError, 1),
         ("t__verifier__tests", (502, "<html>Bad Gateway</html>"), SandboxCreateError, 1),
@@ -413,8 +412,7 @@ def test_a_template_start_that_fails_otherwise_never_starts_the_image_cold(
     ],
     ids=[
         "agent-busy",
-        "busy",
-        "rate",
+        "agent-rate",
         "proxy-busy",
         "bad-gateway",
         "gateway",
@@ -424,7 +422,7 @@ def test_a_template_start_that_fails_otherwise_never_starts_the_image_cold(
     ],
 )
 @pytest.mark.parametrize("start", ["template", "cold"])
-def test_agent_and_verifier_send_one_create_to_agentenv(
+def test_agent_and_verifier_send_one_create_to_agentenv_unless_a_verifier_was_refused(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     start: str,
@@ -454,6 +452,53 @@ def test_agent_and_verifier_send_one_create_to_agentenv(
     assert (type(failed.value).__name__ in SANDBOX_CAPACITY_ERRORS) == (raised is SandboxCapacityError)
     # The message becomes the queue item's error, which has no surrounding spaces.
     assert str(failed.value) == str(failed.value).strip()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("start", "refusals", "created", "pauses"),
+    # A placed cold start would go on to its readiness wait, which the stopped clock never ends.
+    [("template", 2, True, [15, 30]), ("template", 99, False, [15, 30]), ("cold", 99, False, [15, 30])],
+    ids=["placed", "gives-up", "cold-gives-up"],
+)
+def test_on_agentenv_a_verifier_asks_again_after_a_capacity_refusal_within_its_start_time_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    start: str,
+    refusals: int,
+    created: bool,
+    pauses: list[int],
+) -> None:
+    # A full fleet refuses at once with "no nodes available". The verifier asks again after 15 s, then 30 s, until 80%
+    # of its start time limit (108 s here) has passed. The agent's environment does not wait (test above).
+    from reef.execution.sandbox.e2b import trial as reef_trial
+
+    answers: list[ColdAnswer] = [CAPACITY_REFUSAL] * refusals + [(201, TEMPLATE_SANDBOX)]
+    if start == "template":
+        monkeypatch.setenv("REEF_E2B_DOCKERFILE_BUILD", "aenv")
+        environment = harbor_e2b_environments(tmp_path)["reef"]
+        api = FakeAgentEnvApi(template_answers=answers)
+    else:
+        environment = prepared_environment(tmp_path, [prepared_image(template_id=None, start="/usr/local/bin/serve")])
+        api = FakeAgentEnvApi([CAPACITY_REFUSAL])
+    environment.session_id = "t__verifier__tests"
+    cold_stand_ins(monkeypatch, [])
+    no_sdk_create(monkeypatch)
+    clock = stopped_clock(monkeypatch, environment)
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(reef_trial, "asyncio", SimpleNamespace(sleep=sleep))
+    if created:
+        created_sandbox(environment, api, monkeypatch)
+    else:
+        with pytest.raises(SandboxCapacityError):
+            created_sandbox(environment, api, monkeypatch)
+    assert slept == pauses
+    assert len(api.template_bodies if start == "template" else api.cold_bodies) == len(pauses) + 1
 
 
 @pytest.mark.unit
