@@ -565,9 +565,13 @@ class EvaluationResults:
             if item is None or item.metadata.get(RETRY_STOP_METADATA):
                 return None
             first = rollout_of(item)
-            for position in positions:
-                index, repeat = divmod(position, per_task)
-                self.queue.append(rollout_work(planned_rollout(first, request, index, repeat)))
+            batch = [
+                rollout_work(planned_rollout(first, request, *divmod(position, per_task))) for position in positions
+            ]
+            if len(batch) == 1:
+                self.queue.append(batch[0])
+            else:
+                self.queue.append_many(batch)
         return started
 
     def settle(self, scenario: str, evaluation_id: str) -> None:
@@ -750,15 +754,18 @@ class EvaluationResults:
                         elif rollout_cancelled(template):
                             templates[index] = self.queue.retry(EVALUATIONS_QUEUE, template.id) or template
                 # Only a resume starts the rollouts that a cancel or a stop held back.
-                added = 0
+                batch: list[NewWork] = []
                 for position in [] if waits_for_resume else missing:
-                    if added >= free:
+                    if len(batch) >= free:
                         break
                     index, repeat = divmod(position, per_task)
                     if request.sandbox == "e2b" and not (index in templates and templates[index].final):
                         continue
-                    added += 1
-                    self.queue.append(rollout_work(planned_rollout(first, request, index, repeat)))
+                    batch.append(rollout_work(planned_rollout(first, request, index, repeat)))
+                if len(batch) == 1:
+                    self.queue.append(batch[0])
+                elif batch:
+                    self.queue.append_many(batch)
             if (waiting > 0 and not cancelled) or retry_waiting or not all(item.final for item in items):
                 started = any(item.state in ("assigned", "running") for item in (*items, *templates.values()))
                 if stored.state == "queued" and started:
