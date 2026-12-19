@@ -9,7 +9,7 @@ no Slime, Megatron, Ray or torch module, so control and inference read it in an 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
@@ -79,11 +79,14 @@ class SlimeFacts(TrainingBackendFacts):
     option is absent) and ``lora_target_modules`` are the Megatron Bridge targets of
     ``--megatron-lora-target-modules``, or None for the default targets.
 
-    The members are those of ``TrainingBackendFacts``. The snapshots hold full weights, or with LoRA the PEFT
-    adapter of the rank, whose target modules carry the engines' names (``hf_lora_target_modules``). Slime's workers
-    load ``hf_checkpoint`` when they start and cannot load a snapshot, so ``check_root_start`` accepts only a root
-    that came from the default start of the same ``default_start_inputs``, and ``check_import_start`` refuses every
-    snapshot. ``default_start`` is a base root of those
+    The members are those of ``TrainingBackendFacts``. The snapshots hold full weights (the rollout's Hugging Face
+    export), or with LoRA the PEFT adapter of the rank, whose target modules carry the engines' names
+    (``hf_lora_target_modules``). The constructor sets ``artifact_format`` to that format. Slime's workers load
+    ``hf_checkpoint`` when they start and cannot load a snapshot, so ``check_root_start`` accepts only a root that
+    came from the default start of the same ``default_start_inputs``, and ``check_import_start`` refuses every
+    snapshot. The checks read only the published snapshot's ``PUBLISHED_START`` (``start_files``): a root is
+    checked by its source. A scenario's jobs start Slime's workers with the scenario's model
+    (``trains_scenario_models``). ``default_start`` is a base root of those
     inputs (``reef.artifact.base_root``): the workers make the startup weights themselves, the model and with LoRA
     the adapter that Megatron initializes, so the root holds no weight file. Each scenario trains in a save root of
     its own, so a job's weights depend only on its start, data and parameters, and scenarios share the component
@@ -99,6 +102,16 @@ class SlimeFacts(TrainingBackendFacts):
     lora_rank: int = 0
     lora_alpha: int | None = None
     lora_target_modules: tuple[str, ...] | None = None
+    # Set from the four fields above when the value is made.
+    artifact_format: ArtifactFormat = field(init=False, repr=False, compare=False)
+
+    name = SLIME_COMPONENT
+    shares_scenarios = True
+    concurrent_jobs = False
+    builtin_algorithms = frozenset(BUILTIN_ALGORITHMS)
+    start_files = (PUBLISHED_START,)
+    algorithm_backend = SlimeAlgorithm.backend
+    trains_scenario_models = True
 
     def __post_init__(self) -> None:
         if self.hf_checkpoint is not None and (not isinstance(self.hf_checkpoint, str) or not self.hf_checkpoint):
@@ -108,6 +121,7 @@ class SlimeFacts(TrainingBackendFacts):
         if self.lora_rank == 0:
             if self.lora_alpha is not None or self.lora_target_modules is not None:
                 raise ValueError("SlimeFacts.lora_alpha and lora_target_modules need a positive lora_rank")
+            object.__setattr__(self, "artifact_format", ArtifactFormat("full"))
             return
         alpha = self.lora_alpha
         if isinstance(alpha, bool) or not isinstance(alpha, int) or alpha <= 0:
@@ -117,6 +131,9 @@ class SlimeFacts(TrainingBackendFacts):
             not isinstance(targets, tuple) or not all(isinstance(target, str) and target for target in targets)
         ):
             raise ValueError("SlimeFacts.lora_target_modules must be a tuple of non-empty strings or None")
+        object.__setattr__(
+            self, "artifact_format", ArtifactFormat("adapter", self.lora_rank, tuple(hf_lora_target_modules(targets)))
+        )
 
     @classmethod
     def from_arguments(cls, arguments: Sequence[str]) -> Self:
@@ -156,33 +173,6 @@ class SlimeFacts(TrainingBackendFacts):
         )
 
     @property
-    def name(self) -> str:
-        return SLIME_COMPONENT
-
-    @property
-    def algorithm_backend(self) -> str:
-        return SlimeAlgorithm.backend
-
-    @property
-    def builtin_algorithms(self) -> frozenset[str]:
-        return frozenset(BUILTIN_ALGORITHMS)
-
-    @property
-    def artifact_format(self) -> ArtifactFormat:
-        """Full weights (the rollout's Hugging Face export), or with LoRA the PEFT adapter of the workers' rank."""
-        if self.lora_rank == 0:
-            return ArtifactFormat("full")
-        return ArtifactFormat("adapter", self.lora_rank, tuple(hf_lora_target_modules(self.lora_target_modules)))
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return True
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return False
-
-    @property
     def default_start_inputs(self) -> Mapping[str, str]:
         """The configuration that decides the startup weights: the model, when the deployment names one, and with LoRA
         the adapter's settings."""
@@ -206,11 +196,6 @@ class SlimeFacts(TrainingBackendFacts):
         inputs = self.default_start_inputs
         return DefaultStart(files={BASE_FILE: BaseRoot(inputs).to_text()}, inputs=inputs)
 
-    @property
-    def trains_scenario_models(self) -> bool:
-        """True: a scenario's jobs start Slime's workers with the scenario's model (``--hf-checkpoint``)."""
-        return True
-
     def model_start(self, model: str) -> DefaultStart:
         """A base root of ``default_start_inputs`` with ``model`` as the model: a directory of this host by its
         resolved path, else as written, such as a Hugging Face repository."""
@@ -221,11 +206,6 @@ class SlimeFacts(TrainingBackendFacts):
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
         return slime_parameters_schema(kind)
-
-    @property
-    def start_files(self) -> tuple[str, ...]:
-        """The published snapshot's ``PUBLISHED_START`` alone: a root is checked by its source."""
-        return (PUBLISHED_START,)
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         """Refuse a root that came from no default start, or from one of other inputs than ``default_start_inputs``

@@ -19,7 +19,6 @@ from reef.artifact.base_root import BASE_FILE, MODEL_INPUT, BaseRoot, base_root_
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.repository import DefaultStart
 from reef.core.values import JsonValue
-from reef.core.weight_layout import ArtifactFormat
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
@@ -42,7 +41,8 @@ class TinkerServiceFacts(TrainingBackendFacts):
     validated checkpoint of the manifest in ``directory``; it raises ``ValueError`` without a manifest. Every job
     kind takes the Tinker job parameters (``parameters_schema``), with ``defaults`` (``job_defaults``). The backend
     runs the ``TinkerAlgorithm`` classes (``algorithm_backend`` is ``tinker``), and its built-in algorithms are the
-    names of Tinker's ``BUILTIN_ALGORITHMS``.
+    names of Tinker's ``BUILTIN_ALGORITHMS``. Each job trains from its own start on the service, so scenarios and
+    the jobs of one scenario share the component (``shares_scenarios`` and ``concurrent_jobs`` are True).
 
     Purpose: ``TinkerJobComponent`` holds one and answers from it; ``TinkerFacts`` and ``SpindleFullFacts`` are
     the subclasses.
@@ -52,13 +52,10 @@ class TinkerServiceFacts(TrainingBackendFacts):
     service: str | None
     defaults: TinkerJobDefaults
 
-    @property
-    def algorithm_backend(self) -> str:
-        return TinkerAlgorithm.backend
-
-    @property
-    def builtin_algorithms(self) -> frozenset[str]:
-        return frozenset(BUILTIN_ALGORITHMS)
+    shares_scenarios = True
+    concurrent_jobs = True
+    builtin_algorithms = frozenset(BUILTIN_ALGORITHMS)
+    algorithm_backend = TinkerAlgorithm.backend
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
         return tinker_parameters_schema(kind)
@@ -87,8 +84,9 @@ class TinkerFacts(TinkerServiceFacts):
     parameters, with which ``job_defaults`` answers for every kind.
 
     The members are those of ``TinkerServiceFacts``. A snapshot holds only its checkpoint manifest, so
-    ``artifact_format`` is None. Each job trains from its own start, so scenarios and the jobs of one scenario
-    share the component. A scenario names its model (``trains_scenario_models``): ``model_start(model)`` is a base
+    ``artifact_format`` is None, and the checks read only the base root's file and the manifest (``start_files``).
+    A scenario names its model (``trains_scenario_models``): each job creates or restores the LoRA of its start's
+    base model on the service. ``model_start(model)`` is a base
     root of ``default_start_inputs`` with that model. ``validated(checkpoint)`` returns ``checkpoint`` when it is a
     LoRA of ``lora_rank`` that ``service`` holds, of any model, else raises ``ValueError``.
     ``checkpoint_in(directory)`` is the validated checkpoint of the manifest in ``directory``. ``default_start`` is
@@ -110,6 +108,11 @@ class TinkerFacts(TinkerServiceFacts):
     lora_rank: int
     defaults: TinkerJobDefaults
 
+    name = "tinker"
+    artifact_format = None
+    start_files = (BASE_FILE, MANIFEST)
+    trains_scenario_models = True
+
     def __post_init__(self) -> None:
         if not isinstance(self.defaults, TinkerJobDefaults):
             raise TypeError("TinkerFacts.defaults must be a TinkerJobDefaults")
@@ -124,22 +127,6 @@ class TinkerFacts(TinkerServiceFacts):
     def of(cls, model: str | None, settings: TinkerSettings) -> Self:
         """The facts of the component whose deployment names ``model`` (None or empty: no model), with ``settings``."""
         return cls(model or None, settings.base_url, settings.lora_rank, TinkerJobDefaults.of(settings))
-
-    @property
-    def name(self) -> str:
-        return "tinker"
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return None
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return True
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return True
 
     @property
     def default_start_inputs(self) -> Mapping[str, str]:
@@ -158,11 +145,6 @@ class TinkerFacts(TinkerServiceFacts):
         if self.model is None:
             raise ValueError("this Tinker deployment names no model, so each scenario names its model")
         return self.model_start(self.model)
-
-    @property
-    def trains_scenario_models(self) -> bool:
-        """True: each job creates or restores the LoRA of its start's base model on the service."""
-        return True
 
     def model_start(self, model: str) -> DefaultStart:
         """A base root of ``default_start_inputs`` with ``model`` as the model."""
@@ -202,11 +184,6 @@ class TinkerFacts(TinkerServiceFacts):
             return False
         self.check_base_root(base)
         return True
-
-    @property
-    def start_files(self) -> tuple[str, ...]:
-        """The base root's file and the checkpoint's manifest: a Tinker checkpoint holds no weights."""
-        return (BASE_FILE, MANIFEST)
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         self.check_import_start(root.local_directory())

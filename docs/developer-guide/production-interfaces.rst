@@ -495,13 +495,14 @@ process: the subclass names only its factory.
        ``parameters_schema(kind)``
      - Yes
      - Control and inference read what the backend is, without its component
-     - The same values as the component's members of the same names
+     - The same values as the component's members of the same names. The four values without arguments are
+       data, not methods: the facts class sets each as a class attribute, or when it makes a value
    * - ``TrainingBackendFacts.default_start_inputs``, ``default_start()``, ``start_files``,
        ``check_root_start(root)``, ``check_import_start(artifact_dir)``
      - Yes
      - Control makes the root version of a new scenario, and checks a start before a job trains from it
-     - The files and the inputs of a new scenario's start; the files that the checks read. A check raises
-       exactly when the component's ``root_start`` or ``import_start`` would raise
+     - The files and the inputs of a new scenario's start; the files that the checks read (data, as ``name``
+       is). A check raises exactly when the component's ``root_start`` or ``import_start`` would raise
    * - ``TrainingComponent.name``, ``artifact_format``
      - Yes
      - Reef reads what the backend is and what its checkpoints hold
@@ -540,7 +541,7 @@ process: the subclass names only its factory.
    * - ``TrainingBackendFacts.builtin_algorithms``
      - Yes
      - Reef mounts a weight recipe
-     - The names that a job's ``objective`` can give, such as ``sft`` and ``tttd``: the names of the table that
+     - Data, as ``name`` is. The names that a job's ``objective`` can give, such as ``sft`` and ``tttd``: the names of the table that
        the component resolves an objective with. Reef refuses a recipe whose jobs name another algorithm by a
        name. ``None`` for a backend whose names depend on each job, which checks a job's objective when it admits
        the job; Reef then checks no name at mount
