@@ -263,13 +263,18 @@ class InMemoryRepositoryBackend(StagedSnapshotRepositoryBackend):
 
 
 class _InMemoryArtifactBackend(ArtifactBackend):
-    """Scenario backends whose store lives in this process; ``InMemoryRepositoryBackend.factory`` makes one. The
-    config may name a ``directory`` that holds the snapshot files."""
+    """Scenario backends whose store lives in this process; ``InMemoryRepositoryBackend.factory`` makes one.
+
+    A restart loses every registration, snapshot and deletion mark, and another process sees none of them. Thus no
+    deployment can name it in ``storage.artifact_backend``: ``from_config`` refuses.
+    """
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: RepositoryBackendContext) -> Self:
-        directory = config.get("directory")
-        return cls(InMemoryRepositoryBackend, None if directory is None else Path(directory))
+        raise ValueError(
+            "the in-memory artifact backend keeps nothing across a restart or between processes; "
+            "use git_lfs or a backend on durable storage"
+        )
 
     def __init__(self, backend_type: type[InMemoryRepositoryBackend], directory: Path | None) -> None:
         super().__init__()

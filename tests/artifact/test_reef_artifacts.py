@@ -13,6 +13,7 @@ from reef.artifact import (
     InMemoryRepositoryBackend,
     Repository,
     RepositoryBackend,
+    RepositoryBackendContext,
     SnapshotRef,
     download_huggingface_snapshot,
     parse_huggingface_source,
@@ -263,3 +264,11 @@ def test_download_huggingface_snapshot_omits_missing_version(tmp_path: Path) -> 
 
     assert result.version == "locked-sha"
     assert calls == [{"repo_id": "org/model"}]
+
+
+@pytest.mark.unit
+def test_no_deployment_can_name_the_in_memory_artifact_backend(tmp_path) -> None:
+    """A restart loses the registrations of the in-memory store, so ``storage.artifact_backend`` cannot name it."""
+    backend_class = type(InMemoryRepositoryBackend.factory())
+    with pytest.raises(ValueError, match="keeps nothing across a restart"):
+        backend_class.from_config({}, context=RepositoryBackendContext(work_dir=tmp_path, cache_dir=tmp_path))
