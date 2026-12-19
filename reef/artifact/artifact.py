@@ -80,10 +80,16 @@ class ArtifactPublicationError(ArtifactError):
 
 
 class ArtifactRepository(ABC):
-    """Minimal repository capability needed by an artifact."""
+    """Where an ``Artifact`` with no local files reads them: the whole snapshot, one component, or a few files.
+
+    ``Repository`` (one scenario's snapshots in this process) and ``RepositoryBackend`` (their durable storage)
+    implement it. Purpose: the type of ``Artifact.repository``. It is declared beside ``Artifact`` because
+    ``reef.artifact.repository`` imports ``Artifact``.
+    """
 
     @abstractmethod
-    def materialize(self, ref: SnapshotRef) -> Artifact: ...
+    def materialize(self, ref: SnapshotRef) -> Artifact:
+        """The snapshot ``ref`` with its files in a local directory."""
 
     def materialize_component(self, ref: SnapshotRef, name: str) -> Artifact:
         """The component ``name`` of the snapshot ``ref`` with its files in a local directory, as

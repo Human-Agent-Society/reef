@@ -247,40 +247,23 @@ class RepositoryBackend(ArtifactRepository):
         return self.materialize_component_files(ref, component, paths)
 
     @abstractmethod
-    def bind_artifact_id(self, artifact_id: str, ref: SnapshotRef) -> SnapshotRef | None:
+    def bind_artifact_id(self, artifact_id: str, ref: SnapshotRef) -> None:
         """Bind ``artifact_id`` to the stored snapshot ``ref`` unless it is bound already.
 
-        Return the snapshot that ``artifact_id`` was bound to before, or None when this call bound it. A binding
-        never changes. The backend stores it with the snapshot, so the ID names the same files and metadata after a
-        restart.
-        """
-
-    @abstractmethod
-    def artifact_content(self, ref: SnapshotRef, artifact_id: str) -> tuple[object, dict[str, object]]:
-        """A value of the files, and the metadata (``content_metadata``), of the artifact ``artifact_id`` in ``ref``.
-
-        Two snapshots give equal values for an artifact exactly when they hold the same files and metadata for it.
+        A binding never changes. An ID bound to another snapshot that holds the same files and metadata
+        (``content_metadata``) for the artifact keeps that binding, so a repeated publication is safe. Raise
+        ``ArtifactConflictError`` when the ID is bound to a snapshot that holds other files or metadata for it. The
+        backend stores the binding with the snapshot, so the ID names the same files and metadata after a restart.
         """
 
     def bind_artifact_ids(self, snapshot: Artifact) -> None:
-        """Bind each artifact ID in the stored ``snapshot`` to it, before a head moves to it.
+        """Bind each artifact ID in the stored ``snapshot`` to it (``bind_artifact_id``), before a head moves to it.
 
-        ``snapshot`` needs its metadata, not its files. An ID bound to a snapshot with the same content keeps that
-        binding. Raise ``ArtifactConflictError`` for an ID bound to other content. IDs bound before a failure stay
-        bound, so a repeated call completes the rest.
+        ``snapshot`` needs its metadata, not its files. IDs bound before a failure stay bound, so a repeated call
+        completes the rest.
         """
         for artifact_id in artifact_components(snapshot):
-            self.require_same_content(artifact_id, self.bind_artifact_id(artifact_id, snapshot.ref), snapshot.ref)
-
-    def require_same_content(self, artifact_id: str, bound: SnapshotRef | None, ref: SnapshotRef) -> None:
-        """Raise ``ArtifactConflictError`` when ``bound``, the snapshot that ``artifact_id`` was bound to before
-        (``bind_artifact_id``), holds other files or metadata for the artifact than the snapshot ``ref``."""
-        if (
-            bound is not None
-            and bound != ref
-            and self.artifact_content(bound, artifact_id) != self.artifact_content(ref, artifact_id)
-        ):
-            raise ArtifactConflictError(f"artifact {artifact_id!r} already names different files or metadata")
+            self.bind_artifact_id(artifact_id, snapshot.ref)
 
     def file_downloads(self, ref: SnapshotRef, expires_in_seconds: int) -> tuple[FileDownload, ...] | None:
         """Every file of the snapshot ``ref``, in path order, each with a URL that opens it for ``expires_in_seconds``
@@ -319,13 +302,13 @@ class RepositoryBackend(ArtifactRepository):
         """
 
     @abstractmethod
-    def metadata(self) -> Mapping[str, object] | None: ...
+    def metadata(self) -> Mapping[str, object] | None:
+        """The storage metadata of the head snapshot without ``ARTIFACT_ID_METADATA_KEY``; None when the scenario
+        has no head."""
 
     @abstractmethod
-    def current(self) -> SnapshotRef: ...
-
-    @abstractmethod
-    def materialize(self, ref: SnapshotRef) -> Artifact: ...
+    def current(self) -> SnapshotRef:
+        """The head snapshot. Raise ``ArtifactNotFoundError`` when the scenario has no head."""
 
     @abstractmethod
     def publish(
