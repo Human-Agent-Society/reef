@@ -50,6 +50,13 @@ class SGLangSettings(EngineSettings):
             options["disable_radix_cache"] = not self._prefix_sharing_is_safe(options)
         self._require_safe_prefix_sharing(options)
         object.__setattr__(self, "options", options)
+        if isinstance(self.router_port, str):
+            try:
+                object.__setattr__(self, "router_port", int(self.router_port, 10))
+            except ValueError:
+                raise ValueError(
+                    f"SGLang router_port must be an integer, and {self.router_port!r} is not one"
+                ) from None
         if min(self.num_gpus, self.gpus_per_engine, self.gpus_per_node) <= 0:
             raise ValueError("SGLang GPU capacities must be positive")
         if self.num_gpus % self.gpus_per_engine:
