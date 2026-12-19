@@ -577,8 +577,8 @@ class TrialSandboxClient(ABC):
         """Return running or paused sandboxes tagged with ``reef_owner == owner``."""
 
     @abstractmethod
-    def kill(self, sandbox_id: str) -> None:
-        """Stop the sandbox ``sandbox_id``."""
+    def kill(self, sandbox_id: str) -> bool:
+        """Stop the sandbox ``sandbox_id`` and return whether it existed and was stopped."""
 
 
 class _E2BTrialSandboxClient(TrialSandboxClient):
@@ -595,10 +595,10 @@ class _E2BTrialSandboxClient(TrialSandboxClient):
             found.extend(paginator.next_items())
         return found
 
-    def kill(self, sandbox_id: str) -> None:
+    def kill(self, sandbox_id: str) -> bool:
         from e2b import Sandbox
 
-        Sandbox.kill(sandbox_id)
+        return bool(Sandbox.kill(sandbox_id))
 
 
 def reap_trial_sandboxes(owner: str, *, client: TrialSandboxClient | None = None) -> int:
@@ -620,13 +620,14 @@ def reap_trial_sandboxes(owner: str, *, client: TrialSandboxClient | None = None
         if not isinstance(sandbox_id, str) or not sandbox_id:
             continue
         try:
-            active_client.kill(sandbox_id)
+            killed = active_client.kill(sandbox_id)
         except Exception as exc:
             logger.warning(
                 "could not stop leftover trial sandbox %s for owner %s: %s", sandbox_id, resolved_owner, exc
             )
             continue
-        stopped += 1
+        if killed:
+            stopped += 1
     if stopped:
         logger.warning("stopped %d leftover trial sandbox(es) for owner %s", stopped, resolved_owner)
     return stopped

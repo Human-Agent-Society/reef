@@ -17,18 +17,28 @@ from reef.execution.sandbox.e2b.trial import (
 
 
 class _FakeSandboxClient(TrialSandboxClient):
-    def __init__(self, sandboxes: list[Any], *, fail_ids: set[str] = frozenset()) -> None:
+    def __init__(
+        self,
+        sandboxes: list[Any],
+        *,
+        fail_ids: set[str] = frozenset(),
+        missing_ids: set[str] = frozenset(),
+    ) -> None:
         self.sandboxes = sandboxes
         self.fail_ids = fail_ids
+        self.missing_ids = missing_ids
         self.killed: list[str] = []
 
     def list_by_owner(self, owner: str) -> list[Any]:
         return list(self.sandboxes)
 
-    def kill(self, sandbox_id: str) -> None:
+    def kill(self, sandbox_id: str) -> bool:
         if sandbox_id in self.fail_ids:
             raise RuntimeError("transient error")
+        if sandbox_id in self.missing_ids:
+            return False
         self.killed.append(sandbox_id)
+        return True
 
 
 def test_trial_sandbox_metadata_attaches_owner_only_when_set(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -62,9 +72,11 @@ def test_reap_trial_sandboxes_filters_owner_and_continues_after_error() -> None:
             SimpleNamespace(sandbox_id="sbx-1", metadata={TRIAL_OWNER_METADATA_KEY: "svc-a"}),
             SimpleNamespace(sandbox_id="sbx-other", metadata={TRIAL_OWNER_METADATA_KEY: "svc-b"}),
             SimpleNamespace(sandbox_id="sbx-2", metadata={TRIAL_OWNER_METADATA_KEY: "svc-a"}),
+            SimpleNamespace(sandbox_id="sbx-missing", metadata={TRIAL_OWNER_METADATA_KEY: "svc-a"}),
             SimpleNamespace(sandbox_id="sbx-3", metadata={TRIAL_OWNER_METADATA_KEY: "svc-a"}),
         ],
         fail_ids={"sbx-2"},
+        missing_ids={"sbx-missing"},
     )
     stopped = reap_trial_sandboxes("svc-a", client=client)
     assert client.killed == ["sbx-1", "sbx-3"]
