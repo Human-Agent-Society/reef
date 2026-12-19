@@ -75,10 +75,11 @@ package, to find the owner of a change.
   show the author task in an example or contract test. Keep this package
   importable with the standard library alone. HTTP, storage, work queues
   and runtime implementations belong in their owning packages.
-- Code outside Reef imports from four places only: `reef.protocol`,
-  `reef.plugins.<kind>`, `reef.assembly` and, in tests, `reef.testing`.
-  Reef's own code imports each name from its defining module, never from
-  these lists. To move or rename a listed name, change its line in the list
+- Code in another repository imports from four places only:
+  `reef.protocol`, `reef.plugins.<kind>`, `reef.assembly` and, in tests,
+  `reef.testing`. The code of this repository (`reef/` and `recipes/`)
+  imports each name from its defining module, never from
+  `reef.plugins` or `reef.assembly`; `test_plugin_kinds.py` checks this. To move or rename a listed name, change its line in the list
   in the same pull request and say so under Compatibility. To remove one,
   first move its users.
 - `reef/plugins` is the catalog of the plugin kinds (RFC #2285): one module
