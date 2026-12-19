@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import math
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
@@ -66,7 +67,10 @@ class AsyncRolloutScheduler:
         self._model_call_semaphore = asyncio.Semaphore(self.max_model_calls)
         self._session: aiohttp.ClientSession | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._counted_cancels: set[asyncio.Task[Any]] = set()
+        self._admitted: contextvars.ContextVar[bool] = contextvars.ContextVar("reef_scheduler_admitted", default=False)
         self._draining = False
+        self._closed = False
         self._active_sandboxes = 0
         self._active_model_calls = 0
         self._queued_sandboxes = 0
@@ -82,6 +86,8 @@ class AsyncRolloutScheduler:
 
     async def open(self) -> aiohttp.ClientSession:
         """Create (or return) the shared ``aiohttp.ClientSession`` bounded by ``max_model_calls``."""
+        if self._closed:
+            raise RuntimeError("scheduler is closed")
         if self._session is None or self._session.closed:
             connector = aiohttp.TCPConnector(limit=self.max_model_calls)
             timeout = aiohttp.ClientTimeout(total=self.request_timeout_seconds)
@@ -107,31 +113,71 @@ class AsyncRolloutScheduler:
 
     def submit(self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
         """Schedule a tracked task on the current loop; refuse once draining."""
+        if self._closed:
+            coro.close()
+            raise RuntimeError("scheduler is closed")
         if self._draining:
             coro.close()
             raise RuntimeError("scheduler is draining")
-        task = asyncio.create_task(coro)
+
+        started = False
+
+        async def _run_admitted() -> T:
+            nonlocal started
+            started = True
+            token = self._admitted.set(True)
+            try:
+                return await coro
+            finally:
+                self._admitted.reset(token)
+
+        def _on_done(done_task: asyncio.Task[T]) -> None:
+            if not started and done_task.cancelled():
+                coro.close()
+            self._task_done(done_task)
+
+        task = asyncio.create_task(_run_admitted())
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(_on_done)
         return task
+
+    def _task_done(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        was_counted = task in self._counted_cancels
+        self._counted_cancels.discard(task)
+        if task.cancelled() and not was_counted:
+            self._cancelled += 1
 
     def submit_sandbox(self, fn: Callable[[], Awaitable[T]]) -> asyncio.Task[T]:
         """Admit and schedule one sandbox operation immediately; refuse once draining."""
+        if self._closed:
+            raise RuntimeError("scheduler is closed")
         if self._draining:
             raise RuntimeError("scheduler is draining")
         return self.submit(self._run_sandbox(fn))
 
     def submit_model_call(self, fn: Callable[[aiohttp.ClientSession], Awaitable[T]]) -> asyncio.Task[T]:
         """Admit and schedule one model call immediately; refuse once draining."""
+        if self._closed:
+            raise RuntimeError("scheduler is closed")
         if self._draining:
             raise RuntimeError("scheduler is draining")
         return self.submit(self._run_model_call(fn))
 
     async def run_sandbox(self, fn: Callable[[], Awaitable[T]]) -> T:
         """Run one sandbox operation under ``max_sandboxes`` without consuming a model-call slot."""
+        if self._closed:
+            raise RuntimeError("scheduler is closed")
         current = asyncio.current_task()
-        if current in self._tasks:
-            return await self._run_sandbox(fn)
+        if current in self._tasks or self._admitted.get():
+            added_child = current is not None and current not in self._tasks
+            if added_child and current is not None:
+                self._tasks.add(current)
+            try:
+                return await self._run_sandbox(fn)
+            finally:
+                if added_child and current is not None:
+                    self._tasks.discard(current)
         if self._draining:
             raise RuntimeError("scheduler is draining")
         return await self.submit(self._run_sandbox(fn))
@@ -155,6 +201,9 @@ class AsyncRolloutScheduler:
                 finally:
                     self._active_sandboxes -= 1
         except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None:
+                self._counted_cancels.add(current)
             self._cancelled += 1
             raise
         finally:
@@ -163,9 +212,18 @@ class AsyncRolloutScheduler:
 
     async def run_model_call(self, fn: Callable[[aiohttp.ClientSession], Awaitable[T]]) -> T:
         """Run one model call under ``max_model_calls`` using the shared ``aiohttp.ClientSession``."""
+        if self._closed:
+            raise RuntimeError("scheduler is closed")
         current = asyncio.current_task()
-        if current in self._tasks:
-            return await self._run_model_call(fn)
+        if current in self._tasks or self._admitted.get():
+            added_child = current is not None and current not in self._tasks
+            if added_child and current is not None:
+                self._tasks.add(current)
+            try:
+                return await self._run_model_call(fn)
+            finally:
+                if added_child and current is not None:
+                    self._tasks.discard(current)
         if self._draining:
             raise RuntimeError("scheduler is draining")
         return await self.submit(self._run_model_call(fn))
@@ -190,6 +248,9 @@ class AsyncRolloutScheduler:
                 finally:
                     self._active_model_calls -= 1
         except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None:
+                self._counted_cancels.add(current)
             self._cancelled += 1
             raise
         finally:
@@ -225,6 +286,7 @@ class AsyncRolloutScheduler:
                     if unfinished:
                         self._tasks.update(unfinished)
         finally:
+            self._closed = True
             await self.close()
         return drained_cleanly
 

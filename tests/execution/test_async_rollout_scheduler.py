@@ -94,9 +94,9 @@ def test_drain_refuses_new_work_finishes_in_grace_and_cancels_stragglers() -> No
         assert await scheduler.drain(1.0) is True
         assert t_fast.result() == "ok"
         assert scheduler.draining is True
-        with pytest.raises(RuntimeError, match="draining"):
+        with pytest.raises(RuntimeError, match="closed"):
             await scheduler.run_sandbox(fast)
-        with pytest.raises(RuntimeError, match="draining"):
+        with pytest.raises(RuntimeError, match="closed"):
             scheduler.submit(fast())
 
         # Straggler beyond grace_seconds is cancelled and reported cleanly.
@@ -220,5 +220,63 @@ def test_queued_cancellation_is_counted_and_drain_bounds_cleanup_and_closes_on_c
         await asyncio.gather(t_stubborn, return_exceptions=True)
         await asyncio.sleep(0)
         assert t_stubborn not in scheduler3._tasks
+
+    asyncio.run(run())
+
+
+def test_gather_children_immediate_cancel_and_post_drain_closed_guard() -> None:
+    async def run() -> None:
+        # gather() children of an admitted task keep admission during drain grace.
+        scheduler = AsyncRolloutScheduler(max_sandboxes=2, max_model_calls=2)
+        await scheduler.open()
+        started = asyncio.Event()
+
+        async def child(value: int) -> int:
+            await asyncio.sleep(0.02)
+            return value
+
+        async def rollout() -> list[int]:
+            started.set()
+            await asyncio.sleep(0.02)
+            return list(
+                await asyncio.gather(scheduler.run_sandbox(lambda: child(1)), scheduler.run_sandbox(lambda: child(2)))
+            )
+
+        t_rollout = scheduler.submit(rollout())
+        await started.wait()
+        assert await scheduler.drain(1.0) is True
+        assert t_rollout.result() == [1, 2]
+
+        # Immediate cancellation before first event-loop step is counted once.
+        scheduler2 = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+        t_immediate = scheduler2.submit(scheduler2.run_sandbox(lambda: child(3)))
+        t_immediate.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_immediate
+        assert scheduler2.stats().cancelled == 1
+
+        # Retained tasks cannot reopen HTTP or run new work after drain finalization.
+        scheduler3 = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+        await scheduler3.open()
+        release = asyncio.Event()
+        reopen_error: list[BaseException] = []
+
+        async def stubborn_model() -> None:
+            try:
+                await asyncio.sleep(10.0)
+            finally:
+                await release.wait()
+                try:
+                    await scheduler3.run_model_call(lambda s: child(4))
+                except BaseException as exc:
+                    reopen_error.append(exc)
+
+        t_stubborn = scheduler3.submit(stubborn_model())
+        await asyncio.sleep(0.01)
+        assert await scheduler3.drain(0.02, cancel_timeout_seconds=0.05) is False
+        release.set()
+        await asyncio.gather(t_stubborn, return_exceptions=True)
+        assert len(reopen_error) == 1 and isinstance(reopen_error[0], RuntimeError)
+        assert scheduler3._session is None
 
     asyncio.run(run())
