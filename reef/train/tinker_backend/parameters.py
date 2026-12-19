@@ -161,7 +161,10 @@ def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
             "step_deadline_seconds": {
                 "type": ["number", "null"],
                 "exclusiveMinimum": 0,
-                "description": "Maximum seconds allowed for a single Harbor rollout step; null sets no limit.",
+                "description": (
+                    "Launch cutoff in seconds checked between task batches; the first batch always runs. "
+                    "Null sets no cutoff."
+                ),
             },
         },
     }
