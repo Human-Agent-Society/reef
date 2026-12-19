@@ -218,6 +218,191 @@ class TaskPrompts(Generic[Prompt]):
         return len(self.samples)
 
 
+PARTIAL_ROLLOUT_STATUSES = ("in_progress", "completed", "aborted")
+
+
+def _require_non_negative_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class PartialRolloutRecord:
+    """Durable state for one in-flight or terminal rollout tracked alongside the dataset cursor.
+
+    Values: ``prompt_id`` uniquely identifies the rollout item across resume. ``dataset_cursor`` and ``epoch``
+    record the exact ``TaskPrompts`` position that emitted it. ``attempt`` counts retries and
+    ``completed_turns`` counts finished turns so overlapping rollout/training waves never drift the resume point.
+    """
+
+    prompt_id: str
+    dataset_cursor: int
+    epoch: int
+    attempt: int = 0
+    completed_turns: int = 0
+    status: str = "in_progress"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.prompt_id, str) or not self.prompt_id or self.prompt_id != self.prompt_id.strip():
+            raise ValueError("PartialRolloutRecord.prompt_id must be a non-empty string without surrounding spaces")
+        _require_non_negative_int(self.dataset_cursor, "dataset_cursor")
+        _require_non_negative_int(self.epoch, "epoch")
+        _require_non_negative_int(self.attempt, "attempt")
+        _require_non_negative_int(self.completed_turns, "completed_turns")
+        if self.status not in PARTIAL_ROLLOUT_STATUSES:
+            raise ValueError(f"PartialRolloutRecord.status {self.status!r} must be one of {PARTIAL_ROLLOUT_STATUSES}")
+
+    def to_record(self) -> dict[str, Any]:
+        """Serialize this entry as a JSON-compatible dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> PartialRolloutRecord:
+        """Deserialize and validate a dictionary written by ``to_record``."""
+        return cls(
+            prompt_id=record["prompt_id"],
+            dataset_cursor=record["dataset_cursor"],
+            epoch=record["epoch"],
+            attempt=record.get("attempt", 0),
+            completed_turns=record.get("completed_turns", 0),
+            status=record.get("status", "in_progress"),
+        )
+
+
+class RolloutCursorState:
+    """Tracks the dataset cursor and incomplete rollouts together for deterministic resume.
+
+    Incomplete entries in ``pending`` are re-emitted before ``dataset_cursor`` advances, so overlapping rollout
+    and training steps never shift the resume position or silently drop prompt groups.
+    """
+
+    def __init__(
+        self,
+        dataset_cursor: int = 0,
+        epoch: int = 0,
+        pending: Mapping[str, PartialRolloutRecord] | None = None,
+    ) -> None:
+        self.dataset_cursor = _require_non_negative_int(dataset_cursor, "dataset_cursor")
+        self.epoch = _require_non_negative_int(epoch, "epoch")
+        self.pending: dict[str, PartialRolloutRecord] = {}
+        if pending is not None:
+            for key, record in pending.items():
+                if key != record.prompt_id:
+                    raise ValueError(f"pending key {key!r} does not match prompt_id {record.prompt_id!r}")
+                if record.status != "in_progress":
+                    raise ValueError(f"pending record {key!r} must have status 'in_progress', got {record.status!r}")
+                self.pending[key] = record
+
+    def begin(self, prompt_id: str, *, dataset_cursor: int, epoch: int) -> PartialRolloutRecord:
+        """Register a newly started rollout; reject duplicate active ``prompt_id`` values."""
+        if prompt_id in self.pending:
+            raise ValueError(f"prompt_id {prompt_id!r} is already in progress")
+        record = PartialRolloutRecord(prompt_id=prompt_id, dataset_cursor=dataset_cursor, epoch=epoch)
+        self.pending[prompt_id] = record
+        return record
+
+    def advance_turns(self, prompt_id: str, completed_turns: int) -> PartialRolloutRecord:
+        """Update ``completed_turns`` for an active rollout without allowing regressions."""
+        record = self.pending.get(prompt_id)
+        if record is None:
+            raise ValueError(f"prompt_id {prompt_id!r} is not in progress")
+        turns = _require_non_negative_int(completed_turns, "completed_turns")
+        if turns < record.completed_turns:
+            raise ValueError(f"completed_turns ({turns}) cannot decrease below recorded {record.completed_turns}")
+        updated = PartialRolloutRecord(
+            prompt_id=record.prompt_id,
+            dataset_cursor=record.dataset_cursor,
+            epoch=record.epoch,
+            attempt=record.attempt,
+            completed_turns=turns,
+            status=record.status,
+        )
+        self.pending[prompt_id] = updated
+        return updated
+
+    def finish(self, prompt_id: str, *, status: str) -> PartialRolloutRecord | None:
+        """Mark ``prompt_id`` as ``completed`` or ``aborted`` and remove it from ``pending`` idempotently."""
+        if status not in ("completed", "aborted"):
+            raise ValueError(f"terminal status must be 'completed' or 'aborted', got {status!r}")
+        record = self.pending.pop(prompt_id, None)
+        if record is None:
+            return None
+        return PartialRolloutRecord(
+            prompt_id=record.prompt_id,
+            dataset_cursor=record.dataset_cursor,
+            epoch=record.epoch,
+            attempt=record.attempt,
+            completed_turns=record.completed_turns,
+            status=status,
+        )
+
+    def next_batch(self, prompts: TaskPrompts[Prompt], batch_size: int) -> tuple[list[tuple[str, Prompt]], bool]:
+        """Return up to ``batch_size`` ``(prompt_id, prompt)`` pairs and whether any were resumed from ``pending``.
+
+        Pending incomplete rollouts are emitted first in ``(epoch, dataset_cursor, prompt_id)`` order without
+        advancing ``dataset_cursor``. New prompts advance ``dataset_cursor`` and roll over epochs deterministically
+        through ``prompts.shuffle(epoch)``.
+        """
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+        count = len(prompts)
+        batch: list[tuple[str, Prompt]] = []
+        resumed = sorted(self.pending.values(), key=lambda r: (r.epoch, r.dataset_cursor, r.prompt_id))
+        resumed_partial = False
+        for record in resumed[:batch_size]:
+            if record.dataset_cursor >= count:
+                raise ValueError(
+                    f"pending record {record.prompt_id!r} cursor {record.dataset_cursor} is out of range for {count}"
+                )
+            prompts.shuffle(record.epoch)
+            batch.append((record.prompt_id, prompts.samples[record.dataset_cursor]))
+            resumed_partial = True
+        while len(batch) < batch_size:
+            if self.dataset_cursor >= count:
+                self.epoch += 1
+                self.dataset_cursor = 0
+            prompts.shuffle(self.epoch)
+            prompt_id = f"e{self.epoch}-c{self.dataset_cursor}"
+            prompt = prompts.samples[self.dataset_cursor]
+            if prompt_id in self.pending:
+                self.dataset_cursor += 1
+                continue
+            self.begin(prompt_id, dataset_cursor=self.dataset_cursor, epoch=self.epoch)
+            batch.append((prompt_id, prompt))
+            self.dataset_cursor += 1
+        return batch, resumed_partial
+
+    def to_record(self) -> dict[str, Any]:
+        """Serialize cursor position and pending rollouts as a JSON-compatible dictionary."""
+        return {
+            "dataset_cursor": self.dataset_cursor,
+            "epoch": self.epoch,
+            "pending": [
+                record.to_record()
+                for record in sorted(self.pending.values(), key=lambda r: (r.epoch, r.dataset_cursor, r.prompt_id))
+            ],
+        }
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> RolloutCursorState:
+        """Deserialize and validate a dictionary written by ``to_record``."""
+        raw_pending = record.get("pending", [])
+        if not isinstance(raw_pending, list):
+            raise ValueError("RolloutCursorState.pending must be a list")
+        pending: dict[str, PartialRolloutRecord] = {}
+        for item in raw_pending:
+            parsed = PartialRolloutRecord.from_record(item)
+            if parsed.prompt_id in pending:
+                raise ValueError(f"duplicate pending prompt_id {parsed.prompt_id!r}")
+            pending[parsed.prompt_id] = parsed
+        return cls(
+            dataset_cursor=record["dataset_cursor"],
+            epoch=record["epoch"],
+            pending=pending,
+        )
+
+
 @dataclass(frozen=True)
 class SampleFields:
     """What one rollout writes into Slime's ``Sample``.
@@ -778,6 +963,8 @@ generate_task_rollout.abort_mode = "request"  # type: ignore[attr-defined]
 __all__ = [
     "GENERATE_FUNCTION_PATH",
     "HarborRolloutSession",
+    "PartialRolloutRecord",
+    "RolloutCursorState",
     "SampleFields",
     "TaskJobSource",
     "TaskPrompts",
