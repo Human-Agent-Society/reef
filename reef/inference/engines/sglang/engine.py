@@ -14,7 +14,13 @@ from urllib3.exceptions import NewConnectionError
 from reef.inference.contracts import InferenceEngine
 from reef.inference.engines.process import check_server_owner, ports_in_use
 from reef.inference.engines.sglang.config import SGLangSettings
-from reef.inference.engines.sglang.process import launch_engine, local_gpu_id, node_address_and_port, wait_ready
+from reef.inference.engines.sglang.process import (
+    launch_engine,
+    local_gpu_id,
+    node_address_and_port,
+    typed_options,
+    wait_ready,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +63,7 @@ class ReefSGLangEngine(InferenceEngine):
         """The ``ServerArgs`` fields for this engine: the configured options, then placement."""
         from sglang.srt.server_args import ServerArgs
 
-        options = dict(self.config.options)
+        options = typed_options(ServerArgs, self.config.options)
         pp = int(options.get("pp_size") or 1)
         tp = int(options.get("tp_size") or self.config.gpus_per_engine // pp)
         if tp * pp != self.config.gpus_per_engine:
