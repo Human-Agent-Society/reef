@@ -162,9 +162,10 @@ def register_data_routes(
         owner = request.match_info["owner"]
 
         def create() -> dict[str, Any]:
+            # str.splitlines also splits on U+2028 and similar separators, which JSON leaves unescaped in strings.
             documents = [
                 (item_id, document)
-                for item_id, document, characters in jsonl_trajectories([("the body", text.splitlines())])
+                for item_id, document, characters in jsonl_trajectories([("the body", text.split("\n"))])
             ]
             return create_trajectory_items(data, owner, documents, metadata)
 

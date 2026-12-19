@@ -1683,6 +1683,18 @@ def test_the_verifier_output_skips_a_file_over_the_byte_limit(tmp_path, monkeypa
 
 
 @pytest.mark.unit
+def test_the_verifier_output_keeps_a_call_whose_text_holds_a_line_separator(tmp_path):
+    """JSON leaves U+2028 and similar separators unescaped in a string: such a call is still one line."""
+    judge = tmp_path / "verifier" / "judge"
+    judge.mkdir(parents=True)
+    request = {"messages": [{"role": "user", "content": "first\u2028second\u2029third\x85fourth"}]}
+    line = json.dumps(json.loads(judge_call(request=request)), ensure_ascii=False)
+    (judge / "calls.jsonl").write_text(f"{judge_call()}\n{line}\n", encoding="utf-8")
+    calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 1)
+    assert (len(calls), trajectories, skipped) == (2, [], 0)
+
+
+@pytest.mark.unit
 def test_a_verifier_output_that_cannot_be_kept_is_logged_and_changes_nothing(tmp_path, caplog):
     judge = tmp_path / "verifier" / "judge"
     judge.mkdir(parents=True)
