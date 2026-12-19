@@ -565,7 +565,7 @@ PLUG_POINTS = [
 MONO_ADVANCE_12 = 7.2
 # The band under the three columns: the stores. (name, the setting, the base class)
 STORES = [
-    ("Versions (artifacts)", "storage.artifact-backend", "ConfigurableRepositoryBackendFactory"),
+    ("Versions (artifacts)", "storage.artifact-backend", "ArtifactBackend"),
     ("Trajectory segments", "storage.segment-backend", "SegmentStore"),
     ("Task files", "storage.task-file-backend", "TaskFileStore"),
 ]
@@ -587,7 +587,7 @@ def production_interfaces(theme: str, fonts) -> str:
         "training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: "
         "sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: "
         "harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: "
-        "storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.segment-backend, SegmentStore; "
+        "storage.artifact-backend, ArtifactBackend; storage.segment-backend, SegmentStore; "
         "storage.task-file-backend, TaskFileStore.",
         "The production interfaces",
         "Each card is one plug point: the setting that selects it, and the base class of a class of your own.",

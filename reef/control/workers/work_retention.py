@@ -7,7 +7,7 @@ import threading
 import time
 from collections import defaultdict
 
-from reef.artifact.repository import RepositoryBackendFactory
+from reef.artifact.repository import ArtifactBackend
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup
 from reef.core.errors import ScenarioNotFoundError
@@ -46,7 +46,7 @@ class EndedWorkSweeper(ServiceWorker):
     ``retention_seconds`` after its end, as ``scenarios`` reads the evaluations; without ``scenarios``, they get no
     such hold. A settle of a running evaluation reads its items, so a deleted one would run again.
     After the items, the sweep frees the storage that discarded content still holds
-    (``RepositoryBackendFactory.reclaim_discarded``): a discard only deletes the content's name, so its files stay
+    (``ArtifactBackend.reclaim_discarded``): a discard only deletes the content's name, so its files stay
     until the next sweep.
 
     Purpose: the dispatcher of a control instance runs one, so that the queues hold the items that a producer may
@@ -57,7 +57,7 @@ class EndedWorkSweeper(ServiceWorker):
     def __init__(
         self,
         queue: WorkQueue,
-        backends: RepositoryBackendFactory,
+        backends: ArtifactBackend,
         *,
         retention_seconds: float,
         interval_seconds: float = SWEEP_INTERVAL_SECONDS,

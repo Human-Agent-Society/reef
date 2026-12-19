@@ -37,7 +37,7 @@ from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import VERSION_FILE, StubFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.samples import data_storage
 
-from reef.artifact import Artifact, ArtifactValidator, GitLFSRepositoryBackend, RepositoryBackendFactory
+from reef.artifact import Artifact, ArtifactBackend, ArtifactValidator, GitLFSRepositoryBackend
 from reef.artifact.components import ComponentSpec
 from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRevision
 from reef.control.dispatcher import Dispatcher
@@ -138,7 +138,7 @@ def weight_bytes_in(directory: Path) -> list[str]:
     return sorted(found)
 
 
-def git_backends(root: Path) -> RepositoryBackendFactory:
+def git_backends(root: Path) -> ArtifactBackend:
     """The artifact store of one service: its own work and cache directories under ``root``, over the repository
     that both services reach."""
     return GitLFSRepositoryBackend.factory(

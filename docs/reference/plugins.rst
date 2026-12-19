@@ -14,7 +14,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - Base classes
    * - `artifact_backend`_
      - An artifact backend: where the versions of a model or a harness are kept, and how an artifact is read and checked.
-     - 6
+     - 5
    * - `control_policies`_
      - The policies that a deployment gives control: admission of scenarios, processing of trajectories, and export archives.
      - 3
@@ -52,18 +52,16 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
 artifact_backend
 ----------------
 
-Reef publishes each new version of a scenario's artifact to a ``RepositoryBackend``, which a ``ConfigurableRepositoryBackendFactory`` gives for each scenario. A deployment names its factory in ``storage.artifact_backend``. ``CachedRepositoryBackendFactory`` and ``StagedSnapshotRepositoryBackend`` are the bases of a backend on an object store: they keep a local cache and publish each version in one step. ``ArtifactSourceReader`` opens the files of an import (``storage.artifact_sources``) as ``SourceFiles``.
+Reef publishes each new version of a scenario's artifact to a ``RepositoryBackend``, which an ``ArtifactBackend`` gives for each scenario. A deployment names its ``ArtifactBackend`` class in ``storage.artifact_backend``. ``StagedSnapshotRepositoryBackend`` is the base of a backend on an object store: it keeps a local cache and publishes each version in one step. ``ArtifactSourceReader`` opens the files of an import (``storage.artifact_sources``) as ``SourceFiles``.
 
 Import from ``reef.plugins.artifact_backend``.
 
 **Base classes to implement**
 
-- ``ConfigurableRepositoryBackendFactory``: A repository backend factory that a deployment names in ``storage.artifact_backend``.
-  Abstract: ``__call__``, ``from_config``.
+- ``ArtifactBackend``: Where a deployment keeps the versions of each scenario's artifact: a deployment names its class in ``storage.artifact_backend``.
+  Abstract: ``build_backend``, ``from_config``, ``has_archived_registration``.
 - ``RepositoryBackend``: Durable storage bound to one scenario repository.
   Abstract: ``artifact_content``, ``artifact_snapshot``, ``bind_artifact_id``, ``current``, ``discard_all_content``, ``discard_content``, ``materialize``, ``materialize_content``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``, ``store_content``.
-- ``CachedRepositoryBackendFactory``: Own per-scenario backend caching instead of hiding it in a closure.
-  Abstract: ``_build_backend``, ``has_archived_registration``.
 - ``StagedSnapshotRepositoryBackend``: Optional storage contract for publication followed by head promotion.
   Abstract: ``artifact_content``, ``artifact_snapshot``, ``bind_artifact_id``, ``commit_snapshot``, ``current``, ``discard_all_content``, ``discard_content``, ``materialize``, ``materialize_content``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``, ``store_content``.
 - ``ArtifactSourceReader``: Opens the files that a URI names, for an artifact import (RFC #980).
@@ -73,7 +71,7 @@ Import from ``reef.plugins.artifact_backend``.
 
 **Built-in classes to build on or to select**
 
-``DirectorySource``, ``GitLFSRepositoryBackendFactory``, ``S3Reader``.
+``DirectorySource``, ``GitLFSArtifactBackend``, ``S3Reader``.
 
 **Functions**
 
@@ -81,7 +79,7 @@ Import from ``reef.plugins.artifact_backend``.
 
 **Other classes and values**
 
-``Artifact``, ``ArtifactFiles``, ``ArtifactRepository``, ``ArtifactSources``, ``BaseRoot``, ``ComponentEntry``, ``ConfiguredPlugin``, ``DirectoryFiles``, ``EnumerableRepositoryBackendFactory``, ``FileDownload``, ``HuggingFaceRevision``, ``Plugin``, ``PluginReference``, ``RegistrationAwareRepositoryBackendFactory``, ``Repository``, ``RepositoryBackendContext``, ``RepositoryBackendFactory``, ``SnapshotComponents``, ``SnapshotRef``, ``StoredFiles``.
+``Artifact``, ``ArtifactFiles``, ``ArtifactRepository``, ``ArtifactSources``, ``BaseRoot``, ``ComponentEntry``, ``ConfiguredPlugin``, ``DirectoryFiles``, ``FileDownload``, ``HuggingFaceRevision``, ``Plugin``, ``PluginReference``, ``Repository``, ``RepositoryBackendContext``, ``SnapshotComponents``, ``SnapshotRef``, ``StoredFiles``.
 
 **Constants**
 

@@ -15,10 +15,9 @@ level up. Boundaries this package holds:
 - A ``local:`` snapshot has identity but no durable bytes; activation and
   a new training start refuse it as a source (``SnapshotNotRestorableError``).
 
-Adding a storage backend: implement ``RepositoryBackend`` and expose it
-through a ``CachedRepositoryBackendFactory`` subclass; the dispatcher takes
-any ``RepositoryBackendFactory``. A deployment selects a factory that also
-inherits ``ConfigurableRepositoryBackendFactory`` in ``storage.artifact_backend``;
+Adding a storage backend: implement ``RepositoryBackend`` and an
+``ArtifactBackend`` subclass whose ``build_backend`` makes it. A deployment
+names the ``ArtifactBackend`` class in ``storage.artifact_backend``;
 Git LFS is the built-in one. ``tests/artifact/test_reef_git_lfs.py``
 and ``test_reef_artifacts.py`` show the contract a backend must satisfy.
 
@@ -68,19 +67,15 @@ from reef.artifact.artifact import (
 from reef.artifact.base_root import BASE_FILE, BaseRoot, base_root_of, read_base_root
 from reef.artifact.composite import compose_snapshot
 from reef.artifact.files import ArtifactFiles, DirectoryFiles, directory_checksum
-from reef.artifact.git_lfs import GitLFSRepositoryBackend, GitLFSRepositoryBackendFactory
+from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.peft import AdapterArtifactError, PEFTValidator, read_peft_config
 from reef.artifact.repository import (
-    CachedRepositoryBackendFactory,
-    ConfigurableRepositoryBackendFactory,
+    ArtifactBackend,
     DefaultStart,
-    EnumerableRepositoryBackendFactory,
-    RegistrationAwareRepositoryBackendFactory,
     Repository,
     RepositoryBackend,
     RepositoryBackendContext,
-    RepositoryBackendFactory,
     StagedSnapshotRepositoryBackend,
     StoredFiles,
 )
@@ -110,6 +105,7 @@ __all__ = [
     "REFERENCE_FILE",
     "AdapterArtifactError",
     "Artifact",
+    "ArtifactBackend",
     "ArtifactConflictError",
     "ArtifactError",
     "ArtifactFiles",
@@ -122,27 +118,22 @@ __all__ = [
     "ArtifactSources",
     "ArtifactValidator",
     "BaseRoot",
-    "CachedRepositoryBackendFactory",
-    "ConfigurableRepositoryBackendFactory",
     "DefaultStart",
     "DirectoryFiles",
     "DirectorySource",
     "DownloadedSnapshot",
-    "EnumerableRepositoryBackendFactory",
     "FileReader",
+    "GitLFSArtifactBackend",
     "GitLFSRepositoryBackend",
-    "GitLFSRepositoryBackendFactory",
     "HuggingFaceReader",
     "HuggingFaceRevision",
     "HuggingFaceRevisionFiles",
     "HuggingFaceSource",
     "InMemoryRepositoryBackend",
     "PEFTValidator",
-    "RegistrationAwareRepositoryBackendFactory",
     "Repository",
     "RepositoryBackend",
     "RepositoryBackendContext",
-    "RepositoryBackendFactory",
     "S3PrefixFiles",
     "S3Reader",
     "SnapshotNotRestorableError",

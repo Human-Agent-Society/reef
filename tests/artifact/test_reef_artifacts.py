@@ -4,15 +4,16 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.artifact_backend_plugin import TestArtifactBackend
 from reef.artifact import (
     Artifact,
     ArtifactConflictError,
     ArtifactSnapshotChain,
-    CachedRepositoryBackendFactory,
     HuggingFaceSource,
     InMemoryRepositoryBackend,
     Repository,
     RepositoryBackend,
+    RepositoryBackendContext,
     SnapshotRef,
     download_huggingface_snapshot,
     parse_huggingface_source,
@@ -117,20 +118,17 @@ def test_in_memory_repository_registers_materializes_and_publishes(tmp_path: Pat
 
 @pytest.mark.unit
 def test_repository_factory_caches_registration_misses() -> None:
-    class RegistrationProbeFactory(CachedRepositoryBackendFactory):
+    class RegistrationProbeFactory(TestArtifactBackend):
         def __init__(self) -> None:
             super().__init__()
             self.probes = 0
 
-        def _build_backend(self, scenario: str) -> RepositoryBackend:
+        def build_backend(self, scenario: str) -> RepositoryBackend:
             raise AssertionError(f"unexpected backend construction for {scenario}")
 
-        def _has_persisted_registration(self, scenario: str) -> bool:
+        def has_persisted_registration(self, scenario: str) -> bool:
             del scenario
             self.probes += 1
-            return False
-
-        def has_archived_registration(self, scenario: str) -> bool:
             return False
 
     factory = RegistrationProbeFactory()
@@ -266,3 +264,11 @@ def test_download_huggingface_snapshot_omits_missing_version(tmp_path: Path) -> 
 
     assert result.version == "locked-sha"
     assert calls == [{"repo_id": "org/model"}]
+
+
+@pytest.mark.unit
+def test_no_deployment_can_name_the_in_memory_artifact_backend(tmp_path) -> None:
+    """A restart loses the registrations of the in-memory store, so ``storage.artifact_backend`` cannot name it."""
+    backend_class = type(InMemoryRepositoryBackend.factory())
+    with pytest.raises(ValueError, match="keeps nothing across a restart"):
+        backend_class.from_config({}, context=RepositoryBackendContext(work_dir=tmp_path, cache_dir=tmp_path))

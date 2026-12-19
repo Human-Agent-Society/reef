@@ -132,7 +132,7 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
 .. container:: config
 
    ``storage.artifact-backend`` : plugin : git_lfs
-       Artifact backend: git_lfs, or a ConfigurableRepositoryBackendFactory plugin reference.
+       Artifact backend: git_lfs, or an ArtifactBackend plugin reference.
 
    ``storage.artifact-repository`` : string : .reef/artifacts.git
        Git LFS artifact repository location, for storage.artifact-backend git_lfs. Startup refuses another value than the default with a plugin backend.

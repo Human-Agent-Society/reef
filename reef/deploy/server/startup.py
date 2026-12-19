@@ -20,7 +20,7 @@ from typing import Any
 
 from aiohttp import web
 
-from reef.artifact.repository import ConfigurableRepositoryBackendFactory, RepositoryBackendContext
+from reef.artifact.repository import ArtifactBackend, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
 from reef.config.parsing import mounted_recipe_settings
 from reef.config.settings import RecipeSettings, ServiceSettings
@@ -101,7 +101,7 @@ def _training_recipe_type(name: str) -> type[WeightTrainingRecipe] | None:
 
 
 #: The factory that ``storage.artifact_backend: git_lfs`` selects, over ``storage.artifact_repository``.
-GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSRepositoryBackendFactory"
+GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSArtifactBackend"
 #: The template items that one evaluation process builds at a time (``TaskTemplateWorker``).
 TEMPLATE_BUILD_SLOTS = 16
 
@@ -543,15 +543,15 @@ def open_scenario_storage(settings: ServiceSettings) -> tuple[ScenarioStorage, D
     return storage, data
 
 
-def build_artifact_backend(settings: ServiceSettings) -> ConfigurableRepositoryBackendFactory:
+def build_artifact_backend(settings: ServiceSettings) -> ArtifactBackend:
     """Build the artifact backend that every service of the deployment uses."""
     artifact_backend = (
         {"module": GIT_LFS_ARTIFACT_BACKEND, "config": {"repository": settings.artifact_repository}}
         if settings.artifact_backend == "git_lfs"
         else settings.artifact_backend
     )
-    reference = ConfigurableRepositoryBackendFactory.reference(artifact_backend, setting="storage.artifact_backend")
-    factory_class = ConfigurableRepositoryBackendFactory.referenced_class(reference)
+    reference = ArtifactBackend.reference(artifact_backend, setting="storage.artifact_backend")
+    factory_class = ArtifactBackend.referenced_class(reference)
     context = RepositoryBackendContext(
         work_dir=Path(settings.artifact_work_dir), cache_dir=Path(settings.artifact_cache_dir)
     )

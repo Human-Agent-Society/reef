@@ -136,7 +136,7 @@ class RepositoryBackend(ArtifactRepository):
         """Remove every content of this scenario's repository, whatever its name. Every snapshot keeps its files.
 
         Control's sweep calls it after the scenario was deleted, so content lives no longer than its scenario. The
-        scenario's registration is archived then (``CachedRepositoryBackendFactory.archive_registration``), so the
+        scenario's registration is archived then (``ArtifactBackend.archive_registration``), so the
         call must find the content of a scenario that has no registration; the sweep repeats a call that failed.
         Raise ``ArtifactPublicationError`` when the content cannot be removed.
         """
@@ -352,59 +352,6 @@ class StagedSnapshotRepositoryBackend(RepositoryBackend):
         ...
 
 
-class RepositoryBackendFactory(ABC):
-    """Gives the ``RepositoryBackend`` of each scenario: a call with a scenario name returns that scenario's backend.
-
-    Reef calls no close method on a factory.
-    """
-
-    @abstractmethod
-    def __call__(self, scenario: str) -> RepositoryBackend: ...
-
-    def reclaim_discarded(self) -> None:
-        """Free the storage that discarded content still holds. Control's sweep calls it on its schedule
-        (``EndedWorkSweeper``). The default frees nothing: it fits a store whose discard frees the content's
-        storage at once. A store that keeps the files of discarded content after the discard, such as Git LFS
-        objects or a local cache, frees them here."""
-        return
-
-    def forget_scenario(self, scenario: str) -> None:
-        """Drop what this process keeps of ``scenario`` beside the store when the scenario was deleted: its backend
-        and its local state, such as a clone and the cached files of its snapshots. A scenario that was not deleted
-        keeps everything, so a caller may call it on any hint of a delete. Each service calls it when it learns of
-        the delete (``DeletedScenarioCleanup``, the training workers, ``DeletedScenarioFollower``). The default
-        keeps nothing, so it does nothing."""
-        return
-
-    def local_scenarios(self) -> tuple[str, ...]:
-        """The scenarios of which this process keeps something beside the store, such as a cached backend or a
-        clone on disk; a process that starts lists those that an earlier run left. ``DeletedScenarioFollower``
-        forgets the deleted ones when it starts. The default keeps nothing, so it lists none."""
-        return ()
-
-
-class RegistrationAwareRepositoryBackendFactory(RepositoryBackendFactory):
-    """A factory that finds a stored scenario without making its backend.
-
-    ``has_registration(scenario)`` is true when the store holds the registration of ``scenario``, which
-    ``RepositoryBackend.register`` writes.
-    """
-
-    @abstractmethod
-    def has_registration(self, scenario: str) -> bool: ...
-
-
-class EnumerableRepositoryBackendFactory(RepositoryBackendFactory):
-    """A factory that lists the stored scenarios.
-
-    ``list_registrations()`` gives the name of each scenario whose registration the store holds. Control loads these
-    scenarios when it starts.
-    """
-
-    @abstractmethod
-    def list_registrations(self) -> tuple[str, ...]: ...
-
-
 @dataclass(frozen=True)
 class DefaultStart:
     """The content of a new scenario's root snapshot when the scenario starts from the deployment's configuration.
@@ -460,28 +407,21 @@ class RepositoryBackendContext:
     cache_dir: Path
 
 
-class ConfigurableRepositoryBackendFactory(RepositoryBackendFactory, Plugin):
-    """A repository backend factory that a deployment names in ``storage.artifact_backend``.
+class ArtifactBackend(Plugin, ABC):
+    """Where a deployment keeps the versions of each scenario's artifact: a deployment names its class in
+    ``storage.artifact_backend``.
 
-    Optional capabilities are separate base classes. To find or list stored
-    scenarios, also inherit ``RegistrationAwareRepositoryBackendFactory`` or
-    ``EnumerableRepositoryBackendFactory``. ``CachedRepositoryBackendFactory``
-    gives both. To work with a scenario commit history, the backends must
-    subclass ``StagedSnapshotRepositoryBackend``.
+    A call with a scenario name gives that scenario's ``RepositoryBackend``. The class keeps one backend for each
+    scenario in this process, finds and lists the scenarios that the store holds, and archives the registration of a
+    deleted scenario so that its ID is never used again.
+
+    A subclass implements ``from_config``, ``build_backend`` and ``has_archived_registration``. A store that keeps the
+    registrations of scenarios between runs also implements ``has_persisted_registration``,
+    ``persisted_registrations`` and ``archive_persisted_registration``. A store that keeps files of a scenario in this
+    process beside the store, such as a clone or a cache, implements ``persisted_local_scenarios`` and
+    ``forget_local_state``, and one that keeps the files of discarded content implements ``reclaim_discarded``.
+    Reef calls no close method on it.
     """
-
-    @classmethod
-    @abstractmethod
-    def from_config(cls, config: Mapping[str, Any], *, context: RepositoryBackendContext) -> Self:
-        """Build the factory a deployment names.
-
-        ``config`` is the plugin's own configuration. Raise ``ValueError`` for
-        an invalid configuration.
-        """
-
-
-class CachedRepositoryBackendFactory(RegistrationAwareRepositoryBackendFactory, EnumerableRepositoryBackendFactory):
-    """Own per-scenario backend caching instead of hiding it in a closure."""
 
     _REGISTRATION_MISS_TTL_SECONDS = 5.0
     _REGISTRATION_MISS_CACHE_LIMIT = 1024
@@ -491,17 +431,39 @@ class CachedRepositoryBackendFactory(RegistrationAwareRepositoryBackendFactory, 
         self._registration_misses: OrderedDict[str, float] = OrderedDict()
         self._lock = Lock()
 
+    @classmethod
+    @abstractmethod
+    def from_config(cls, config: Mapping[str, Any], *, context: RepositoryBackendContext) -> Self:
+        """Build the backend that a deployment names. ``config`` is the plugin's own configuration. Raise
+        ``ValueError`` for an invalid configuration."""
+
+    @abstractmethod
+    def build_backend(self, scenario: str) -> RepositoryBackend:
+        """Make the backend of ``scenario``. The first call for a scenario in this process makes it; later calls get
+        the same backend from the cache."""
+
+    @abstractmethod
+    def has_archived_registration(self, scenario: str) -> bool:
+        """True exactly when ``archive_registration(scenario)`` has completed in any process that shares this
+        store, and never False again after that.
+
+        A deleted scenario's ID is never used again: the scenario factory refuses to register a scenario for which
+        this is true (``ScenarioDeletedError``). A backend whose store lives in one process answers for that
+        process; a durable backend reads its archive, so that every process refuses the ID.
+        """
+
     def __call__(self, scenario: str) -> RepositoryBackend:
         with self._lock:
             backend = self._backends.get(scenario)
             if backend is None:
-                backend = self._build_backend(scenario)
+                backend = self.build_backend(scenario)
                 self._backends[scenario] = backend
             self._registration_misses.pop(scenario, None)
             return backend
 
     def has_registration(self, scenario: str) -> bool:
-        """Check registration without constructing a new scenario backend."""
+        """Whether the store holds the registration of ``scenario``, which ``RepositoryBackend.register`` writes,
+        found without making the scenario's backend. A miss is remembered for a few seconds."""
         now = monotonic()
         with self._lock:
             backend = self._backends.get(scenario)
@@ -513,7 +475,7 @@ class CachedRepositoryBackendFactory(RegistrationAwareRepositoryBackendFactory, 
                 self._registration_misses.pop(scenario, None)
 
         registered = (
-            backend.metadata() is not None if backend is not None else self._has_persisted_registration(scenario)
+            backend.metadata() is not None if backend is not None else self.has_persisted_registration(scenario)
         )
         with self._lock:
             if registered:
@@ -526,27 +488,36 @@ class CachedRepositoryBackendFactory(RegistrationAwareRepositoryBackendFactory, 
         return registered
 
     def list_registrations(self) -> tuple[str, ...]:
-        """All scenario names registered with this factory's storage."""
+        """The name of each scenario whose registration the store holds. Control loads these scenarios when it
+        starts."""
         with self._lock:
             loaded = {name for name, backend in self._backends.items() if backend.metadata() is not None}
-        return tuple(sorted(loaded | set(self._list_persisted_registrations())))
+        return tuple(sorted(loaded | set(self.persisted_registrations())))
 
     def archive_registration(self, scenario: str) -> tuple[str, ...]:
         """Forget the scenario's backend and move its durable registration aside; what was archived, by name.
 
-        After this the factory answers ``has_registration`` false,
-        ``list_registrations`` without the name, and ``has_archived_registration`` true, so
-        no later create registers the ID again. Content-addressed storage
-        the scenario shared with others stays.
+        After this the backend answers ``has_registration`` false, ``list_registrations`` without the name, and
+        ``has_archived_registration`` true, so no later create registers the ID again. Content-addressed storage
+        that the scenario shared with others stays.
         """
         with self._lock:
             self._backends.pop(scenario, None)
             self._registration_misses.pop(scenario, None)
-        return self._archive_persisted_registration(scenario)
+        return self.archive_persisted_registration(scenario)
+
+    @property
+    def archives_registrations(self) -> bool:
+        """Whether ``archive_registration`` can move a scenario's registration aside here. The default is true. A
+        caller asks before it starts to delete a scenario, so that the delete refuses before it changes anything."""
+        return True
 
     def forget_scenario(self, scenario: str) -> None:
-        """When ``has_archived_registration(scenario)``, drop the cached backend of ``scenario`` and its local state
-        (``forget_local_state``); else nothing (``RepositoryBackendFactory.forget_scenario``)."""
+        """Drop what this process keeps of ``scenario`` beside the store when the scenario was deleted
+        (``has_archived_registration``): its cached backend and its local state (``forget_local_state``). A scenario
+        that was not deleted keeps everything, so a caller may call it on any hint of a delete. Each service calls it
+        when it learns of the delete (``DeletedScenarioCleanup``, the training workers, ``DeletedScenarioFollower``).
+        """
         if not self.has_archived_registration(scenario):
             return
         with self._lock:
@@ -554,10 +525,32 @@ class CachedRepositoryBackendFactory(RegistrationAwareRepositoryBackendFactory, 
         self.forget_local_state(scenario)
 
     def local_scenarios(self) -> tuple[str, ...]:
-        """The scenarios that have a cached backend, and those of ``persisted_local_scenarios``."""
+        """The scenarios of which this process keeps something beside the store: those with a cached backend, and
+        those of ``persisted_local_scenarios``. ``DeletedScenarioFollower`` forgets the deleted ones when it starts."""
         with self._lock:
             cached = set(self._backends)
         return tuple(sorted(cached | set(self.persisted_local_scenarios())))
+
+    def reclaim_discarded(self) -> None:
+        """Free the storage that discarded content still holds. Control's sweep calls it on its schedule
+        (``EndedWorkSweeper``). The default frees nothing: it fits a store whose discard frees the content's storage
+        at once. A store that keeps the files of discarded content after the discard, such as Git LFS objects or a
+        local cache, frees them here."""
+        return
+
+    def has_persisted_registration(self, scenario: str) -> bool:
+        """Whether the store holds the registration of ``scenario`` from an earlier run. The default is a store that
+        registers in memory only."""
+        return False
+
+    def persisted_registrations(self) -> tuple[str, ...]:
+        """The scenarios whose registration the store holds from an earlier run. The default lists none."""
+        return ()
+
+    def archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
+        """Move the durable registration of ``scenario`` aside, and give what was archived. The default is a store
+        that registers in memory only, so there is nothing to move."""
+        return ()
 
     def persisted_local_scenarios(self) -> tuple[str, ...]:
         """The scenarios whose local state an earlier run of this process left on disk. The default keeps none."""
@@ -567,35 +560,6 @@ class CachedRepositoryBackendFactory(RegistrationAwareRepositoryBackendFactory, 
         """Remove what this process keeps on disk or in memory for the deleted ``scenario`` beside its cached
         backend. ``forget_scenario`` calls it. The default keeps nothing, so it does nothing."""
         return
-
-    @abstractmethod
-    def has_archived_registration(self, scenario: str) -> bool:
-        """True exactly when ``archive_registration(scenario)`` has completed in any process that shares this
-        store, and never False again after that.
-
-        A deleted scenario's ID is never used again: the scenario factory refuses to register a scenario for which
-        this is true (``ScenarioDeletedError``). A backend whose store lives in one process answers for that
-        process; a durable backend reads its archive, so that every process refuses the ID.
-        """
-
-    @abstractmethod
-    def _build_backend(self, scenario: str) -> RepositoryBackend: ...
-
-    def _has_persisted_registration(self, scenario: str) -> bool:
-        return False
-
-    def _list_persisted_registrations(self) -> tuple[str, ...]:
-        return ()
-
-    @property
-    def archives_registrations(self) -> bool:
-        """Whether ``archive_registration`` can move a scenario's registration aside here. The default is true. A
-        caller asks before it starts to delete a scenario, so that the delete refuses before it changes anything."""
-        return True
-
-    def _archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
-        """Move the durable registration aside; nothing to do for a backend that registers in memory only."""
-        return ()
 
 
 def selection_digest(selection: ArtifactSelection) -> str:

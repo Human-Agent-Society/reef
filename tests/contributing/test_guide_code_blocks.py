@@ -14,7 +14,7 @@ from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
 from tests.support.training_deployment import LocalDeployment, LocalServingFactory
 
-from reef.artifact.repository import ConfigurableRepositoryBackendFactory
+from reef.artifact.repository import ArtifactBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
@@ -107,9 +107,7 @@ def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_poi
     assert isinstance(rule, ComponentRule) and rule.component == "weights"
 
     # storage.artifact-backend names the factory of the artifact backend, with its config.
-    backend_reference = ConfigurableRepositoryBackendFactory.reference(
-        settings.artifact_backend, setting="storage.artifact_backend"
-    )
+    backend_reference = ArtifactBackend.reference(settings.artifact_backend, setting="storage.artifact_backend")
     assert backend_reference.plugin_class is MemoryArtifactBackend and backend_reference.config == {"label": "demo"}
     assert settings.record_backend == "postgres"
     assert settings.record_database_url == ENVIRONMENT["REEF_RECORD_DATABASE_URL"]

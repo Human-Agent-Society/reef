@@ -14,7 +14,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.artifact.repository import EnumerableRepositoryBackendFactory, RepositoryBackendFactory
+from reef.artifact.repository import ArtifactBackend
 from reef.artifact.sources import SourceFiles
 from reef.control import ingest
 from reef.control.candidates import ScenarioCandidates
@@ -135,7 +135,7 @@ class Dispatcher(
 
     def __init__(
         self,
-        backend_factory: RepositoryBackendFactory,
+        backend_factory: ArtifactBackend,
         *,
         live: LiveObjects | None = None,
         local_artifact_dir: Path | None = None,
@@ -416,7 +416,7 @@ class Dispatcher(
         #: What each scenario serves, and the changes to it.
         self.serving = ScenarioServing(self.registry, coordination, self.publisher, self)
         self.training_status = TrainingStatus(self.live, self.registry, self.errors)
-        if self.services.runs_control and isinstance(backend_factory, EnumerableRepositoryBackendFactory):
+        if self.services.runs_control:
             self.background_threads.preload_thread = Thread(
                 target=self.preload_scenarios,
                 args=(backend_factory.list_registrations(),),
@@ -599,7 +599,7 @@ class Dispatcher(
         - It adds the scenario's cleanup item to the ``scenario_deletes`` queue (``request_cleanup``).
         - It archives the scenario's registration in the artifact store. This is the mark: from it on, the scenario
           does not exist for any process. Its ID is never used again
-          (``CachedRepositoryBackendFactory.has_archived_registration``), nothing loads it, and a training worker
+          (``ArtifactBackend.has_archived_registration``), nothing loads it, and a training worker
           that takes one of its jobs, or stores for one, cancels the job and discards what it stored.
         - It adds the cleanup item again, unless a queued one covers it. A sweep of another control instance, at a
           lease takeover, can have ended the first item before the mark (``{"deleted": false}``); this one is not
@@ -1410,7 +1410,7 @@ class Dispatcher(
 
 def build_default_dispatcher(
     *,
-    backend_factory: RepositoryBackendFactory | None = None,
+    backend_factory: ArtifactBackend | None = None,
     local_artifact_dir: Path | None = None,
     scenario_storage: ScenarioStorage,
     coordination: Coordination,

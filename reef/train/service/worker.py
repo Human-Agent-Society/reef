@@ -85,7 +85,7 @@ from typing import Any, cast
 
 from reef.artifact.artifact import Artifact, ArtifactError
 from reef.artifact.components import ComponentChecks
-from reef.artifact.repository import RegistrationAwareRepositoryBackendFactory, Repository, RepositoryBackendFactory
+from reef.artifact.repository import ArtifactBackend, Repository
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError, ReefError
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
@@ -197,7 +197,7 @@ def job_records_content(job_id: str) -> str:
 def resolved_job(
     component: TrainingComponent,
     job: TrainingJob,
-    backends: RepositoryBackendFactory | None,
+    backends: ArtifactBackend | None,
     local_artifact_dir: Path | None,
 ) -> TrainingJob:
     """``job`` with the start that ``component`` reads.
@@ -703,7 +703,7 @@ class TrainingJobWorker(QueueWorker):
         component: TrainingComponent,
         queue: WorkQueue,
         data_store: DataStore,
-        backends: RepositoryBackendFactory,
+        backends: ArtifactBackend,
         *,
         checks: ComponentChecks,
         worker_id: str,
@@ -932,8 +932,8 @@ class TrainingJobWorker(QueueWorker):
 
     def refuses_deleted_scenario(self, item: WorkItem) -> bool:
         """Whether the scenario of the job ``item`` has no registration in the artifact store
-        (``RegistrationAwareRepositoryBackendFactory.has_registration``, which builds no backend for a scenario
-        that this process has not opened; else ``RepositoryBackend.metadata`` is None). The worker fails the attempt
+        (``ArtifactBackend.has_registration``, which builds no backend for a scenario
+        that this process has not opened). The worker fails the attempt
         only while it holds the claim. It discards the deleted scenario's checkpoints, records, and other stored
         content, including files written after deletion. An item that now uses the same ID stays with its owner.
 
@@ -943,11 +943,7 @@ class TrainingJobWorker(QueueWorker):
         worker stores, before the discard or after it, it checks the registration after the store, and from the
         mark on it finds none: the job does not run on, and its content does not stay.
         """
-        if isinstance(self.backends, RegistrationAwareRepositoryBackendFactory):
-            registered = self.backends.has_registration(item.scenario)
-        else:
-            registered = self.backends(item.scenario).metadata() is not None
-        if registered:
+        if self.backends.has_registration(item.scenario):
             return False
         logger.warning(
             "training worker %s stops job %s of deleted scenario %s", self.worker_id, item.id, item.scenario
@@ -968,7 +964,7 @@ class TrainingCheckWorker(QueueWorker):
     ``run_item`` answers ``{"refusal": None}`` when the component accepted and ``{"refusal": message}`` when it
     raised ``ValueError(message)``: ``check_job`` of the job with its own start (``resolved_job``) for a ``job``
     check, ``check_remote_artifact`` for an ``artifact`` check. An ``archive`` runs ``archive_scenario`` of the
-    item's scenario, drops this service's backend of the scenario (``RepositoryBackendFactory.forget_scenario``), and
+    item's scenario, drops this service's backend of the scenario (``ArtifactBackend.forget_scenario``), and
     answers ``{"refusal": None}``, however old it is. A payload that is no ``CheckPayload`` fails the item. So does a
     job or artifact check that control last asked for more than ``UNASKED_CHECK_SECONDS`` ago
     (``CheckMetadata.asked_at``, else the item's ``created_at``), with ``UNASKED_CHECK_ERROR``: nobody waits for it,
@@ -983,7 +979,7 @@ class TrainingCheckWorker(QueueWorker):
         component: TrainingComponent,
         queue: WorkQueue,
         data_store: DataStore,
-        backends: RepositoryBackendFactory | None,
+        backends: ArtifactBackend | None,
         *,
         worker_id: str,
         local_artifact_dir: Path | None = None,
@@ -1025,7 +1021,7 @@ class TrainingCheckWorker(QueueWorker):
 
 
 def discard_ended_content(
-    queue: WorkQueue, backends: RepositoryBackendFactory, *, ended_before: float, give_up_before: float
+    queue: WorkQueue, backends: ArtifactBackend, *, ended_before: float, give_up_before: float
 ) -> tuple[str, ...]:
     """Discard the stored content of every checkpoint of the job items that ended before ``ended_before``
     (seconds), and return the IDs of those items that must stay because their content could not be discarded.

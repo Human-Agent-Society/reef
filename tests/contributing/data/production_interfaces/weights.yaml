@@ -19,7 +19,7 @@ storage:
   # Records and work queues on PostgreSQL.
   record-backend: postgres
   record-database-url: ${REEF_RECORD_DATABASE_URL}
-  # The artifact backend: a ConfigurableRepositoryBackendFactory class. Its from_config gets config.
+  # The artifact backend: an ArtifactBackend class. Its from_config gets config.
   artifact-backend:
     module: tests.support.artifact_backend_plugin:MemoryArtifactBackend
     config:

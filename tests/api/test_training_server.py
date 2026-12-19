@@ -21,7 +21,7 @@ from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef import deploy
-from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend, RepositoryBackendContext
+from reef.artifact import Artifact, GitLFSArtifactBackend, InMemoryRepositoryBackend, RepositoryBackendContext
 from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping
 from reef.config.settings import RecipeSettings, ServiceSettings
 from reef.config.training import training_recipe_config
@@ -126,7 +126,7 @@ def service_settings(**overrides) -> ServiceSettings:
 def stub_repository(monkeypatch):
     """Build no Git LFS repository: every scenario's backend is a placeholder."""
     monkeypatch.setattr(
-        GitLFSRepositoryBackendFactory, "from_config", lambda *args, **kwargs: lambda scenario: object()
+        GitLFSArtifactBackend, "from_config", lambda *args, **kwargs: InMemoryRepositoryBackend.factory()
     )
 
 
@@ -285,9 +285,9 @@ def test_build_dispatcher_builds_the_training_component(monkeypatch, tmp_path) -
 
     def factory(config, *, context):
         backend.update(config=config, context=context)
-        return lambda scenario: object()
+        return InMemoryRepositoryBackend.factory()
 
-    monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", factory)
+    monkeypatch.setattr(GitLFSArtifactBackend, "from_config", factory)
 
     dispatcher = deploy.build_dispatcher(
         service_settings(agent_record_dir=str(tmp_path / "agent-record")),

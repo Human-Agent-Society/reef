@@ -12,7 +12,7 @@ of each plug point except the activation rule. The recipe file holds that one, s
 (`The recipe file <../user-guide/recipes/recipe-file.rst>`__).
 
 .. figure:: ../assets/production-interfaces-light.svg
-   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
+   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.artifact-backend, ArtifactBackend; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
 
 .. list-table::
    :header-rows: 1
@@ -56,7 +56,7 @@ of each plug point except the activation rule. The recipe file holds that one, s
      - Every service
      - ``storage``
      - SQLite, PostgreSQL, a Git LFS repository, local directories
-     - ``ConfigurableRepositoryBackendFactory``, ``SegmentStore``, ``TaskFileStore``
+     - ``ArtifactBackend``, ``SegmentStore``, ``TaskFileStore``
 
 Each section below has the same five parts, in this order:
 
@@ -1215,7 +1215,7 @@ hosts must all reach the same ones.
      - ``from_config`` gets
      - Implementation to read
    * - ``storage.artifact-backend``
-     - ``ConfigurableRepositoryBackendFactory`` (`repository.py <../../reef/artifact/repository.py>`__)
+     - ``ArtifactBackend`` (`repository.py <../../reef/artifact/repository.py>`__)
      - ``config``, and ``context`` with ``work_dir`` and ``cache_dir``
      - ``InMemoryRepositoryBackend`` (`memory.py <../../reef/artifact/memory.py>`__)
    * - ``storage.segment-backend``
@@ -1242,12 +1242,20 @@ The artifact backend is the store that an object store such as S3 or GCS replace
    * - ``from_config(config, *, context)``
      - Yes
      - Each Reef process starts
-     - The factory
-   * - ``__call__(scenario)``
+     - The ``ArtifactBackend``
+   * - ``build_backend(scenario)``
      - Yes
-     - A service needs the versions of a scenario. ``CachedRepositoryBackendFactory`` writes it: the subclass
-       writes ``_build_backend(scenario)``.
+     - A service needs the versions of a scenario for the first time in this process. ``ArtifactBackend`` keeps
+       the result for later calls.
      - The ``RepositoryBackend`` of that scenario
+   * - ``has_archived_registration(scenario)``
+     - Yes
+     - A scenario is created: a deleted scenario's ID is never used again
+     - Whether a delete archived the scenario's registration
+   * - ``has_persisted_registration``, ``persisted_registrations``, ``archive_persisted_registration``
+     - No: the default is a store that registers in memory only
+     - A service asks whether a scenario exists, control lists the scenarios when it starts, a scenario is deleted
+     - The registrations that the store keeps between runs
    * - ``RepositoryBackend.register``, ``current``, ``metadata``
      - Yes
      - A scenario is created or loaded
@@ -1324,7 +1332,7 @@ own takes the mapping form, with ``module`` and ``config``.
      - Follows ``record-backend``
    * - ``storage.artifact-backend``
      - The versions: the files of each artifact
-     - ``git_lfs``, or a ``ConfigurableRepositoryBackendFactory`` class
+     - ``git_lfs``, or an ``ArtifactBackend`` class
      - ``git_lfs``, in the local repository ``storage.artifact-repository``
    * - ``storage.segment-backend``
      - The content of trajectories, and the data directories of training jobs
@@ -1395,7 +1403,7 @@ upgrade.
 
 .. code:: python
 
-   class MemoryArtifactBackend(CachedRepositoryBackendFactory, ConfigurableRepositoryBackendFactory):
+   class MemoryArtifactBackend(ArtifactBackend):
        """In-memory scenario backends whose snapshots live under the context's cache directory."""
 
        def __init__(self, context: RepositoryBackendContext, *, label: str) -> None:
@@ -1408,10 +1416,10 @@ upgrade.
        def from_config(cls, config: Mapping[str, Any], *, context: RepositoryBackendContext) -> Self:
            return cls(context, label=str(config["label"]))
 
-       def _build_backend(self, scenario: str) -> InMemoryRepositoryBackend:
+       def build_backend(self, scenario: str) -> InMemoryRepositoryBackend:
            return InMemoryRepositoryBackend(scenario, directory=self.context.cache_dir / "snapshots")
 
-       def _archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
+       def archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
            self.archived.add(scenario)
            return ()
 
@@ -1427,7 +1435,7 @@ The deployment file names it in the mapping form, beside records on PostgreSQL
      # Records and work queues on PostgreSQL.
      record-backend: postgres
      record-database-url: ${REEF_RECORD_DATABASE_URL}
-     # The artifact backend: a ConfigurableRepositoryBackendFactory class. Its from_config gets config.
+     # The artifact backend: an ArtifactBackend class. Its from_config gets config.
      artifact-backend:
        module: tests.support.artifact_backend_plugin:MemoryArtifactBackend
        config:

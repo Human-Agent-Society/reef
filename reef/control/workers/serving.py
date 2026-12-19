@@ -14,7 +14,7 @@ from contextvars import copy_context
 from pathlib import Path
 
 from reef.artifact.artifact import Artifact
-from reef.artifact.repository import Repository, RepositoryBackendFactory
+from reef.artifact.repository import ArtifactBackend, Repository
 from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.live_objects import LiveObjects, scenario_components
 from reef.core.messages import EmptyMessage
@@ -153,7 +153,7 @@ class ServingWorker(QueueWorker):
     def __init__(
         self,
         live: LiveObjects,
-        backends: RepositoryBackendFactory,
+        backends: ArtifactBackend,
         coordination: Coordination,
         *,
         worker_id: str,

@@ -26,11 +26,9 @@ from reef.artifact.artifact import (
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.composite import compose_snapshot
 from reef.artifact.repository import (
-    CachedRepositoryBackendFactory,
-    RegistrationAwareRepositoryBackendFactory,
+    ArtifactBackend,
     Repository,
     RepositoryBackend,
-    RepositoryBackendFactory,
     StagedSnapshotRepositoryBackend,
     selection_digest,
 )
@@ -442,7 +440,7 @@ class ScenarioFactory:
 
     def __init__(
         self,
-        backend_factory: RepositoryBackendFactory,
+        backend_factory: ArtifactBackend,
         *,
         live: LiveObjects | None = None,
         local_artifact_dir: Path | None = None,
@@ -510,9 +508,7 @@ class ScenarioFactory:
 
     def has_registration(self, scenario: str) -> bool:
         """True when the scenario is durably registered with the backend."""
-        return isinstance(
-            self._backend_factory, RegistrationAwareRepositoryBackendFactory
-        ) and self._backend_factory.has_registration(scenario)
+        return self._backend_factory.has_registration(scenario)
 
     def load_or_create(self, scenario: str, start: ItemStart | ModelStart | None = None) -> Scenario:
         """Recover the scenario ``scenario``, or create it when the backend has no registration of it.
@@ -520,7 +516,7 @@ class ScenarioFactory:
         A new scenario gets its own root snapshot (``register``): the artifact item ``start``, or the recipe's
         default start, of the model of a ``ModelStart``, when ``start`` is no item. An existing scenario ignores ``start``. A scenario ID whose
         scenario was deleted is never registered again: ``ScenarioDeletedError``
-        (``CachedRepositoryBackendFactory.has_archived_registration``).
+        (``ArtifactBackend.has_archived_registration``).
         """
         backend = self._backend_factory(scenario)
         if self._storage.durable and not isinstance(backend, StagedSnapshotRepositoryBackend):
@@ -532,9 +528,7 @@ class ScenarioFactory:
         # The deployment declares the components of every scenario.
         components = scenario_components(self.live)
         if registration is None:
-            if isinstance(self._backend_factory, CachedRepositoryBackendFactory) and (
-                self._backend_factory.has_archived_registration(scenario)
-            ):
+            if self._backend_factory.has_archived_registration(scenario):
                 raise ScenarioDeletedError(
                     f"scenario {scenario!r} was deleted, and its ID is not used again; create a scenario with a new ID"
                 )

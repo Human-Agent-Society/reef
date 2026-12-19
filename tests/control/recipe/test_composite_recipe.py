@@ -29,7 +29,7 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.artifact import Artifact, DefaultStart, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
+from reef.artifact import Artifact, DefaultStart, GitLFSArtifactBackend, InMemoryRepositoryBackend
 from reef.artifact.artifact import ArtifactValidator
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.composite import compose_snapshot
@@ -948,7 +948,9 @@ def test_only_a_deployment_of_several_components_evaluates_through_the_service(
     monkeypatch.setattr(assembly, "deployment_objects", lambda *args, **kwargs: LiveObjects())
     monkeypatch.setattr(assembly, "harness_components", lambda live, *args, **kwargs: live)
     monkeypatch.setattr(assembly, "Dispatcher", dispatcher)
-    monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", lambda *args, **kwargs: lambda name: object())
+    monkeypatch.setattr(
+        GitLFSArtifactBackend, "from_config", lambda *args, **kwargs: InMemoryRepositoryBackend.factory()
+    )
     settings = ServiceSettings(
         agent_record_dir=str(tmp_path),
         port=8900,

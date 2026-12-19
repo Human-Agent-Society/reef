@@ -19,7 +19,7 @@ from tests.support.runtime_stubs import (
 )
 
 from reef.artifact import DefaultStart, InMemoryRepositoryBackend
-from reef.artifact.repository import RepositoryBackendFactory
+from reef.artifact.repository import ArtifactBackend
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
@@ -155,7 +155,7 @@ class UploadComponent(RecordingComponent):
 def dispatcher_for(
     tmp_path: Path,
     recipe: Recipe,
-    factory: RepositoryBackendFactory | None = None,
+    factory: ArtifactBackend | None = None,
     live: LiveObjects | None = None,
 ) -> Dispatcher:
     """A dispatcher with a data store, as deployment assembly builds it; the scenario storage owns the task files.

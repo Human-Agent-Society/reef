@@ -1,7 +1,7 @@
 """The delete of a scenario: a mark that the request writes, and the cleanup that control's sweep runs.
 
 A delete writes two things, in this order: a cleanup item in the ``scenario_deletes`` queue, and the archive of the
-scenario's registration in the artifact store (``CachedRepositoryBackendFactory.archive_registration``). The
+scenario's registration in the artifact store (``ArtifactBackend.archive_registration``). The
 archived registration is the mark: from it on, no path creates, loads or trains the scenario, and a training worker
 that stores for it discards what it stored. The cleanup item tells control's sweep which scenarios to clean up, so
 the sweep lists no archive. ``SCENARIO_DELETES_CONTRACT`` gives the messages of the cleanup items.
@@ -16,7 +16,7 @@ import time
 from collections.abc import Sequence
 from threading import Lock
 
-from reef.artifact.repository import RepositoryBackendFactory
+from reef.artifact.repository import ArtifactBackend
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.errors import ReefError
@@ -140,7 +140,7 @@ class DeletedScenarioCleanup:
         self,
         queue: WorkQueue,
         registry: ScenarioRegistry,
-        backends: RepositoryBackendFactory,
+        backends: ArtifactBackend,
         *,
         publisher: ServedModelsPublisher | None,
         job_components: Sequence[TrainingComponent],
@@ -208,7 +208,7 @@ class DeletedScenarioCleanup:
         - Every job of the scenario that has not ended is cancelled (``cancel_scenario_jobs``).
         - Every stored content of the scenario leaves the artifact store (``RepositoryBackend.discard_all_content``).
           A training worker that stores after this finds the mark and discards what it stored. Then this process
-          drops its backend of the scenario and its local state (``RepositoryBackendFactory.forget_scenario``).
+          drops its backend of the scenario and its local state (``ArtifactBackend.forget_scenario``).
         - Each training service is asked to move aside what its component keeps for the scenario
           (``JobQueueComponent.archive_scenario``, item ``archive_item_id``). An archive item that failed is queued
           again, once in each call.

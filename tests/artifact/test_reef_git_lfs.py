@@ -23,8 +23,8 @@ from reef.artifact import (
     ArtifactPublicationError,
     ArtifactSourceError,
     DefaultStart,
+    GitLFSArtifactBackend,
     GitLFSRepositoryBackend,
-    GitLFSRepositoryBackendFactory,
     InMemoryRepositoryBackend,
     RepositoryBackend,
     RepositoryBackendContext,
@@ -207,9 +207,7 @@ def test_each_scenario_registers_its_own_root_snapshot_with_no_parent(tmp_path: 
 @pytest.mark.integration
 def test_configured_factory_registers_a_scenario_from_its_context(tmp_path: Path, fake_git_lfs: None) -> None:
     context = RepositoryBackendContext(work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
-    factory = GitLFSRepositoryBackendFactory.from_config(
-        {"repository": str(tmp_path / "artifacts.git")}, context=context
-    )
+    factory = GitLFSArtifactBackend.from_config({"repository": str(tmp_path / "artifacts.git")}, context=context)
 
     backend = factory("math")
     assert factory.list_registrations() == ()
@@ -231,10 +229,10 @@ def test_configured_factory_reads_a_relative_repository_below_the_top_of_a_git_w
     monkeypatch.chdir(example)
     context = RepositoryBackendContext(work_dir=Path("work/artifact-work"), cache_dir=Path("work/artifact-cache"))
     config = {"repository": "work/artifacts.git"}
-    factory = GitLFSRepositoryBackendFactory.from_config(config, context=context)
+    factory = GitLFSArtifactBackend.from_config(config, context=context)
     factory("math").register(root_tree(tmp_path / "root", {"rules.md": "seed rules\n"}), metadata={})
 
-    restarted = GitLFSRepositoryBackendFactory.from_config(config, context=context)
+    restarted = GitLFSArtifactBackend.from_config(config, context=context)
 
     assert restarted.list_registrations() == ("math",)
     assert restarted.has_registration("math") and not restarted.has_registration("other")
@@ -245,7 +243,7 @@ def test_configured_factory_reads_a_relative_repository_below_the_top_of_a_git_w
 def test_configured_factory_keeps_a_remote_location(repository: str, tmp_path: Path, fake_git_lfs: None) -> None:
     context = RepositoryBackendContext(work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
 
-    factory = GitLFSRepositoryBackendFactory.from_config({"repository": repository}, context=context)
+    factory = GitLFSArtifactBackend.from_config({"repository": repository}, context=context)
 
     assert factory._repository == repository
 
@@ -258,7 +256,7 @@ def test_configured_factory_refuses_an_invalid_config(config: dict[str, str], me
     context = RepositoryBackendContext(work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
 
     with pytest.raises(PluginConfigError, match=message):
-        GitLFSRepositoryBackendFactory.from_config(config, context=context)
+        GitLFSArtifactBackend.from_config(config, context=context)
     assert not (tmp_path / "work").exists()
 
 
@@ -831,13 +829,13 @@ def test_configured_factory_reads_the_ref_layout_and_the_token(
     }
     monkeypatch.delenv("HF_TOKEN", raising=False)
     with pytest.raises(ArtifactSourceError, match="needs the variable HF_TOKEN"):
-        GitLFSRepositoryBackendFactory.from_config(config, context=context)
+        GitLFSArtifactBackend.from_config(config, context=context)
     monkeypatch.setenv("HF_TOKEN", "hf_secret_token")
-    factory = GitLFSRepositoryBackendFactory.from_config(config, context=context)
+    factory = GitLFSArtifactBackend.from_config(config, context=context)
     assert factory._refs == HUB_REFS
     assert factory._git_config == token_config(config["repository"], "hf_secret_token")
     with pytest.raises(PluginConfigError, match="refs must be one of"):
-        GitLFSRepositoryBackendFactory.from_config({"repository": "a", "refs": "custom"}, context=context)
+        GitLFSArtifactBackend.from_config({"repository": "a", "refs": "custom"}, context=context)
 
 
 def files_of(directory: Path) -> dict[str, str]:
@@ -1249,7 +1247,7 @@ def test_discarded_content_leaves_no_lfs_object_and_no_copy_on_the_host(
         run_git("init", "--bare", "-q", str(remote))
         repository = remote.as_uri()
 
-    def factory(name: str) -> GitLFSRepositoryBackendFactory:
+    def factory(name: str) -> GitLFSArtifactBackend:
         return GitLFSRepositoryBackend.factory(
             repository, work_dir=tmp_path / name / "work", cache_dir=tmp_path / name / "cache"
         )
@@ -1409,7 +1407,7 @@ def test_an_archived_scenario_id_stays_known_to_every_later_process(tmp_path: Pa
     """The archived ref records a deleted scenario's ID, so a factory of another process refuses to reuse it."""
     remote = tmp_path / "artifacts.git"
 
-    def factory(name: str) -> GitLFSRepositoryBackendFactory:
+    def factory(name: str) -> GitLFSArtifactBackend:
         return GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / name, cache_dir=tmp_path / f"{name}-cache")
 
     control = factory("control")
