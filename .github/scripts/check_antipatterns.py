@@ -24,20 +24,36 @@ class Finding:
         return f"{self.path}:{self.line}:{self.column}: {self.message}"
 
 
+def _dict_filter_state(node: ast.Dict) -> str:
+    state = "missing"
+    for key, value in zip(node.keys, node.values, strict=True):
+        if key is None:
+            if isinstance(value, ast.Dict):
+                nested = _dict_filter_state(value)
+                if nested != "missing":
+                    state = nested
+            else:
+                state = "unknown"
+        elif isinstance(key, ast.Constant) and key.value == "filter":
+            state = "unsafe" if isinstance(value, ast.Constant) and value.value in UNSAFE_EXTRACT_FILTERS else "safe"
+    return state
+
+
 def _unsafe_extractall(node: ast.Call) -> bool:
     if not isinstance(node.func, ast.Attribute) or node.func.attr != "extractall":
         return False
-    has_unpacked_kwargs = False
+    state = "missing"
     for keyword in node.keywords:
         if keyword.arg == "filter":
             return isinstance(keyword.value, ast.Constant) and keyword.value.value in UNSAFE_EXTRACT_FILTERS
         if keyword.arg is None:
-            has_unpacked_kwargs = True
             if isinstance(keyword.value, ast.Dict):
-                for key, value in zip(keyword.value.keys, keyword.value.values, strict=True):
-                    if isinstance(key, ast.Constant) and key.value == "filter":
-                        return isinstance(value, ast.Constant) and value.value in UNSAFE_EXTRACT_FILTERS
-    return not has_unpacked_kwargs
+                nested = _dict_filter_state(keyword.value)
+                if nested != "missing":
+                    state = nested
+            else:
+                state = "unknown"
+    return state in ("missing", "unsafe")
 
 
 def _is_time_sleep(node: ast.AST) -> bool:
@@ -55,6 +71,16 @@ def _direct_time_sleeps(func: ast.AsyncFunctionDef) -> list[ast.Call]:
 
     def visit(node: ast.AST) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            # Decorators, defaults and class bases run in the enclosing scope; their bodies do not.
+            outer: list[ast.AST]
+            if isinstance(node, ast.ClassDef):
+                outer = [*node.decorator_list, *node.bases, *(kw.value for kw in node.keywords)]
+            else:
+                outer = [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
+                if not isinstance(node, ast.Lambda):
+                    outer = [*node.decorator_list, *outer]
+            for child in outer:
+                visit(child)
             return
         if isinstance(node, ast.Call) and _is_time_sleep(node):
             found.append(node)

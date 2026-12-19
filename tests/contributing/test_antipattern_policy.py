@@ -29,17 +29,21 @@ tar.extractall(path, filter="data")
 tar.extractall(path, **opts)
 tar.extractall(path, **{"filter": "fully_trusted"})
 tar.extractall(path, **{"filter": "data"})
+tar.extractall(path, **{})
+tar.extractall(path, **{"other": 1})
+tar.extractall(path, **{"filter": "data", **{"filter": None}})
+tar.extractall(path, **{"filter": None, **{"filter": "data"}})
 
 async def handle():
     time.sleep(1)
-    def helper():
+    def helper(x=time.sleep(1)):
         time.sleep(1)
     async def inner():
         time.sleep(1)
 """,
         "reef/example.py",
     )
-    assert [finding.line for finding in findings] == [4, 5, 6, 9, 13, 17]
+    assert [finding.line for finding in findings] == [4, 5, 6, 9, 11, 12, 13, 17, 18, 21]
 
 
 def test_antipattern_policy_passes_on_reef_source() -> None:

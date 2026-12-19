@@ -2303,3 +2303,50 @@ def test_cancelled_pinned_forward_keeps_draining_and_preserves_binding(component
                 await server.pinned_session.close()
 
     asyncio.run(run())
+
+
+def test_explicit_interrupt_cancels_pinned_relay_without_waiting_for_upstream(component, server, tmp_path):
+    from types import SimpleNamespace
+
+    from reef.core.http.remote import ENGINE_GROUPS_PATH
+
+    backend = pinned_service(component, server)[1]
+    load_marker(backend, tmp_path, "A", "owner:6")
+    backend.resume()
+    group = default_group(server)
+    engine = component[3][-1].engines
+
+    async def run():
+        await server.open_session(None)
+        try:
+            route = "generate" if server.engine == "sglang" else "inference/v1/generate"
+            body = json.dumps({"contract": True, "hold": True}).encode()
+            request = SimpleNamespace(
+                headers={
+                    "Authorization": f"Bearer {INFERENCE_TOKEN}",
+                    "Content-Type": "application/json",
+                    "x-reef-served-model": full_weight_name("toy", "owner:6"),
+                },
+                match_info={"group": group.name, "path": route},
+                method="POST",
+                rel_url=SimpleNamespace(raw_path_qs=f"{ENGINE_GROUPS_PATH}/{group.name}/{route}"),
+                read=lambda: asyncio.sleep(0, result=body),
+                transport=None,
+            )
+            task = asyncio.create_task(server.forward(request))
+            assert await asyncio.to_thread(engine.generation_started.wait, 5)
+            assert len(group.pins.active) == 1
+            # Explicit interrupt must cancel the relay even while upstream stays held open.
+            await asyncio.wait_for(group.pins.interrupt(), timeout=2.0)
+            assert len(group.pins.active) == 0
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+            assert group.pins.uncertain
+        finally:
+            engine.release_generation.set()
+            if server.session is not None:
+                await server.session.close()
+            if server.pinned_session is not None:
+                await server.pinned_session.close()
+
+    asyncio.run(run())

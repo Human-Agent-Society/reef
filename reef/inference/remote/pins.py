@@ -167,6 +167,13 @@ class RequestPins:
         if not self.active:
             self.idle.set()
 
+    def transfer(self, old: asyncio.Task[Any], new: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        """Move an active pin from ``old`` to ``new`` so explicit interrupts cancel ``new`` directly."""
+        self.active.discard(old)
+        self.active.add(new)
+        self.idle.clear()
+        return new
+
     async def interrupt(self) -> None:
         """Cancel client relays before engine retirement; cancellation alone does not restore a binding."""
         self.accepting = False

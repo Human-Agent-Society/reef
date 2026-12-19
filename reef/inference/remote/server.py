@@ -504,9 +504,12 @@ class RemoteInferenceServer:
         pins = group.pins
         async with self.control_lock(request, group):
             backend = group.running_backend()
+            resume = pins.enabled and pins.accepting
+            mutated = False
             try:
                 if pins.enabled:
                     if operation == "abort":
+                        mutated = True
                         await pins.interrupt()
                     elif operation in ("pause", "recover"):
                         await pins.drain()
@@ -517,10 +520,11 @@ class RemoteInferenceServer:
                             text="replace the engine stack to restore an uncertain binding"
                         )
                     if operation == "resume" and pins.layout == "full":
-                        versions = await self.control_call(group, backend.runtime_load_ids)
+                        versions = await self._control_call(group, backend.runtime_load_ids, (), {}, mutates=False)
                         if pins.full_load_id is None or set(versions) != {pins.full_load_id}:
                             raise web.HTTPServiceUnavailable(text="no verified full-weight binding to resume")
                 self.check_owner(request, group)
+                mutated = True
                 if pins.enabled and operation == "pause" and pins.uncertain:
                     # Recovery replaces the whole stack; pausing a dead engine again would prevent reaching it.
                     result = None
@@ -548,7 +552,10 @@ class RemoteInferenceServer:
                         pins.accepting = True
             except BaseException:
                 if pins.enabled:
-                    pins.quarantine()
+                    if mutated:
+                        pins.quarantine()
+                    elif resume and not pins.uncertain:
+                        pins.accepting = True
                 raise
         if operation == "recover":
             return web.json_response({"ok": True, "replaced": result})
@@ -671,6 +678,13 @@ class RemoteInferenceServer:
             backend = group.running_backend()
             resume = pins.enabled and pins.accepting
             mutated = False
+            backend_unloaded = False
+
+            def run_unload() -> None:
+                nonlocal backend_unloaded
+                backend.unload_adapter(name)
+                backend_unloaded = True
+
             try:
                 if pins.enabled:
                     await pins.drain()
@@ -682,7 +696,7 @@ class RemoteInferenceServer:
                     await self.control_call(group, backend.pause)
                 self.check_owner(request, group)
                 mutated = True
-                await self.control_call(group, backend.unload_adapter, name)
+                await self.control_call(group, run_unload)
                 self.check_owner(request, group)
                 if resume:
                     await self.control_call(group, backend.resume)
@@ -695,9 +709,11 @@ class RemoteInferenceServer:
                     elif resume and not pins.uncertain:
                         pins.accepting = True
                 raise
-        directory = group.adapters.pop(name, None)
-        if directory is not None:
-            shutil.rmtree(directory, ignore_errors=True)
+            finally:
+                if backend_unloaded:
+                    directory = group.adapters.pop(name, None)
+                    if directory is not None:
+                        shutil.rmtree(directory, ignore_errors=True)
         return web.json_response({"ok": True})
 
     # -- Inference requests
@@ -762,6 +778,7 @@ class RemoteInferenceServer:
 
         # Keep draining a pinned request in a shielded task so a client disconnect cannot drop completion proof.
         client_gone = False
+        relay_pin = pin
 
         async def relay_pinned() -> web.StreamResponse:
             nonlocal client_gone
@@ -813,9 +830,10 @@ class RemoteInferenceServer:
                     request.transport.abort()
                 raise
             finally:
-                pins.release(pin)
+                pins.release(relay_pin)
 
         relay_task = asyncio.create_task(relay_pinned())
+        relay_pin = pins.transfer(relay_pin, relay_task)
         while not relay_task.done():
             try:
                 await asyncio.shield(relay_task)
@@ -824,7 +842,7 @@ class RemoteInferenceServer:
             except Exception:
                 break
         if client_gone:
-            with suppress(Exception):
+            with suppress(BaseException):
                 relay_task.result()
             raise asyncio.CancelledError
         return relay_task.result()
