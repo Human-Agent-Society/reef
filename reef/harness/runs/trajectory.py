@@ -25,6 +25,7 @@ A reader that Reef does not bundle is named by the reference
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 from abc import ABC, abstractmethod
@@ -162,15 +163,22 @@ LogItem = tuple[str, Any]
 
 
 def log_documents(
-    path: Path, agent: str, translate: Callable[[Mapping[str, Any]], Iterable[LogItem]]
+    path: Path,
+    agent: str,
+    translate: Callable[[Mapping[str, Any]], Iterable[LogItem]],
+    *,
+    files: Iterable[Path] | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """The ATIF documents of a log of ``{type, seq, time, data}`` events, as native and dsh write it.
 
-    Each ``*.jsonl`` under ``path`` is one session, in path order, and a compaction starts a new document. The new
-    document starts with the system prompt and the summary. A segment without a user or agent message gives none.
+    Each file is one session. By default, read all JSONL files under ``path`` in path order. A reader can supply the
+    files of its sessions in the order to read them. A compaction starts a new document with the system prompt and
+    the summary. A segment without a user or agent message gives none.
     """
     documents: list[dict[str, Any]] = []
-    for file in sorted(Path(path).rglob("*.jsonl")):
+    if files is None:
+        files = sorted(Path(path).rglob("*.jsonl"))
+    for file in files:
         model, system = None, None
         segments: list[list[dict[str, Any]]] = [[]]
         for event in read_jsonl_file(file, f"{agent} session"):
@@ -337,11 +345,10 @@ class CodexSessionReader(TrajectoryReader):
 
 @register_trajectory_reader
 class DeepseekSessionReader(TrajectoryReader):
-    """Read DeepSeek Harness session JSONL trees: every ``*.jsonl`` under ``path``.
+    """Read the latest raw JSONL generation in each DeepSeek Harness session directory, in path order.
 
-    dsh writes one log per session under
-    ``DSH_HOME/sessions/<cwd-slug>/session-<id>/session.jsonl``: a ``session``
-    header line, then one ``{type, seq, time, data}`` event object per line.
+    dsh writes ``session.jsonl`` (generation zero) or ``session.vN.jsonl`` and can keep older generations
+    beside the latest one. The log starts with a ``session`` header and has one ``{type, seq, time, data}`` event per line.
     The adapter keeps the log uncompressed (dsh's default is zstd framed).
     Each event's ``data`` fields are lifted beside ``type``, ``seq`` and
     ``time``, so an ``assistant/message`` event carries its ``message`` at the
@@ -350,17 +357,35 @@ class DeepseekSessionReader(TrajectoryReader):
 
     format = "deepseek-session-jsonl"
 
+    @staticmethod
+    def session_logs(path: Path) -> list[Path]:
+        """Select the highest canonical generation number per directory, as dsh does for uncompressed sessions."""
+        latest: dict[Path, tuple[int, Path]] = {}
+        for file in Path(path).rglob("session*.jsonl"):
+            match = re.fullmatch(r"session(?:\.v([1-9][0-9]*))?\.jsonl", file.name)
+            if match is None:
+                continue
+            generation = int(match[1] or 0)
+            # dsh accepts only JavaScript safe integers in a generation filename.
+            if generation >= 2**53:
+                continue
+            previous = latest.get(file.parent)
+            if previous is None or generation > previous[0]:
+                latest[file.parent] = generation, file
+        return sorted(file for _, file in latest.values())
+
     def __call__(self, path: Path) -> tuple[dict[str, Any], ...]:
         events = []
-        for event in _read_jsonl_tree(path, "deepseek session"):
-            data = event.get("data")
-            if isinstance(data, dict):
-                event = {**{key: value for key, value in event.items() if key != "data"}, **data}
-            events.append(event)
+        for file in self.session_logs(path):
+            for event in read_jsonl_file(file, "deepseek session"):
+                data = event.get("data")
+                if isinstance(data, dict):
+                    event = {**{key: value for key, value in event.items() if key != "data"}, **data}
+                events.append(event)
         return tuple(events)
 
     def to_atif(self, path: Path) -> tuple[dict[str, Any], ...]:
-        return log_documents(path, "dsh", dsh_items)
+        return log_documents(path, "dsh", dsh_items, files=self.session_logs(path))
 
 
 @register_trajectory_reader
