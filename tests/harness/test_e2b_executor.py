@@ -294,3 +294,137 @@ def test_open_refuses_sandbox_options_that_it_sets_itself(monkeypatch):
     with pytest.raises(ProgramLaunchError, match="must not set metadata, timeout"):
         OverridingE2BExecutor(api_key="test-key", template="custom").open()
     assert created == []
+
+
+def test_open_retries_capacity_refusals_with_backoff(monkeypatch):
+    from reef.execution.sandbox.e2b import executor as e2b_executor
+
+    class FakeRateLimitError(Exception):
+        pass
+
+    class FakeServiceBusyError(Exception):
+        pass
+
+    class FakeStatusError(Exception):
+        status_code = 429
+
+    sandbox = Mock()
+    sandbox.connection_config = SimpleNamespace(request_timeout=None)
+    attempts = 0
+    sleeps: list[float] = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise FakeRateLimitError("rate limited")
+            if attempts == 2:
+                raise FakeServiceBusyError("busy")
+            if attempts == 3:
+                raise FakeStatusError("too many requests")
+            sandbox.connection_config.request_timeout = kwargs["request_timeout"]
+            return sandbox
+
+    monkeypatch.setitem(
+        sys.modules,
+        "e2b",
+        SimpleNamespace(
+            Sandbox=FakeSandbox,
+            RateLimitException=FakeRateLimitError,
+            ServiceBusyException=FakeServiceBusyError,
+        ),
+    )
+    monkeypatch.setattr(e2b_executor.time, "sleep", sleeps.append)
+    monkeypatch.setattr(e2b_executor.random, "uniform", lambda low, high: 1.0)
+    session = E2BExecutor(api_key="test-key", template="custom").open()
+    try:
+        assert session.sandbox is sandbox
+        assert attempts == 4
+        assert sleeps == [1.0, 2.0, 4.0]
+        assert sandbox.connection_config.request_timeout == 60.0
+    finally:
+        session.close()
+
+
+def test_open_stops_retrying_when_capacity_wait_expires(monkeypatch):
+    from reef.execution.sandbox.e2b import executor as e2b_executor
+
+    class FakeRateLimitError(Exception):
+        pass
+
+    now = [0.0]
+    attempts = 0
+    seen_request_timeouts: list[float] = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            seen_request_timeouts.append(kwargs["request_timeout"])
+            raise FakeRateLimitError("still full")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "e2b",
+        SimpleNamespace(Sandbox=FakeSandbox, RateLimitException=FakeRateLimitError),
+    )
+    monkeypatch.setattr(e2b_executor.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(e2b_executor.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(e2b_executor.random, "uniform", lambda low, high: 1.0)
+    with pytest.raises(ProgramLaunchError, match="waiting for capacity"):
+        E2BExecutor(api_key="test-key", template="custom").open()
+    # Stops before issuing another create once the 60s budget is exhausted (0, 1, 3, 7, 15, 31, 47 -> 60).
+    assert attempts == 7
+    assert seen_request_timeouts == [60.0, 59.0, 57.0, 53.0, 45.0, 29.0, 13.0]
+
+
+def test_open_does_not_retry_non_capacity_error(monkeypatch):
+    from reef.execution.sandbox.e2b import executor as e2b_executor
+
+    class FakeBadRequestError(Exception):
+        status_code = 400
+
+    attempts = 0
+    sleeps: list[float] = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            raise FakeBadRequestError("bad template")
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Sandbox=FakeSandbox))
+    monkeypatch.setattr(e2b_executor.time, "sleep", sleeps.append)
+    with pytest.raises(ProgramLaunchError, match="bad template"):
+        E2BExecutor(api_key="test-key", template="custom").open()
+    assert attempts == 1
+    assert sleeps == []
+
+
+def test_open_bounds_zero_request_timeout_and_restores_none(monkeypatch):
+    class ZeroTimeoutExecutor(E2BExecutor):
+        def sandbox_options(self):
+            return {"request_timeout": 0}
+
+    sandbox = Mock()
+    sandbox.connection_config = SimpleNamespace(request_timeout=None)
+    seen_timeouts: list[float] = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            seen_timeouts.append(kwargs["request_timeout"])
+            sandbox.connection_config.request_timeout = kwargs["request_timeout"]
+            return sandbox
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Sandbox=FakeSandbox))
+    session = ZeroTimeoutExecutor(api_key="test-key", template="custom").open()
+    try:
+        assert len(seen_timeouts) == 1 and 0 < seen_timeouts[0] <= 60.0
+        assert sandbox.connection_config.request_timeout is None
+    finally:
+        session.close()
