@@ -665,9 +665,9 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
     except ValueError as exc:
         raise DeployConfigError(str(exc)) from exc
     if loaded.listener is not None:
-        web.run_app(app, sock=loaded.listener)
+        web.run_app(app, sock=loaded.listener, handler_cancellation=True)
     else:
-        web.run_app(app, host=settings.host, port=settings.port)
+        web.run_app(app, host=settings.host, port=settings.port, handler_cancellation=True)
     return 0
 
 
@@ -903,9 +903,9 @@ def run_service(config_path: str | Path | None = None) -> int:
 
     if lifecycle is None:
         if listener is not None:
-            web.run_app(app, sock=listener)
+            web.run_app(app, sock=listener, handler_cancellation=True)
         else:
-            web.run_app(app, host=settings.host, port=settings.port)
+            web.run_app(app, host=settings.host, port=settings.port, handler_cancellation=True)
         return 0
     import asyncio
 
