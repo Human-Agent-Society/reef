@@ -38,7 +38,15 @@ class CoordinationTables:
 
 
 #: The indexes of ``work_item`` that a database of an earlier Reef can lack (``CoordinationDatabase.create``).
-ADDED_INDEXES = frozenset({"work_item_by_state", "work_item_by_lease", "work_item_by_scenario", "work_item_by_id"})
+ADDED_INDEXES = frozenset(
+    {
+        "work_item_by_state",
+        "work_item_by_lease",
+        "work_item_by_scenario",
+        "work_item_by_id",
+        "work_item_active_by_serial",
+    }
+)
 
 
 def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTables:
@@ -126,6 +134,19 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Index("work_item_by_lease", "state", "lease_expires_at"),
         # The items of one scenario of a queue, newest first (``page``), and their counts by state (``counts``).
         Index("work_item_by_scenario", "queue", "scenario", "created_sequence"),
+    )
+    active_serial = sqlalchemy.and_(
+        work_item.c.state.in_(("queued", "assigned", "running")),
+        work_item.c.serial_key.is_not(None),
+    )
+    # Speed up serial-order checks in ``take`` by skipping ended items and rows without a serial key.
+    Index(
+        "work_item_active_by_serial",
+        work_item.c.queue,
+        work_item.c.serial_key,
+        work_item.c.created_sequence,
+        sqlite_where=active_serial,
+        postgresql_where=active_serial,
     )
     if not sqlite:
         # The items of an ID prefix are a range of IDs in code point order (``WorkQueue.items``). The primary key has
