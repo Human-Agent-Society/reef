@@ -841,7 +841,13 @@ class EvaluationResults:
                         else score_request.collection.mean_score(result.scores)
                     )
                     evaluated = ArtifactEvaluated(request.artifact_id, result, mean_score)
-                    activates = isinstance(current.activation.handle(evaluated), Activate)
+                    try:
+                        activates = isinstance(current.activation.handle(evaluated), Activate)
+                    except Exception:
+                        logger.exception(
+                            "activation rule failed for artifact %s of %s", request.artifact_id, current.name
+                        )
+                        activates = False
                 # Persist the end and the pending-activation marker in one transaction so a crash cannot lose it.
                 finished = evaluations.finish(
                     evaluation_id,
@@ -849,9 +855,12 @@ class EvaluationResults:
                     finished_at=time.time(),
                     activation_pending=activates,
                 )
-                self.keep_progress(current.name, evaluations, finished)
                 if activates and finished.finished_at is not None:
                     self.remember_pending_activation(current.name, request, evaluation_id, finished.finished_at)
+                try:
+                    self.keep_progress(current.name, evaluations, finished)
+                except (ReefError, ValueError) as exc:
+                    logger.warning("could not keep progress of evaluation %s: %s", evaluation_id, exc)
             else:
                 failed = evaluations.fail(
                     evaluation_id,
@@ -975,9 +984,33 @@ class EvaluationResults:
                 cleared_entries.extend(self.pending_activation_evaluations.pop(activation_key, []))
             for ev_id, fin_at in dict.fromkeys(cleared_entries):
                 self.clear_pending_activation(scenario, ev_id, fin_at)
+            max_finished_at = max((fin_at for _, fin_at in cleared_entries if fin_at is not None), default=None)
+            if max_finished_at is not None:
+                self.clear_older_pending_activations(scenario, request.component, max_finished_at)
+
+    def clear_older_pending_activations(self, scenario: str, component: str, finished_at: float) -> None:
+        """Clear durable pending activations of ``component`` superseded by an activation at ``finished_at``."""
+        try:
+            with self.dispatcher.locked_scenario(scenario) as current:
+                evaluations = current.store.evaluations
+                for stored in evaluations.pending_activations():
+                    if (
+                        stored.request.component == component
+                        and stored.finished_at is not None
+                        and stored.finished_at <= finished_at
+                    ):
+                        evaluations.clear_activation_pending(stored.evaluation_id, stored.finished_at)
+        except InternalError:
+            raise
+        except (ReefError, ScenarioNotFoundError, ValueError) as exc:
+            logger.warning("could not clear superseded pending activations of %s/%s: %s", scenario, component, exc)
 
     def reconcile_pending_activations(self) -> None:
-        """Retry durable pending artifact activations across scenarios, releasing each scenario lock first."""
+        """Retry durable pending artifact activations across scenarios.
+
+        Re-checks each pending marker and its ``finished_at`` under the scenario lock before invoking activation so
+        a retried evaluation cannot be activated from a stale snapshot.
+        """
         for row in self.dispatcher.list_scenarios():
             scenario = row["scenario"]
             to_activate: list[tuple[str, float | None, ArtifactEvaluationRequest]] = []
@@ -996,8 +1029,15 @@ class EvaluationResults:
                 continue
             for evaluation_id, finished_at, request in to_activate:
                 try:
-                    self.remember_pending_activation(scenario, request, evaluation_id, finished_at)
-                    self.activate(scenario, request)
+                    with self.dispatcher.locked_scenario(scenario) as current:
+                        still_pending = any(
+                            stored.evaluation_id == evaluation_id and stored.finished_at == finished_at
+                            for stored in current.store.evaluations.pending_activations()
+                        )
+                        if not still_pending:
+                            continue
+                        self.remember_pending_activation(scenario, request, evaluation_id, finished_at)
+                        self.activate(scenario, request)
                 except Exception:
                     logger.exception(
                         "could not reconcile pending activation of evaluation %s in %s", evaluation_id, scenario

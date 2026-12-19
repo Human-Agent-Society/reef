@@ -211,3 +211,40 @@ def test_end_persists_pending_activation_atomically_with_finish(
         assert results.end(current, "e-skip", req_skip, result=_result(0.2), error=None) is False
         pending = current.store.evaluations.pending_activations()
         assert [entry.evaluation_id for entry in pending] == ["e-pass"]
+
+
+def test_activation_rule_error_still_finishes_and_later_activation_clears_older_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    dispatcher.create_scenario("s")
+    results = EvaluationResults(dispatcher)
+    req_err = _request("a-err")
+    older = _request("a-old")
+    newer = _request("a-new")
+
+    class _BoomRule:
+        def handle(self, event: object) -> object:
+            raise RuntimeError("rule exploded")
+
+    with dispatcher.locked_scenario("s") as current:
+        current.set_activation_rule(_BoomRule())  # type: ignore[arg-type]
+        current.store.evaluations.create(evaluation_id="e-err", owner="u", request=req_err, created_at=1.0)
+        assert results.end(current, "e-err", req_err, result=_result(0.9), error=None) is False
+        finished = current.store.evaluations.read("e-err")
+        assert finished is not None and finished.state == "finished"
+        assert current.store.evaluations.pending_activations() == ()
+
+    with dispatcher.locked_scenario("s") as current:
+        current.set_activation_rule(EvaluatedActivation(0.5))
+        current.store.evaluations.create(evaluation_id="e-old", owner="u", request=older, created_at=2.0)
+        current.store.evaluations.create(evaluation_id="e-new", owner="u", request=newer, created_at=3.0)
+        assert results.end(current, "e-old", older, result=_result(0.7), error=None) is True
+        assert results.end(current, "e-new", newer, result=_result(0.9), error=None) is True
+
+    # Simulate retry exhaustion dropping e-old from memory while keeping its durable marker.
+    results.pending_activation_evaluations.pop(("s", older.component, older.artifact_id), None)
+    monkeypatch.setattr(dispatcher.serving, "activate", lambda s, a, c: None)
+    results.activate("s", newer)
+    with dispatcher.locked_scenario("s") as current:
+        assert current.store.evaluations.pending_activations() == ()
