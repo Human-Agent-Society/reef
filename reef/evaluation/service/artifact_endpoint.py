@@ -548,74 +548,66 @@ class ArtifactEndpoint:
                         return
                     endpoint._inflight_count += 1
                     endpoint._inflight_done.clear()
-                answer_future: concurrent.futures.Future[tuple[int, Mapping[str, Any] | OpenedStream]] | None = None
-                relay_future: concurrent.futures.Future[None] | None = None
+                self._reply_started = False
+                call_future: concurrent.futures.Future[tuple[int, Mapping[str, Any]] | None] | None = None
                 try:
                     try:
-                        answer_future = asyncio.run_coroutine_threadsafe(
-                            endpoint._track_task(endpoint.answer(route, payload)), active_loop
+                        # Run answer, stream relay, and stream close in one coroutine so cancellation cannot drop
+                        # an OpenedStream between separate loop submissions.
+                        call_future = asyncio.run_coroutine_threadsafe(
+                            endpoint._track_task(self.handle_post(route, payload)), active_loop
                         )
                     except RuntimeError:
                         self.reply(503, {"error": {"message": CLOSED_ERROR}})
                         return
                     with endpoint._inflight_lock:
-                        endpoint._inflight_futures.add(answer_future)
+                        endpoint._inflight_futures.add(call_future)
                     try:
-                        status, body = answer_future.result(timeout=3600.0)
+                        result = call_future.result(timeout=3600.0)
                     except concurrent.futures.CancelledError:
-                        self.reply(503, {"error": {"message": CLOSED_ERROR}})
+                        if not self._reply_started:
+                            self.reply(503, {"error": {"message": CLOSED_ERROR}})
                         return
                     except concurrent.futures.TimeoutError:
-                        answer_future.cancel()
-                        self.reply(504, {"error": {"message": "the model call timed out"}})
+                        call_future.cancel()
+                        if not self._reply_started:
+                            self.reply(504, {"error": {"message": "the model call timed out"}})
+                        else:
+                            logger.warning("a stream of artifact %s timed out", endpoint.artifact.artifact_id)
                         return
                     except Exception as exc:
-                        self.reply(
-                            502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
-                        )
+                        if not self._reply_started:
+                            self.reply(
+                                502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
+                            )
                         return
-                    finally:
-                        with endpoint._inflight_lock:
-                            endpoint._inflight_futures.discard(answer_future)
-                    if not isinstance(body, OpenedStream):
+                    if result is not None:
+                        status, body = result
                         self.reply(status, body)
-                        return
-                    try:
-                        relay_future = asyncio.run_coroutine_threadsafe(
-                            endpoint._track_task(self.relay_and_close(body)), active_loop
-                        )
-                    except RuntimeError:
-                        return
-                    with endpoint._inflight_lock:
-                        endpoint._inflight_futures.add(relay_future)
-                    try:
-                        relay_future.result(timeout=3600.0)
-                    except concurrent.futures.CancelledError:
-                        return
-                    except concurrent.futures.TimeoutError:
-                        relay_future.cancel()
-                        logger.warning("a stream of artifact %s timed out", endpoint.artifact.artifact_id)
-                        return
-                    finally:
-                        with endpoint._inflight_lock:
-                            endpoint._inflight_futures.discard(relay_future)
                 finally:
                     with endpoint._inflight_lock:
+                        if call_future is not None:
+                            endpoint._inflight_futures.discard(call_future)
                         endpoint._inflight_count -= 1
                         if endpoint._inflight_count == 0:
                             endpoint._inflight_done.set()
 
-            async def relay_and_close(self, opened: OpenedStream) -> None:
+            async def handle_post(self, route: str, payload: dict[str, Any]) -> tuple[int, Mapping[str, Any]] | None:
+                status, body = await endpoint.answer(route, payload)
+                if not isinstance(body, OpenedStream):
+                    return status, body
                 try:
-                    await self.relay(opened.stream)
+                    await self.relay(body.stream)
                 finally:
-                    await opened.close()
+                    await body.close()
+                return None
 
             async def relay(self, stream: InferenceStream) -> None:
                 """Send ``stream`` as it comes: the engine's content type and bytes, unchanged. The answer has no length, so
                 it ends when the connection closes, as an HTTP/1.0 answer does. A chunk that the client cannot take,
                 or a rollout that ended, ends it early; so does a stream that fails, which the client reads as a cut
                 answer."""
+                self._reply_started = True
                 self.send_response(stream.status)
                 headers = {name.lower(): value for name, value in stream.headers.items()}
                 self.send_header("Content-Type", headers.get("content-type", "text/event-stream"))
