@@ -265,12 +265,24 @@ class LocalSegmentStore(SegmentStore):
         return path
 
     def delete_directory(self, key: str) -> None:
-        # A missing directory is not an error. Another failure raises, so a caller that deletes the directory's
-        # record in the same transaction keeps the record, and a later cleanup tries again.
+        """Move the directory out of its key in one rename, then remove it.
+
+        After the rename, no reader or writer of ``key`` finds a part of the directory. A missing directory is not
+        an error. A failed rename raises, so a caller that deletes the directory's record in the same transaction
+        keeps the record, and a later cleanup tries again. Files that the removal leaves stay under ``.deleted``
+        until the next delete removes them.
+        """
+        deleted = self.directory / "directories" / ".deleted"
+        for leftover in deleted.iterdir() if deleted.is_dir() else ():
+            shutil.rmtree(leftover, ignore_errors=True)
+        deleted.mkdir(parents=True, exist_ok=True)
+        moved = Path(tempfile.mkdtemp(prefix="directory-", dir=deleted))
         try:
-            shutil.rmtree(self.directory_path(key))
+            os.replace(self.directory_path(key), moved / "content")
         except FileNotFoundError:
             return
+        finally:
+            shutil.rmtree(moved, ignore_errors=True)
 
 
 __all__ = [

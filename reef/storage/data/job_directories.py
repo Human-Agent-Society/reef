@@ -7,6 +7,7 @@ directory; the SQL data store keeps it in ``data_job_directory``.
 
 from __future__ import annotations
 
+import logging
 import tempfile
 import time
 from abc import ABC, abstractmethod
@@ -32,6 +33,8 @@ from reef.storage.data.job_data import (
 from reef.storage.data.segments import DirectoryStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.data.training_job import TrainingJob
+
+logger = logging.getLogger(__name__)
 
 #: The task directories that ``job_task_paths`` reads from the task file store at the same time. A remote store
 #: downloads each directory, and one download at a time takes minutes for some thousand tasks.
@@ -156,8 +159,20 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
         )
 
     def delete_unused(self, time: float) -> int:
-        """Delete each directory whose last use is before ``time``, with its use record. Return how many went."""
-        return sum(self.uses.delete_expired(key, time, self.directories) for key in self.uses.unused_since(time))
+        """Delete each directory whose last use is before ``time``, with its use record. Return how many went.
+
+        A directory whose delete fails keeps its record, and the next call tries again. The failure is logged and
+        does not stop the deletes of the other directories, nor the other work of ``DataStore.maintain``.
+        """
+        deleted = 0
+        for key in self.uses.unused_since(time):
+            try:
+                deleted += self.uses.delete_expired(key, time, self.directories)
+            except OSError:
+                logger.warning(
+                    "could not delete the job data directory %s; the next cleanup tries again", key, exc_info=True
+                )
+        return deleted
 
     @contextmanager
     def in_use(self, key: str) -> Iterator[None]:

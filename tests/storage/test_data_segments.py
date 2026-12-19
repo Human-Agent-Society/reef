@@ -507,19 +507,24 @@ def test_cleanup_waits_for_a_postgres_reader_of_a_replaced_segment(postgres_conf
         assert store.read("acme", "t").content == b.content
 
 
-def test_a_local_directory_delete_that_fails_raises_and_a_missing_one_does_not(tmp_path, monkeypatch):
-    """A failed delete keeps the use record of the job directory, so a later cleanup tries again."""
+def test_a_local_directory_delete_moves_the_whole_directory_out_of_its_key_or_raises(tmp_path, monkeypatch):
+    """A failed delete keeps the directory and the use record of a job directory; a delete never leaves a part."""
     store = LocalSegmentStore(tmp_path)
     source = tmp_path / "source"
     source.mkdir()
     (source / "job.json").write_text("{}")
-    store.write_directory("job-data/k", source)
+    store.write_directory("job-data/kept", source)
+    store.write_directory("job-data/gone", source)
     store.delete_directory("job-data/missing")
 
-    def fail(path, *args, **kwargs):
-        raise PermissionError(f"cannot remove {path}")
+    def fail(*args, **kwargs):
+        raise PermissionError("cannot move the directory")
 
-    monkeypatch.setattr(segments_module.shutil, "rmtree", fail)
-    with pytest.raises(PermissionError):
-        store.delete_directory("job-data/k")
-    assert store.read_directory_uri("job-data/k") is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(segments_module.os, "replace", fail)
+        with pytest.raises(PermissionError):
+            store.delete_directory("job-data/kept")
+    assert store.read_directory_uri("job-data/kept") is not None
+    store.delete_directory("job-data/gone")
+    assert store.read_directory_uri("job-data/gone") is None
+    assert list((tmp_path / "directories" / ".deleted").iterdir()) == []
