@@ -291,8 +291,9 @@ def test_a_recipe_that_listens_on_a_port_answers_over_a_socket() -> None:
 
 
 def test_a_recipe_port_that_no_recipe_opens_fails_to_connect() -> None:
+    # The socket holds the port without listening, so no other process can open it while the test connects.
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    with pytest.raises(RecipeHostError, match="did not connect"):
-        SocketConnection.connect("127.0.0.1", port, timeout_seconds=0.5)
+        with pytest.raises(RecipeHostError, match="did not connect"):
+            SocketConnection.connect("127.0.0.1", port, timeout_seconds=0.5)
