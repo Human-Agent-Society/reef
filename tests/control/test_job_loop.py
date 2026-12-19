@@ -16,6 +16,7 @@ from tests.support.samples import open_sample_store
 from tests.support.samples_service import make_samples
 from tests.support.task_service_stubs import task_for
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples, threshold_pipeline
+from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
 from reef.artifact import Artifact
@@ -27,7 +28,6 @@ from reef.core.errors import CommitPendingError, ReefError, TrainingStartRefused
 from reef.core.job_data import JobOutcome
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
-from reef.core.weight_layout import ArtifactFormat
 from reef.samples import ReportStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.data.items import NewItem
@@ -39,27 +39,24 @@ from reef.train.jobs import Jobs
 from reef.train.types import JobData
 
 
+class FakeFacts(LocalFacts):
+    """The facts of ``FakeComponent``: ``concurrent_jobs`` is ``concurrent``."""
+
+    name = "fake"
+
+    def __init__(self, concurrent: bool) -> None:
+        self.concurrent_jobs = concurrent
+
+
 class FakeComponent(TrainingComponent):
     """Records each job; a test sets what ``status`` reports."""
 
     def __init__(self, *, runs_concurrent_jobs: bool = False) -> None:
-        self.runs_concurrent_jobs = runs_concurrent_jobs
+        super().__init__(FakeFacts(runs_concurrent_jobs))
         self.jobs: list[TrainingJob] = []
         self.statuses: dict[str, JobStatus] = {}
         self.cancelled: list[str] = []
         self.imported: list[Path] = []
-
-    @property
-    def name(self) -> str:
-        return "fake"
-
-    @property
-    def artifact_format(self) -> ArtifactFormat:
-        return ArtifactFormat("full")
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return self.runs_concurrent_jobs
 
     def root_start(self, root: ScenarioRoot) -> str:
         return "fake:base"

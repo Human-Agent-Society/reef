@@ -348,9 +348,9 @@ def test_each_component_of_an_item_root_is_checked_by_its_own_backend(tmp_path: 
     live = LiveObjects(
         runtime=StubInferenceRuntime(),
         training_component=weights,
-        training_facts=StubFacts(weights),
+        training_facts=weights.facts,
         harness_component=harness,
-        harness_facts=StubFacts(harness),
+        harness_facts=harness.facts,
     )
     # The facts of the weight backend check the weights alone: the harness tree holds no manifest of theirs.
     check_root_start(live, root("good", "manifest.json", "rules.md"))
@@ -467,8 +467,8 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
     # The components share one job component; a replacement reaches every component that submits its jobs.
     shared = live.training_component
     assert live.job_components() == (shared,)
-    queued = StubTrainingComponent(name=shared.name)
-    moved = replace(live, training_component=queued, training_facts=StubFacts(queued))
+    queued = StubTrainingComponent(name=shared.facts.name)
+    moved = replace(live, training_component=queued, training_facts=queued.facts)
     assert moved.job_components() == (queued,)
 
     # A weight recipe's setting has no place at the top of a composite: it goes in the component's config.

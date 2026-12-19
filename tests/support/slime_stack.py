@@ -60,6 +60,10 @@ def worker_args(tmp_path: Path, **overrides: object) -> SlimeArguments:
         "attention_dropout": 0.0,
         "hidden_dropout": 0.0,
         "hf_checkpoint": str(tmp_path / "model"),
+        # Slime's parser gives these to every run; the facts of a LoRA actor read them.
+        "megatron_lora_rank": 8,
+        "megatron_lora_alpha": 8,
+        "megatron_lora_target_modules": None,
         "save_hf": str(tmp_path / "hf" / "{rollout_id}"),
         "save": str(tmp_path / "megatron"),
         # Slime's parse always has --load; None loads the startup weights from --hf-checkpoint.

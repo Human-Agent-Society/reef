@@ -180,8 +180,8 @@ def submit(component, data, objective_name, *, start=None, schedule=None, **para
         **parameters,
     }
     start = component.base_start if start is None else start
-    job_id = job_id_for(component.name, start, data.to_dict()["samples"], parameters)
-    component.submit(TrainingJob(job_id, component.name, start, job_data_ref(data), parameters, scenario="s"))
+    job_id = job_id_for(component.facts.name, start, data.to_dict()["samples"], parameters)
+    component.submit(TrainingJob(job_id, component.facts.name, start, job_data_ref(data), parameters, scenario="s"))
     return job_id
 
 
@@ -231,7 +231,7 @@ def test_a_job_saves_one_checkpoint_and_the_next_job_continues_from_it(component
 
 def test_an_artifact_holds_its_manifest_alone(component, objective):
     # The weights stay on the service: engines that serve a snapshot download its adapter (TinkerSamplerWeights).
-    assert component.artifact_format is None
+    assert component.facts.artifact_format is None
     status = train(component, batch(), reference(objective))
     artifact_dir = Path(status.checkpoints[0].artifact_path)
     assert [path.name for path in artifact_dir.iterdir()] == [MANIFEST]
@@ -293,7 +293,7 @@ def test_job_parameters_fill_the_configured_defaults_and_jobs_of_several_scenari
     )
     # An empty algorithm_options asks for nothing that Tinker cannot apply.
     assert component.job_parameters({**method, "kl_coef": 0.2, "algorithm_options": {}}) == parameters
-    assert component.shares_scenarios is True
+    assert component.facts.shares_scenarios is True
 
 
 @pytest.mark.parametrize(
@@ -324,7 +324,7 @@ def test_a_job_with_parameters_tinker_does_not_take_is_refused_and_records_nothi
     with pytest.raises(ValueError, match=message):
         component.submit(
             TrainingJob(
-                "refused", component.name, component.base_start, job_data_ref(batch()), parameters, scenario="s"
+                "refused", component.facts.name, component.base_start, job_data_ref(batch()), parameters, scenario="s"
             )
         )
     with pytest.raises(KeyError):
@@ -445,7 +445,7 @@ def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from
     start = control.base_start
     data = batch()
     parameters = {"objective": reference(objective), "learning_rate_schedule": None}
-    job = TrainingJob("first", control.name, start, job_data_ref(data), parameters, scenario="s")
+    job = TrainingJob("first", control.facts.name, start, job_data_ref(data), parameters, scenario="s")
     # A process that only checks the job, as control does, calls no service.
     control.check_job(job)
     assert control.start_at(Path(start)) == FRESH and control_client.initializations == 0

@@ -248,7 +248,7 @@ class Dispatcher(
                         self.job_directory_store,
                         backend_factory,
                         checks=deployment_checks(live),
-                        worker_id=instance_id(f"training-{component.name}"),
+                        worker_id=instance_id(f"training-{component.facts.name}"),
                         local_artifact_dir=local_artifact_dir,
                         slots=training_max_jobs,
                     )
@@ -259,7 +259,7 @@ class Dispatcher(
                         self.queue,
                         self.job_directory_store,
                         backend_factory,
-                        worker_id=instance_id(f"training-check-{component.name}"),
+                        worker_id=instance_id(f"training-check-{component.facts.name}"),
                         local_artifact_dir=local_artifact_dir,
                     )
                 )
@@ -810,14 +810,16 @@ class Dispatcher(
 
     def scenario_contract(self, scenario: str) -> dict[str, Any]:
         """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
-        kind of its samples: only the kinds whose schema the training component declares
-        (``TrainingComponent.parameters_schema``). ``report_schema`` is the JSON Schema of a report body
+        kind of its samples: only the kinds whose schema the training backend's facts declare
+        (``TrainingBackendFacts.parameters_schema``). ``report_schema`` is the JSON Schema of a report body
         (``Report.json_schema``) of the scenario's report type, or ``None`` when the recipe declares none."""
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
             pipeline = current.trainer.pipeline
             component = current.training_component
-            schemas = {kind: None if component is None else component.parameters_schema(kind) for kind in SAMPLE_KINDS}
+            schemas = {
+                kind: None if component is None else component.facts.parameters_schema(kind) for kind in SAMPLE_KINDS
+            }
             return {
                 "scenario": scenario,
                 # The class name of the recipe's jobs class, which the recipe reports: it may run in another process.
@@ -1209,7 +1211,7 @@ class Dispatcher(
         scenario mounts, or None for the deployment's. ``model`` is the model that the scenario's root names
         (``Scenario.model``), or None when it names none and the deployment's model answers. ``job_parameters`` are the parameters of a training job by the
         kind of its samples: the recipe's (``PipelineContext.job_parameters``) over the training component's own
-        defaults (``TrainingComponent.job_defaults``), which is what a job of the kind trains with and what a
+        defaults (``TrainingBackendFacts.job_defaults``), which is what a job of the kind trains with and what a
         request's ``parameters`` merge into. A kind that the recipe gives none is left out. Raise
         ``ScenarioNotFoundError`` for an unknown scenario.
         """
@@ -1238,7 +1240,9 @@ class Dispatcher(
                 "model": current.model,
                 "job_parameters": {
                     kind: (
-                        dict(parameters) if component is None else deep_merge(component.job_defaults(kind), parameters)
+                        dict(parameters)
+                        if component is None
+                        else deep_merge(component.facts.job_defaults(kind), parameters)
                     )
                     for kind, parameters in job_parameters.items()
                 },

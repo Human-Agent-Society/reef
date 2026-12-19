@@ -239,7 +239,7 @@ def test_each_scenario_trains_in_a_save_root_of_its_own(tmp_path, parsed):
         return status.checkpoints[0].path
 
     try:
-        assert component.shares_scenarios and not component.concurrent_jobs
+        assert component.facts.shares_scenarios and not component.facts.concurrent_jobs
         roots = {scenario: scenario_save_root(component.root, scenario) for scenario in ("math", "code/v2")}
         assert roots["code/v2"].parent == component.root / SCENARIO_ROOTS and roots["code/v2"].name.startswith(
             "code-v2-"

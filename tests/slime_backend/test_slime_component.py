@@ -202,7 +202,7 @@ def stacks():
 @pytest.mark.unit
 def test_a_job_trains_one_rollout_and_saves_it_as_the_start_of_the_next_job(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
-    assert stack.component.name == "slime"
+    assert stack.component.facts.name == "slime"
 
     first = stack.run("sft", step=0)
 
@@ -736,11 +736,11 @@ def test_a_lora_artifact_holds_the_adapter_where_serving_loads_it(tmp_path, stac
 def test_the_artifact_format_names_full_weights_or_the_lora_adapter_in_the_engines_module_names(
     tmp_path, stacks
 ) -> None:
-    assert stacks(tmp_path / "full").component.artifact_format == ArtifactFormat("full")
+    assert stacks(tmp_path / "full").component.facts.artifact_format == ArtifactFormat("full")
     lora = stacks(
         tmp_path / "lora", lora=True, megatron_lora_rank=8, megatron_lora_alpha=8, megatron_lora_target_modules=None
     )
-    assert lora.component.artifact_format == ArtifactFormat(
+    assert lora.component.facts.artifact_format == ArtifactFormat(
         "adapter", 8, ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
     )
     attention = stacks(
@@ -750,7 +750,7 @@ def test_the_artifact_format_names_full_weights_or_the_lora_adapter_in_the_engin
         megatron_lora_alpha=4,
         megatron_lora_target_modules=["linear_qkv"],
     )
-    assert attention.component.artifact_format == ArtifactFormat("adapter", 4, ("q_proj", "k_proj", "v_proj"))
+    assert attention.component.facts.artifact_format == ArtifactFormat("adapter", 4, ("q_proj", "k_proj", "v_proj"))
 
 
 @pytest.mark.unit

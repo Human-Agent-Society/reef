@@ -12,16 +12,25 @@ from typing import Any
 import pytest
 from tests.support.job_data import job_data_ref
 from tests.support.polling import wait_until
+from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
 from reef.core.job_data import JobData
-from reef.core.weight_layout import ArtifactFormat
 from reef.storage.durable_files import write_json
 from reef.train import local_jobs
 from reef.train.component import JobFailedWithMetricsError, SavedCheckpoint, ScenarioRoot, TrainingJob
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, LocalJobComponent
 
 WAIT_SECONDS = 5.0
+
+
+class GatedFacts(LocalFacts):
+    """The facts of ``GatedComponent``: ``concurrent_jobs`` is ``concurrent``."""
+
+    name = "gated"
+
+    def __init__(self, concurrent: bool) -> None:
+        self.concurrent_jobs = concurrent
 
 
 class GatedComponent(LocalJobComponent):
@@ -36,8 +45,7 @@ class GatedComponent(LocalJobComponent):
     def __init__(
         self, jobs_root: Path, *, checkpoint_count: int = 1, gated: bool = False, concurrent: bool = False
     ) -> None:
-        super().__init__(jobs_root)
-        self.concurrent = concurrent
+        super().__init__(GatedFacts(concurrent), jobs_root)
         self.checkpoint_count = checkpoint_count
         self.gate = threading.Event()
         if not gated:
@@ -45,18 +53,6 @@ class GatedComponent(LocalJobComponent):
         self.started = threading.Event()
         self.runs: list[str] = []
         self.resumed_from: dict[str, int] = {}
-
-    @property
-    def name(self) -> str:
-        return "gated"
-
-    @property
-    def artifact_format(self) -> ArtifactFormat:
-        return ArtifactFormat("full")
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return self.concurrent
 
     def root_start(self, root: ScenarioRoot) -> str:
         return "gated:base"

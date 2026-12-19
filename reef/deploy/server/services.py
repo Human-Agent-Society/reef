@@ -282,7 +282,7 @@ class TrainingApp(ServiceApp):
                     data_store,
                     backends,
                     checks=deployment_checks(live),
-                    worker_id=instance_id(f"training-{component.name}"),
+                    worker_id=instance_id(f"training-{component.facts.name}"),
                     local_artifact_dir=local_artifact_dir,
                     slots=settings.training_max_jobs,
                 )
@@ -294,7 +294,7 @@ class TrainingApp(ServiceApp):
                     coordination.work_queue,
                     data_store,
                     backends,
-                    worker_id=instance_id(f"training-check-{component.name}"),
+                    worker_id=instance_id(f"training-check-{component.facts.name}"),
                     local_artifact_dir=local_artifact_dir,
                 )
                 for component in components

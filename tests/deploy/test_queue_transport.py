@@ -12,7 +12,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.job_data import job_data_ref
-from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
 
 from reef.artifact import Artifact
 from reef.config.settings import ServiceSettings
@@ -208,7 +208,7 @@ def test_standalone_workers_receive_remote_queue_and_app_cleanup_closes_it(
 ) -> None:
     component = StubTrainingComponent()
     runtime = StubInferenceRuntime()
-    live = LiveObjects(runtime=runtime, training_component=component, training_facts=StubFacts(component))
+    live = LiveObjects(runtime=runtime, training_component=component, training_facts=component.facts)
     monkeypatch.setattr(services, "deployment_objects", lambda settings, environ, runs_training: live)
     workers: list[QueueWorker] = []
     monkeypatch.setattr(ServingWorker, "start", lambda worker: workers.append(worker))
@@ -284,7 +284,7 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
     monkeypatch.setattr(ServiceWorkers, "start", lambda self: None)
     monkeypatch.setattr(ServedModelsPublisher, "start", lambda self: None)
     component = StubTrainingComponent(tmp_path / "checkpoints")
-    facts = StubFacts(component)
+    facts = component.facts
     checked = []
     monkeypatch.setattr(component, "check_remote_artifact", checked.append)
     live = LiveObjects(training_component=component, training_facts=facts)
@@ -352,7 +352,7 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                     assert not control.queue.lock_queue.items(CHECKS_QUEUE)
                     job = TrainingJob(
                         "assembled-job",
-                        component.name,
+                        component.facts.name,
                         component.base_start,
                         job_data_ref(JobData("training-data")),
                         {},

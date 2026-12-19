@@ -848,7 +848,7 @@ class ScenarioCommitter:
             # A non-secret description of the jobs: their parameters, which control holds.
             parameters = trainer.pipeline.context.job_parameters
             backend_config = {"job_parameters": {kind: dict(values) for kind, values in parameters.items()}}
-        backend_name = None if job_loop is None else job_loop.component.name
+        backend_name = None if job_loop is None else job_loop.component.facts.name
         context = TrainingExperimentContext(
             scenario=self.name,
             recipe=observer.recipe,

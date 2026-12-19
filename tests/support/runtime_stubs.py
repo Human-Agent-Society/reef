@@ -52,14 +52,13 @@ class StubTrainingComponent(TrainingComponent):
     checkpoint, ``<checkpoint_root>/<n>``, that holds ``model.txt`` with the
     version name ``w<n>`` for the ``n``-th job. ``submitted`` lists the jobs
     in submission order and ``imported`` the snapshots given to
-    :meth:`import_start`. ``shares_scenarios`` is what the component reports
-    for :attr:`TrainingComponent.shares_scenarios`, and ``artifact_format`` for
-    :attr:`TrainingComponent.artifact_format` (full weights by default). Like
-    the Tinker component, it runs task jobs that carry a ``rollout`` object.
-    ``algorithm_backend`` is the key of the algorithm classes that its facts state
-    (``StubFacts``): ``slime`` by default. ``builtin_algorithms`` are the built-in names that its facts state: the
-    names of Slime's ``BUILTIN_ALGORITHMS`` by default, or None for a backend that checks each job's objective only
-    when it admits the job.
+    :meth:`import_start`. Like the Tinker component, it runs task jobs that carry a ``rollout`` object.
+
+    Its ``facts`` are a ``StubFacts`` of the component, made in the constructor from these arguments:
+    ``shares_scenarios``, ``artifact_format`` (full weights by default) and ``job_defaults`` are the facts' members.
+    ``algorithm_backend`` is the key of the algorithm classes that its facts state: ``slime`` by default.
+    ``builtin_algorithms`` are the built-in names that its facts state: the names of Slime's ``BUILTIN_ALGORITHMS``
+    by default, or None for a backend that checks each job's objective only when it admits the job.
     """
 
     def __init__(
@@ -86,21 +85,7 @@ class StubTrainingComponent(TrainingComponent):
         self.imported: list[Path] = []
         self.statuses: dict[str, JobStatus] = {}
         self.closed = False
-
-    @property
-    def name(self) -> str:
-        return self.backend_name
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return self.scenarios_shared
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return self.snapshot_format
-
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
-        return self.job_parameter_defaults
+        super().__init__(StubFacts(self))
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         if not isinstance(parameters.get("rollout"), Mapping):
@@ -110,6 +95,11 @@ class StubTrainingComponent(TrainingComponent):
         """The default start that the stub's facts write (``StubFacts``): an empty root, since a stub checkpoint is
         any directory. A subclass overrides it to start its scenarios from other files."""
         return DefaultStart(inputs={"model": self.backend_name})
+
+    def stub_parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
+        """The parameters schema that the stub's facts state (``StubFacts``): none. A subclass overrides it to
+        declare one."""
+        return None
 
     @property
     def base_start(self) -> str:
@@ -302,14 +292,17 @@ class StubInferenceRuntime(InferenceRuntime):
 
 
 class StubFacts(TrainingBackendFacts):
-    """The facts of the test component ``component``: each member answers from the component itself.
+    """The facts of the test component ``component``: each member answers from the settings of the component.
 
-    The data members are the component's when the value is made. ``job_defaults`` is the component's, as a
-    backend's facts and its component state the same defaults. ``default_start`` is
+    The data members are the component's constructor arguments, and ``start_files`` its ``start_files``, when the
+    value is made; ``concurrent_jobs`` is False. ``job_defaults`` are the component's ``job_defaults`` argument and
+    ``parameters_schema`` is ``component.stub_parameters_schema``. ``default_start`` is
     ``component.stub_default_start()``, ``check_root_start`` raises exactly when ``component.root_start`` raises,
-    and ``check_import_start`` exactly when ``component.import_start`` raises. A test gives the value to
-    ``LiveObjects.training_facts`` beside the component, as a deployment's assembly gives the facts of the
-    backend's configuration.
+    and ``check_import_start`` exactly when ``component.import_start`` raises. ``component_spec()`` is ``spec``.
+
+    The component makes one as its ``facts``. A test gives ``component.facts`` to ``LiveObjects.training_facts``
+    beside the component, as a deployment's assembly gives the facts of the backend's configuration, or makes
+    another value with a ``spec``.
     """
 
     def __init__(self, component: StubTrainingComponent, spec: ComponentSpec | None = None) -> None:
@@ -317,10 +310,10 @@ class StubFacts(TrainingBackendFacts):
             raise TypeError("StubFacts states the facts of a StubTrainingComponent")
         self.component = component
         self.spec = ComponentSpec() if spec is None else spec
-        self.name = component.name
-        self.artifact_format = component.artifact_format
-        self.shares_scenarios = component.shares_scenarios
-        self.concurrent_jobs = component.concurrent_jobs
+        self.name = component.backend_name
+        self.artifact_format = component.snapshot_format
+        self.shares_scenarios = component.scenarios_shared
+        self.concurrent_jobs = False
         self.algorithm_backend = component.algorithm_backend
         self.builtin_algorithms = component.builtin_algorithms
         self.start_files = component.start_files
@@ -337,10 +330,10 @@ class StubFacts(TrainingBackendFacts):
         return self.component.stub_default_start()
 
     def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
-        return self.component.parameters_schema(kind)
+        return self.component.stub_parameters_schema(kind)
 
     def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
-        return self.component.job_defaults(kind)
+        return self.component.job_parameter_defaults
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         self.component.root_start(root)
@@ -415,9 +408,7 @@ def live_objects(
     return LiveObjects(
         runtime=StubInferenceRuntime() if runtime is None else runtime,
         training_component=training_component,
-        training_facts=(
-            StubFacts(training_component) if isinstance(training_component, StubTrainingComponent) else None
-        ),
+        training_facts=(training_component.facts if isinstance(training_component, StubTrainingComponent) else None),
         data_store=data_store,
     )
 
@@ -425,7 +416,7 @@ def live_objects(
 def harness_live_objects(component: StubTrainingComponent, *, data_store: DataStore | None = None) -> LiveObjects:
     """The live objects of a test deployment that evolves a harness: ``component`` as the harness training
     component, and its facts (``StubFacts``). The deployment has no runtime."""
-    return LiveObjects(harness_component=component, harness_facts=StubFacts(component), data_store=data_store)
+    return LiveObjects(harness_component=component, harness_facts=component.facts, data_store=data_store)
 
 
 def job_sized_stages(

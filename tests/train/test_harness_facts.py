@@ -57,16 +57,8 @@ def test_the_facts_of_the_settings_answer_as_the_component_of_the_same_settings(
     component = HarnessTrainingComponent(settings, HarnessModels(None, adapter), executor=build_executor(None))
     try:
         assert component.facts == facts
-        assert (facts.name, facts.artifact_format, facts.shares_scenarios, facts.concurrent_jobs) == (
-            component.name,
-            component.artifact_format,
-            component.shares_scenarios,
-            component.concurrent_jobs,
-        )
         assert facts.default_start_inputs == facts.default_start().inputs
         assert facts.default_start().files == {}
-        for kind in ("trajectory", "task"):
-            assert facts.parameters_schema(kind) == component.parameters_schema(kind)
         roots = [
             tree_root(tmp_path / "pi-seed", dict(PI_SEED.files)),
             tree_root(tmp_path / "unknown", {"not-a-part/file.txt": "x\n"}),

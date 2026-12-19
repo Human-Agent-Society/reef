@@ -90,7 +90,6 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError, ReefError
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import SourceCounts, source_fields, utc_time
-from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import (
     ArchiveCheckPayload,
     ArtifactCheckPayload,
@@ -137,7 +136,6 @@ from reef.observability.base import (
     TrainingExperimentContext,
     TrainingExperimentEvent,
 )
-from reef.protocol.training import JobDataKind
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 from reef.storage.data.store import DataStore
 from reef.train.component import (
@@ -231,7 +229,7 @@ def resolved_job(
     else:
         start = component.root_start(ScenarioRoot(artifact, named.root))
     if SnapshotStart.from_text(start) is not None:
-        raise InternalError(f"the {component.name} training component made a start that names a snapshot")
+        raise InternalError(f"the {component.facts.name} training component made a start that names a snapshot")
     return replace(job, start=start)
 
 
@@ -399,8 +397,6 @@ class JobQueueComponent(TrainingComponent):
 
     Each member, with ``component`` the backend's component of the same settings:
 
-    - ``name``, ``artifact_format``, ``shares_scenarios``, ``concurrent_jobs``, ``parameters_schema`` and
-      ``job_defaults`` are the facts' members, which equal the component's.
     - ``start_files`` is ``facts.start_files``. ``root_start(root)`` raises as ``component.root_start(root)`` does
       (``facts.check_root_start`` of ``root`` with ``files`` set to ``start_files``, so only those files are made
       local). Otherwise it returns the name of the root snapshot, ``SnapshotStart(revision, root.source).to_text()``.
@@ -430,36 +426,11 @@ class JobQueueComponent(TrainingComponent):
     """
 
     def __init__(self, facts: TrainingBackendFacts, queue: WorkQueue, *, answer_seconds: float = 60.0) -> None:
-        if not isinstance(facts, TrainingBackendFacts):
-            raise TypeError(f"facts must be TrainingBackendFacts, got {type(facts).__name__}")
-        facts.check_data()
+        super().__init__(facts)
         if answer_seconds <= 0:
             raise ValueError("answer_seconds is positive")
-        self.facts = facts
         self.queue = queue
         self.answer_seconds = answer_seconds
-
-    @property
-    def name(self) -> str:
-        return self.facts.name
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return self.facts.artifact_format
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return self.facts.shares_scenarios
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return self.facts.concurrent_jobs
-
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
-        return self.facts.parameters_schema(kind)
-
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
-        return self.facts.job_defaults(kind)
 
     @property
     def start_files(self) -> tuple[str, ...] | None:
@@ -497,13 +468,13 @@ class JobQueueComponent(TrainingComponent):
         request waits in the queue while no training service runs. A scenario ID is deleted once, so the request
         has one ID for each scenario and component (``archive_item_id``), and a second call adds nothing. Control's
         cleanup reads its state (``DeletedScenarioCleanup``)."""
-        item_id = archive_item_id(scenario, self.name)
+        item_id = archive_item_id(scenario, self.facts.name)
         self.queue.append(
             CHECK_KIND_CONTRACT.new_work(
                 CHECKS_QUEUE,
                 item_id,
                 scenario,
-                check_kind(self.name),
+                check_kind(self.facts.name),
                 CheckPayload(ArchiveCheckPayload()),
                 serial_key=scenario_checks_key(scenario),
             )
@@ -515,7 +486,7 @@ class JobQueueComponent(TrainingComponent):
         result = CHECK_KIND_CONTRACT.result_of(item)
         if result is None:
             raise RuntimeError(
-                f"the {self.name} training service could not check {subject}, so nothing was decided about it: "
+                f"the {self.facts.name} training service could not check {subject}, so nothing was decided about it: "
                 f"{item.error}"
             )
         if result.refusal is not None:
@@ -524,7 +495,7 @@ class JobQueueComponent(TrainingComponent):
     def require_checked(self, job: TrainingJob) -> None:
         """Return when the training service accepted ``job``; raise as ``submit`` does otherwise."""
         item_id = f"job:{job.job_id}"
-        pending = JobCheckPendingError(f"the {self.name} training service has not checked job {job.job_id} yet")
+        pending = JobCheckPendingError(f"the {self.facts.name} training service has not checked job {job.job_id} yet")
         item = self.queue.read(CHECKS_QUEUE, item_id)
         if item is None:
             self.queue.append(
@@ -532,7 +503,7 @@ class JobQueueComponent(TrainingComponent):
                     CHECKS_QUEUE,
                     item_id,
                     job.scenario,
-                    check_kind(self.name),
+                    check_kind(self.facts.name),
                     CheckPayload(JobCheckPayload.of(job)),
                     serial_key=scenario_checks_key(job.scenario),
                 )
@@ -555,8 +526,8 @@ class JobQueueComponent(TrainingComponent):
             CHECK_KIND_CONTRACT.new_work(
                 CHECKS_QUEUE,
                 f"artifact:{uuid.uuid4().hex}",
-                f"training:{self.name}",
-                check_kind(self.name),
+                f"training:{self.facts.name}",
+                check_kind(self.facts.name),
                 CheckPayload(ArtifactCheckPayload(dict(names))),
             )
         )
@@ -565,7 +536,7 @@ class JobQueueComponent(TrainingComponent):
             if time.monotonic() >= deadline:
                 self.queue.cancel(CHECKS_QUEUE, item.id, "control stopped waiting")
                 raise ArtifactError(
-                    f"the {self.name} training service did not check the artifact within "
+                    f"the {self.facts.name} training service did not check the artifact within "
                     f"{self.answer_seconds:g} seconds; try again when it runs"
                 )
             time.sleep(0.05)
@@ -582,8 +553,8 @@ class JobQueueComponent(TrainingComponent):
         A job of a request that failed meanwhile, such as one that a client cancelled while control built the job's
         data, is cancelled as soon as it is in the queue. A cancel marks the request first and cancels its jobs
         second, so one of the two finds the job."""
-        if job.backend != self.name:
-            raise ValueError(f"the job is for {job.backend!r}, not the {self.name!r} training component")
+        if job.backend != self.facts.name:
+            raise ValueError(f"the job is for {job.backend!r}, not the {self.facts.name!r} training component")
         if self.queue.read(JOBS_QUEUE, job.job_id) is not None:
             return
         self.require_checked(job)
@@ -598,7 +569,7 @@ class JobQueueComponent(TrainingComponent):
             request = JobRequestSummary(job.request_id, text, parameters)
         payload = JobPayload.of(job, request, sources)
         self.queue.append(
-            JOB_KIND_CONTRACT.new_work(JOBS_QUEUE, job.job_id, job.scenario, job_kind(self.name), payload)
+            JOB_KIND_CONTRACT.new_work(JOBS_QUEUE, job.job_id, job.scenario, job_kind(self.facts.name), payload)
         )
         if job.request_id is not None:
             held = self.queue.read(TRAINING_REQUESTS_QUEUE, job.request_id)
@@ -717,7 +688,12 @@ class TrainingJobWorker(QueueWorker):
         if not isinstance(checks, ComponentChecks):
             raise TypeError(f"checks must be ComponentChecks, got {type(checks).__name__}")
         super().__init__(
-            queue, JOBS_QUEUE, [job_kind(component.name)], worker_id=worker_id, poll_seconds=poll_seconds, slots=slots
+            queue,
+            JOBS_QUEUE,
+            [job_kind(component.facts.name)],
+            worker_id=worker_id,
+            poll_seconds=poll_seconds,
+            slots=slots,
         )
         self.component = component
         self.run_scope = component.run_scope
@@ -831,7 +807,7 @@ class TrainingJobWorker(QueueWorker):
                         continue
                     if checkpoint.artifact_path is None:
                         raise InternalError(
-                            f"the {self.component.name} training component reported a checkpoint with no directory"
+                            f"the {self.component.facts.name} training component reported a checkpoint with no directory"
                         )
                     try:
                         self.checks.validate(job.scenario, job.component, Path(checkpoint.artifact_path))
@@ -991,7 +967,7 @@ class TrainingCheckWorker(QueueWorker):
         if isinstance(component, JobQueueComponent):
             raise TypeError("a check worker asks the component itself, not a jobs-queue component")
         super().__init__(
-            queue, CHECKS_QUEUE, [check_kind(component.name)], worker_id=worker_id, poll_seconds=poll_seconds
+            queue, CHECKS_QUEUE, [check_kind(component.facts.name)], worker_id=worker_id, poll_seconds=poll_seconds
         )
         self.component = component
         self.data_store = data_store

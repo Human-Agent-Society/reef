@@ -143,9 +143,9 @@ class LiveObjects:
                 continue
             if facts is None:
                 raise ValueError(f"a process that holds the {name} component holds the facts of its backend too")
-            if component.name != facts.name:
+            if component.facts.name != facts.name:
                 raise ValueError(
-                    f"the {name} component {component.name!r} and the facts of the backend {facts.name!r} are of "
+                    f"the {name} component {component.facts.name!r} and the facts of the backend {facts.name!r} are of "
                     "two backends"
                 )
         if self.data_store is not None and not isinstance(self.data_store, DataStore):
@@ -159,12 +159,12 @@ class LiveObjects:
         if (
             self.training_component is not None
             and self.harness_component is not None
-            and self.training_component.name == self.harness_component.name
+            and self.training_component.facts.name == self.harness_component.facts.name
         ):
-            raise ValueError(f"two job components are named {self.training_component.name!r}")
+            raise ValueError(f"two job components are named {self.training_component.facts.name!r}")
 
     def job_components(self) -> tuple[TrainingComponent, ...]:
-        """The components of the value, each under its own ``name``: the training component, then the harness
+        """The components of the value, each under its own name (``facts.name``): the training component, then the harness
         component, without the ones that are ``None``. In the service assembly's value they are the components that
         the process built; in a dispatcher's value they are the jobs queue's views."""
         return tuple(

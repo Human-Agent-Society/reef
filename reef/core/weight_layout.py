@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+
 from reef.core.plugins import ConfiguredPlugin
 
 #: ``"full"`` is a Hugging Face checkpoint of every model weight; ``"adapter"`` is a PEFT adapter directory.
@@ -33,7 +34,7 @@ class ArtifactFormat:
     positive LoRA rank, and ``adapter_target_modules`` the non-empty names of
     the modules it adapts in the serving engine's naming (``("all",)`` for
     every linear module); both are set exactly for ``"adapter"``. A training
-    component declares the value (``TrainingComponent.artifact_format``), and
+    backend's facts declare the value (``TrainingBackendFacts.artifact_format``), and
     the serving assembly reads it to configure the engines and to refuse a
     serving runtime that cannot load the snapshots.
     """

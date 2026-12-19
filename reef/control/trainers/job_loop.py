@@ -15,7 +15,7 @@ A job continues the trainer's training start unless its request names another st
 A job that continues the training start begins there and moves it to each checkpoint that it saves, so the next such
 job continues where it ended; the trainer runs one such job at a time. A job with its own start never moves the
 training start, and it runs beside the other jobs when the component allows it
-(``TrainingComponent.concurrent_jobs``).
+(``TrainingBackendFacts.concurrent_jobs``).
 """
 
 from __future__ import annotations
@@ -230,7 +230,7 @@ class JobLoop:
         (``state.finished_jobs``), the component, the start, the key of the data's rows, its request, and the
         parameters that the recipe and the request give.
 
-        The component's own defaults (``TrainingComponent.job_defaults``) are not in the hash, although ``submit``
+        The backend's own defaults (``TrainingBackendFacts.job_defaults``) are not in the hash, although ``submit``
         sends them with the job: a change of the deployment's defaults must not make a resubmission a second job.
 
         Two jobs of one trainer never share an ID, even with the same data from the same start: their ordinals
@@ -251,13 +251,13 @@ class JobLoop:
             "samples": job_data_key(data) if directory is None else directory.key,
             "request": data.request_to_dict(),
         }
-        return job_id_for(self.component.name, start, identity, parameters)
+        return job_id_for(self.component.facts.name, start, identity, parameters)
 
     def accepts_job(self, state: JobLoopState, *, continues: bool) -> bool:
         """Whether ``submit`` takes one more job now; ``continues`` is whether the job continues the training start.
         Such jobs run one at a time, since each begins where the one before ended. So does every job of a component
-        without ``TrainingComponent.concurrent_jobs``."""
-        if not self.component.concurrent_jobs:
+        without ``TrainingBackendFacts.concurrent_jobs``."""
+        if not self.component.facts.concurrent_jobs:
             return not state.jobs
         return not continues or state.continuing_job is None
 
@@ -279,7 +279,7 @@ class JobLoop:
         ``job_id``. ``parameters``
         is the mapping that the pipeline's jobs class gives for
         ``data``, which encodes as JSON; the job trains with the component's own defaults of the data's kind under
-        them (``TrainingComponent.job_defaults``), which ``job_id`` does not hash. The loop writes ``data`` as the job's data directory first, or takes
+        them (``TrainingBackendFacts.job_defaults``), which ``job_id`` does not hash. The loop writes ``data`` as the job's data directory first, or takes
         ``directory``, the one that the pipeline wrote in batches for data that holds no sample. The directory
         holds no request: the job keeps only its ID (``TrainingJob.request_id``). ``train_from_artifact_id`` is the
         artifact of the training start, for the job listing of a job that continues it, or None. Raise ``ValueError``
@@ -294,14 +294,16 @@ class JobLoop:
             raise ValueError("an isolated job must start from the artifact its request named")
         if not self.accepts_job(state, continues=train_from is None):
             raise ValueError("the trainer runs one such job at a time")
-        backend = self.component.name
+        backend = self.component.facts.name
         start = state.start if start is None else start
         job_id = self.job_id(state, start, data, parameters, directory)
         running = RunningJob(job_id, start, train_from=train_from, isolated=request is not None and request.isolated)
         kind = data.sample_kind
         # The component's own defaults go under the job's parameters here, after the ID. Data with no sample, such
         # as a harness step, has no kind and takes none.
-        job_parameters = parameters if kind is None else deep_merge(self.component.job_defaults(kind), parameters)
+        job_parameters = (
+            parameters if kind is None else deep_merge(self.component.facts.job_defaults(kind), parameters)
+        )
         job = self.waiting_job
         if job is None or job.job_id != job_id:
             job = TrainingJob(
@@ -331,7 +333,9 @@ class JobLoop:
         try:
             return self.component.status(job_id)
         except KeyError:
-            return JobStatus(job_id, "failed", error=f"training component {self.component.name!r} has no such job")
+            return JobStatus(
+                job_id, "failed", error=f"training component {self.component.facts.name!r} has no such job"
+            )
 
     def poll(self, state: JobLoopState) -> JobCommit | None:
         """The next commit about a running job of ``state``, or ``None`` while every job runs with nothing new.
@@ -376,7 +380,7 @@ class JobLoop:
             **dict(checkpoint.metrics),
             TRAINING_JOB_KEY: {
                 "job_id": job.job_id,
-                "backend": self.component.name,
+                "backend": self.component.facts.name,
                 "event": "checkpoint",
                 "step": checkpoint.step,
             },
@@ -402,7 +406,7 @@ class JobLoop:
         """
         if status.state == "running":
             raise ValueError("a running job has not ended")
-        outcome = JobOutcome(job.job_id, self.component.name, status.state, status.metrics, status.error)
+        outcome = JobOutcome(job.job_id, self.component.facts.name, status.state, status.metrics, status.error)
         ended = JobLoopState(
             state.start,
             tuple(running for running in state.jobs if running is not job),

@@ -68,10 +68,8 @@ from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.sources import model_directory
 from reef.core.job_data import TaskSample
 from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, rendered_job_data
-from reef.core.weight_layout import ArtifactFormat
 from reef.execution.executor import resolve
 from reef.execution.executor.arguments import native_arguments, normalize_native_options
-from reef.storage.data.job_data import JobDataKind
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import SavedCheckpoint, ScenarioRoot, TrainingJob
 from reef.train.learning_rate import (
@@ -89,7 +87,7 @@ from reef.train.slime_backend.checkpoints import (
 )
 from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings, save_root
-from reef.train.slime_backend.facts import SLIME_COMPONENT, SlimeFacts, option_values
+from reef.train.slime_backend.facts import SlimeFacts, option_values
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import (
@@ -237,9 +235,12 @@ class SlimeJobs(LocalJobComponent):
     two subclasses, over the same directories. A subclass says which starts a job may continue,
     ``check_start``, and with which arguments workers train a job's loss family and algorithm options,
     ``loss_family_args``.
-    ``facts`` are the ``SlimeFacts`` of ``args``: the artifact format, the default start's inputs, the parameters schema and the root start check are its answers.
-    The name is ``SLIME_COMPONENT``, as the facts' is; a driver reads it before it reads any LoRA argument.
+    ``facts`` are the ``SlimeFacts`` of ``args``, made with the component: the name, the artifact format (full
+    weights, or with LoRA the PEFT adapter of the workers' rank), the default start's inputs and the root start
+    check are its answers.
     """
+
+    facts: SlimeFacts
 
     def __init__(self, args: SlimeArguments, *, lora: bool) -> None:
         self.args = args
@@ -251,7 +252,7 @@ class SlimeJobs(LocalJobComponent):
         self.base_start_dir = self.starts_root / BASE_START
         if not (self.base_start_dir / START_STATE).exists():
             SlimeStart(None, None, {}, None).write(self.base_start_dir)
-        super().__init__(root / JOBS_DIRECTORY)
+        super().__init__(SlimeFacts.from_parsed(args, lora=lora), root / JOBS_DIRECTORY)
 
     @staticmethod
     def root_of(args: SlimeArguments) -> Path:
@@ -271,11 +272,6 @@ class SlimeJobs(LocalJobComponent):
         ``ValueError``: the family or the options cannot run with the deployment's arguments.
         """
 
-    @property
-    def facts(self) -> SlimeFacts:
-        """The facts of the arguments that the workers started with."""
-        return SlimeFacts.from_parsed(self.args, lora=self.lora)
-
     def check_start_root(self, job: TrainingJob) -> None:
         """Raise ``ValueError`` unless the start of ``job`` is in this save root's starts."""
         if Path(job.start).parent != self.starts_root:
@@ -283,15 +279,6 @@ class SlimeJobs(LocalJobComponent):
                 f"the start {job.start} is not in {self.starts_root}: the workers train only from the checkpoints "
                 "of their own save root"
             )
-
-    @property
-    def name(self) -> str:
-        return SLIME_COMPONENT
-
-    @property
-    def artifact_format(self) -> ArtifactFormat:
-        """Full weights (the rollout's Hugging Face export), or with LoRA the PEFT adapter of the workers' rank."""
-        return self.facts.artifact_format
 
     @property
     def base_start(self) -> str:
@@ -325,9 +312,6 @@ class SlimeJobs(LocalJobComponent):
         """
         self.facts.check_import_start(artifact_dir)
         return published_start(artifact_dir)
-
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
-        return self.facts.parameters_schema(kind)
 
     def job_parameters(self, parameters: Mapping[str, Any]) -> SlimeJobParameters:
         """``parameters`` as a value. ``ValueError``: a parameter is unknown or malformed, the objective does not
@@ -1054,11 +1038,6 @@ class SlimeTrainingComponent(SlimeJobs):
                 "the --megatron-lora-* options with their full names"
             )
         super().__init__(args, lora=lora)
-
-    @property
-    def shares_scenarios(self) -> bool:
-        """True: each scenario trains in a save root of its own (``SlimeFacts.shares_scenarios``)."""
-        return self.facts.shares_scenarios
 
     def check_start(self, job: TrainingJob, parameters: SlimeJobParameters) -> None:
         """A job's driver loads the checkpoint that the job continues: any rollout whose Megatron checkpoint

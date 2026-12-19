@@ -83,21 +83,13 @@ class StepComponent(LocalJobComponent):
     ``{"invalid": true}`` is refused."""
 
     def __init__(self, jobs_root: Path) -> None:
-        super().__init__(jobs_root)
+        super().__init__(StepFacts(), jobs_root)
         self.closed_count = 0
         self.checked: list[str] = []
         #: What ``job_progress`` reports for each job.
         self.progress: dict[str, Mapping[str, Any]] = {}
         self.archived: list[str] = []
         self.start_jobs()
-
-    @property
-    def name(self) -> str:
-        return "steps"
-
-    @property
-    def artifact_format(self) -> ArtifactFormat:
-        return ArtifactFormat("full")
 
     def root_start(self, root: ScenarioRoot) -> str:
         return "steps:base"
@@ -237,7 +229,7 @@ def test_a_queued_job_keeps_its_component_and_previous_job():
 def test_a_queued_job_runs_on_the_worker_and_reports_its_checkpoints_through_the_queue(worked):
     queue, component, worker = worked
     view = JobQueueComponent(StepFacts(), queue)
-    assert (view.name, view.artifact_format) == ("steps", ArtifactFormat("full"))
+    assert (view.facts.name, view.facts.artifact_format) == ("steps", ArtifactFormat("full"))
 
     submit(view, job("j1"))
     view.submit(job("j1"))  # a second submit of one ID does nothing
@@ -1133,8 +1125,8 @@ def test_a_queue_component_serves_the_parameters_schema_of_its_facts(tmp_path):
             return {"title": kind}
 
     queue = memory_coordination().work_queue
-    assert JobQueueComponent(Declaring(), queue).parameters_schema("task") == {"title": "task"}
-    assert JobQueueComponent(StepFacts(), queue).parameters_schema("task") is None
+    assert JobQueueComponent(Declaring(), queue).facts.parameters_schema("task") == {"title": "task"}
+    assert JobQueueComponent(StepFacts(), queue).facts.parameters_schema("task") is None
 
 
 @pytest.mark.unit

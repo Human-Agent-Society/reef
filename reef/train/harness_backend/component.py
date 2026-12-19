@@ -55,7 +55,6 @@ from reef.core.evaluation import (
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
 from reef.core.training_request import request_from_parameters
 from reef.core.values import JsonValue
-from reef.core.weight_layout import ArtifactFormat
 from reef.evaluation.harness import (
     POLICY_CLASSES,
     ComparePolicy,
@@ -80,7 +79,6 @@ from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.vendor_install import AdapterProgram
 from reef.harness.tree import HarnessTree
-from reef.storage.data.job_data import JobDataKind
 from reef.storage.durable_files import read_json, write_json
 from reef.train.backend import ArtifactTextFiles
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob
@@ -159,12 +157,12 @@ class HarnessTrainingComponent(LocalJobComponent):
     Values: ``settings`` is the deployment's ``harness`` section, and ``models`` its models. ``executor`` runs the
     runs, not yet bound to the adapter's program. ``agent`` is ``harness.agent`` read, ``None`` when no coding agent
     runs; a job whose method ``runs_agent`` needs one unless the method ``runs_without_agent``. ``worker_executor``
-    places the run workers (``execution.evolution``). ``facts`` are the ``HarnessFacts`` of ``settings``: the name,
-    the artifact format, the sharing of scenarios and the tree checks are its answers. ``descriptor`` is
+    places the run workers (``execution.evolution``). ``facts`` are the ``HarnessFacts`` of ``settings``; the
+    component answers the tree checks from them. ``descriptor`` is
     ``facts.descriptor``, the adapter that ``settings.adapter`` names. The component's root is
     ``settings.training_dir()``: it holds ``jobs/``, one directory per job (``LocalJobComponent``), and ``starts/``,
-    the trees that ``import_start`` took. A job's weights never exist: its snapshots are trees, so
-    ``artifact_format`` is ``None``. A job depends only on its start, data and parameters, and on the state of its
+    the trees that ``import_start`` took. A job's weights never exist: its snapshots are trees, so the
+    facts' ``artifact_format`` is ``None``. A job depends only on its start, data and parameters, and on the state of its
     scenario component, which this component keeps per scenario; so scenarios share it. ``status`` of a job that
     raised carries the job's metrics and error.
 
@@ -175,6 +173,8 @@ class HarnessTrainingComponent(LocalJobComponent):
     ``reef.deploy.server.startup.with_harness_components``); the dispatcher queues its jobs, and the training service
     runs them.
     """
+
+    facts: HarnessFacts
 
     def __init__(
         self,
@@ -187,13 +187,12 @@ class HarnessTrainingComponent(LocalJobComponent):
     ) -> None:
         facts = HarnessFacts.from_settings(settings)
         root = settings.training_dir()
-        super().__init__(root / "jobs")
+        super().__init__(facts, root / "jobs")
         self.settings = settings
         self.models = models
         self.executor = executor
         self.agent = agent
         self.worker_executor = worker_executor or ExecutorSettings()
-        self.facts = facts
         self.descriptor = facts.descriptor
         self.starts_root = root / "starts"
         #: The objects of each job settings that a job named, by ``HarnessJobSettings.key``.
@@ -323,25 +322,6 @@ class HarnessTrainingComponent(LocalJobComponent):
     def objects_of(self, job: TrainingJob) -> JobObjects:
         """The objects of ``job``'s ``harness`` parameter (``job_objects``); ``ValueError`` without a usable one."""
         return self.job_objects(HarnessJobSettings.from_json(job.parameters.get("harness")))
-
-    @property
-    def name(self) -> str:
-        return self.facts.name
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return self.facts.artifact_format
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return self.facts.shares_scenarios
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return self.facts.concurrent_jobs
-
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
-        return self.facts.parameters_schema(kind)
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Accept: an offline job runs the head tree on its train tasks."""

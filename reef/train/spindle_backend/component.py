@@ -102,7 +102,7 @@ class SpindleFullTrainingComponent(TinkerJobComponent):
                 raise ValueError(f"{revision.uri} holds no full weights: config.json and safetensors")
         elif names["files"] != self.base_files_id():
             raise ValueError(
-                f"the {self.name} training component trains only its base {self._revision.uri}: an import of full "
+                f"the {self.facts.name} training component trains only its base {self._revision.uri}: an import of full "
                 "weights holds the base's files, or a manifest of a full-parameter checkpoint of it"
             )
 
