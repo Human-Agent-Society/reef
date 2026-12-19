@@ -75,3 +75,27 @@ def test_run_train_tasks_stops_launching_new_task_batches_after_deadline(monkeyp
     # Only the first task batch (2 rollouts) ran; the remaining 2 tasks were skipped after the deadline expired.
     assert batch_calls == [2]
     assert [task for task, _ in result.scores.tasks] == ["t0"]
+
+
+def test_tinker_parameters_schema_advertises_step_deadline_seconds() -> None:
+    import jsonschema
+
+    from reef.train.tinker_backend.parameters import tinker_parameters_schema
+
+    schema = tinker_parameters_schema("task")
+    jsonschema.validate(
+        {"objective": "grpo", "rollout": {"rollouts_per_task": 2, "step_deadline_seconds": 5.0}},
+        schema,
+    )
+    jsonschema.validate(
+        {"objective": "grpo", "rollout": {"rollouts_per_task": 2, "step_deadline_seconds": None}},
+        schema,
+    )
+    try:
+        jsonschema.validate(
+            {"objective": "grpo", "rollout": {"rollouts_per_task": 2, "step_deadline_seconds": 0}},
+            schema,
+        )
+        raise AssertionError("expected ValidationError for step_deadline_seconds=0")
+    except jsonschema.ValidationError:
+        pass

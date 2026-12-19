@@ -158,6 +158,11 @@ def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
                 "exclusiveMaximum": 1,
                 "description": "The largest fraction of the job's rollouts that may fail; null sets no limit.",
             },
+            "step_deadline_seconds": {
+                "type": ["number", "null"],
+                "exclusiveMinimum": 0,
+                "description": "Maximum seconds allowed for a single Harbor rollout step; null sets no limit.",
+            },
         },
     }
     return {
