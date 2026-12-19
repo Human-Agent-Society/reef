@@ -567,3 +567,45 @@ def test_preflight_refuses_a_storage_that_cannot_hold_the_next_checkpoint(tmp_pa
     args = slime_args(tmp_path, save_hf=storage.hf_template, save=str(storage.megatron_root))
     with pytest.raises(RuntimeError, match=r"checkpoint storage preflight blocked Slime's start: .*operator-copy"):
         prepare_checkpoint_storage(args, RetentionSettings())
+
+
+@pytest.mark.unit
+def test_interrupted_megatron_iteration_past_tracker_is_removed_on_start(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    storage = _storage(tmp_path, cap=500)
+    _complete(storage, 0)
+    partial_megatron = storage.megatron_root / "iter_0000001"
+    partial_hf = Path(storage.hf_template.format(rollout_id=1))
+    _write_bytes(partial_megatron, 50)
+    _write_bytes(partial_hf, 20)
+
+    with caplog.at_level("WARNING"):
+        plan = _storage(tmp_path, cap=500).validate_capacity(active_rollouts=set())
+
+    assert not plan["blocked"], plan
+    assert not partial_megatron.exists()
+    assert not partial_hf.exists()
+    assert "removing interrupted Megatron checkpoint" in caplog.text
+
+
+@pytest.mark.unit
+def test_unended_job_pair_is_reclaimed_and_tracker_reset_when_loading_older_rollout(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    storage = _storage(tmp_path, cap=500)
+    _complete(storage, 0)
+    _complete(storage, 1)
+    assert (storage.megatron_root / "latest_checkpointed_iteration.txt").read_text(encoding="utf-8").strip() == "1"
+
+    # Cap fits one pair (100) plus the reservation (100), not two pairs (200) + reservation (100).
+    constrained = _storage(tmp_path, cap=250)
+    with caplog.at_level("WARNING"), constrained.admit(rollout_id=1, active_rollouts={0}) as plan:
+        assert not plan["blocked"], plan
+        assert not constrained._record_path(1).exists()
+        assert not any(path.exists() for path in constrained.pair_paths(1))
+        assert (constrained.megatron_root / "latest_checkpointed_iteration.txt").read_text(
+            encoding="utf-8"
+        ).strip() == "0"
+    assert "unended job" in caplog.text
+    assert "resetting" in caplog.text

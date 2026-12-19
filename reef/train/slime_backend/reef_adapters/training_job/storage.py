@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import logging
 import math
 import os
 import re
@@ -32,6 +33,8 @@ class CheckpointStorageError(InternalError, RuntimeError):
 MEGATRON_TRACKER = "latest_checkpointed_iteration.txt"
 #: Where the storage keeps a record of each saved rollout, under its checkpoint root.
 RECORDS_DIRECTORY = Path(".reef-retention", "records")
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -222,8 +225,9 @@ class CheckpointStorage:
 
     def validate_capacity(self, *, active_rollouts: set[int] | None = None) -> dict[str, Any]:
         with self._locked():
-            inventory = self._reconcile()
-            plan = self._plan(active_rollouts or set(), inventory)
+            active = active_rollouts or set()
+            inventory = self._reclaim_unended_pairs(self._reconcile(), active)
+            plan = self._plan(active, inventory)
             if int(plan["reservation_bytes"]) <= 0:
                 raise ValueError("cannot estimate one paired checkpoint from source or completed checkpoints")
             return plan
@@ -250,7 +254,7 @@ class CheckpointStorage:
         # cannot consume this reservation.
         with self._locked():
             active = active_rollouts or set()
-            inventory = self._reconcile()
+            inventory = self._reclaim_unended_pairs(self._reconcile(), active)
             if any(path.exists() or path.is_symlink() for path in self.asset_paths(rollout_id)):
                 raise CheckpointStorageError(f"checkpoint pair target already exists for rollout {rollout_id}")
             plan = self._plan(active, inventory)
@@ -379,7 +383,88 @@ class CheckpointStorage:
         for record in records:
             if record["status"] == "DELETING":
                 self._finish_delete(record)
-        return [record for record in records if record["status"] == "COMPLETE"], []
+        complete = [record for record in records if record["status"] == "COMPLETE"]
+        self._reclaim_interrupted_partials(complete)
+        return complete, []
+
+    def _reclaim_interrupted_partials(self, complete: list[dict[str, Any]]) -> None:
+        """Remove unowned ``iter_XXXXXXX`` directories past Megatron's tracker left by an interrupted save."""
+        known = {path for record in complete for path in self.asset_paths(int(record["rollout_id"]))}
+        roots = [self.megatron_root] + ([self.critic_root] if self.critic_root is not None else [])
+        for root in roots:
+            if not root.exists():
+                continue
+            tracker = latest_megatron_iteration(root)
+            for entry in sorted(root.iterdir()):
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                match = re.fullmatch(r"iter_(\d{7})", entry.name)
+                if match is None or entry in known:
+                    continue
+                iteration = int(match.group(1))
+                if tracker is not None and iteration <= tracker:
+                    continue
+                logger.warning(
+                    "removing interrupted Megatron checkpoint %s (no COMPLETE record; tracker=%s)",
+                    entry,
+                    tracker,
+                )
+                shutil.rmtree(entry)
+                fsync_dir(root)
+                hf_path = Path(self.hf_template.format(rollout_id=iteration))
+                if not hf_path.is_symlink() and hf_path.is_dir() and hf_path not in known:
+                    logger.warning("removing interrupted HF checkpoint %s (no COMPLETE record)", hf_path)
+                    shutil.rmtree(hf_path)
+                    fsync_dir(hf_path.parent)
+
+    def _reclaim_unended_pairs(self, inventory: Inventory, active_rollouts: set[int]) -> Inventory:
+        """Reclaim checkpoint pairs newer than ``active_rollouts`` from a job killed before its end commit."""
+        if not active_rollouts:
+            return inventory
+        records, errors = inventory
+        if errors:
+            return inventory
+        loaded = max(active_rollouts)
+        unended = [record for record in records if int(record["rollout_id"]) > loaded]
+        if not unended:
+            return inventory
+        kept = [record for record in records if int(record["rollout_id"]) <= loaded]
+        for record in unended:
+            logger.warning(
+                "removing checkpoint pair for rollout %s from an unended job (loaded rollout %s)",
+                record["rollout_id"],
+                loaded,
+            )
+            self._delete(record)
+        self._reset_trackers(loaded)
+        return kept, errors
+
+    def _reset_trackers(self, loaded: int) -> None:
+        """Reset Megatron tracker files that point past ``loaded`` back to the latest retained rollout ``<= loaded``."""
+        roots = [self.megatron_root] + ([self.critic_root] if self.critic_root is not None else [])
+        for root in roots:
+            if not root.exists():
+                continue
+            tracker_value = latest_megatron_iteration(root)
+            if tracker_value is None or tracker_value <= loaded:
+                continue
+            retained = [
+                int(match.group(1))
+                for entry in root.iterdir()
+                if not entry.is_symlink()
+                and entry.is_dir()
+                and (match := re.fullmatch(r"iter_(\d{7})", entry.name)) is not None
+                and int(match.group(1)) <= loaded
+            ]
+            tracker_path = root / MEGATRON_TRACKER
+            if retained:
+                target = max(retained)
+                logger.warning("resetting %s from %s to %s", tracker_path, tracker_value, target)
+                tracker_path.write_text(f"{target}\n", encoding="utf-8")
+            else:
+                logger.warning("removing stale %s pointing to %s", tracker_path, tracker_value)
+                tracker_path.unlink(missing_ok=True)
+            fsync_dir(root)
 
     def _finish_delete(self, record: Mapping[str, Any]) -> None:
         self._validate_record(record, deleting=True)
