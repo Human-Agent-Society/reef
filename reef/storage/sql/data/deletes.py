@@ -217,7 +217,11 @@ class ItemDeletes:
                 for item_id, row in self.deleted_rows(connection, owner, wanted).items()
             } != metadata:
                 raise ItemConflictError("a deleted item changed while it was being restored; try again")
-            taken = [item_id for batch in batches(wanted) for item_id in self.database.rows(connection, owner, batch)]
+            taken = [
+                item_id
+                for batch in batches(wanted)
+                for item_id in self.database.rows(connection, owner, batch, content=False)
+            ]
             if taken:
                 raise ItemConflictError(f"{owner!r} stores an item {taken[0]!r}, so its deleted item cannot come back")
             names = [column.name for column in items.columns]

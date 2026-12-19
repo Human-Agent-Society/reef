@@ -167,19 +167,31 @@ class SQLDataDatabase(ABC):
         return TrajectoryNodes(ScopedTable(self.nodes_table, {"owner": owner}), self.partition(owner))
 
     def rows(
-        self, connection: Connection, owner: str, item_ids: Sequence[str], *, lock: bool = False
+        self,
+        connection: Connection,
+        owner: str,
+        item_ids: Sequence[str],
+        *,
+        lock: bool = False,
+        content: bool = True,
     ) -> dict[str, RowMapping]:
         """The rows of ``item_ids`` by item ID. With ``lock``, the transaction holds them until it ends, in item ID
-        order, so that two transactions that lock the same rows do not deadlock.
+        order, so that two transactions that lock the same rows do not deadlock. With ``content=False``, select only
+        the metadata columns used by ``stored_items(..., content=False)`` and existence checks.
 
         The IDs go to the database in lists of at most ``IN_LIST_SIZE``, so the number of IDs has no limit of one
         statement's variables. On a database with row locks, the IDs go as one array in one statement instead:
         the statement takes one variable for the whole list, and only one statement locks every row in the
         database's own order of the IDs."""
         items = self.items_table
+        columns = (
+            (items,)
+            if content
+            else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
+        )
         if lock and connection.dialect.name != "sqlite":
             statement = (
-                select(items)
+                select(*columns)
                 .where(
                     items.c.owner == owner,
                     items.c.item_id == any_(bindparam("lock_item_ids", type_=ARRAY(Text), value=list(item_ids))),
@@ -190,7 +202,7 @@ class SQLDataDatabase(ABC):
             return {row["item_id"]: row for row in connection.execute(statement).mappings()}
         found: dict[str, RowMapping] = {}
         for ids in batches(item_ids):
-            statement = select(items).where(items.c.owner == owner, items.c.item_id.in_(ids))
+            statement = select(*columns).where(items.c.owner == owner, items.c.item_id.in_(ids))
             if lock:
                 statement = statement.order_by(items.c.item_id).with_for_update()
             found.update((row["item_id"], row) for row in connection.execute(statement).mappings())
