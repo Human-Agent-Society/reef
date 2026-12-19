@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +82,37 @@ def query_int(request: web.Request, name: str, default: int) -> int:
 def download_seconds(request: web.Request) -> int:
     """The life of a signed download URL that ``request`` asks for: ``expires_in`` seconds, one hour by default."""
     return query_int(request, "expires_in", 3600)
+
+
+async def _run_with_tempdir(work: tempfile.TemporaryDirectory[str], fn: Callable[[], object]) -> object:
+    """Run ``fn`` in a worker thread while coordinating ``work.cleanup()`` against cancellation.
+
+    If cancellation arrives before the worker starts, the handler aborts it and removes ``work``.
+    Once the worker starts, the worker owns cleanup in its ``finally`` block.
+    """
+    lock = threading.Lock()
+    state = {"started": False, "aborted": False}
+
+    def runner() -> object:
+        with lock:
+            if state["aborted"]:
+                return None
+            state["started"] = True
+        try:
+            return fn()
+        finally:
+            work.cleanup()
+
+    try:
+        return await asyncio.to_thread(runner)
+    except BaseException:
+        with lock:
+            should_cleanup = not state["started"]
+            if should_cleanup:
+                state["aborted"] = True
+        if should_cleanup:
+            work.cleanup()
+        raise
 
 
 async def write_body_file(request: web.Request, path: Path, max_bytes: int) -> None:
@@ -182,10 +215,16 @@ def register_data_routes(
                 " Content-Type application/json"
             )
         metadata = parsed_metadata(request.query.get("metadata"))
-        with tempfile.TemporaryDirectory(prefix="reef-task-archive-") as work:
-            archive = Path(work) / "tasks.tar.gz"
+        work = tempfile.TemporaryDirectory(prefix="reef-task-archive-")
+        handed_off = False
+        try:
+            archive = Path(work.name) / "tasks.tar.gz"
             await write_body_file(request, archive, max_task_archive_bytes)
-            receipt = await asyncio.to_thread(create_task_items, data, owner, archive, metadata)
+            handed_off = True
+            receipt = await _run_with_tempdir(work, lambda: create_task_items(data, owner, archive, metadata))
+        finally:
+            if not handed_off:
+                work.cleanup()
         return web.json_response(receipt, status=201)
 
     async def replace_task(request: web.Request) -> web.Response:
@@ -200,10 +239,16 @@ def register_data_routes(
                 text="a task's files come as a tar.gz archive with Content-Type application/gzip, or as a reference"
                 " with Content-Type application/json"
             )
-        with tempfile.TemporaryDirectory(prefix="reef-task-archive-") as work:
-            archive = Path(work) / "task.tar.gz"
+        work = tempfile.TemporaryDirectory(prefix="reef-task-archive-")
+        handed_off = False
+        try:
+            archive = Path(work.name) / "task.tar.gz"
             await write_body_file(request, archive, max_task_archive_bytes)
-            receipt = await asyncio.to_thread(replace_task_item, data, owner, item_id, archive)
+            handed_off = True
+            receipt = await _run_with_tempdir(work, lambda: replace_task_item(data, owner, item_id, archive))
+        finally:
+            if not handed_off:
+                work.cleanup()
         return web.json_response(receipt)
 
     async def query(request: web.Request) -> web.Response:
