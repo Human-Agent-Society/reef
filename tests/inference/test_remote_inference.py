@@ -35,7 +35,7 @@ from reef.inference.engine_groups import AdapterGroupsRuntime, EngineGroupsRunti
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import ProviderRequestHeaders
-from reef.inference.registry import RuntimeRegistry, runtime_factory_for
+from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.inference.remote import server as server_module
 from reef.inference.remote.config import (
     DEFAULT_ENGINE_GROUP,
@@ -1566,7 +1566,7 @@ def test_runtime_refuses_invalid_settings_before_it_starts_engines(component, va
 
 
 def test_factory_is_registered_for_the_remote_serving_kind():
-    assert isinstance(runtime_factory_for("remote_serving"), RemoteServingRuntimeFactory)
+    assert isinstance(RuntimeFactory.named("remote_serving"), RemoteServingRuntimeFactory)
 
 
 def test_adapter_runtime_starts_the_engines_and_loads_each_published_adapter_through_the_component(

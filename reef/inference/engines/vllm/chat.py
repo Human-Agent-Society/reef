@@ -21,7 +21,7 @@ from reef.inference.chat import (
     normalize_finish_reason,
     positive_max_tokens,
 )
-from reef.inference.http import RequestHeadersFactory
+from reef.inference.http import UpstreamRequestHeaders
 
 VLLM_GENERATE_PATH = "/inference/v1/generate"
 #: vLLM renders logprob tokens as ``token_id:N`` on this route.
@@ -209,7 +209,7 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         force_reasoning: bool | None = None,
         chat_template_kwargs: Mapping[str, Any] | None = None,
         client: NativeGenerateClient | None = None,
-        request_headers: RequestHeadersFactory | None = None,
+        request_headers: UpstreamRequestHeaders | None = None,
     ) -> None:
         super().__init__(
             upstream_url,

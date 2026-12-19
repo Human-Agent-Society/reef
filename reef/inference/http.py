@@ -143,7 +143,7 @@ def upstream_limit(status: int, body: str, *, retry_after: float | None) -> Upst
 # -- Request headers ----------------------------------------------------------
 
 
-class RequestHeadersFactory(ABC):
+class UpstreamRequestHeaders(ABC):
     """Produce request headers for one artifact-bound upstream call."""
 
     @abstractmethod
@@ -172,14 +172,14 @@ def artifact_identity_headers(artifact: InferenceArtifact) -> dict[str, str]:
     return headers
 
 
-class ArtifactRequestHeaders(RequestHeadersFactory):
+class ArtifactRequestHeaders(UpstreamRequestHeaders):
     """Attach the selected Reef artifact identity."""
 
     def headers(self, artifact: InferenceArtifact, path: str) -> Mapping[str, str]:
         return artifact_identity_headers(artifact)
 
 
-class ProviderRequestHeaders(RequestHeadersFactory):
+class ProviderRequestHeaders(UpstreamRequestHeaders):
     """Attach artifact identity and provider authentication.
 
     Values: the object holds ``api_key``, a non-empty provider credential.
@@ -201,7 +201,7 @@ class ProviderRequestHeaders(RequestHeadersFactory):
         return provider_headers(path, self._api_key)
 
 
-def provider_request_headers(api_key: str) -> RequestHeadersFactory:
+def provider_request_headers(api_key: str) -> UpstreamRequestHeaders:
     """Build provider-native authentication with Reef artifact identity."""
     return ProviderRequestHeaders(api_key)
 
@@ -212,7 +212,7 @@ def provider_request_headers(api_key: str) -> RequestHeadersFactory:
 class HttpInferenceHandler(InferenceHandler):
     """POST native inference requests to an HTTP provider.
 
-    RequestHeadersFactory implementations provide artifact identity, provider
+    UpstreamRequestHeaders implementations provide artifact identity, provider
     authentication, or deployment-specific headers.
 
     ``inference`` returns the provider's JSON object. A provider status of 400 or more raises
@@ -235,7 +235,7 @@ class HttpInferenceHandler(InferenceHandler):
         self,
         upstream_url: str,
         *,
-        request_headers: RequestHeadersFactory | None = None,
+        request_headers: UpstreamRequestHeaders | None = None,
         timeout_s: float = 300.0,
         error_label: str = "inference upstream",
     ) -> None:
@@ -562,7 +562,7 @@ __all__ = [
     "InferenceProxyRuntimeFactory",
     "InferenceProxySettings",
     "ProviderRequestHeaders",
-    "RequestHeadersFactory",
+    "UpstreamRequestHeaders",
     "artifact_identity_headers",
     "provider_request_headers",
     "resolve_proxy_runtime",

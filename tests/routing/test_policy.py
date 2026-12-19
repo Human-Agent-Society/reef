@@ -40,7 +40,7 @@ import reef.routing.manifest as routing_module
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import CONTROL_APPLICATION, REQUEST_HANDLING_KEY, RoutingPublication, create_app
 from reef.control.api.request_handling import RequestHandling
-from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
+from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 from reef.routing.lifecycle import REQUEST_ACCEPTANCE, LifecycleSettings
 from reef.routing.managed.deployment_controller import (
     RoutingDeploymentController,
@@ -1276,7 +1276,7 @@ def test_a_published_catalog_gets_new_handlers_with_the_startup_credentials_and_
         """Records each new handler's endpoint, timeout and whether it sends a credential."""
 
         def __init__(
-            self, upstream_url: str, *, request_headers: RequestHeadersFactory | None = None, timeout_s: float = 300.0
+            self, upstream_url: str, *, request_headers: UpstreamRequestHeaders | None = None, timeout_s: float = 300.0
         ) -> None:
             built.append((upstream_url, timeout_s, request_headers is not None))
             super().__init__(upstream_url, request_headers=request_headers, timeout_s=timeout_s)

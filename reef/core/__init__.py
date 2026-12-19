@@ -1,7 +1,8 @@
 """Shared values and errors built on the primitives in ``reef.protocol``.
 
 ``config`` holds field declarations and value parsing shared by service,
-recipe and runtime components; it does not discover or import components.
+recipe and runtime components. ``ConfiguredFactory.named`` imports the factory
+that a ``type`` value names; the factory, not ``config``, builds the component.
 
 Nothing here implements storage behavior or I/O. Record storage interfaces
 belong to ``reef.storage.scenario.records``; concrete record and artifact adapters build on the

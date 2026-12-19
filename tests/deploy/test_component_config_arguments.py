@@ -312,11 +312,11 @@ def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extensi
 )
 def test_training_and_serving_runtimes_share_typed_fields_without_allocating_resources(runtime_type, required):
     from reef.core.config import ConfiguredFactory
-    from reef.inference.registry import runtime_factory_for
-    from reef.train.component import training_component_factory_for
+    from reef.inference.registry import RuntimeFactory
+    from reef.train.component import TrainingComponentFactory
 
     factory: ConfiguredFactory = (
-        training_component_factory_for(runtime_type) if ":" in runtime_type else runtime_factory_for(runtime_type)
+        TrainingComponentFactory.named(runtime_type) if ":" in runtime_type else RuntimeFactory.named(runtime_type)
     )
     parsed = factory.parse_config({"type": runtime_type, "inference_timeout_s": "5.5", **required}, {})
     assert parsed["inference_timeout_s"] == 5.5

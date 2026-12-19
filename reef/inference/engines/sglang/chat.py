@@ -29,7 +29,7 @@ from reef.inference.chat import (
     stream_ids,
 )
 from reef.inference.contracts import InferenceArtifact, InferenceStream
-from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
+from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 
 SGLANG_GENERATE_PATH = "/generate"
 #: ``meta_info`` entries that hold per-token tensors; a client never receives them.
@@ -313,7 +313,7 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
         force_reasoning: bool | None = None,
         chat_template_kwargs: Mapping[str, Any] | None = None,
         client: NativeGenerateClient | None = None,
-        request_headers: RequestHeadersFactory | None = None,
+        request_headers: UpstreamRequestHeaders | None = None,
     ) -> None:
         super().__init__(
             upstream_url,
