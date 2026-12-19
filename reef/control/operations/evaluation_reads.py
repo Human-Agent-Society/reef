@@ -52,7 +52,12 @@ from reef.core.work.evaluation import (
 from reef.storage.coordination.work_queue import JsonValue, WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.items import StoredItem
-from reef.storage.data.metadata import RolloutCallTotals, record_source, sum_evaluation_calls
+from reef.storage.data.metadata import (
+    RolloutCallTotals,
+    check_evaluation_trajectory,
+    record_source,
+    sum_evaluation_calls,
+)
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
 from reef.storage.scenario.record_items import (
@@ -566,17 +571,37 @@ class EvaluationReads:
             return self.rollout_trajectories(scenario, evaluation_id, item, every_attempt=True)
         rollout = rollout_of(item)
         place = self.call_store(scenario)
-        written = sorted(
-            (
-                found
-                for found in (
-                    () if place is None else evaluation_trajectory_items(*place, scenario, evaluation_id, content=True)
+        written: list[StoredItem] = []
+        if place is not None:
+            data, owner = place
+            # Filter on validated metadata first so we only fetch full content for this rollout's trajectories.
+            matched: list[StoredItem] = []
+            for found in evaluation_trajectory_items(data, owner, scenario, evaluation_id, content=False):
+                try:
+                    location = check_evaluation_trajectory(found.metadata.get("evaluation"), evaluation_id)
+                except ValueError:
+                    continue
+                if (location["task_index"], location["repeat"]) == (task_index, repeat):
+                    matched.append(found)
+            matched.sort(
+                key=lambda found: (found.metadata["evaluation"]["attempt"], found.metadata["evaluation"]["index"])
+            )
+            if matched:
+                # Re-check metadata and sort on loaded items so a concurrent metadata update cannot slip through.
+                eligible: list[StoredItem] = []
+                for loaded in data.read_many(owner, [found.item_id for found in matched]):
+                    if loaded.kind != "trajectory" or not loaded.item_id.startswith(f"{scenario}/"):
+                        continue
+                    try:
+                        location = check_evaluation_trajectory(loaded.metadata.get("evaluation"), evaluation_id)
+                    except ValueError:
+                        continue
+                    if (location["task_index"], location["repeat"]) == (task_index, repeat):
+                        eligible.append(loaded)
+                written = sorted(
+                    eligible,
+                    key=lambda found: (found.metadata["evaluation"]["attempt"], found.metadata["evaluation"]["index"]),
                 )
-                if (found.metadata["evaluation"]["task_index"], found.metadata["evaluation"]["repeat"])
-                == (task_index, repeat)
-            ),
-            key=lambda found: (found.metadata["evaluation"]["attempt"], found.metadata["evaluation"]["index"]),
-        )
         calls = self.rollout_calls(scenario, evaluation_id, task_index, repeat, "verifier")
         stitched = attempt_trajectories(scenario, evaluation_id, item, calls, "verifier")
         views = [verifier_trajectory(found, rollout) for found in written] + stitched
