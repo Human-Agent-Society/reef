@@ -94,3 +94,20 @@ def test_custom_backend_can_create_and_recover_scenario_with_commit_log(tmp_path
             assert scenario.current_snapshot() == backend.current()
         finally:
             dispatcher.close()
+
+
+class OldContractBackend(DelegatingBackend):
+    """A backend of the old contract: ``bind_artifact_id`` returns the earlier binding and checks no content."""
+
+    def bind_artifact_id(self, artifact_id: str, ref: SnapshotRef) -> None:
+        return ref  # type: ignore[return-value]
+
+
+def test_a_backend_of_the_old_binding_contract_is_refused_and_binds_nothing_unseen(tmp_path, monkeypatch):
+    from reef.artifact import repository
+
+    backend = OldContractBackend(InMemoryRepositoryBackend("math"))
+    monkeypatch.setattr(repository, "artifact_components", lambda snapshot: ("weights-1",))
+    snapshot = Artifact.local(tmp_path)
+    with pytest.raises(TypeError, match=r"OldContractBackend\.bind_artifact_id returned"):
+        backend.bind_artifact_ids(snapshot)

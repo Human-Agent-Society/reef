@@ -260,10 +260,17 @@ class RepositoryBackend(ArtifactRepository):
         """Bind each artifact ID in the stored ``snapshot`` to it (``bind_artifact_id``), before a head moves to it.
 
         ``snapshot`` needs its metadata, not its files. IDs bound before a failure stay bound, so a repeated call
-        completes the rest.
+        completes the rest. A backend whose ``bind_artifact_id`` returns a value follows the contract of an older
+        Reef, which left the check of the content to this method: ``TypeError``, so that no conflict passes unseen.
         """
         for artifact_id in artifact_components(snapshot):
-            self.bind_artifact_id(artifact_id, snapshot.ref)
+            # The old contract returned the earlier binding; the value is checked, so mypy's no-value rule is off.
+            earlier = self.bind_artifact_id(artifact_id, snapshot.ref)  # type: ignore[func-returns-value]
+            if earlier is not None:
+                raise TypeError(
+                    f"{type(self).__name__}.bind_artifact_id returned {earlier!r}: it returns None, and raises "
+                    "ArtifactConflictError when the ID is bound to other files or metadata"
+                )
 
     def file_downloads(self, ref: SnapshotRef, expires_in_seconds: int) -> tuple[FileDownload, ...] | None:
         """Every file of the snapshot ``ref``, in path order, each with a URL that opens it for ``expires_in_seconds``
