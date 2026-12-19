@@ -66,7 +66,7 @@ class ItemReads:
         unique_ids = list(dict.fromkeys(item_ids))
         with self.database.transaction(read_only=True, segment_access="read" if content else None) as connection:
             # One query for the rows, and one segment read for the content of all of them.
-            rows = self.database.rows(connection, owner, unique_ids)
+            rows = self.database.rows(connection, owner, unique_ids, content=content)
             found = [rows[item_id] for item_id in unique_ids if item_id in rows]
             return self.database.stored_items(connection, owner, found, content=content)
 
