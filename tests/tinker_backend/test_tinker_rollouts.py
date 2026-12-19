@@ -328,7 +328,7 @@ def test_rollouts_on_e2b_start_the_prepared_images_of_the_deployments_file(tmp_p
     images_file.parent.mkdir()
     # The deployment names the task by the path that the job reads; a redundant part of the path does not count.
     images_file.write_text(json.dumps({f"{task.task_path.parent}/./add": [image]}))
-    monkeypatch.setenv("REEF_AGENTENV_TASK_IMAGES", str(images_file))
+    monkeypatch.setenv("REEF_TASK_IMAGES", str(images_file))
     settings = replace(rollout_settings({"rollout": ROLLOUT}), sandbox="e2b")
     lab = EnvironmentAgentLab({"add": 1.0, "sort": 0.0})
 

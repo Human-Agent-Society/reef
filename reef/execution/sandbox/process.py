@@ -103,9 +103,9 @@ class SandboxCreateError(InternalError):
 
 
 #: The class names of the errors that say that a sandbox service has no capacity now: ``SandboxCapacityError`` and
-#: its subclasses, such as ``TransientStartError`` of an AgentENV plugin. A trial keeps only the class
-#: name of the error that ended it, so an evaluation reads these.
-SANDBOX_CAPACITY_ERRORS = frozenset({"SandboxCapacityError", "TransientStartError"})
+#: its subclasses. A trial keeps only the class name of the error that ended it, so an evaluation reads these, and a
+#: plugin raises ``SandboxCapacityError`` itself for a refusal for want of capacity.
+SANDBOX_CAPACITY_ERRORS = frozenset({"SandboxCapacityError"})
 #: The class names of the errors that say that a sandbox service refused the sandbox's request as invalid
 #: (``SandboxRequestError``), which an evaluation reads in the same way.
 SANDBOX_REQUEST_ERRORS = frozenset({"SandboxRequestError"})
