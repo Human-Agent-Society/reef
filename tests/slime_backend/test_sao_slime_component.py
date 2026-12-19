@@ -233,6 +233,7 @@ class SaoStack:
         storage = checkpoint_storage(tmp_path, critic_root=critic_root, critic_save_interval=critic_save_interval)
         args = SlimeArguments(
             loss_family="sao",
+            hf_checkpoint=None,
             global_batch_size=2,
             save_hf=template,
             start_rollout_id=0,
