@@ -18,6 +18,7 @@ from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import check_owner
 from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
+from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.deleted_items import DeletedItems
 from reef.storage.data.item_kinds import TASK_PARTITION_PREFIX, TaskFilesReference, copied_record, task_partition
 from reef.storage.data.items import (
@@ -34,6 +35,7 @@ from reef.storage.data.job_data import JobDataReader, JobDataRef, LocalJobData, 
 from reef.storage.data.job_directories import JobDirectories, JobDirectoryUses
 from reef.storage.data.metadata import created_metadata, patched_metadata
 from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, SegmentStore, directory_key, segment_lines
 from reef.storage.data.sets import ScenarioHold, ScenarioHolds, SetNotFoundError, StoredSet, StoredSets, held_sets
 from reef.storage.data.store import DataStore
@@ -77,6 +79,7 @@ __all__ = [
     "DeletedItem",
     "DeletedItems",
     "Dispatcher",
+    "EvaluationCallTotalStore",
     "EvaluationCallTotals",
     "FilesDigest",
     "ItemConflictError",
@@ -101,6 +104,7 @@ __all__ = [
     "PostgresDataStore",
     "RecordLink",
     "RecordLoss",
+    "RecordRetentionStore",
     "RunCallStore",
     "SQLiteDataStore",
     "SampleBatches",

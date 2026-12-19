@@ -48,11 +48,9 @@ from sqlalchemy.schema import CreateSchema
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.errors import ReefError
-from reef.core.records_types import RecordLoss
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.items import ItemGroup, ItemKind, ItemUse, NewItem, StoredItem
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
-from reef.storage.data.metadata import RolloutCallTotals
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore, RecordLink
@@ -138,11 +136,11 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         )
         self.item_sets = ItemSets(self)
         self.item_uses = ItemUses(self, self.item_sets)
-        self.call_totals = CallTotals(self)
+        self.call_totals: CallTotals = CallTotals(self)
         self.item_reads = ItemReads(self)
         self.item_deletes = ItemDeletes(self, self.item_uses, self.item_sets, self.call_totals)
         self.item_writes = ItemWrites(self, self.item_uses, self.item_sets, self.call_totals, self.item_deletes)
-        self.record_retention = RecordRetention(self)
+        self.record_retention: RecordRetention = RecordRetention(self)
         self.segment_compaction = SegmentCompaction(self)
         self.deleted_items = self.item_deletes
         self.task_collections = SQLTaskCollections(self)
@@ -277,22 +275,6 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def scenario_generation(self, owner: str, scenario: str) -> str:
         return self.item_writes.scenario_generation(owner, scenario)
-
-    def prune_records(self, max_bytes: int) -> int:
-        return self.record_retention.prune_records(max_bytes)
-
-    def record_loss(self, owner: str, scenario: str) -> RecordLoss:
-        return self.record_retention.record_loss(owner, scenario)
-
-    def rollout_call_totals(
-        self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
-    ) -> dict[tuple[int, int], RolloutCallTotals] | None:
-        return self.call_totals.rollout_call_totals(owner, scenario, evaluation_id, rollouts)
-
-    def write_rollout_call_totals(
-        self, owner: str, scenario: str, evaluation_id: str, rollout: tuple[int, int], totals: RolloutCallTotals
-    ) -> None:
-        return self.call_totals.write_rollout_call_totals(owner, scenario, evaluation_id, rollout, totals)
 
     def delete_scenario(self, owner: str, scenario: str) -> int:
         return self.item_deletes.delete_scenario(owner, scenario)

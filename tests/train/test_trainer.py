@@ -852,7 +852,7 @@ def test_capacity_loss_skips_orphan_report_and_remains_visible_after_restart(tmp
             keep_bytes = connection.execute(
                 select(func.length(data.items_table.c.content_json)).where(data.items_table.c.item_id == "math/r2")
             ).scalar_one()
-        assert data.prune_records(keep_bytes) == 1
+        assert data.record_retention.prune(keep_bytes) == 1
         records.append(positioned_inference(3))
         records.append(positioned_report(4, "i3", 1.0))
         trainer = preparing_trainer(records)

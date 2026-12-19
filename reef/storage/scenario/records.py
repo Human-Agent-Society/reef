@@ -86,7 +86,7 @@ class RecordRetention:
 
     Retry metadata, indexes and database overhead are outside the body budget.
     Capacity alone triggers automatic eviction; records do not expire by age.
-    A sweep applies the budget (``DataStore.prune_records``), so the bodies can exceed it between two sweeps.
+    A sweep applies the budget (``RecordRetentionStore.prune``), so the bodies can exceed it between two sweeps.
     """
 
     max_bytes: int = 20 * 1024**3

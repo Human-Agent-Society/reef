@@ -20,13 +20,13 @@ giving it (RFC #1219).
 An evaluation of ``s`` keeps each model call of its rollouts as an evaluation call: a record item of ``o`` whose
 origin source is ``evaluation`` (``evaluation_call_item``). It is the data of no scenario, so its ``scenarios`` stays
 empty, and no record store, trainer or record route of ``s`` reads it. It links only to the calls of the same
-evaluation attempt and caller (``reef.storage.data.metadata.record_link_scope``), and ``prune_records`` keeps it. A trajectory
+evaluation attempt and caller (``reef.storage.data.metadata.record_link_scope``), and ``RecordRetentionStore.prune`` keeps it. A trajectory
 that the verifier of a rollout wrote is a trajectory item of ``o`` with empty ``scenarios``
 (``evaluation_trajectory_item``, RFC #1293).
 
 Another run of ``s`` that calls a model keeps each call the same way, as a record item of ``o`` whose origin source is
 the kind of the run (``run_call_item``, RFC #2246). It is the data of no scenario either, it links only to the calls
-of the same session of the run, and ``prune_records`` keeps it.
+of the same session of the run, and ``RecordRetentionStore.prune`` keeps it.
 """
 
 from __future__ import annotations
@@ -459,7 +459,7 @@ class ItemRecordStore(RecordStore):
     records that it stored. An append sequence is the item's sequence. A
     read of another scenario gives nothing.
 
-    A retry of a record that ``prune_records`` deleted stores it again.
+    A retry of a record that ``RecordRetentionStore.prune`` deleted stores it again.
 
     Purpose: ``SQLiteScenarioStorage`` and ``PostgresScenarioStorage`` give one to each session.
     """
@@ -649,7 +649,7 @@ class ItemRecordStore(RecordStore):
         }
 
     def loss(self, scenario: str) -> RecordLoss:
-        return RecordLoss() if scenario != self.scenario else self.data.record_loss(self.owner, scenario)
+        return RecordLoss() if scenario != self.scenario else self.data.record_retention.loss(self.owner, scenario)
 
     def close(self) -> None:
         """The data store outlives the session, so closing changes nothing."""

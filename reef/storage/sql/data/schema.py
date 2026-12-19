@@ -171,7 +171,7 @@ def data_tables(
     the hold's split (``ScenarioHolds.hold``); a scenario can hold one benchmark in both splits. ``data_collection`` has one row
     per ``TaskCollection`` of an owner, with its JSON. ``data_scenario`` has the current generation of each
     scenario of an owner (``DataStore.scenario_generation``). ``data_record_loss`` has the ``RecordLoss`` of each
-    origin scenario of an owner whose record items ``prune_records`` deleted. ``data_job_directory`` has the key of each job data directory and the time that a job last used it.
+    origin scenario of an owner whose record items ``RecordRetention.prune`` deleted. ``data_job_directory`` has the key of each job data directory and the time that a job last used it.
 
     ``sequence`` orders the items as they arrived. ``data_item_use`` has one row per use of an item by a
     scenario, with its split and its held set: the name of the held benchmark or trajectory set that gives the use,
@@ -285,7 +285,7 @@ def data_tables(
         # A query of an ID prefix reads the range of its IDs in code point order (``item_id_prefix``). The unique
         # index of (owner, item_id) has the database's collation, whose order is another one.
         Index("data_item_by_item_id", items.c.owner, items.c.item_id.collate("C"))
-    # Record retention (``RecordRetention.prune_records``) counts the bytes of the record items of the source inference
+    # Record retention (``RecordRetention.prune``) counts the bytes of the record items of the source inference
     # and of the nodes of the scenarios' own calls, then reads those items in sequence order. The partial indexes
     # hold only these rows, so that the counts parse no metadata and read no row of an evaluation call.
     inference = item_is_inference(items, sqlite=sqlite)

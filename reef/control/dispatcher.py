@@ -581,11 +581,11 @@ class Dispatcher(
         return self.registry.list()
 
     def prune_record_archives(self, retention: RecordRetention) -> int:
-        """Apply deployment-wide retention to the record items of the data store (``DataStore.prune_records``)
+        """Apply deployment-wide retention to the record items of the data store (``RecordRetentionStore.prune``)
         without racing scenario file moves; return the number of record items that it deleted. One call is one
         sweep, and the dispatcher runs none itself."""
         with self.record_retention_lock:
-            return 0 if self.data_store is None else self.data_store.prune_records(retention.max_bytes)
+            return 0 if self.data_store is None else self.data_store.record_retention.prune(retention.max_bytes)
 
     def delete_scenario(self, scenario: str) -> dict[str, Any]:
         """Mark a scenario deleted, drop it from this process, and leave the removal of its state to control's sweep.

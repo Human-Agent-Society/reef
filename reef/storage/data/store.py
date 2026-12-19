@@ -25,14 +25,15 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from reef.core.job_data import TaskFiles
-from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
+from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.deleted_items import DeletedItems
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
 from reef.storage.data.items import ItemGroup, ItemKind, ItemNotFoundError, ItemUse, NewItem, StoredItem
 from reef.storage.data.job_directories import JobDirectories
-from reef.storage.data.metadata import RolloutCallTotals, check_item_id, check_owner, created_metadata, group_value
+from reef.storage.data.metadata import check_item_id, check_owner, created_metadata, group_value
 from reef.storage.data.queries import MAX_QUERY_LIMIT, check_groups, check_sets
+from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHolds, StoredSets, held_sets
 from reef.storage.data.task_collections import TaskCollectionStore
 from reef.storage.data.tasks import FILES_DIGEST_PATTERN, TaskFileStore
@@ -144,24 +145,9 @@ class DataStore(ABC):
       new when the scenario has none. A writer of the scenario's records reads it when it opens the scenario, and
       gives it to ``create``. ``create(owner, items, generation=...)`` stores record items of one origin scenario
       only while that generation is current; else it raises ``ScenarioArchivedError`` and stores nothing.
-    * ``prune_records(max_bytes)`` deletes the oldest record items of the source ``inference``, across owners, until
-      those items hold at most ``max_bytes``, and returns their number. Each deleted item adds to the ``RecordLoss``
-      of its origin scenario. It deletes no evaluation call and does not count its bytes. A store counts the bytes that it keeps for a record item: its row and the trajectory nodes that
-      only it needs. A retry of a deleted record stores it again. A pruned item is gone for good: it does not become
-      a deleted item.
-    * ``record_loss(owner, scenario)`` returns the ``RecordLoss`` of the record items of ``owner`` that
-      ``scenario`` made.
+    * ``record_retention`` prunes the oldest record items and keeps their losses (``RecordRetentionStore``).
     * ``task_path(item)`` returns a local directory with the files of a task item.
-    * ``rollout_call_totals(owner, scenario, evaluation_id, rollouts)`` returns the ``RolloutCallTotals`` of each
-      rollout ``(task_index, repeat)`` of ``rollouts``, or of every rollout of the evaluation when ``rollouts`` is
-      None, whose calls ``owner`` keeps (``sum_evaluation_calls`` of the evaluation calls that ``scenario`` made). A
-      rollout without a kept call is no key. It returns None while the store does not know the totals of every
-      call yet; the caller then adds up the calls. A store may keep totals that the writes update, so that the
-      read does not grow with the calls.
-    * ``write_rollout_call_totals(owner, scenario, evaluation_id, rollout, totals)`` makes ``totals`` the kept totals
-      of one rollout, for a store that keeps them: a reader that added up the rollout's calls repairs the totals
-      of calls that a writer without totals kept, such as an older Reef. It does nothing while
-      ``rollout_call_totals`` gives None, or in a store that adds up its calls at each read.
+    * ``call_totals`` keeps the call totals of evaluation rollouts (``EvaluationCallTotalStore``, RFC #1770).
     * ``record_links(owner, item_ids)`` maps each ID of ``item_ids`` that names a stored record item of ``owner``
       with a message list to its ``RecordLink``. The store links such an item into a trajectory when it creates
       it, by the rule of ``reef.core.trajectory.index`` among the earlier record items of the same link scope
@@ -205,22 +191,6 @@ class DataStore(ABC):
 
     @abstractmethod
     def scenario_generation(self, owner: str, scenario: str) -> str: ...
-
-    @abstractmethod
-    def prune_records(self, max_bytes: int) -> int: ...
-
-    @abstractmethod
-    def record_loss(self, owner: str, scenario: str) -> RecordLoss: ...
-
-    @abstractmethod
-    def rollout_call_totals(
-        self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
-    ) -> dict[tuple[int, int], RolloutCallTotals] | None: ...
-
-    @abstractmethod
-    def write_rollout_call_totals(
-        self, owner: str, scenario: str, evaluation_id: str, rollout: tuple[int, int], totals: RolloutCallTotals
-    ) -> None: ...
 
     @abstractmethod
     def read(self, owner: str, item_id: str) -> StoredItem | None: ...
@@ -463,6 +433,10 @@ class DataStore(ABC):
     holds: ScenarioHolds
     #: The stored sets of items.
     stored_sets: StoredSets
+    #: The retention of record items.
+    record_retention: RecordRetentionStore
+    #: The call totals of evaluation rollouts.
+    call_totals: EvaluationCallTotalStore
     #: The task file store, which keeps the directory of each task item.
     task_files: TaskFileStore
 
