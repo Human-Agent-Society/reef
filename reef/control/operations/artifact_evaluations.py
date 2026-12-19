@@ -219,6 +219,7 @@ class ArtifactEvaluations:
         self._automatic_lock = threading.Lock()
         self._automatic_evaluations: dict[tuple[str, str], set[str]] = {}
         self._pending_cancel_cleanup: dict[tuple[str, str], set[str]] = {}
+        self._unresolved_cancels: dict[tuple[str, str], set[str]] = {}
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
@@ -326,10 +327,28 @@ class ArtifactEvaluations:
             self.results.keep_progress(scenario, current.store.evaluations, stored)
 
     def _retry_pending_cancel_cleanup(self, scenario: str, component: str) -> tuple[set[str], set[str]]:
-        """Retry unfinished cancellation cleanup for ``(scenario, component)``; return ``(pending, cleaned_up)``."""
+        """Retry unfinished cancellation cleanup and resolve pending state inspections."""
         key = (scenario, component)
         with self._automatic_lock:
+            unresolved = set(self._unresolved_cancels.get(key, ()))
             pending_cleanup = set(self._pending_cancel_cleanup.get(key, ()))
+        resolved_unresolved: set[str] = set()
+        promoted_cleanup: set[str] = set()
+        for evaluation_id in unresolved:
+            try:
+                with self.dispatcher.locked_scenario(scenario) as current:
+                    stored = current.store.evaluations.read(evaluation_id)
+            except Exception:
+                logger.exception(
+                    "could not inspect unresolved cancellation state for evaluation %s of %s",
+                    evaluation_id,
+                    scenario,
+                )
+            else:
+                resolved_unresolved.add(evaluation_id)
+                if stored is not None and stored.state == "failed" and evaluation_stop_reason(stored) == "cancelled":
+                    promoted_cleanup.add(evaluation_id)
+                    pending_cleanup.add(evaluation_id)
         cleaned_up: set[str] = set()
         for evaluation_id in pending_cleanup:
             try:
@@ -342,13 +361,25 @@ class ArtifactEvaluations:
                 )
             else:
                 cleaned_up.add(evaluation_id)
-        if cleaned_up:
+        if resolved_unresolved or promoted_cleanup or cleaned_up:
             with self._automatic_lock:
-                cleanup_set = self._pending_cancel_cleanup.get(key)
-                if cleanup_set is not None:
-                    cleanup_set.difference_update(cleaned_up)
-                    if not cleanup_set:
-                        self._pending_cancel_cleanup.pop(key, None)
+                unresolved_set = self._unresolved_cancels.get(key)
+                if unresolved_set is not None:
+                    unresolved_set.difference_update(resolved_unresolved)
+                    if not unresolved_set:
+                        self._unresolved_cancels.pop(key, None)
+                cleanup_set = self._pending_cancel_cleanup.setdefault(key, set())
+                cleanup_set.update(promoted_cleanup)
+                cleanup_set.difference_update(cleaned_up)
+                if not cleanup_set:
+                    self._pending_cancel_cleanup.pop(key, None)
+                # Retire cleaned/resumed IDs from _automatic_evaluations immediately so disabled paths and
+                # failed active() scans cannot lose the resumed-run exclusion.
+                tracked_set = self._automatic_evaluations.get(key)
+                if tracked_set is not None:
+                    tracked_set.difference_update(cleaned_up)
+                    if not tracked_set:
+                        self._automatic_evaluations.pop(key, None)
         return pending_cleanup, cleaned_up
 
     def _supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
@@ -380,6 +411,7 @@ class ArtifactEvaluations:
         cancelled: set[str] = set()
         failed_cancel: set[str] = set()
         needs_cleanup: set[str] = set()
+        unresolved_cancels: set[str] = set()
         for evaluation_id in to_cancel:
             try:
                 self.cancel(scenario, evaluation_id)
@@ -396,8 +428,9 @@ class ArtifactEvaluations:
                     if after is not None and after.state == "failed" and evaluation_stop_reason(after) == "cancelled":
                         needs_cleanup.add(evaluation_id)
                 except Exception:
-                    # Retain unresolved cleanup candidate until a later guarded inspection checks its state.
-                    needs_cleanup.add(evaluation_id)
+                    # Keep unresolved cancellations separate from confirmed failed/cancelled cleanup so a
+                    # still-running evaluation is not mistaken for a resumed run after storage recovers.
+                    unresolved_cancels.add(evaluation_id)
                     logger.exception(
                         "could not inspect failed cancellation state for evaluation %s of %s",
                         evaluation_id,
@@ -408,6 +441,8 @@ class ArtifactEvaluations:
         with self._automatic_lock:
             if needs_cleanup:
                 self._pending_cancel_cleanup.setdefault(key, set()).update(needs_cleanup)
+            if unresolved_cancels:
+                self._unresolved_cancels.setdefault(key, set()).update(unresolved_cancels)
             current_tracked = self._automatic_evaluations.get(key)
             if current_tracked is not None:
                 # Keep IDs added after ``tracked`` was read and retry IDs whose cancel failed.
