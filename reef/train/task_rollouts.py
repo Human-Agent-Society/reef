@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -76,6 +77,7 @@ class HarborSettings:
     concurrency: int = 2
     verifier_timeout_reward: float | None = None
     scaffold_tolerance: int = 8
+    step_deadline_seconds: float | None = None
 
     def __post_init__(self) -> None:
         for name, value, least in (
@@ -95,6 +97,22 @@ class HarborSettings:
             isinstance(reward, bool) or not isinstance(reward, (int, float)) or not math.isfinite(reward)
         ):
             raise ValueError("verifier_timeout_reward must be a finite number or None")
+        deadline = self.step_deadline_seconds
+        if deadline is not None and (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(deadline)
+            or deadline <= 0
+        ):
+            raise ValueError("step_deadline_seconds must be a positive finite number or None")
+
+
+def remaining_step_seconds(deadline: float | None, *, now: float | None = None) -> float | None:
+    """Return remaining seconds until ``deadline`` (monotonic clock), clamped at 0.0, or None when unbounded."""
+    if deadline is None:
+        return None
+    current = time.monotonic() if now is None else now
+    return max(0.0, deadline - current)
 
 
 @dataclass(frozen=True)
@@ -442,18 +460,48 @@ def run_train_tasks(
             model_adapter=model_adapter,
             task_images=task_images,
         )
-        completed = runner.run_rollouts(
-            [
-                RolloutRequest(runner.harness, runner.policy_model, str(task.task_path))
-                for task in tasks
-                for _ in range(settings.rollouts_per_task)
-            ]
-        )
+        if settings.step_deadline_seconds is None:
+            executed_tasks: list[TaskSample] = list(tasks)
+            completed = runner.run_rollouts(
+                [
+                    RolloutRequest(runner.harness, runner.policy_model, str(task.task_path))
+                    for task in executed_tasks
+                    for _ in range(settings.rollouts_per_task)
+                ]
+            )
+        else:
+            step_deadline = time.monotonic() + settings.step_deadline_seconds
+            group_batch = max(1, settings.concurrency // settings.rollouts_per_task)
+            executed_tasks = []
+            completed = []
+            for start_index in range(0, len(tasks), group_batch):
+                remaining = remaining_step_seconds(step_deadline)
+                if executed_tasks and remaining is not None and remaining <= 0.0:
+                    skipped = len(tasks) - start_index
+                    logger.warning(
+                        "Harbor step deadline (%.2fs) reached after %d/%d tasks; skipping %d remaining tasks",
+                        settings.step_deadline_seconds,
+                        len(executed_tasks),
+                        len(tasks),
+                        skipped,
+                    )
+                    break
+                batch_tasks = list(tasks[start_index : start_index + group_batch])
+                completed.extend(
+                    runner.run_rollouts(
+                        [
+                            RolloutRequest(runner.harness, runner.policy_model, str(task.task_path))
+                            for task in batch_tasks
+                            for _ in range(settings.rollouts_per_task)
+                        ]
+                    )
+                )
+                executed_tasks.extend(batch_tasks)
     rollouts = [training_rollout(rollout) for rollout in completed]
     samples: list[TrajectorySample] = []
     tokens: list[RolloutTokens] = []
     left_out = 0
-    for index, task in enumerate(tasks):
+    for index, task in enumerate(executed_tasks):
         name = task_name(task)
         ran = [
             rollout
@@ -484,7 +532,7 @@ def run_train_tasks(
             trained = sum(sample.training.get("loss_mask", [])) if sample is not None and is_fitting and trains else 0
             tokens.append(RolloutTokens(name, sampled, trained, assembled=sample is not None))
     scores = RolloutScores.by_task(
-        [task_name(task) for task in tasks], [runner.rollout_score(rollout) for rollout in rollouts]
+        [task_name(task) for task in executed_tasks], [runner.rollout_score(rollout) for rollout in rollouts]
     )
     result = TaskJobRollouts(tuple(samples), scores, tuple(tokens), left_out)
     limit = settings.max_failed_fraction
