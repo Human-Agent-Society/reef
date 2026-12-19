@@ -294,3 +294,105 @@ def test_open_refuses_sandbox_options_that_it_sets_itself(monkeypatch):
     with pytest.raises(ProgramLaunchError, match="must not set metadata, timeout"):
         OverridingE2BExecutor(api_key="test-key", template="custom").open()
     assert created == []
+
+
+def test_open_retries_capacity_refusals_with_backoff(monkeypatch):
+    from reef.execution.sandbox.e2b import executor as e2b_executor
+
+    class FakeRateLimitError(Exception):
+        pass
+
+    class FakeServiceBusyError(Exception):
+        pass
+
+    class FakeStatusError(Exception):
+        status_code = 429
+
+    sandbox = Mock()
+    attempts = 0
+    sleeps: list[float] = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise FakeRateLimitError("rate limited")
+            if attempts == 2:
+                raise FakeServiceBusyError("busy")
+            if attempts == 3:
+                raise FakeStatusError("too many requests")
+            return sandbox
+
+    monkeypatch.setitem(
+        sys.modules,
+        "e2b",
+        SimpleNamespace(
+            Sandbox=FakeSandbox,
+            RateLimitException=FakeRateLimitError,
+            ServiceBusyException=FakeServiceBusyError,
+        ),
+    )
+    monkeypatch.setattr(e2b_executor.time, "sleep", sleeps.append)
+    monkeypatch.setattr(e2b_executor.random, "uniform", lambda low, high: 1.0)
+    session = E2BExecutor(api_key="test-key", template="custom").open()
+    try:
+        assert session.sandbox is sandbox
+        assert attempts == 4
+        assert sleeps == [1.0, 2.0, 4.0]
+    finally:
+        session.close()
+
+
+def test_open_stops_retrying_when_capacity_wait_expires(monkeypatch):
+    from reef.execution.sandbox.e2b import executor as e2b_executor
+
+    class FakeRateLimitError(Exception):
+        pass
+
+    now = [0.0]
+    attempts = 0
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            raise FakeRateLimitError("still full")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "e2b",
+        SimpleNamespace(Sandbox=FakeSandbox, RateLimitException=FakeRateLimitError),
+    )
+    monkeypatch.setattr(e2b_executor.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(e2b_executor.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(e2b_executor.random, "uniform", lambda low, high: 1.0)
+    with pytest.raises(ProgramLaunchError, match="waiting for capacity"):
+        E2BExecutor(api_key="test-key", template="custom").open()
+    assert attempts >= 2
+
+
+def test_open_does_not_retry_non_capacity_error(monkeypatch):
+    from reef.execution.sandbox.e2b import executor as e2b_executor
+
+    class FakeBadRequestError(Exception):
+        status_code = 400
+
+    attempts = 0
+    sleeps: list[float] = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            raise FakeBadRequestError("bad template")
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Sandbox=FakeSandbox))
+    monkeypatch.setattr(e2b_executor.time, "sleep", sleeps.append)
+    with pytest.raises(ProgramLaunchError, match="bad template"):
+        E2BExecutor(api_key="test-key", template="custom").open()
+    assert attempts == 1
+    assert sleeps == []
