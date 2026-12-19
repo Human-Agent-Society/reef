@@ -168,7 +168,7 @@
       "kinds": [
         {
           "kind": "artifact_copy",
-          "payload": "EmptyMessage",
+          "payload": "ArtifactCopyRequest",
           "result": "ItemCount",
           "progress": "EmptyMessage"
         },
@@ -2218,6 +2218,28 @@
       "additionalProperties": false,
       "x-source": "reef/core/work/data.py#L268"
     },
+    "ArtifactCopyRequest": {
+      "type": "object",
+      "properties": {
+        "artifact_ids": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "x-source": "reef/core/work/data.py#L326"
+    },
     "DataSyncRequest": {
       "type": "object",
       "properties": {
@@ -2734,7 +2756,7 @@
               ]
             },
             "payload": {
-              "$ref": "#/$defs/EmptyMessage"
+              "$ref": "#/$defs/ArtifactCopyRequest"
             }
           },
           "required": [
@@ -2742,7 +2764,7 @@
             "payload"
           ],
           "x-queue": "data",
-          "x-message-type": "EmptyMessage"
+          "x-message-type": "ArtifactCopyRequest"
         },
         {
           "title": "data_import",
