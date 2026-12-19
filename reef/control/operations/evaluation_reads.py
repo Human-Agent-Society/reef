@@ -279,7 +279,7 @@ class EvaluationReads:
         before Reef kept them; ``error`` is the reason of a failed rollout, else null. ``calls`` is the ``EvaluationCallTotals`` of the rollout's kept agent calls as JSON,
         or null when the data store keeps no agent call of it; ``verifier_calls`` is the same for its verifier calls.
         ``latest_calls`` gives the agent totals for ``attempt_count`` only, or null without a kept call for it.
-        It reads the call totals that the data store keeps (``DataStore.rollout_call_totals``), and the calls of an
+        It reads the call totals that the data store keeps (``EvaluationCallTotalStore.read``), and the calls of an
         ended rollout whose totals miss agent calls, which it repairs; until the store knows every total, it reads
         the metadata of the calls. With ``calls`` false, it reads the queue only and omits all three totals.
         """
@@ -372,7 +372,7 @@ class EvaluationReads:
         by_position = {item_position(item.id)[1:]: item for item in items}
         place = self.call_store(scenario)
         wanted = None if positions is None else [(view["task_index"], view["repeat"]) for view in listed]
-        kept = None if place is None else place[0].rollout_call_totals(place[1], scenario, evaluation_id, wanted)
+        kept = None if place is None else place[0].call_totals.read(place[1], scenario, evaluation_id, wanted)
         if kept is None:
             kept = self.added_up_calls(scenario, stored, listed, by_position, every_rollout=positions is None)
         elif place is not None:
@@ -393,7 +393,7 @@ class EvaluationReads:
                 totals = summed.get((scenario, evaluation_id, *position), {})
                 kept[position] = totals
                 if agent_calls_kept(queued, agent_counts(totals)):
-                    place[0].write_rollout_call_totals(place[1], scenario, evaluation_id, position, totals)
+                    place[0].call_totals.write(place[1], scenario, evaluation_id, position, totals)
         fields: tuple[tuple[Caller, str], ...] = (("agent", "calls"), ("verifier", "verifier_calls"))
         for view in listed:
             of_rollout = kept.get((view["task_index"], view["repeat"]), {})

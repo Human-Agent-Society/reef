@@ -108,12 +108,12 @@ def test_retention_serializes_with_scenario_file_archival(tmp_path, monkeypatch)
     dispatcher = retention_dispatcher(tmp_path, data, task_files)
     dispatcher.get_or_create_scenario("math")
     started, release, deleting = Event(), Event(), Event()
-    original = SQLiteDataStore.prune_records
+    original = data.record_retention.prune
 
-    def held(store, max_bytes):
+    def held(max_bytes):
         started.set()
         assert release.wait(3)
-        return original(store, max_bytes)
+        return original(max_bytes)
 
     def remove():
         deleting.set()
@@ -123,7 +123,7 @@ def test_retention_serializes_with_scenario_file_archival(tmp_path, monkeypatch)
         (cleanup,) = dispatcher.queue.items(DELETES_QUEUE, scenario="math")
         return cleanup.result
 
-    monkeypatch.setattr(SQLiteDataStore, "prune_records", held)
+    monkeypatch.setattr(data.record_retention, "prune", held)
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
             pruning = executor.submit(dispatcher.prune_record_archives, RecordRetention())

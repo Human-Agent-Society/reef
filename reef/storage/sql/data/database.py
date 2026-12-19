@@ -141,7 +141,7 @@ class SQLDataDatabase(ABC):
 
     @abstractmethod
     def is_inference(self) -> ColumnElement[bool]:
-        """The condition that an item row is a record item of the source ``inference``, which ``prune_records``
+        """The condition that an item row is a record item of the source ``inference``, which ``RecordRetention.prune``
         counts and deletes (``item_is_inference``)."""
 
     @contextmanager

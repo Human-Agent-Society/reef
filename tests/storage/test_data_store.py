@@ -1197,17 +1197,19 @@ def test_pruning_deletes_the_oldest_record_items_and_counts_the_loss(store):
     created = [store.create(owner, [item])[0] for owner, item in zip(("acme", "globex", "acme"), reports, strict=True)]
     store.create("acme", [trajectory("t1")])
     size = len(canonical_json(reports[0].content))
-    assert store.prune_records(3 * size) == 0
-    assert store.prune_records(2 * size) == 1
+    assert store.record_retention.prune(3 * size) == 0
+    assert store.record_retention.prune(2 * size) == 1
     assert store.read("acme", "coding/r0") is None
-    assert store.record_loss("acme", "coding") == RecordLoss(1, size, created[0].sequence, created[0].sequence)
-    assert store.record_loss("globex", "coding") == RecordLoss()
+    assert store.record_retention.loss("acme", "coding") == RecordLoss(
+        1, size, created[0].sequence, created[0].sequence
+    )
+    assert store.record_retention.loss("globex", "coding") == RecordLoss()
 
     store.create("acme", calls(1, 2, 3))
-    assert store.prune_records(0) == 5
+    assert store.record_retention.prune(0) == 5
     assert store.query("acme", kind="record") == () and store.query("globex") == ()
     assert [item.item_id for item in store.query("acme")] == ["t1"]
-    assert store.record_loss("acme", "coding").record_count == 5
+    assert store.record_retention.loss("acme", "coding").record_count == 5
     assert node_counts(store)[0] == 0
 
 
@@ -1717,7 +1719,7 @@ def test_an_evaluation_call_links_to_the_calls_of_its_attempt_that_have_the_form
     assert stored_evaluation_call(store.read("acme", verifier.item_id)) == judged
     found = evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(0, 0))
     assert [item.item_id for item in found] == [first[1].item_id, second[1].item_id, verifier.item_id]
-    totals = store.rollout_call_totals("acme", "coding", "e1", [(0, 0)])
+    totals = store.call_totals.read("acme", "coding", "e1", [(0, 0)])
     assert {key: total.count for key, total in totals[(0, 0)].items()} == {(1, "agent"): 2, (1, "verifier"): 1}
 
     changed = evaluation_call(3, 1, 2)[1]
@@ -1792,18 +1794,18 @@ def test_the_store_adds_up_the_calls_of_each_rollout_as_they_are_written(store):
     store.create("acme", [rollout_call(1, 1, 5, scenario="other"), trajectory("coding/e1:1:0:not-a-call")])
     store.create("another-owner", [rollout_call(1, 1, 9)])
     rollout_one = totals((1, "agent", 2, 1, 3, 2), (2, "agent", 1, 0, 3, 2), (1, "verifier", 1, 0, 7, 0))
-    assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+    assert store.call_totals.read("acme", "coding", "e1", None) == {
         (1, 0): rollout_one,
         (2, 0): totals((1, "agent", 1, 0, 3, 2)),
     }, "a call that the owner stores already counts once"
-    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0), (1, 1), (3, 0)]) == {(1, 0): rollout_one}
-    assert store.rollout_call_totals("acme", "coding", "e2", None) == {}
+    assert store.call_totals.read("acme", "coding", "e1", [(1, 0), (1, 1), (3, 0)]) == {(1, 0): rollout_one}
+    assert store.call_totals.read("acme", "coding", "e2", None) == {}
     assert store.delete("acme", first[2].item_id)
-    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0)]) == {
+    assert store.call_totals.read("acme", "coding", "e1", [(1, 0)]) == {
         (1, 0): totals((1, "agent", 2, 1, 3, 2), (1, "verifier", 1, 0, 7, 0))
     }, "a deleted call leaves its totals, and an attempt without a call has none"
     store.deleted_items.restore("acme", [first[2].item_id])
-    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0)]) == {(1, 0): rollout_one}
+    assert store.call_totals.read("acme", "coding", "e1", [(1, 0)]) == {(1, 0): rollout_one}
 
 
 def test_a_store_counts_the_calls_that_it_kept_before_it_kept_their_totals(open_durable_store, monkeypatch):
@@ -1816,34 +1818,34 @@ def test_a_store_counts_the_calls_that_it_kept_before_it_kept_their_totals(open_
             store.call_totals_table.drop(connection)
             store.call_total_fill_table.drop(connection)
     with closing(open_durable_store()) as store:
-        assert store.rollout_call_totals("acme", "coding", "e1", None) is None, "the earlier calls are not counted"
-        store.write_rollout_call_totals("acme", "coding", "e1", (1, 0), totals((1, "agent", 9, 0, 0, 0)))
+        assert store.call_totals.read("acme", "coding", "e1", None) is None, "the earlier calls are not counted"
+        store.call_totals.write("acme", "coding", "e1", (1, 0), totals((1, "agent", 9, 0, 0, 0)))
         # Calls that this Reef writes count at once, and the fill does not count them again.
         later = rollout_call(1, 1, 3)
         store.create("acme", [later])
         assert not store.call_totals.fill_call_totals(0.0), "a fill stops after a page when its time is up"
         assert store.delete("acme", later.item_id) and store.deleted_items.restore("acme", [later.item_id])
         assert store.call_totals.fill_call_totals(60.0)
-        assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+        assert store.call_totals.read("acme", "coding", "e1", None) == {
             (1, 0): totals((1, "agent", 4, 0, 12, 8)),
             (2, 0): totals((1, "agent", 1, 0, 3, 2)),
         }
         assert store.call_totals.fill_call_totals(60.0), "a complete fill reads nothing"
     with closing(open_durable_store()) as store:
-        assert store.rollout_call_totals("acme", "other", "e1", None) == {(1, 0): totals((1, "agent", 1, 0, 3, 2))}
+        assert store.call_totals.read("acme", "other", "e1", None) == {(1, 0): totals((1, "agent", 1, 0, 3, 2))}
 
 
 def test_a_reader_repairs_the_totals_of_one_rollout(open_durable_store):
     with closing(open_durable_store()) as store:
         store.create("acme", [rollout_call(1, 1, 0), rollout_call(1, 2, 0), rollout_call(2, 1, 0)])
         repaired = totals((1, "agent", 5, 1, 0, 0), (3, "verifier", 1, 0, 2, 2))
-        store.write_rollout_call_totals("acme", "coding", "e1", (1, 0), repaired)
-        assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+        store.call_totals.write("acme", "coding", "e1", (1, 0), repaired)
+        assert store.call_totals.read("acme", "coding", "e1", None) == {
             (1, 0): repaired,
             (2, 0): totals((1, "agent", 1, 0, 3, 2)),
         }
-        store.write_rollout_call_totals("acme", "coding", "e1", (2, 0), {})
-        assert store.rollout_call_totals("acme", "coding", "e1", [(2, 0)]) == {}
+        store.call_totals.write("acme", "coding", "e1", (2, 0), {})
+        assert store.call_totals.read("acme", "coding", "e1", [(2, 0)]) == {}
 
 
 def test_a_prefix_read_reads_the_index_range_of_the_prefix(postgres_config, tmp_path):
@@ -1968,10 +1970,10 @@ def test_an_evaluation_call_links_only_within_its_attempt_and_is_no_scenarios_da
             .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
             .where(own)
         ).scalar_one()
-    assert store.prune_records(held) == 0
+    assert store.record_retention.prune(held) == 0
     # Pruning deletes and counts the scenario's own calls only; evaluation calls stay.
-    assert store.prune_records(0) == 2
-    assert store.record_loss("acme", "coding").record_count == 2
+    assert store.record_retention.prune(0) == 2
+    assert store.record_retention.loss("acme", "coding").record_count == 2
     assert [item.item_id for item in store.query("acme", kind="record")] == ids
 
 
@@ -2112,7 +2114,7 @@ def test_a_call_of_a_run_links_only_within_its_session_and_is_no_scenarios_data(
     with pytest.raises(ValueError, match="no scenario"):
         store.update("acme", [ids[0]], {"scenarios": {"coding": "train"}})
     # Pruning deletes and counts the scenario's own calls only.
-    assert store.prune_records(0) == 2
+    assert store.record_retention.prune(0) == 2
     assert [item.item_id for item in store.query("acme", kind="record")] == [*ids, evaluation.item_id]
 
 

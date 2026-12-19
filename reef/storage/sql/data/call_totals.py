@@ -14,6 +14,7 @@ from sqlalchemy.engine import Connection
 
 from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCallTotals
+from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.metadata import RolloutCallTotals, check_owner, sum_evaluation_calls
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.schema import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
@@ -22,14 +23,14 @@ from reef.storage.sql.data.schema import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
 CALL_TOTAL_FILL_SEQUENCES = 20_000
 
 
-class CallTotals:
+class CallTotals(EvaluationCallTotalStore):
     """The call totals of the evaluation rollouts of a data store (RFC #1770).
 
     Values: ``database`` is the data store's database. ``data_evaluation_call_total`` has the totals of the counted
     calls of each attempt and ``Caller`` of each evaluation rollout, and ``data_evaluation_call_total_fill`` has the
     state of the count of the calls that the database kept before the table (``data_tables``).
 
-    Purpose: ``SQLDataStore`` delegates the reads and writes of the call totals of ``DataStore`` to it. The item writes
+    Purpose: it is the ``EvaluationCallTotalStore`` of ``SQLDataStore`` (``DataStore.call_totals``). The item writes
     and deletes change the totals in their own transaction (``add_call_totals``, ``counts_call``), and ``maintain``
     counts the earlier calls (``fill_call_totals``).
     """
@@ -110,7 +111,7 @@ class CallTotals:
         Each page reads its items and adds their calls in one transaction that locks the row of
         ``data_evaluation_call_total_fill``, so two processes never count one page. A call that a writer of an
         older Reef kept after ``end_sequence`` is not counted: a reader repairs its rollout
-        (``write_rollout_call_totals``)."""
+        (``write``)."""
         items, fill = self.database.items_table, self.database.call_total_fill_table
         deadline = time.monotonic() + seconds
         while True:
@@ -139,7 +140,7 @@ class CallTotals:
             if time.monotonic() >= deadline:
                 return False
 
-    def rollout_call_totals(
+    def read(
         self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
     ) -> dict[tuple[int, int], RolloutCallTotals] | None:
         check_owner(owner)
@@ -164,7 +165,7 @@ class CallTotals:
                 )
         return found
 
-    def write_rollout_call_totals(
+    def write(
         self, owner: str, scenario: str, evaluation_id: str, rollout: tuple[int, int], totals: RolloutCallTotals
     ) -> None:
         check_owner(owner)

@@ -219,7 +219,7 @@ def test_a_batch_of_records_stores_all_or_none_and_a_repeat_is_a_retry(item_reco
 def test_an_archive_ends_the_writes_of_the_open_records_and_the_loss_is_the_data_stores(item_records):
     data = item_records.data
     item_records.append(plain("first"))
-    assert data.prune_records(0) == 1
+    assert data.record_retention.prune(0) == 1
     assert item_records.loss("math").record_count == 1
     data.delete_scenario("acme", "math")
     with pytest.raises(ScenarioArchivedError):
