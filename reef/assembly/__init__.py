@@ -11,13 +11,13 @@ own builds them the same way. A plugin does not need this module: it needs the m
   ``open_coordination`` open the stores that the settings name. ``postgres_url`` gives the URL of a PostgreSQL
   database in the form that the stores take.
 - The application: ``build_app`` gives the HTTP application of the services that a process runs, and
-  ``build_dispatcher`` the ``Dispatcher`` behind it. ``service_application`` is an application with Reef's
+  ``build_dispatcher`` the dispatcher behind it (``Dispatcher`` in ``reef.plugins.data_store``). ``service_application`` is an application with Reef's
   middleware for routes of the deployment. ``get_dispatcher`` reads the dispatcher of an application.
   ``own_dispatcher`` makes an application close a dispatcher when the application cleans up, also after a start
-  that failed. ``LoadedScenario`` is one scenario that a dispatcher holds.
+  that failed.
 - The services and their workers: ``SERVICE_NAMES``, ``ServiceSet`` and ``ServiceWorkers`` say which services a
-  process runs and hold their background workers. ``DataWorker`` and ``DataExport`` are the worker of the data
-  queue and its export.
+  process runs and hold their background workers. ``DataExport`` is the export of the data queue, whose worker is
+  ``DataWorker`` in ``reef.plugins.work_queue``.
 - The backends from the settings: ``RuntimeRegistry`` builds the serving runtime, ``training_deployment_for``,
   ``training_backend_facts`` and ``build_training_component`` the training backend, ``recipe_host`` and
   ``recipe_sources`` the host and the sources of the recipes.
@@ -27,16 +27,14 @@ from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
 from reef.control.api.app import get_dispatcher, get_recipe_calls, own_dispatcher
 from reef.control.api.routes.data import download_seconds
-from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.host import recipe_host
 from reef.control.recipe.sources import recipe_sources
-from reef.control.scenario.admission import LoadedScenario
 from reef.core.config import config_metadata, config_option
 from reef.core.http.auth import EVALUATION_ROUTES, PAGE_ROUTES
 from reef.core.http.web import service_application
 from reef.core.plugins import PluginSettings
 from reef.core.tasks.harbor import RESERVED_CONFIG_KEYS
-from reef.data.worker import DataExport, DataWorker
+from reef.data.worker import DataExport
 from reef.deploy import build_app, build_dispatcher
 from reef.deploy.orchestrator import load_service_settings
 from reef.deploy.server.startup import (
@@ -57,9 +55,6 @@ __all__ = [
     "RESERVED_CONFIG_KEYS",
     "SERVICE_NAMES",
     "DataExport",
-    "DataWorker",
-    "Dispatcher",
-    "LoadedScenario",
     "PluginSettings",
     "RuntimeRegistry",
     "ServiceSet",

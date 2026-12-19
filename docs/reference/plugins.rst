@@ -130,17 +130,13 @@ Import from ``reef.plugins.control_policies``.
 
 ``FileWriter``, ``S3Writer``, ``ScenarioLimits``.
 
-**Functions**
-
-``atif_agent``, ``atif_messages``, ``exchange_messages``, ``flatten_content``, ``make_trajectory``, ``normalize_tool_call``, ``recorded_template_arguments``, ``trajectory_calls``, ``trajectory_tools``.
-
 **Other classes and values**
 
 ``ArchiveWriters``, ``ConfiguredPlugin``, ``LoadAdmission``, ``LoadedScenario``, ``Plugin``, ``PluginReference``.
 
 **Constants**
 
-``CONVERSATION_FIELDS``, ``KINDS``.
+``KINDS``.
 
 **Errors**
 
@@ -191,7 +187,7 @@ Import from ``reef.plugins.data_store``.
 evaluation
 ----------
 
-The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's directory. ``ModelCalls`` is the budget and the record of the model calls of one run.
+The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's directory. The ``harness`` kind holds ``ModelCalls``, the budget and the record of the model calls of one run.
 
 Import from ``reef.plugins.evaluation``.
 
@@ -212,11 +208,11 @@ Import from ``reef.plugins.evaluation``.
 
 **Other classes and values**
 
-``AlwaysActivate``, ``ConfiguredPlugin``, ``EvaluationReads``, ``EvaluationResults``, ``EvaluationTrial``, ``LocalCandidateEndpoints``, ``ModelCalls``, ``NeverActivate``, ``Plugin``, ``PluginReference``, ``PreparedImage``, ``ReefEvalLab``, ``RolloutRow``, ``TaskImages``, ``TaskLab``, ``TreeHarness``, ``VerifierRewardScorer``.
+``AlwaysActivate``, ``ConfiguredPlugin``, ``EvaluationReads``, ``EvaluationResults``, ``EvaluationTrial``, ``LocalCandidateEndpoints``, ``NeverActivate``, ``Plugin``, ``PluginReference``, ``PreparedImage``, ``ReefEvalLab``, ``RolloutRow``, ``TaskImages``, ``TaskLab``, ``TreeHarness``, ``VerifierRewardScorer``.
 
 **Constants**
 
-``HARBOR_E2B_ENVIRONMENT``, ``SERVICE_FAILURE_SHARE``, ``TEMPLATE_BUILD_SLOTS``.
+``SERVICE_FAILURE_SHARE``, ``TEMPLATE_BUILD_SLOTS``.
 
 **Errors**
 
@@ -402,7 +398,7 @@ Import from ``reef.plugins.sandbox``.
 
 **Functions**
 
-``build_task_templates``, ``dockerfile_with_copy_modes``, ``e2b_trial_environment``, ``environment_config``, ``remote_executor``, ``remote_root``, ``task_environments``, ``task_template_alias``.
+``e2b_trial_environment``, ``environment_config``, ``remote_executor``, ``remote_root``, ``task_template_alias``.
 
 **Other classes and values**
 

@@ -3,7 +3,7 @@ each trial.
 
 The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in
 a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's
-directory. ``ModelCalls`` is the budget and the record of the model calls of one run.
+directory. The ``harness`` kind holds ``ModelCalls``, the budget and the record of the model calls of one run.
 
 The base classes of this kind: ``TaskTemplateBuilder``, ``TrialObserver``.
 """
@@ -25,12 +25,9 @@ from reef.evaluation.service.worker import run_while_held
 from reef.execution.sandbox.e2b import ensure_template
 from reef.execution.sandbox.e2b.trial import TemplateNotPreparedError, build_task_template
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
-from reef.harness.gateway import ModelCalls
 from reef.harness.harbor.rollouts import ReefEvalLab, RolloutRow, TaskLab, TaskRolloutError
 
 __all__ = [
-    "HARBOR_E2B_ENVIRONMENT",
     "SERVICE_FAILURE_SHARE",
     "TEMPLATE_BUILD_SLOTS",
     "AlwaysActivate",
@@ -40,7 +37,6 @@ __all__ = [
     "EvaluationResults",
     "EvaluationTrial",
     "LocalCandidateEndpoints",
-    "ModelCalls",
     "NeverActivate",
     "Plugin",
     "PluginConfigError",
