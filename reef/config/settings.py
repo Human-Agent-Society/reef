@@ -27,7 +27,7 @@ from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
 from reef.execution.sandbox.task_environment import checked_task_environment
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
 from reef.storage.data.segments import SegmentStore
-from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, DataStore
+from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.scenario.records import RecordRetention
@@ -489,16 +489,30 @@ class ServiceSettings:
         public_path=("storage", "record_backend"),
         help="Scenario storage backend: sqlite or postgres (storage.record-database-url).",
     )
-    #: ``sqlite``, ``postgres``, or a ``DataStore`` plugin: ``package.module:ClassName`` or module and config.
-    #: Unset follows ``record_backend``: ``postgres`` uses ``record_database_url`` and the schema ``reef_data``.
-    data_store: str | Mapping[str, Any] | None = config_option(
+    #: ``sqlite`` or ``postgres``: where Reef keeps the deployment's data items. Unset follows ``record_backend``.
+    #: ``postgres`` uses ``data_database_url``, or ``record_database_url`` when that is unset, with
+    #: ``data_database_schema``.
+    data_store: str | None = config_option(
         None,
         public_path=("storage", "data_store"),
         help=(
-            "Data store of the deployment's items: sqlite, postgres, or a DataStore plugin reference."
-            " Unset follows storage.record-backend; postgres needs storage.record-backend postgres "
-            "and uses its URL with the schema reef_data."
+            "Data store of the deployment's items: sqlite or postgres. Unset follows storage.record-backend."
+            " postgres uses storage.data-database-url, or storage.record-database-url when that is unset."
         ),
+    )
+    #: The PostgreSQL database of a ``postgres`` data store, when it is not the record database.
+    data_database_url: str | None = field(
+        default=None,
+        repr=False,
+        metadata=config_metadata(
+            "PostgreSQL connection URL of the data store. Unset uses storage.record-database-url.",
+            public_path=("storage", "data_database_url"),
+        ),
+    )
+    data_database_schema: str = config_option(
+        "reef_data",
+        public_path=("storage", "data_database_schema"),
+        help="PostgreSQL schema of the data store's tables.",
     )
     #: ``sqlite`` or ``postgres``: where the coordination tables (served models, work queues, the control lease) live.
     #: Unset follows ``record_backend``. ``postgres`` uses ``record_database_url``.
@@ -835,13 +849,18 @@ class ServiceSettings:
         if self.coordination_backend not in (None, "sqlite", "postgres"):
             raise ValueError("storage.coordination_backend must be sqlite or postgres")
         if self.data_store not in (None, "sqlite", "postgres"):
-            if isinstance(self.data_store, str) and ":" not in self.data_store:
-                raise ValueError("storage.data_store must be sqlite, postgres, or 'package.module:ClassName'")
-            DataStore.reference(self.data_store, setting="storage.data_store")
-        if self.data_store == "postgres" and self.record_backend != "postgres":
-            raise ValueError(
-                "storage.data_store: postgres uses storage.record_database_url, so it needs record_backend: postgres"
-            )
+            raise ValueError("storage.data_store must be sqlite or postgres")
+        data_store = self.data_store or self.record_backend
+        if data_store == "postgres":
+            if self.data_database_url is None and self.record_backend != "postgres":
+                raise ValueError(
+                    "storage.data_store: postgres needs storage.data_database_url, or record_backend: postgres"
+                )
+            if self.data_database_url is not None:
+                postgres_url(self.data_database_url, setting="data_database_url")
+            validate_postgres_schema(self.data_database_schema, setting="data_database_schema")
+        elif self.data_database_url is not None or self.data_database_schema != "reef_data":
+            raise ValueError("data_database_url and data_database_schema require storage.data_store: postgres")
         if self.segment_backend not in (None, "local"):
             if isinstance(self.segment_backend, str) and ":" not in self.segment_backend:
                 raise ValueError("storage.segment_backend must be local or 'package.module:ClassName'")

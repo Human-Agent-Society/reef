@@ -1,12 +1,13 @@
-"""A data store: the items of a deployment, and the files and segments beside them.
+"""The data of a deployment: its items, and the files and segments beside them.
 
-The data service of Reef calls a ``DataStore`` for each write and read of the items of an owner: trajectories, tasks,
-records and artifacts of the library. A deployment names its class in ``storage.data_store``. ``TaskFileStore`` keeps
-the directories of tasks, and ``SegmentStore`` the content that items keep outside their rows. Implement the store for
-another database or object store.
+Reef keeps the items of each owner (trajectories, tasks, records and artifacts of the library) in its own
+``DataStore``, in SQLite or PostgreSQL (``storage.data_store``). A plugin and a deployment's own service read and
+write items through it. ``TaskFileStore`` keeps the directories of tasks, and ``SegmentStore`` the content that items
+keep outside their rows: implement them for another object store. ``DataServiceCredentials`` gives the tokens of the
+data service's reads.
 
-The base classes of this kind: ``DataStore``, ``SegmentStore``, ``TaskFileStore``, ``DataServiceCredentials``,
-``ScenarioUses``, ``JobDataReader``.
+The base classes of this kind: ``SegmentStore``, ``TaskFileStore``, ``DataServiceCredentials``, ``ScenarioUses``,
+``JobDataReader``.
 """
 
 from reef.control.dispatcher import Dispatcher

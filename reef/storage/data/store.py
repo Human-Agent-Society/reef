@@ -27,10 +27,9 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from threading import RLock
-from typing import Any, Self
+from typing import Any
 
 from reef.core.job_data import JobData, TaskFiles
-from reef.core.plugins import Plugin, PluginConfigError
 from reef.core.records_types import AgentRecord, RecordLoss, RequestType, stored_record_artifact_id
 from reef.core.trajectory.index import RecordLink, TrajectoryIndex
 from reef.core.values import canonical_json
@@ -115,7 +114,7 @@ JOB_DIRECTORY_TTL_SECONDS = 7 * 24 * 3600.0
 DELETED_ITEM_TTL_SECONDS = 30 * 24 * 3600.0
 
 
-class DataStore(Plugin, JobDataReader, JobLoader[TrainingJob], ABC):
+class DataStore(JobDataReader, JobLoader[TrainingJob], ABC):
     """The data of a deployment: items of content and metadata, each in one owner.
 
     Values: the state of a store is a finite set of ``StoredItem`` values. Within one owner, no two items have
@@ -307,31 +306,9 @@ class DataStore(Plugin, JobDataReader, JobLoader[TrainingJob], ABC):
     The store checks the form of the metadata. It does not know the scenarios, so the service checks that
     ``scenarios`` names only scenarios of the owner.
 
-    Purpose: a deployment names a subclass in ``storage.data_store``. The service builds it at startup and closes
-    it at shutdown.
+    Purpose: Reef keeps the data in SQLite or PostgreSQL (``storage.data_store``). The service builds the store at
+    startup and closes it at shutdown.
     """
-
-    @classmethod
-    @abstractmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        directory: Path,
-        task_files: TaskFileStore,
-        segments: SegmentStore | None,
-        job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
-        job_data_writers: int = JOB_DATA_WRITERS,
-    ) -> Self:
-        """Build the store a deployment names.
-
-        ``config`` is the plugin's own configuration. ``directory`` is the deployment's
-        ``storage.agent_record_dir``, for local files. ``task_files`` keeps the directories of task items, in the
-        partition of each owner (``task_partition``); the caller owns it and closes it. ``segments`` is the
-        ``storage.segment_backend`` store, or None when it is unset; a store can keep large content there, in the
-        partition of each owner. The data store owns it and closes it with itself. ``job_directory_ttl_seconds`` is
-        ``storage.job_directory_ttl_s``, and ``job_data_writers`` is ``storage.job_data_writers``.
-        """
 
     @abstractmethod
     def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
@@ -1029,21 +1006,6 @@ class MemoryDataStore(DataStore):
             return None
         self.set_objects[(owner, kind, name)] = replace(stored, attributes=checked)
         return self.set_objects[(owner, kind, name)]
-
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        directory: Path,
-        task_files: TaskFileStore,
-        segments: SegmentStore | None,
-        job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
-        job_data_writers: int = JOB_DATA_WRITERS,
-    ) -> Self:
-        if config:
-            raise PluginConfigError(f"MemoryDataStore takes no config, got {', '.join(sorted(map(str, config)))}")
-        return cls(task_files, job_directory_ttl_seconds, job_data_writers)
 
     def write_job_directory_use(self, key: str, time: float) -> None:
         with self.job_directory_lock:

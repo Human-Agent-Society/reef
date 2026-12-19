@@ -19,8 +19,8 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - The policies that a deployment gives control: admission of scenarios, processing of trajectories, and export archives.
      - 3
    * - `data_store`_
-     - A data store: the items of a deployment, and the files and segments beside them.
-     - 6
+     - The data of a deployment: its items, and the files and segments beside them.
+     - 5
    * - `evaluation`_
      - The evaluation of an artifact: the templates of its tasks, the run of one rollout, and what a deployment reads from each trial.
      - 2
@@ -142,14 +142,12 @@ Import from ``reef.plugins.control_policies``.
 data_store
 ----------
 
-The data service of Reef calls a ``DataStore`` for each write and read of the items of an owner: trajectories, tasks, records and artifacts of the library. A deployment names its class in ``storage.data_store``. ``TaskFileStore`` keeps the directories of tasks, and ``SegmentStore`` the content that items keep outside their rows. Implement the store for another database or object store.
+Reef keeps the items of each owner (trajectories, tasks, records and artifacts of the library) in its own ``DataStore``, in SQLite or PostgreSQL (``storage.data_store``). A plugin and a deployment's own service read and write items through it. ``TaskFileStore`` keeps the directories of tasks, and ``SegmentStore`` the content that items keep outside their rows: implement them for another object store. ``DataServiceCredentials`` gives the tokens of the data service's reads.
 
 Import from ``reef.plugins.data_store``.
 
 **Base classes to implement**
 
-- ``DataStore``: The data of a deployment: items of content and metadata, each in one owner.
-  Abstract: ``close``, ``collections``, ``count``, ``create``, ``create_set``, ``delete``, ``delete_collection``, ``delete_job_directory_record``, ``delete_scenario``, ``deleted_items``, ``from_config``, ``hold``, ``holding_scenarios``, ``holds``, ``item_splits``, ``job_directories_unused_since``, ``last_sequence``, ``last_use_sequence``, ``prune_records``, ``purge``, ``purge_deleted``, ``query``, ``read``, ``read_deleted``, ``read_many``, ``record_links``, ``record_loss``, ``record_watermarks``, ``release``, ``replace_task``, ``replace_trajectory``, ``restore``, ``rollout_call_totals``, ``scenario_generation``, ``scenario_items``, ``scenarios_with_records``, ``stored_sets``, ``task_path``, ``update``, ``update_set``, ``write_collection``, ``write_job_directory_use``, ``write_rollout_call_totals``.
 - ``SegmentStore``: Keeps segments, each an immutable byte string in one partition.
   Abstract: ``delete``, ``delete_directory``, ``from_config``, ``open_directory``, ``read``, ``read_directory_uri``, ``write``, ``write_directory``.
 - ``TaskFileStore``: Keeps the directory of each saved candidate, published task and imported task, addressed by the digest of its files.
@@ -163,7 +161,7 @@ Import from ``reef.plugins.data_store``.
 
 **Built-in classes to build on or to select**
 
-``Dispatcher``, ``LocalJobData``, ``LocalTaskFileStore``, ``MemoryDataStore``, ``PostgresDataStore``, ``SQLiteDataStore``.
+``DataStore``, ``Dispatcher``, ``LocalJobData``, ``LocalTaskFileStore``, ``MemoryDataStore``, ``PostgresDataStore``, ``SQLiteDataStore``.
 
 **Functions**
 

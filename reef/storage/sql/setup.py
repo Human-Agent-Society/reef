@@ -85,9 +85,10 @@ DEAD_SERVER_PARAMETERS = {
 }
 
 
-def postgres_url(database_url: str) -> URL:
+def postgres_url(database_url: str, setting: str = "record_database_url") -> URL:
     """Validate a PostgreSQL URL and select psycopg 3 without exposing credentials. The URL gets each
-    ``DEAD_SERVER_PARAMETERS`` value that it does not set."""
+    ``DEAD_SERVER_PARAMETERS`` value that it does not set. An invalid URL raises ``ValueError``, which names
+    ``setting`` and not the URL."""
     try:
         url = make_url(database_url)
         if url.drivername not in {"postgres", "postgresql", "postgresql+psycopg"}:
@@ -96,14 +97,15 @@ def postgres_url(database_url: str) -> URL:
         if url.port is not None and not 0 < url.port < 65536:
             raise ValueError
     except (TypeError, ValueError, AttributeError, ArgumentError):
-        raise ValueError("record_database_url must be a PostgreSQL URL using psycopg 3") from None
+        raise ValueError(f"{setting} must be a PostgreSQL URL using psycopg 3") from None
     defaults = {name: value for name, value in DEAD_SERVER_PARAMETERS.items() if name not in url.query}
     return url.set(drivername="postgresql+psycopg").update_query_dict(defaults)
 
 
-def validate_postgres_schema(schema: str) -> None:
-    """Require a dedicated, portable SQL schema name for deployment isolation."""
+def validate_postgres_schema(schema: str, setting: str = "record_database_schema") -> None:
+    """Require a dedicated, portable SQL schema name for deployment isolation. An invalid name raises ``ValueError``,
+    which names ``setting``."""
     if not isinstance(schema, str) or re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema) is None:
-        raise ValueError("record_database_schema must be a lowercase SQL identifier of at most 63 characters")
+        raise ValueError(f"{setting} must be a lowercase SQL identifier of at most 63 characters")
     if schema == "public" or schema == "information_schema" or schema.startswith("pg_"):
-        raise ValueError("record_database_schema must be a dedicated Reef schema")
+        raise ValueError(f"{setting} must be a dedicated Reef schema")

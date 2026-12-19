@@ -545,7 +545,7 @@ def production_choices(theme: str, fonts) -> str:
 # The plug points of a deployment: the clients that call Reef, Reef's services, the classes that the services call,
 # and the stores below. The deployment file selects each plug point, except the activation rule: the recipe file that
 # a scenario mounts selects it.
-INTERFACES_WIDTH, INTERFACES_HEIGHT = 920, 866
+INTERFACES_WIDTH, INTERFACES_HEIGHT = 920, 818
 # The left column: the clients. (title, lines, the indexes of the services that it calls) A line that starts with a
 # backquote is code.
 CLIENTS = [
@@ -565,9 +565,7 @@ PLUG_POINTS = [
 MONO_ADVANCE_12 = 7.2
 # The band under the three columns: the stores. (name, the setting, the base class)
 STORES = [
-    ("Records, commits, settings", "storage.record-backend", "ScenarioStorage"),
     ("Versions (artifacts)", "storage.artifact-backend", "ConfigurableRepositoryBackendFactory"),
-    ("Data items", "storage.data-store", "DataStore"),
     ("Trajectory segments", "storage.segment-backend", "SegmentStore"),
     ("Task files", "storage.task-file-backend", "TaskFileStore"),
 ]
@@ -589,9 +587,8 @@ def production_interfaces(theme: str, fonts) -> str:
         "training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: "
         "sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: "
         "harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: "
-        "storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; "
-        "storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, "
-        "TaskFileStore.",
+        "storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.segment-backend, SegmentStore; "
+        "storage.task-file-backend, TaskFileStore.",
         "The production interfaces",
         "Each card is one plug point: the setting that selects it, and the base class of a class of your own.",
     )

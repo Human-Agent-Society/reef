@@ -33,10 +33,9 @@ import hashlib
 import shutil
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
-from typing import Any, Literal, Self
+from typing import Any, Literal
 
 from sqlalchemy import URL, MetaData, Table, case, cast, create_engine, func, select
 from sqlalchemy.dialects.postgresql import JSONB
@@ -48,9 +47,7 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema
 from sqlalchemy.sql.elements import ColumnElement
 
-from reef.core.config import config_metadata, config_option
 from reef.core.errors import ReefError
-from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.records_types import RecordLoss
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.items import DeletedItem, ItemGroup, ItemKind, ItemUse, NewItem, StoredItem
@@ -431,29 +428,6 @@ class SQLiteDataStore(SQLDataStore):
             )
             self.call_totals.start_call_total_fill(self.connection)
 
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        directory: Path,
-        task_files: TaskFileStore,
-        segments: SegmentStore | None,
-        job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
-        job_data_writers: int = JOB_DATA_WRITERS,
-    ) -> Self:
-        if config:
-            raise PluginConfigError(
-                f"the sqlite data store takes no config, got {', '.join(sorted(map(str, config)))}"
-            )
-        return cls(
-            directory,
-            task_files,
-            segments,
-            job_directory_ttl_seconds=job_directory_ttl_seconds,
-            job_data_writers=job_data_writers,
-        )
-
     @contextmanager
     def transaction(
         self, *, read_only: bool = False, segment_access: Literal["read", "reclaim"] | None = None
@@ -513,14 +487,6 @@ class SQLiteDataStore(SQLDataStore):
                     shutil.rmtree(self.private_job_directory)
 
 
-@dataclass(frozen=True)
-class PostgresDataStoreSettings(PluginSettings):
-    """The config of the postgres data store: the database, and the schema of its tables."""
-
-    database_url: str = field(repr=False, metadata=config_metadata("PostgreSQL connection URL."))
-    schema: str = config_option("reef_data", help="SQL schema of the data store's tables.")
-
-
 class PostgresDataStore(SQLDataStore):
     """The data store in a PostgreSQL schema. Deployments that name one database and schema share their items."""
 
@@ -557,28 +523,6 @@ class PostgresDataStore(SQLDataStore):
                 connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
             )
             self.call_totals.start_call_total_fill(connection)
-
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        directory: Path,
-        task_files: TaskFileStore,
-        segments: SegmentStore | None,
-        job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
-        job_data_writers: int = JOB_DATA_WRITERS,
-    ) -> Self:
-        settings = PostgresDataStoreSettings.parse(config, plugin_class=cls)
-        return cls(
-            settings.database_url,
-            task_files,
-            schema=settings.schema,
-            segments=segments,
-            job_directories=segments or LocalSegmentStore(directory / "job-directories"),
-            job_directory_ttl_seconds=job_directory_ttl_seconds,
-            job_data_writers=job_data_writers,
-        )
 
     @contextmanager
     def transaction(
@@ -679,7 +623,6 @@ class PostgresDataStore(SQLDataStore):
 
 __all__ = [
     "PostgresDataStore",
-    "PostgresDataStoreSettings",
     "SQLDataStore",
     "SQLiteDataStore",
 ]

@@ -232,11 +232,9 @@ database share the schema ``reef_data``. To give a deployment its own schema:
 .. code:: yaml
 
    storage:
-     data-store:
-       module: reef.plugins.data_store:PostgresDataStore
-       config:
-         database_url: ${REEF_DATA_DATABASE_URL}
-         schema: reef_data_acme
+     data-store: postgres
+     data-database-url: ${REEF_DATA_DATABASE_URL}
+     data-database-schema: reef_data_acme
 
 Once content is in segments, keep ``storage.segment-backend`` set, or Reef cannot read it.
 
@@ -266,6 +264,17 @@ Back up first: the data store upgrades in one transaction, and older Reef versio
 record schema that is newer than this version fails, and Reef changes nothing. This version reads only
 ``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For older formats, use a new
 deployment directory or schema, and create the scenarios again. Reef leaves the old data.
+
+A deployment file that named the data store by its class (``module: ...PostgresDataStore`` with ``config``) fails at
+startup. Replace that mapping with ``data-store: postgres``, ``data-database-url`` (the old ``database_url``) and
+``data-database-schema`` (the old ``schema``). Keep ``data-database-url``: without it, the store uses
+``record-database-url``, which is not the database that holds the old items.
+
+A file that named the SQLite store by its class (``module: ...SQLiteDataStore``) kept the items in
+``<agent-record-dir>/data-store.sqlite3``; ``data-store: sqlite`` keeps them in
+``<agent-record-dir>/data/data-store.sqlite3``. Stop every Reef process of the deployment, create the directory
+``data/`` if it does not exist, move the file (with its ``-wal`` and ``-shm`` files, if they exist) into it, and then
+start Reef with ``data-store: sqlite``.
 
 Train
 -----
