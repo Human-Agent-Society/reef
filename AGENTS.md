@@ -79,9 +79,10 @@ package, to find the owner of a change.
   `reef.protocol`, `reef.plugins.<kind>`, `reef.assembly` and, in tests,
   `reef.testing`. The code of this repository (`reef/` and `recipes/`)
   imports each name from its defining module, never from
-  `reef.plugins` or `reef.assembly`; `test_plugin_kinds.py` checks this. To move or rename a listed name, change its line in the list
-  in the same pull request and say so under Compatibility. To remove one,
-  first move its users.
+  `reef.plugins` or `reef.assembly`; `test_plugin_kinds.py` checks this.
+  To move or rename a listed name, change its line in the list in the same
+  pull request and say so under Compatibility. To remove one, first move
+  its users.
 - `reef/plugins` is the catalog of the plugin kinds (RFC #2285): one module
   for each kind, such as `data_store` or `inference_runtime`. A module lists
   the base classes of the kind, the classes that their signatures name, the
