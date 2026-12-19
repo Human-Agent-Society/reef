@@ -5,30 +5,12 @@ A rollout runs its agent and its task in sandboxes of a provider. A trial of a H
 its docstring names. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout
 (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone.
 
-The base classes of this kind: ``AttemptSandboxes``, ``SandboxHandoff``, ``PreparedImageHost``.
+The base classes of this kind: ``AttemptSandboxes``, ``SandboxHandoff``.
 """
 
 from reef.core.errors import InternalError
 from reef.core.work.images import IMAGE_REFERENCE, PreparedImage
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
-from reef.execution.sandbox.agentenv.build import (
-    TRANSIENT_STATUSES,
-    AgentEnvBuildError,
-    AgentEnvTemplates,
-    AliasConflictError,
-    TemplateBuildDeferredError,
-    TemplateState,
-    TransientBuildError,
-)
-from reef.execution.sandbox.agentenv.images import (
-    CAPACITY_ERROR_CODE,
-    ColdSandbox,
-    ColdSandboxError,
-    PreparedImageHost,
-    is_capacity_refusal,
-    is_missing_snapshot,
-)
-from reef.execution.sandbox.agentenv.trial import KillOnTimeoutE2BEnvironment
 from reef.execution.sandbox.config import remote_executor
 from reef.execution.sandbox.e2b import SANDBOX_MAX_TIMEOUT_S, E2BExecutor, E2BSession
 from reef.execution.sandbox.e2b.trial import (
@@ -57,7 +39,6 @@ from reef.execution.sandbox.task_environment import (
 )
 
 __all__ = [
-    "CAPACITY_ERROR_CODE",
     "CAPACITY_WAIT_SHARE",
     "CURRENT_PROCESS_SCOPE",
     "E2B_TRIAL_ENVIRONMENT_VARIABLE",
@@ -65,22 +46,14 @@ __all__ = [
     "SANDBOX_CAPACITY_ERRORS",
     "SANDBOX_MARGIN_S",
     "SANDBOX_MAX_TIMEOUT_S",
-    "TRANSIENT_STATUSES",
     "TUNNEL_PORT_BASE",
-    "AgentEnvBuildError",
-    "AgentEnvTemplates",
-    "AliasConflictError",
     "AttemptSandboxes",
-    "ColdSandbox",
-    "ColdSandboxError",
     "E2BExecutor",
     "E2BSession",
     "E2BTrialEnvironment",
     "HandoffRecordError",
     "InternalError",
-    "KillOnTimeoutE2BEnvironment",
     "PreparedImage",
-    "PreparedImageHost",
     "ProcessScope",
     "ProgramLaunchError",
     "SandboxCapacityError",
@@ -88,16 +61,11 @@ __all__ = [
     "SandboxHandoff",
     "SandboxRequestError",
     "SandboxUnavailableError",
-    "TemplateBuildDeferredError",
     "TemplateNotPreparedError",
-    "TemplateState",
-    "TransientBuildError",
     "build_task_templates",
     "dockerfile_with_copy_modes",
     "e2b_trial_environment",
     "environment_config",
-    "is_capacity_refusal",
-    "is_missing_snapshot",
     "remote_executor",
     "remote_root",
     "task_environments",

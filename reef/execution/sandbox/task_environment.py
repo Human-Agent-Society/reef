@@ -49,7 +49,7 @@ SANDBOX_LIFETIME_MAX_S = 24 * 60 * 60
 #: The lifetime of the Modal sandbox of a trial whose agent has no time limit, in seconds.
 MODAL_SANDBOX_DEFAULT_S = 2 * 60 * 60
 #: E2B trial environment stored in Harbor configurations. It deletes the sandbox at its timeout.
-HARBOR_E2B_ENVIRONMENT = "reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment"
+HARBOR_E2B_ENVIRONMENT = "reef.execution.sandbox.e2b:E2BTrialEnvironment"
 #: The variable that names the E2B trial environment of a process, as ``module:Class``, in place of
 #: ``HARBOR_E2B_ENVIRONMENT`` (``e2b_trial_environment``).
 E2B_TRIAL_ENVIRONMENT_VARIABLE = "REEF_E2B_TRIAL_ENVIRONMENT"
