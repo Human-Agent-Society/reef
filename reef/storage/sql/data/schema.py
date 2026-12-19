@@ -168,7 +168,7 @@ def data_tables(
     for each set that an item is in (``held_sets``): the owner, the
     set's kind and name, and the item's sequence and ID. It changes with the item's metadata in one transaction.
     ``data_scenario_hold`` has one row per hold of a set by a scenario of an owner, with the set's kind and name and
-    the hold's split (``DataStore.hold``); a scenario can hold one benchmark in both splits. ``data_collection`` has one row
+    the hold's split (``ScenarioHolds.hold``); a scenario can hold one benchmark in both splits. ``data_collection`` has one row
     per ``TaskCollection`` of an owner, with its JSON. ``data_scenario`` has the current generation of each
     scenario of an owner (``DataStore.scenario_generation``). ``data_record_loss`` has the ``RecordLoss`` of each
     origin scenario of an owner whose record items ``prune_records`` deleted. ``data_job_directory`` has the key of each job data directory and the time that a job last used it.

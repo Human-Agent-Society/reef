@@ -1054,7 +1054,7 @@ def test_a_deleted_item_leaves_every_read_until_a_restore_brings_it_back(store):
     (kept,) = store.create(
         "acme", [trajectory("t1", "one", trajectory_sets=["week-1"], scenarios={"coding": "train"})]
     )
-    store.hold("acme", "review", "trajectory_set", "week-1", "train")
+    store.holds.hold("acme", "review", "trajectory_set", "week-1", "train")
     last_use = store.last_use_sequence("acme", "coding")
     started = time.time()
 
@@ -2213,21 +2213,21 @@ def test_a_scenario_that_holds_a_benchmark_uses_its_tasks_without_a_write_to_the
     before = {item.item_id: item.metadata for item in store.query("acme", kind="task")}
 
     held = ScenarioHold("coding", "benchmark", "math", "train", 2)
-    assert store.hold("acme", "coding", "benchmark", "math", "train") == held
+    assert store.holds.hold("acme", "coding", "benchmark", "math", "train") == held
 
     assert uses_of(store, "coding") == [("add", "train", "math"), ("sub", "train", "math")]
     assert {item.item_id: item.metadata for item in store.query("acme", kind="task")} == before
     assert [item.item_id for item in store.query("acme", scenario="coding")] == ["add", "sub"]
     assert store.item_splits("acme", "coding", ["add", "sort", "none"]) == {"add": frozenset({"train"})}
-    assert store.holds("acme", "coding") == (held,)
-    assert store.holds("acme", "other") == () and uses_of(store, "other") == []
-    assert store.holding_scenarios("acme", "benchmark", ["math", "lists"]) == ("coding",)
-    assert store.holding_scenarios("acme", "trajectory_set", ["math"]) == ()
+    assert store.holds.of_scenario("acme", "coding") == (held,)
+    assert store.holds.of_scenario("acme", "other") == () and uses_of(store, "other") == []
+    assert store.holds.holders("acme", "benchmark", ["math", "lists"]) == ("coding",)
+    assert store.holds.holders("acme", "trajectory_set", ["math"]) == ()
     # The same hold again changes nothing, and another owner's scenario holds nothing of acme.
     last = store.last_use_sequence("acme", "coding")
-    store.hold("acme", "coding", "benchmark", "math", "train")
+    store.holds.hold("acme", "coding", "benchmark", "math", "train")
     assert store.last_use_sequence("acme", "coding") == last
-    assert store.hold("other", "coding", "benchmark", "math", "train").item_count == 0
+    assert store.holds.hold("other", "coding", "benchmark", "math", "train").item_count == 0
     for arguments in (
         ("coding", "benchmark", "", "train"),
         ("", "benchmark", "math", "train"),
@@ -2236,13 +2236,13 @@ def test_a_scenario_that_holds_a_benchmark_uses_its_tasks_without_a_write_to_the
         ("coding", "trajectory_set", "day-1", "eval"),
     ):
         with pytest.raises(ValueError, match="a hold"):
-            store.hold("acme", *arguments)
+            store.holds.hold("acme", *arguments)
 
 
 def test_a_task_has_one_use_for_its_own_mark_and_one_for_each_held_benchmark_of_it(store, tmp_path):
     store.create("acme", [benchmark_task(tmp_path, "add", "math", "easy", scenarios={"coding": "eval"})])
-    store.hold("acme", "coding", "benchmark", "math", "train")
-    store.hold("acme", "coding", "benchmark", "easy", "train")
+    store.holds.hold("acme", "coding", "benchmark", "math", "train")
+    store.holds.hold("acme", "coding", "benchmark", "easy", "train")
     # A task in two held benchmarks is there twice, and it can train and be evaluated at the same time.
     assert uses_of(store, "coding") == [("add", "eval", None), ("add", "train", "math"), ("add", "train", "easy")]
     assert store.item_splits("acme", "coding", ["add"]) == {"add": frozenset({"train", "eval"})}
@@ -2250,29 +2250,29 @@ def test_a_task_has_one_use_for_its_own_mark_and_one_for_each_held_benchmark_of_
 
     # A scenario can hold one benchmark in both splits: the holds are apart, and each gives its own use.
     last = store.last_use_sequence("acme", "coding")
-    assert store.hold("acme", "coding", "benchmark", "easy", "eval").split == "eval"
+    assert store.holds.hold("acme", "coding", "benchmark", "easy", "eval").split == "eval"
     assert uses_of(store, "coding", after=last) == [("add", "eval", "easy")]
-    assert [(hold.name, hold.split) for hold in store.holds("acme", "coding")] == [
+    assert [(hold.name, hold.split) for hold in store.holds.of_scenario("acme", "coding")] == [
         ("easy", "eval"),
         ("easy", "train"),
         ("math", "train"),
     ]
 
-    assert store.release("acme", "coding", "benchmark", "math", "train")
-    assert not store.release("acme", "coding", "benchmark", "math", "train")
-    assert not store.release("acme", "coding", "benchmark", "math", "eval")
-    assert store.release("acme", "coding", "benchmark", "easy", "train")
+    assert store.holds.release("acme", "coding", "benchmark", "math", "train")
+    assert not store.holds.release("acme", "coding", "benchmark", "math", "train")
+    assert not store.holds.release("acme", "coding", "benchmark", "math", "eval")
+    assert store.holds.release("acme", "coding", "benchmark", "easy", "train")
     assert uses_of(store, "coding") == [("add", "eval", None), ("add", "eval", "easy")]
     # The end of a scenario ends its holds, so a new scenario of that name uses nothing.
     assert store.delete_scenario("acme", "coding") == 1
-    assert uses_of(store, "coding") == [] and store.holds("acme", "coding") == ()
-    assert store.holding_scenarios("acme", "benchmark", ["easy"]) == ()
+    assert uses_of(store, "coding") == [] and store.holds.of_scenario("acme", "coding") == ()
+    assert store.holds.holders("acme", "benchmark", ["easy"]) == ()
 
 
 def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenario(store, tmp_path):
     store.create("acme", [benchmark_task(tmp_path, "add", "math"), benchmark_task(tmp_path, "sort")])
-    store.hold("acme", "coding", "benchmark", "math", "train")
-    store.hold("acme", "review", "benchmark", "math", "eval")
+    store.holds.hold("acme", "coding", "benchmark", "math", "train")
+    store.holds.hold("acme", "review", "benchmark", "math", "eval")
     last = store.last_use_sequence("acme", "coding")
 
     # A patch of the benchmarks and a new item both give the holding scenarios a use, after the earlier uses.
@@ -2280,19 +2280,19 @@ def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenar
     store.create("acme", [benchmark_task(tmp_path, "mul", "math")])
     assert uses_of(store, "coding", after=last) == [("sort", "train", "math"), ("mul", "train", "math")]
     assert uses_of(store, "review") == [("add", "eval", "math"), ("sort", "eval", "math"), ("mul", "eval", "math")]
-    assert store.holds("acme", "coding")[0].item_count == 3
+    assert store.holds.of_scenario("acme", "coding")[0].item_count == 3
     # One listing counts each held set: a task of two held benchmarks counts in each, and a set with no task has 0.
     # A task without a benchmarks list is in no benchmark.
     store.create("acme", [NewItem("loose", benchmark_task(tmp_path, "loose").content, {"kind": "task"})])
-    store.hold("acme", "coding", "benchmark", "lists", "eval")
-    store.hold("acme", "coding", "benchmark", "empty", "train")
-    assert [(hold.name, hold.split, hold.item_count) for hold in store.holds("acme", "coding")] == [
+    store.holds.hold("acme", "coding", "benchmark", "lists", "eval")
+    store.holds.hold("acme", "coding", "benchmark", "empty", "train")
+    assert [(hold.name, hold.split, hold.item_count) for hold in store.holds.of_scenario("acme", "coding")] == [
         ("empty", "train", 0),
         ("lists", "eval", 1),
         ("math", "train", 3),
     ]
-    store.release("acme", "coding", "benchmark", "lists", "eval")
-    store.release("acme", "coding", "benchmark", "empty", "train")
+    store.holds.release("acme", "coding", "benchmark", "lists", "eval")
+    store.holds.release("acme", "coding", "benchmark", "empty", "train")
 
     # A patch that leaves the benchmarks keeps the uses of the holds and their sequences.
     kept = store.scenario_items("acme", "coding", kinds=("task",), content=False)
@@ -2324,7 +2324,7 @@ def test_a_scenario_that_holds_a_trajectory_set_uses_its_trajectories(store, tmp
     )
     # A benchmark with the name of the set is another set: its task is no trajectory.
     store.create("acme", [benchmark_task(tmp_path, "add", "day-1")])
-    held = store.hold("acme", "coding", "trajectory_set", "day-1", "train")
+    held = store.holds.hold("acme", "coding", "trajectory_set", "day-1", "train")
     assert held == ScenarioHold("coding", "trajectory_set", "day-1", "train", 1)
     assert uses_of(store, "coding", kind="trajectory") == [("t1", "train", "day-1")]
     assert uses_of(store, "coding") == [] and store.read("acme", "t1").scenarios == {}
@@ -2339,15 +2339,15 @@ def test_a_scenario_that_holds_a_trajectory_set_uses_its_trajectories(store, tmp
     ]
     store.update("acme", ["t1"], {"trajectory_sets": ["day-2"]})
     assert [use[0] for use in uses_of(store, "coding", kind="trajectory")] == ["t3", "t4"]
-    assert store.holding_scenarios("acme", "trajectory_set", ["day-1", "day-2"]) == ("coding",)
+    assert store.holds.holders("acme", "trajectory_set", ["day-1", "day-2"]) == ("coding",)
 
     # The scenario holds the benchmark of that name too: the release of the set keeps the task's use.
-    store.hold("acme", "coding", "benchmark", "day-1", "eval")
-    assert [(hold.kind, hold.item_count) for hold in store.holds("acme", "coding")] == [
+    store.holds.hold("acme", "coding", "benchmark", "day-1", "eval")
+    assert [(hold.kind, hold.item_count) for hold in store.holds.of_scenario("acme", "coding")] == [
         ("benchmark", 1),
         ("trajectory_set", 2),
     ]
-    assert store.release("acme", "coding", "trajectory_set", "day-1", "train")
+    assert store.holds.release("acme", "coding", "trajectory_set", "day-1", "train")
     assert uses_of(store, "coding", kind="trajectory") == [] and uses_of(store, "coding") == [("add", "eval", "day-1")]
 
 
@@ -2372,8 +2372,8 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
     assert [item.item_id for item in store.query("acme", benchmark="full")] == ["add"]
 
     # A scenario that holds both sets uses t1 once through each.
-    store.hold("acme", "coding", "trajectory_set", "a", "train")
-    store.hold("acme", "coding", "trajectory_set", "b", "train")
+    store.holds.hold("acme", "coding", "trajectory_set", "a", "train")
+    store.holds.hold("acme", "coding", "trajectory_set", "b", "train")
     assert sorted(uses_of(store, "coding", kind="trajectory")) == [
         ("t0", "train", "a"),
         ("t1", "train", "a"),
@@ -2390,7 +2390,7 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
     assert sorted(uses_of(store, "coding", kind="trajectory")) == [("t0", "train", "a"), ("t1", "train", "b")]
     assert store.delete("acme", "t0")
     assert listed("trajectory_set") == [("b", 1)]
-    assert [(hold.name, hold.item_count) for hold in store.holds("acme", "coding")] == [("a", 0), ("b", 1)]
+    assert [(hold.name, hold.item_count) for hold in store.holds.of_scenario("acme", "coding")] == [("a", 0), ("b", 1)]
 
     for metadata in ({"trajectory_sets": "a"}, {"trajectory_sets": ["a", "a"]}, {"trajectory_sets": [""]}):
         with pytest.raises(ValueError, match="trajectory_sets"):
@@ -2442,7 +2442,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
         store.create("acme", calls(1, 2))
         # coding uses t1 twice: through its own metadata and through the held set a.
         store.create("acme", [trajectory("t1", scenarios={"coding": "train"}, trajectory_sets=["a"])])
-        store.hold("acme", "coding", "trajectory_set", "a", "train")
+        store.holds.hold("acme", "coding", "trajectory_set", "a", "train")
         store.update("acme", ["review/other"], {"scenarios": {"coding": "train"}})
         before = read(store)
         assert before == (
@@ -2485,59 +2485,65 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
 
 
 def test_a_stored_set_has_its_own_id_and_needs_no_item(store):
-    made, created = store.create_set(
+    made, created = store.stored_sets.create(
         "acme", "trajectory_set", attributes={"title": "Week 43", "source": {"kind": "upload"}}
     )
     assert created and len(made.name) == 36 and made.source_key is None
     assert made.attributes == {"title": "Week 43", "source": {"kind": "upload"}}
     # The set exists with no item, and the listing of the sets that have items does not show it.
-    assert store.stored_sets("acme", "trajectory_set") == (made,)
+    assert store.stored_sets.read("acme", "trajectory_set") == (made,)
     assert store.sets("acme", "trajectory_set") == ()
     # Another owner and another kind have their own sets.
-    assert store.stored_sets("other", "trajectory_set") == () and store.stored_sets("acme", "benchmark") == ()
+    assert (
+        store.stored_sets.read("other", "trajectory_set") == () and store.stored_sets.read("acme", "benchmark") == ()
+    )
 
     # An item joins the set by its name, as it joins a set that has no stored object.
     store.create("acme", [trajectory("t1", trajectory_sets=[made.name]), trajectory("t2", trajectory_sets=["day-1"])])
     assert [group.value for group in store.sets("acme", "trajectory_set")] == ["day-1", made.name]
-    assert store.stored_sets("acme", "trajectory_set", names=["day-1", made.name]) == (made,)
+    assert store.stored_sets.read("acme", "trajectory_set", names=["day-1", made.name]) == (made,)
 
     # A create with a name that exists writes nothing and gives the set that exists.
-    again, created = store.create_set("acme", "trajectory_set", name=made.name, attributes={"title": "Other"})
+    again, created = store.stored_sets.create("acme", "trajectory_set", name=made.name, attributes={"title": "Other"})
     assert not created and again == made
 
 
 def test_the_writers_of_one_source_get_one_set(store):
-    first, created = store.create_set("acme", "trajectory_set", source_key="evaluation:e1", attributes={"title": "E1"})
+    first, created = store.stored_sets.create(
+        "acme", "trajectory_set", source_key="evaluation:e1", attributes={"title": "E1"}
+    )
     assert created and first.source_key == "evaluation:e1"
-    second, created = store.create_set(
+    second, created = store.stored_sets.create(
         "acme", "trajectory_set", source_key="evaluation:e1", attributes={"title": "No"}
     )
     assert not created and second == first
-    assert store.stored_sets("acme", "trajectory_set", source_key="evaluation:e1") == (first,)
-    assert store.stored_sets("acme", "trajectory_set", source_key="evaluation:e2") == ()
+    assert store.stored_sets.read("acme", "trajectory_set", source_key="evaluation:e1") == (first,)
+    assert store.stored_sets.read("acme", "trajectory_set", source_key="evaluation:e2") == ()
     # The same source key of another kind or owner is another set, and many sets have no source key.
-    other, created = store.create_set("other", "trajectory_set", source_key="evaluation:e1")
+    other, created = store.stored_sets.create("other", "trajectory_set", source_key="evaluation:e1")
     assert created and other.name != first.name
-    assert store.create_set("acme", "benchmark", source_key="evaluation:e1")[1]
-    plain = [store.create_set("acme", "trajectory_set")[0] for _ in range(2)]
+    assert store.stored_sets.create("acme", "benchmark", source_key="evaluation:e1")[1]
+    plain = [store.stored_sets.create("acme", "trajectory_set")[0] for _ in range(2)]
     assert len({first.name, *(each.name for each in plain)}) == 3
 
     # A set that existed under a name keeps the name when a source takes it.
-    named, created = store.create_set("acme", "trajectory_set", name="samples:coding", source_key="samples:coding")
+    named, created = store.stored_sets.create(
+        "acme", "trajectory_set", name="samples:coding", source_key="samples:coding"
+    )
     assert created and named.name == "samples:coding"
-    assert store.create_set("acme", "trajectory_set", source_key="samples:coding") == (named, False)
+    assert store.stored_sets.create("acme", "trajectory_set", source_key="samples:coding") == (named, False)
     # A name and a source key of two different sets do not make one create.
     with pytest.raises(ValueError, match="two sets"):
-        store.create_set("acme", "trajectory_set", name=plain[0].name, source_key="evaluation:e1")
+        store.stored_sets.create("acme", "trajectory_set", name=plain[0].name, source_key="evaluation:e1")
 
 
 def test_an_update_replaces_the_attributes_of_a_stored_set(store):
-    made, _ = store.create_set("acme", "trajectory_set", attributes={"title": "Draft", "note": 1})
-    changed = store.update_set("acme", "trajectory_set", made.name, {"title": "Final"})
+    made, _ = store.stored_sets.create("acme", "trajectory_set", attributes={"title": "Draft", "note": 1})
+    changed = store.stored_sets.update("acme", "trajectory_set", made.name, {"title": "Final"})
     assert changed == replace(made, attributes={"title": "Final"})
-    assert store.stored_sets("acme", "trajectory_set") == (changed,)
-    assert store.update_set("acme", "trajectory_set", "unknown", {}) is None
-    assert store.update_set("acme", "benchmark", made.name, {}) is None
+    assert store.stored_sets.read("acme", "trajectory_set") == (changed,)
+    assert store.stored_sets.update("acme", "trajectory_set", "unknown", {}) is None
+    assert store.stored_sets.update("acme", "benchmark", made.name, {}) is None
 
 
 @pytest.mark.parametrize(
@@ -2556,18 +2562,20 @@ def test_an_update_replaces_the_attributes_of_a_stored_set(store):
 def test_a_stored_set_refuses_what_is_no_set(store, arguments, message):
     rest = {key: value for key, value in arguments.items() if key != "kind"}
     with pytest.raises(ValueError, match=message):
-        store.create_set("acme", arguments.get("kind", "trajectory_set"), **rest)
-    assert store.stored_sets("acme", "trajectory_set") == ()
+        store.stored_sets.create("acme", arguments.get("kind", "trajectory_set"), **rest)
+    assert store.stored_sets.read("acme", "trajectory_set") == ()
 
 
 def test_concurrent_creates_of_one_source_make_one_set(open_durable_store):
     with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
         made = list(
-            pool.map(lambda _: store.create_set("acme", "trajectory_set", source_key="traffic:coding"), range(16))
+            pool.map(
+                lambda _: store.stored_sets.create("acme", "trajectory_set", source_key="traffic:coding"), range(16)
+            )
         )
         assert len({stored.name for stored, _ in made}) == 1
         assert sum(created for _, created in made) == 1
-        assert len(store.stored_sets("acme", "trajectory_set")) == 1
+        assert len(store.stored_sets.read("acme", "trajectory_set")) == 1
 
 
 def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(open_durable_store):
@@ -2582,8 +2590,8 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
     with closing(open_durable_store()) as store:
         # The set of the item stays a name, with no stored object, and a new set gets its row.
         assert [group.value for group in store.sets("acme", "trajectory_set")] == ["day-1"]
-        assert store.stored_sets("acme", "trajectory_set") == ()
-        assert store.create_set("acme", "trajectory_set", name="day-1")[1]
+        assert store.stored_sets.read("acme", "trajectory_set") == ()
+        assert store.stored_sets.create("acme", "trajectory_set", name="day-1")[1]
         with store.transaction(read_only=True) as connection:
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
             assert versions.fetchall() == [(9,)]

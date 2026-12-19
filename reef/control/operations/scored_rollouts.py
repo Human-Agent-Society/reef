@@ -73,7 +73,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
         if evaluation.finished_at is None:
             raise ValueError(f"evaluation {evaluation_id!r} is {evaluation.state}")
         source = {"kind": "recipe_run", "scenario": scenario, "evaluation_id": evaluation_id}
-        written, _ = store.create_set(
+        written, _ = store.stored_sets.create(
             owner,
             TRAJECTORY_SET,
             source_key=f"recipe-run:{scenario}:{run_id}",

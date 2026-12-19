@@ -35,7 +35,7 @@ from reef.storage.data.job_directories import JobDirectories, JobDirectoryUses
 from reef.storage.data.metadata import created_metadata, patched_metadata
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, SegmentStore, directory_key, segment_lines
-from reef.storage.data.sets import ScenarioHold, SetNotFoundError, StoredSet, held_sets
+from reef.storage.data.sets import ScenarioHold, ScenarioHolds, SetNotFoundError, StoredSet, StoredSets, held_sets
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, TaskCollectionStore
@@ -106,6 +106,7 @@ __all__ = [
     "SampleBatches",
     "ScenarioArchivedError",
     "ScenarioHold",
+    "ScenarioHolds",
     "ScenarioUses",
     "SegmentLine",
     "SegmentNotFoundError",
@@ -113,6 +114,7 @@ __all__ = [
     "SetNotFoundError",
     "StoredItem",
     "StoredSet",
+    "StoredSets",
     "TaskCollection",
     "TaskCollectionStore",
     "TaskConflictError",

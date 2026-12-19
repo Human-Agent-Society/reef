@@ -63,12 +63,12 @@ def record_samples_set(data: DataStore, owner: str, scenario: str) -> str:
     set then gets the key as its name too, and no item moves.
     """
     key = record_samples_key(scenario)
-    found = data.stored_sets(owner, "trajectory_set", source_key=key)
+    found = data.stored_sets.read(owner, "trajectory_set", source_key=key)
     if found:
         return found[0].name
     earlier = data.query(owner, kind="trajectory", trajectory_set=key, limit=1, content=False)
     attributes = {"source": {"kind": "record_samples", "scenario": scenario}}
-    return data.create_set(
+    return data.stored_sets.create(
         owner, "trajectory_set", name=key if earlier else None, source_key=key, attributes=attributes
     )[0].name
 

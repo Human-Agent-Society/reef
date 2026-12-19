@@ -55,7 +55,6 @@ from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TT
 from reef.storage.data.metadata import RolloutCallTotals
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
-from reef.storage.data.sets import ScenarioHold, StoredSet
 from reef.storage.data.store import DataStore, RecordLink
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.call_totals import CallTotals
@@ -76,6 +75,7 @@ from reef.storage.sql.data.schema import (
     use_id_prefix,
 )
 from reef.storage.sql.data.sets import ItemSets
+from reef.storage.sql.data.stored_sets import SQLStoredSets
 from reef.storage.sql.data.uses import ItemUses
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.pool_holders import PoolHolders
@@ -146,6 +146,8 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         self.segment_compaction = SegmentCompaction(self)
         self.deleted_items = self.item_deletes
         self.task_collections = SQLTaskCollections(self)
+        self.holds = self.item_sets
+        self.stored_sets = SQLStoredSets(self)
 
     def groups(
         self,
@@ -263,37 +265,6 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def item_splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]:
         return self.item_uses.item_splits(owner, scenario, item_ids)
-
-    def hold(self, owner: str, scenario: str, kind: str, name: str, split: str) -> ScenarioHold:
-        return self.item_sets.hold(owner, scenario, kind, name, split)
-
-    def release(self, owner: str, scenario: str, kind: str, name: str, split: str) -> bool:
-        return self.item_sets.release(owner, scenario, kind, name, split)
-
-    def holds(self, owner: str, scenario: str) -> tuple[ScenarioHold, ...]:
-        return self.item_sets.holds(owner, scenario)
-
-    def holding_scenarios(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]:
-        return self.item_sets.holding_scenarios(owner, kind, names)
-
-    def create_set(
-        self,
-        owner: str,
-        kind: str,
-        *,
-        name: str | None = None,
-        source_key: str | None = None,
-        attributes: Mapping[str, Any] | None = None,
-    ) -> tuple[StoredSet, bool]:
-        return self.item_sets.create_set(owner, kind, name=name, source_key=source_key, attributes=attributes)
-
-    def stored_sets(
-        self, owner: str, kind: str, *, names: Sequence[str] | None = None, source_key: str | None = None
-    ) -> tuple[StoredSet, ...]:
-        return self.item_sets.stored_sets(owner, kind, names=names, source_key=source_key)
-
-    def update_set(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None:
-        return self.item_sets.update_set(owner, kind, name, attributes)
 
     def record_watermarks(self, owner: str) -> dict[str, int]:
         return self.item_uses.record_watermarks(owner)
