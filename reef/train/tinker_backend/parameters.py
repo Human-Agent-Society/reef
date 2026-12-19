@@ -158,6 +158,14 @@ def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
                 "exclusiveMaximum": 1,
                 "description": "The largest fraction of the job's rollouts that may fail; null sets no limit.",
             },
+            "step_deadline_seconds": {
+                "type": ["number", "null"],
+                "exclusiveMinimum": 0,
+                "description": (
+                    "Launch cutoff in seconds checked between task batches; the first batch always runs. "
+                    "Null sets no cutoff."
+                ),
+            },
         },
     }
     return {
