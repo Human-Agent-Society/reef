@@ -501,7 +501,7 @@ def test_the_trainer_builds_jobs_only_from_samples_that_the_samples_service_made
 
     # The samples service makes the samples; the next cycle builds the job from them.
     assert trainer.produce_samples() == ProducedSamples(
-        changed=True, background=False, records_read=2, samples_created=1, record_sequences=(1, 3)
+        changed=True, background=False, records_read=2, samples_created=1, record_sequences=(1, 2)
     )
     assert trainer.produce_samples() == ProducedSamples(
         changed=False, background=False, records_read=0, samples_created=0
@@ -525,7 +525,7 @@ def test_a_selection_names_the_tasks_that_read_and_stored_each_sample() -> None:
     trainer = preparing_trainer(one_pair_records())
     selection = Recording()
     produced = trainer.produce_samples(selection)
-    assert produced.record_sequences == (1, 3) and selection.reports[-1] == (2, 1)
+    assert produced.record_sequences == (1, 2) and selection.reports[-1] == (2, 1)
     store = trainer.pipeline.store.store
     (item,) = store.data.query(store.owner, kind="trajectory", group=("stored_by_task", "task-1"))
     assert item.metadata["read_by_task"] == "task-1"

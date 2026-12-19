@@ -3,6 +3,7 @@
 import pytest
 
 from reef.control.ingest import replay_selection, resolve_selection
+from reef.control.trainers.memory_store import memory_data_store
 from reef.core.training_request import TrainingRequest, request_parameter, request_sets
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.records import RecordConflictError
@@ -10,7 +11,7 @@ from reef.storage.scenario.samples import memory_samples
 
 
 def test_only_train_uses_of_this_scenario_contribute_and_memberships_can_overlap(tmp_path):
-    samples = memory_samples("s")
+    samples = memory_samples("s", memory_data_store())
     for task, groups in (("x", ["a", "b", "eval"]), ("y", ["b"]), ("z", ["other"])):
         directory = tmp_path / task
         directory.mkdir()

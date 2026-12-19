@@ -22,6 +22,7 @@ from reef.artifact.artifact import Artifact
 from reef.control.recipe.interface import CallFinished, TimePassed
 from reef.control.recipe.runs import RunState, call_id_for, read_run_summary, training_end
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
+from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
@@ -246,7 +247,7 @@ class Trainer:
         if samples is None and job_loop is not None:
             # Without a scenario session, the samples are in memory. Their task files go to the store that the
             # jobs' data directories name them in.
-            samples = memory_samples(scenario, job_loop.data_store.task_files).for_trainer("")
+            samples = memory_samples(scenario, memory_data_store(job_loop.data_store.task_files)).for_trainer("")
         # The trainer reads the links of its records from its stores; its stages read records again through
         # ``record_reader`` when one is given.
         stored_records = None if samples is None else TrainerRecords(records, samples.store)

@@ -14,7 +14,6 @@ from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.atif import make_trajectory
 from reef.storage.data.item_kinds import copied_record
 from reef.storage.data.items import ScenarioArchivedError
-from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import (
     ItemRecordStore,
@@ -96,7 +95,7 @@ def test_a_copy_in_another_scenario_names_the_copies_of_its_references():
 
 def test_another_scenario_of_the_owner_reads_the_records_it_uses_and_stores_no_copy(tmp_path):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
-    data = MemoryDataStore(task_files)
+    data = SQLiteDataStore(None, task_files)
     with closing(SQLiteScenarioStorage(tmp_path / "records", task_files=task_files, data=data)) as storage:
         for scenario in ("math", "code"):
             storage.write_settings(scenario, ScenarioSettings(owner="acme"))
@@ -125,10 +124,10 @@ def test_another_scenario_of_the_owner_reads_the_records_it_uses_and_stores_no_c
             assert used_record(data, "acme", "code", "math/i1") is None
 
 
-@pytest.fixture(params=["memory", "sqlite"])
-def item_records(request, tmp_path):
+@pytest.fixture
+def item_records(tmp_path):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
-    data = MemoryDataStore(task_files) if request.param == "memory" else SQLiteDataStore(None, task_files)
+    data = SQLiteDataStore(None, task_files)
     with closing(task_files), closing(data):
         yield ItemRecordStore(data, "acme", "math", data.scenario_generation("acme", "math"))
 

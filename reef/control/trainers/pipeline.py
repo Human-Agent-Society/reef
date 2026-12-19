@@ -83,6 +83,7 @@ from reef.control.recipe.interface import (
 )
 from reef.control.recipe.runs import RUNS_KEY, STATE_KEY, StepRunner, with_runs
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
+from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.procedure import CALLS, ProcedureTransitions
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.job_data import JobOutcome, SampleKind
@@ -377,7 +378,7 @@ class TrainingPipeline:
         #: The scenario's samples as this trainer reads them; in memory for a trainer without a scenario session.
         #: The stores that control writes for this pipeline (``use_stores``).
         self.stores = PipelineStores()
-        self.store = memory_samples(context.scenario).for_trainer("")
+        self._store: TrainerSamples | None = None
         if stores is not None:
             self.use_stores(stores)
         #: The sequence of the last stored sample that the pipeline read.
@@ -1015,12 +1016,20 @@ class TrainingPipeline:
         self.sample_sets = sample_sets
         self.give(SampleServiceStarted())
 
+    @property
+    def store(self) -> TrainerSamples:
+        """The trainer's samples: those of ``use_stores``, or else samples in a data store of this process, made on
+        the first use."""
+        if self._store is None:
+            self._store = memory_samples(self.scenario, memory_data_store()).for_trainer("")
+        return self._store
+
     def use_stores(self, stores: PipelineStores) -> None:
         """Write ``stores`` for this pipeline, in place of the memory samples that a pipeline starts with. Call it
         before the pipeline gives a record."""
         self.stores = stores
         if stores.samples is not None:
-            self.store = stores.samples
+            self._store = stores.samples
 
     def use_generations(self, generations: GenerationRequests) -> None:
         """Run the generation and delivery jobs that the recipe asks for (``GenerateTasks``) with ``generations``,

@@ -37,9 +37,9 @@ from reef.observability.base import (
     TrainingExperimentEvent,
 )
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
-from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import (
     JobCheckPendingError,
     JobStatus,
@@ -202,7 +202,7 @@ def registered_backends(directory: Path) -> ArtifactBackend:
 def worked(tmp_path):
     queue = memory_coordination(lease_seconds=30).work_queue
     component = StepComponent(tmp_path / "jobs")
-    data_store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     backends = registered_backends(tmp_path / "artifacts")
     worker = TrainingJobWorker(
         component, queue, data_store, backends, checks=ACCEPT_ALL, worker_id="training-1", poll_seconds=0.02
@@ -230,7 +230,7 @@ def test_a_queued_job_keeps_its_component_and_previous_job():
     )
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job).to_json(), serial_key="s"))
     taken = JobPayload.from_json(queue.read(JOBS_QUEUE, "j1").payload).training_job(
-        "j1", "s", MemoryDataStore(LocalTaskFileStore())
+        "j1", "s", SQLiteDataStore(None, LocalTaskFileStore())
     )
     assert (taken.component, taken.previous_job_id) == ("harness", "j0")
 
@@ -322,7 +322,11 @@ def test_the_check_worker_drops_a_check_that_control_stopped_asking_for(tmp_path
     component = StepComponent(tmp_path / "jobs")
     view = JobQueueComponent(StepFacts(), queue)
     worker = TrainingCheckWorker(
-        component, queue, MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files")), None, worker_id="checks-1"
+        component,
+        queue,
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files")),
+        None,
+        worker_id="checks-1",
     )
     abandoned = job("abandoned")
     payload = CheckPayload(JobCheckPayload.of(abandoned)).to_json()
@@ -450,7 +454,7 @@ def test_a_cancelled_job_fails_and_the_worker_owns_the_component(tmp_path):
     worker = TrainingJobWorker(
         component,
         queue,
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files")),
         registered_backends(tmp_path / "artifacts"),
         checks=ACCEPT_ALL,
         worker_id="training-1",
@@ -467,7 +471,7 @@ def test_replacement_outputs_survive_when_the_first_worker_resumes(tmp_path, mon
     queue = memory_coordination(lease_seconds=30).work_queue
     backends = registered_backends(tmp_path / "artifacts")
     backend = backends("s")
-    data_store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     work = NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json())
     original = queue.append(work)
     first_stored = threading.Event()
@@ -553,7 +557,7 @@ def test_a_worker_that_continues_a_job_reports_each_checkpoint_step_once(tmp_pat
     worker = TrainingJobWorker(
         StepComponent(tmp_path / "jobs"),
         queue,
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files")),
         backends,
         checks=ACCEPT_ALL,
         worker_id="training-1",
@@ -617,7 +621,7 @@ def test_only_a_control_cancellation_stops_the_current_local_run(tmp_path, monke
     worker = TrainingJobWorker(
         component,
         queue,
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
         backends,
         checks=ACCEPT_ALL,
         worker_id="training",
@@ -684,7 +688,7 @@ def test_a_remote_takeover_stops_only_the_run_in_the_first_jobs_directory(tmp_pa
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
     first = HeldSteps(tmp_path / "first")
     replacement = StepComponent(tmp_path / "replacement")
-    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks"))
+    store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks"))
     backends = registered_backends(tmp_path / "artifacts")
     old_worker = TrainingJobWorker(first, queue, store, backends, checks=ACCEPT_ALL, worker_id="first")
     new_worker = TrainingJobWorker(replacement, queue, store, backends, checks=ACCEPT_ALL, worker_id="replacement")
@@ -736,7 +740,7 @@ def test_cancel_during_the_first_record_upload_discards_its_files(tmp_path, monk
     worker = TrainingJobWorker(
         component,
         queue,
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
         backends,
         checks=ACCEPT_ALL,
         worker_id="first",
@@ -766,7 +770,7 @@ def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fai
     worker = TrainingJobWorker(
         component,
         queue,
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files")),
         backends,
         checks=checks,
         worker_id="training-1",
@@ -797,7 +801,7 @@ def test_control_reads_a_jobs_progress_and_records_from_the_store_and_asks_for_a
     queue = memory_coordination(lease_seconds=30).work_queue
     component = HeldSteps(tmp_path / "jobs")
     component.progress["j1"] = {"phase": "proposing"}
-    data_store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     backends = registered_backends(tmp_path / "artifacts")
     view = JobQueueComponent(StepFacts(), queue)
     seen: list[Mapping[str, Any] | None] = []
@@ -897,7 +901,7 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
     backends = backend_type.factory(remote, work_dir=tmp_path / "training", cache_dir=tmp_path / "t-cache")
     queue = memory_coordination(lease_seconds=30).work_queue
     component = StepComponent(tmp_path / "jobs")
-    data_store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
     if deleted.startswith("before"):
         control.archive_registration("s")
@@ -961,7 +965,7 @@ def test_content_that_a_worker_stored_and_could_not_record_goes_with_the_jobs_it
     worker = TrainingJobWorker(
         StepComponent(tmp_path / "jobs"),
         LosingQueue(queue),
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files")),
         backends,
         checks=ACCEPT_ALL,
         worker_id="training-1",

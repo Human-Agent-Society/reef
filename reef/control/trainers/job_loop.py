@@ -25,13 +25,13 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.artifact.artifact import Artifact
+from reef.control.trainers.memory_store import memory_data_store
 from reef.core.job_data import JobData, JobOutcome
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.values import deep_merge
 from reef.core.work.jobs import job_id_for
 from reef.storage.data.job_data import JobDataRef, job_data_key
-from reef.storage.data.store import DataStore, MemoryDataStore
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.store import DataStore
 from reef.train.component import TrainingComponent, TrainingJob
 from reef.train.types import TrainingCommit
 
@@ -205,7 +205,7 @@ class JobLoop:
         self.scenario = scenario
         self.scenario_component = scenario_component
         self.scenario_model = scenario_model
-        self.data_store = MemoryDataStore(LocalTaskFileStore()) if data_store is None else data_store
+        self.data_store = memory_data_store() if data_store is None else data_store
         self.waiting_job: TrainingJob | None = None
 
     def job_id(

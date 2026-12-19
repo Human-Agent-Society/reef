@@ -14,7 +14,7 @@ from reef.artifact import SnapshotRef
 from reef.core.job_data import TaskSample, TrajectorySample
 from reef.core.tasks import write_harbor_task
 from reef.storage.data.items import NewItem
-from reef.storage.data.store import DataStore, MemoryDataStore
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
@@ -66,7 +66,7 @@ def scenario(request, tmp_path):
         data = SQLiteDataStore(tmp_path / "data", task_files)
     else:
         storage = SQLiteScenarioStorage(task_files=task_files)
-        data = MemoryDataStore(task_files)
+        data = SQLiteDataStore(None, task_files)
     with closing(storage), closing(data), closing(storage.open("math")) as session:
         yield Scenario(session, data, SampleStore(data, "acme", "math", session.training_state), tmp_path)
 
