@@ -441,6 +441,12 @@ class StartupSteps:
 #: it to its rollout. A service can set it from the ``x-reef-session-key`` header of a request.
 REQUEST_SESSION_KEY: ContextVar[str | None] = ContextVar("REQUEST_SESSION_KEY", default=None)
 
+#: The outbound HTTP session pool of the call running in this context, or None. ``ArtifactEndpoint`` sets it on its
+#: shared event loop so concurrent calls reuse connections without mutating a shared handler's ``connections`` field.
+REQUEST_PROVIDER_CONNECTIONS: ContextVar[ProviderConnections | None] = ContextVar(
+    "REQUEST_PROVIDER_CONNECTIONS", default=None
+)
+
 #: How long an idle provider connection stays open for reuse. Many HTTP servers close an idle connection after 5
 #: seconds (Node.js and uvicorn by default), so Reef closes it first; sgl-router waits 3 seconds too. A server that
 #: closes sooner can still close a connection as a call starts: ``HttpInferenceHandler`` sends that call again.

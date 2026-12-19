@@ -158,3 +158,79 @@ def test_artifact_endpoint_drains_suspended_stream_cleanup_before_stopping_loop(
     assert close_finished.is_set()
     assert released.is_set()
     assert done.wait(timeout=2.0)
+
+
+def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler() -> None:
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from reef.inference.contracts import ProviderConnections
+    from reef.inference.http import HttpInferenceHandler
+
+    accepted_connections: list[object] = []
+
+    class KeepAliveServer(HTTPServer):
+        def get_request(self) -> tuple[socket.socket, tuple[str, int]]:
+            conn, addr = super().get_request()
+            accepted_connections.append(addr)
+            return conn, addr
+
+    class UpstreamHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if payload.get("stream"):
+                body = b"data: ok\n\n"
+                content_type = "text/event-stream"
+            else:
+                body = b'{"ok": true}'
+                content_type = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = KeepAliveServer(("127.0.0.1", 0), UpstreamHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        foreign_pool = ProviderConnections()
+        handler = HttpInferenceHandler(f"http://127.0.0.1:{port}", timeout_s=5.0)
+        handler.use_connections(foreign_pool)
+        runtime = SimpleNamespace(serves_any_artifact=True)
+        artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1")
+        endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
+
+        async def call_upstream(path: str, payload: dict):
+            if payload.get("stream"):
+                stream = await handler.post_stream(path, payload)
+                admission = SimpleNamespace(release=lambda: None)
+                return 200, OpenedStream(stream, admission)  # type: ignore[arg-type]
+            return 200, await handler.post_json(path, payload)
+
+        endpoint.answer = call_upstream  # type: ignore[method-assign]
+        with endpoint:
+            assert endpoint._connections.session is not None
+            status1, body1 = _post_json(endpoint.url, {"stream": False})
+            assert status1 == 200 and json.loads(body1) == {"ok": True}
+            status2, body2 = _post_json(endpoint.url, {"stream": True})
+            assert status2 == 200 and body2 == b"data: ok\n\n"
+            status3, body3 = _post_json(endpoint.url, {"stream": False})
+            assert status3 == 200 and json.loads(body3) == {"ok": True}
+            assert handler.connections is foreign_pool
+            assert foreign_pool.session is None
+            assert len(accepted_connections) == 1
+        assert endpoint._connections.session is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

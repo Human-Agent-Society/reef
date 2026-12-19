@@ -29,6 +29,7 @@ from reef.core.http.wire import ARTIFACT_HEADER, SERVED_MODEL_HEADER
 from reef.core.serving import ServedArtifact
 from reef.inference.contracts import (
     FULL_WEIGHT_NAME_PREFIX,
+    REQUEST_PROVIDER_CONNECTIONS,
     ConnectionUse,
     InferenceArtifact,
     InferenceHandler,
@@ -312,11 +313,18 @@ class HttpInferenceHandler(InferenceHandler):
                 raise
         return await session.post(**arguments, timeout=aiohttp.ClientTimeout(total=remaining_seconds))
 
+    def _shared_session(self) -> aiohttp.ClientSession | None:
+        shared = None if self.connections is None else self.connections.session_on_running_loop()
+        if shared is not None:
+            return shared
+        scoped = REQUEST_PROVIDER_CONNECTIONS.get()
+        return None if scoped is None else scoped.session_on_running_loop()
+
     async def post_json(
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
     ) -> dict[str, Any]:
         """POST to the provider. External models omit the Reef artifact."""
-        shared = None if self.connections is None else self.connections.session_on_running_loop()
+        shared = self._shared_session()
         session = shared if shared is not None else aiohttp.ClientSession()
         try:
             response = await self.send(session, self.post_arguments(artifact, path, payload))
@@ -350,7 +358,7 @@ class HttpInferenceHandler(InferenceHandler):
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
     ) -> InferenceStream:
         """Open the provider stream. Its owner closes it after consuming or cancelling it."""
-        shared = None if self.connections is None else self.connections.session_on_running_loop()
+        shared = self._shared_session()
         # A session of this call outlives it: the stream owns it until closed.
         session = shared if shared is not None else aiohttp.ClientSession()
         try:

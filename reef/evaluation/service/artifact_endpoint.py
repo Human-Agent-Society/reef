@@ -39,12 +39,14 @@ from reef.core.errors import InferenceUnavailableError, ReefError, UpstreamLimit
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
 from reef.core.serving import ServedArtifact
 from reef.inference.contracts import (
+    REQUEST_PROVIDER_CONNECTIONS,
     REQUEST_SESSION_KEY,
     InferenceAdmissionHandle,
     InferenceArtifact,
     InferenceHandler,
     InferenceRuntime,
     InferenceStream,
+    ProviderConnections,
 )
 from reef.inference.http import upstream_limit
 
@@ -253,6 +255,7 @@ class ArtifactEndpoint:
         self.server: ThreadingHTTPServer | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
+        self._connections = ProviderConnections()
         self._inflight_lock = threading.Lock()
         self._inflight_count = 0
         self._inflight_futures: set[concurrent.futures.Future[Any]] = set()
@@ -524,6 +527,11 @@ class ArtifactEndpoint:
         loop_ready.wait()
         self._loop = loop
         self._loop_thread = loop_thread
+        try:
+            asyncio.run_coroutine_threadsafe(self._connections.open(), loop).result(timeout=5.0)
+        except BaseException:
+            self._stop_loop()
+            raise
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -565,18 +573,24 @@ class ArtifactEndpoint:
                     try:
                         result = call_future.result(timeout=3600.0)
                     except concurrent.futures.CancelledError:
-                        if not self._reply_started:
+                        with endpoint._inflight_lock:
+                            started = self._reply_started
+                        if not started:
                             self.reply(503, {"error": {"message": CLOSED_ERROR}})
                         return
                     except concurrent.futures.TimeoutError:
                         call_future.cancel()
-                        if not self._reply_started:
+                        with endpoint._inflight_lock:
+                            started = self._reply_started
+                        if not started:
                             self.reply(504, {"error": {"message": "the model call timed out"}})
                         else:
                             logger.warning("a stream of artifact %s timed out", endpoint.artifact.artifact_id)
                         return
                     except Exception as exc:
-                        if not self._reply_started:
+                        with endpoint._inflight_lock:
+                            started = self._reply_started
+                        if not started:
                             self.reply(
                                 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
                             )
@@ -593,21 +607,28 @@ class ArtifactEndpoint:
                             endpoint._inflight_done.set()
 
             async def handle_post(self, route: str, payload: dict[str, Any]) -> tuple[int, Mapping[str, Any]] | None:
-                status, body = await endpoint.answer(route, payload)
-                if not isinstance(body, OpenedStream):
-                    return status, body
+                token = REQUEST_PROVIDER_CONNECTIONS.set(endpoint._connections)
                 try:
-                    await self.relay(body.stream)
+                    status, body = await endpoint.answer(route, payload)
+                    if not isinstance(body, OpenedStream):
+                        return status, body
+                    try:
+                        await self.relay(body.stream)
+                    finally:
+                        await body.close()
+                    return None
                 finally:
-                    await body.close()
-                return None
+                    REQUEST_PROVIDER_CONNECTIONS.reset(token)
 
             async def relay(self, stream: InferenceStream) -> None:
                 """Send ``stream`` as it comes: the engine's content type and bytes, unchanged. The answer has no length, so
                 it ends when the connection closes, as an HTTP/1.0 answer does. A chunk that the client cannot take,
                 or a rollout that ended, ends it early; so does a stream that fails, which the client reads as a cut
                 answer."""
-                self._reply_started = True
+                with endpoint._inflight_lock:
+                    if endpoint.closed.is_set():
+                        return
+                    self._reply_started = True
                 self.send_response(stream.status)
                 headers = {name.lower(): value for name, value in stream.headers.items()}
                 self.send_header("Content-Type", headers.get("content-type", "text/event-stream"))
@@ -689,6 +710,11 @@ class ArtifactEndpoint:
             except (RuntimeError, concurrent.futures.TimeoutError):
                 logger.warning("timed out draining artifact endpoint tasks for %s", self.artifact.artifact_id)
         self._inflight_done.wait(timeout=5.0)
+        if loop is not None and not loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(self._connections.close(), loop).result(timeout=5.0)
+            except (RuntimeError, concurrent.futures.TimeoutError):
+                logger.warning("timed out closing artifact endpoint connections for %s", self.artifact.artifact_id)
         self._loop = None
         self._loop_thread = None
         if loop is None:
