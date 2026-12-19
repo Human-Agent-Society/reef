@@ -30,6 +30,7 @@ it again, so the service refuses to delete it.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -74,7 +75,7 @@ def artifact_copy_key(scenario: str, artifact_ids: Sequence[str] | None = None) 
     unique = tuple(dict.fromkeys(artifact_ids))
     if len(unique) == 1:
         return f"{ARTIFACT_COPY_KIND}:{scenario}:{unique[0]}"
-    digest = hashlib.sha256(",".join(sorted(unique)).encode()).hexdigest()[:16]
+    digest = hashlib.sha256(json.dumps(sorted(unique), separators=(",", ":")).encode()).hexdigest()[:16]
     return f"{ARTIFACT_COPY_KIND}:{scenario}:{digest}"
 
 
