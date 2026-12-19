@@ -82,9 +82,11 @@ def copy_scenario_artifacts(
             declared = components.components.get(row["component"])
             kind = None if declared is None else declared.kind
             missing.append(artifact_item(scenario, row, kind, uri, harness_adapter(dispatcher.live)))
+    stored_now = 0
     for start in range(0, len(missing), MAX_ITEMS_PER_CREATE):
-        store.create(owner, missing[start : start + MAX_ITEMS_PER_CREATE])
-    return len(missing)
+        created = store.create(owner, missing[start : start + MAX_ITEMS_PER_CREATE])
+        stored_now += sum(1 for item in created if item.inserted)
+    return stored_now
 
 
 class DataJob(ABC):

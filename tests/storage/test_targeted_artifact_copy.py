@@ -69,8 +69,14 @@ def test_copy_scenario_artifacts_filters_before_read_many() -> None:
             read_calls.append(list(item_ids))
             return []
 
-        def create(self, owner: str, items: list) -> None:
-            created_ids.extend(item.item_id for item in items)
+        def create(self, owner: str, items: list) -> tuple[SimpleNamespace, ...]:
+            results = []
+            for item in items:
+                is_new = item.item_id not in created_ids
+                if is_new:
+                    created_ids.append(item.item_id)
+                results.append(SimpleNamespace(item_id=item.item_id, inserted=is_new))
+            return tuple(results)
 
     class Current:
         components = SimpleNamespace(single=True, components={"model": SimpleNamespace(kind="model")})
@@ -117,6 +123,8 @@ def test_copy_scenario_artifacts_filters_before_read_many() -> None:
     assert job.run(item).items == 3
     assert read_calls == [["scen/a1", "scen/a2", "scen/a3"]]
     assert created_ids == ["scen/a1", "scen/a2", "scen/a3"]
+    # Second copy where create reports inserted=False must count 0 newly stored items.
+    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("a2",)) == 0  # type: ignore[arg-type]
 
 
 def test_artifact_copy_request_normalizes_duplicates_and_http_admission_key() -> None:
@@ -166,3 +174,18 @@ def test_artifact_copy_request_normalizes_duplicates_and_http_admission_key() ->
     assert artifact_copy_key("scen", ("a", "b")) != artifact_copy_key(f"scen:set:{multi_digest}")
     with pytest.raises(ValueError):
         check_owner("scen/id:a1")
+
+    # Dot-segment IDs are percent-encoded; very long IDs stay within the 1024-char HTTP limit.
+    from reef.data.client import check_path_identifier
+
+    dot_key = artifact_copy_key("scen", ("a/../b",))
+    check_path_identifier(dot_key, "ordering_key")
+    assert "/id:a%2F..%2Fb" in dot_key
+
+    long_id = "x" * 2000
+    long_key = artifact_copy_key("scen", (long_id,))
+    assert len(long_key) <= 1024
+    assert "/id-sha256:" in long_key
+    assert long_key != artifact_copy_key("scen")
+    assert long_key != artifact_copy_key("scen", ("short",))
+    assert long_key != artifact_copy_key("scen", (long_id, "other"))

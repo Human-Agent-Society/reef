@@ -33,6 +33,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from typing import Any
+from urllib.parse import quote
 
 from reef.core.work.data import ARTIFACT_COPY_KIND, DATA_QUEUE, ArtifactCopyRequest
 from reef.storage.coordination.work_queue import WorkItem, WorkQueue
@@ -74,7 +75,12 @@ def artifact_copy_key(scenario: str, artifact_ids: Sequence[str] | None = None) 
         return f"{ARTIFACT_COPY_KIND}:{scenario}"
     unique = tuple(dict.fromkeys(artifact_ids))
     if len(unique) == 1:
-        return f"{ARTIFACT_COPY_KIND}:{scenario}/id:{unique[0]}"
+        encoded = quote(unique[0], safe="")
+        key = f"{ARTIFACT_COPY_KIND}:{scenario}/id:{encoded}"
+        if len(key) <= 1024:
+            return key
+        digest = hashlib.sha256(unique[0].encode()).hexdigest()[:16]
+        return f"{ARTIFACT_COPY_KIND}:{scenario}/id-sha256:{digest}"
     digest = hashlib.sha256(json.dumps(sorted(unique), separators=(",", ":")).encode()).hexdigest()[:16]
     return f"{ARTIFACT_COPY_KIND}:{scenario}/set:{digest}"
 
