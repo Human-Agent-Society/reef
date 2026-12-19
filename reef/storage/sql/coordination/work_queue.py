@@ -27,6 +27,7 @@ from sqlalchemy import (
     func,
     insert,
     literal,
+    literal_column,
     not_,
     select,
     update,
@@ -536,8 +537,10 @@ class SQLWorkQueue(WorkQueue):
             select(earlier.c.item_id).where(
                 earlier.c.queue == item.c.queue,
                 earlier.c.serial_key == item.c.serial_key,
+                earlier.c.serial_key.is_not(None),
                 earlier.c.created_sequence < item.c.created_sequence,
-                earlier.c.state.not_in(sorted(FINAL_STATES)),
+                # Literal predicate lets SQLite and PostgreSQL match the partial index at prepare time.
+                literal_column("earlier.state IN ('queued', 'assigned', 'running')"),
             )
         )
         conditions = [

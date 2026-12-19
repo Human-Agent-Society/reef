@@ -75,3 +75,34 @@ def test_settle_batches_multiple_rollout_appends(tmp_path: Path) -> None:
     assert append_many_calls == [2]
     items = results.rollouts("e1", "s", payload=False)
     assert len(items) == 3
+
+
+def test_take_predecessor_subquery_uses_work_item_active_by_serial_index(tmp_path: Path) -> None:
+    with closing(SQLiteCoordinationDatabase(tmp_path)) as db:
+        item = db.tables.work_item
+        earlier = item.alias("earlier")
+        blocked = sqlalchemy.exists(
+            sqlalchemy.select(earlier.c.item_id).where(
+                earlier.c.queue == item.c.queue,
+                earlier.c.serial_key == item.c.serial_key,
+                earlier.c.serial_key.is_not(None),
+                earlier.c.created_sequence < item.c.created_sequence,
+                sqlalchemy.literal_column("earlier.state IN ('queued', 'assigned', 'running')"),
+            )
+        )
+        query = (
+            sqlalchemy.select(item.c.item_id)
+            .where(
+                item.c.queue == "jobs",
+                item.c.state == "queued",
+                sqlalchemy.not_(sqlalchemy.and_(item.c.serial_key.is_not(None), blocked)),
+            )
+            .limit(1)
+        )
+        with db.read() as connection:
+            compiled = query.compile(dialect=connection.dialect)
+            params = tuple(compiled.params[name] for name in (compiled.positiontup or ()))
+            plan_rows = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + str(compiled), params).fetchall()
+        plan_text = "\n".join(str(row) for row in plan_rows)
+        assert "work_item_active_by_serial" in plan_text
+        assert "queue=? AND serial_key=? AND created_sequence<?" in plan_text
