@@ -2,8 +2,9 @@
 
 ``ScenarioReads`` opens the stores that the deployment's settings name, as each Reef service does, so a read sees what
 the services see. It gives the owner of a scenario, one stored evaluation of a scenario, and the data store that keeps
-the items of the scenarios. It changes no record, setting or evaluation; a read of an evaluation opens the scenario
-as control opens it, which makes the empty storage of a scenario that has none.
+the items of the scenarios. It adds and changes no record or evaluation. It opens the stores as a service does, so the
+open runs the same upgrades of stored data (such as the move of recipe settings of an older form), and a read of an
+evaluation opens the scenario as control opens it, which makes the empty storage of a scenario that has none.
 """
 
 from __future__ import annotations
