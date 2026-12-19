@@ -2,7 +2,7 @@
 
 A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an
 ``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that
-its docstring names. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout
+its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout
 (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone.
 
 The base classes of this kind: ``AttemptSandboxes``, ``SandboxHandoff``.
@@ -18,6 +18,7 @@ from reef.execution.sandbox.e2b.trial import (
     E2BTrialEnvironment,
     TemplateNotPreparedError,
     task_template_alias,
+    trial_sandbox_metadata,
 )
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.process import (
@@ -64,4 +65,5 @@ __all__ = [
     "remote_executor",
     "remote_root",
     "task_template_alias",
+    "trial_sandbox_metadata",
 ]
