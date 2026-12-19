@@ -118,7 +118,7 @@ class ItemGroup:
 
 @dataclass(frozen=True)
 class DeletedItem:
-    """An item that ``DataStore.delete`` removed, and that ``DataStore.restore`` can bring back.
+    """An item that ``DataStore.delete`` removed, and that ``DeletedItems.restore`` can bring back.
 
     Values: ``item`` is the item as it was at the delete, without its content: its sequence, ID, metadata and
     digest. ``deleted_at`` is the time of the delete, in seconds since the epoch, a finite number.
