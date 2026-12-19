@@ -127,6 +127,21 @@ def evaluation_stop_reason_table(metadata: MetaData) -> Table:
     )
 
 
+def evaluation_pending_activation_table(metadata: MetaData) -> Table:
+    """Finished evaluations whose artifact activation has not completed yet. ``finished_at`` identifies the end
+    that asked for activation: a row counts only while the evaluation is still ``finished`` at that time, so a row
+    left by an older Reef after a reopen never activates a stale result. A new table needs no new schema version:
+    each open creates it."""
+    return Table(
+        "artifact_evaluation_pending_activation",
+        metadata,
+        Column(
+            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
+        ),
+        Column("finished_at", Float(53), nullable=False),
+    )
+
+
 def evaluation_progress_table(metadata: MetaData) -> Table:
     """The progress of an ended evaluation, kept outside its list row: ``progress_json`` is the progress that the
     rollouts gave when the evaluation ended at ``finished_at``, or JSON null for an evaluation without rollouts."""
@@ -183,6 +198,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         progress: Table,
         recipe_calls: Table,
         stop_reasons: Table,
+        pending_activations: Table | None = None,
     ) -> None:
         self.database = database
         self.table = table
@@ -191,6 +207,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         self.progress = progress
         self.recipe_calls = recipe_calls
         self.stop_reasons = stop_reasons
+        self.pending_activations_table = pending_activations
 
     def selection(self, *, include_task_digests: bool = True) -> Select[Any]:
         """Select evaluations with their recipe calls, their stop reasons and, when requested, the digests, keyed by
@@ -338,7 +355,14 @@ class SQLEvaluationStore(KeyedEvaluationStore):
     def begin(self, evaluation_id: str) -> StoredEvaluation:
         return self.move(evaluation_id, ("queued",), state="running", finished_at=None, result_json=None, error=None)
 
-    def finish(self, evaluation_id: str, *, result: PolicyEvaluation, finished_at: float) -> StoredEvaluation:
+    def finish(
+        self,
+        evaluation_id: str,
+        *,
+        result: PolicyEvaluation,
+        finished_at: float,
+        activation_pending: bool = False,
+    ) -> StoredEvaluation:
         if not isinstance(result, PolicyEvaluation):
             raise TypeError("an evaluation finishes with a PolicyEvaluation")
         return self.move(
@@ -348,6 +372,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             finished_at=finished_at,
             result_json=json.dumps(result.to_json(), ensure_ascii=False, sort_keys=True),
             error=None,
+            activation_pending=activation_pending,
         )
 
     def fail(
@@ -403,6 +428,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         result_json: str | None,
         error: str | None,
         stop_reason: str | None = None,
+        activation_pending: bool = False,
     ) -> StoredEvaluation:
         """Move an evaluation in one of ``sources`` to ``state`` in one transaction, and return it as stored. The
         evaluation has ``stop_reason`` after the move, and no stop reason for None."""
@@ -425,6 +451,11 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             )
             reasons = self.stop_reasons
             connection.execute(reasons.delete().where(reasons.c.sequence == row["sequence"]))
+            if self.pending_activations_table is not None:
+                pending = self.pending_activations_table
+                connection.execute(pending.delete().where(pending.c.sequence == row["sequence"]))
+                if activation_pending and state == "finished" and finished_at is not None:
+                    connection.execute(pending.insert().values(sequence=row["sequence"], finished_at=finished_at))
             if stop_reason is not None:
                 connection.execute(
                     reasons.insert().values(
@@ -517,6 +548,67 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             )
         return True
 
+    def mark_activation_pending(self, evaluation_id: str, finished_at: float) -> bool:
+        pending = self.pending_activations_table
+        if pending is None:
+            return False
+        table = self.table.table
+        with self.database._transaction(write=True) as connection:
+            sequence = connection.execute(
+                select(table.c.sequence).where(
+                    self.table.condition(),
+                    table.c.evaluation_id == evaluation_id,
+                    table.c.state == "finished",
+                    table.c.finished_at == finished_at,
+                )
+            ).scalar_one_or_none()
+            if sequence is None:
+                return False
+            connection.execute(pending.delete().where(pending.c.sequence == sequence))
+            connection.execute(pending.insert().values(sequence=sequence, finished_at=finished_at))
+        return True
+
+    def clear_activation_pending(self, evaluation_id: str, finished_at: float | None = None) -> bool:
+        pending = self.pending_activations_table
+        if pending is None:
+            return False
+        table = self.table.table
+        with self.database._transaction(write=True) as connection:
+            sequence = connection.execute(
+                select(table.c.sequence).where(self.table.condition(), table.c.evaluation_id == evaluation_id)
+            ).scalar_one_or_none()
+            if sequence is None:
+                return False
+            condition = pending.c.sequence == sequence
+            if finished_at is not None:
+                condition = and_(condition, pending.c.finished_at == finished_at)
+            deleted = connection.execute(pending.delete().where(condition))
+        return deleted.rowcount > 0
+
+    def pending_activations(self) -> tuple[StoredEvaluation, ...]:
+        pending = self.pending_activations_table
+        if pending is None:
+            return ()
+        table = self.table.table
+        with self.database._transaction(write=False) as connection:
+            rows = (
+                connection.execute(
+                    self.selection()
+                    .join(
+                        pending,
+                        and_(
+                            pending.c.sequence == table.c.sequence,
+                            pending.c.finished_at == table.c.finished_at,
+                        ),
+                    )
+                    .where(self.table.condition(), table.c.state == "finished")
+                    .order_by(pending.c.finished_at.asc(), table.c.sequence.asc())
+                )
+                .mappings()
+                .all()
+            )
+        return tuple(stored_evaluation(row) for row in rows)
+
     def select_newest(self, limit: int, *, include_task_digests: bool) -> tuple[StoredEvaluation, ...]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("limit must be a positive integer")
@@ -562,9 +654,11 @@ def stored_evaluation(row: RowMapping | Mapping[str, Any]) -> StoredEvaluation:
 __all__ = [
     "SQLEvaluationStore",
     "evaluation_digest_table",
+    "evaluation_pending_activation_table",
     "evaluation_progress_table",
     "evaluation_recipe_call_table",
     "evaluation_start_table",
+    "evaluation_stop_reason_table",
     "evaluation_table",
     "stored_evaluation",
 ]

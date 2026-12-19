@@ -242,8 +242,16 @@ class EvaluationStore(ABC):
         """Start a queued evaluation and return it, ``running``; ``EvaluationStateConflictError`` for any other."""
 
     @abstractmethod
-    def finish(self, evaluation_id: str, *, result: PolicyEvaluation, finished_at: float) -> StoredEvaluation:
-        """End a running evaluation with ``result`` and return it; ``EvaluationStateConflictError`` for any other."""
+    def finish(
+        self,
+        evaluation_id: str,
+        *,
+        result: PolicyEvaluation,
+        finished_at: float,
+        activation_pending: bool = False,
+    ) -> StoredEvaluation:
+        """End a running evaluation with ``result`` and return it; ``EvaluationStateConflictError`` for any other.
+        When ``activation_pending`` is True, record the pending activation marker in the same transaction."""
 
     @abstractmethod
     def fail(
@@ -301,6 +309,20 @@ class EvaluationStore(ABC):
         them."""
         found = (self.read(evaluation_id) for evaluation_id in evaluation_ids)
         return tuple(stored for stored in found if stored is not None)
+
+    def mark_activation_pending(self, evaluation_id: str, finished_at: float) -> bool:
+        """Record that the finished evaluation ``evaluation_id`` at ``finished_at`` still needs artifact activation.
+        Return whether the store kept the marker."""
+        return False
+
+    def clear_activation_pending(self, evaluation_id: str, finished_at: float | None = None) -> bool:
+        """Clear the pending activation marker of ``evaluation_id`` (matching ``finished_at`` when given).
+        Return whether a marker was removed."""
+        return False
+
+    def pending_activations(self) -> tuple[StoredEvaluation, ...]:
+        """Return finished evaluations whose artifact activation is still pending, oldest ``finished_at`` first."""
+        return ()
 
 
 class KeyedEvaluationStore(EvaluationStore):
