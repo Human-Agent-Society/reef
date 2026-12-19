@@ -10,6 +10,8 @@ import pytest
 from reef.execution.sandbox.e2b.trial import (
     TRIAL_OWNER_ENV,
     TRIAL_OWNER_METADATA_KEY,
+    TRIAL_ROLE_METADATA_KEY,
+    TRIAL_ROLE_METADATA_VALUE,
     TrialSandboxClient,
     reap_trial_sandboxes,
     trial_sandbox_metadata,
@@ -46,18 +48,21 @@ def test_trial_sandbox_metadata_attaches_owner_only_when_set(monkeypatch: pytest
     assert trial_sandbox_metadata("env-a", "sess-1") == {
         "environment_name": "env-a",
         "session_id": "sess-1",
+        TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE,
     }
 
     monkeypatch.setenv(TRIAL_OWNER_ENV, " eval-svc-1 ")
     assert trial_sandbox_metadata("env-a", "sess-1") == {
         "environment_name": "env-a",
         "session_id": "sess-1",
+        TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE,
         TRIAL_OWNER_METADATA_KEY: "eval-svc-1",
     }
 
     assert trial_sandbox_metadata("env-a", "sess-1", owner="explicit") == {
         "environment_name": "env-a",
         "session_id": "sess-1",
+        TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE,
         TRIAL_OWNER_METADATA_KEY: "explicit",
     }
 
@@ -67,13 +72,21 @@ def test_reap_trial_sandboxes_filters_owner_and_continues_after_error() -> None:
     with pytest.raises(ValueError, match="non-empty"):
         reap_trial_sandboxes("   ", client=empty_client)
 
+    trial_meta = {TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE, TRIAL_OWNER_METADATA_KEY: "svc-a"}
     client = _FakeSandboxClient(
         [
-            SimpleNamespace(sandbox_id="sbx-1", metadata={TRIAL_OWNER_METADATA_KEY: "svc-a"}),
-            SimpleNamespace(sandbox_id="sbx-other", metadata={TRIAL_OWNER_METADATA_KEY: "svc-b"}),
-            SimpleNamespace(sandbox_id="sbx-2", metadata={TRIAL_OWNER_METADATA_KEY: "svc-a"}),
-            SimpleNamespace(sandbox_id="sbx-missing", metadata={TRIAL_OWNER_METADATA_KEY: "svc-a"}),
-            SimpleNamespace(sandbox_id="sbx-3", metadata={TRIAL_OWNER_METADATA_KEY: "svc-a"}),
+            SimpleNamespace(sandbox_id="sbx-1", metadata=trial_meta),
+            SimpleNamespace(
+                sandbox_id="sbx-program",
+                metadata={TRIAL_ROLE_METADATA_KEY: "sandbox", TRIAL_OWNER_METADATA_KEY: "svc-a"},
+            ),
+            SimpleNamespace(
+                sandbox_id="sbx-other",
+                metadata={TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE, TRIAL_OWNER_METADATA_KEY: "svc-b"},
+            ),
+            SimpleNamespace(sandbox_id="sbx-2", metadata=trial_meta),
+            SimpleNamespace(sandbox_id="sbx-missing", metadata=trial_meta),
+            SimpleNamespace(sandbox_id="sbx-3", metadata=trial_meta),
         ],
         fail_ids={"sbx-2"},
         missing_ids={"sbx-missing"},

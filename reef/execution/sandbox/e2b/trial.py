@@ -555,15 +555,21 @@ async def build_task_template(task_path: Path) -> str:
     return await build_task_templates(import_class(e2b_trial_environment(os.environ)), task_path)
 
 
-#: Metadata key matching ``reef.execution.sandbox.remote.ProgramExecutor.labels`` for orphan cleanup.
+#: Metadata keys separating trial sandboxes from ``ProgramExecutor`` sandboxes (``reef="sandbox"``).
 TRIAL_OWNER_METADATA_KEY = "reef_owner"
+TRIAL_ROLE_METADATA_KEY = "reef"
+TRIAL_ROLE_METADATA_VALUE = "trial"
 TRIAL_OWNER_ENV = "REEF_TRIAL_SANDBOX_OWNER"
 
 
 def trial_sandbox_metadata(environment_name: str, session_id: str, owner: str | None = None) -> dict[str, str]:
-    """Build E2B trial sandbox metadata, attaching ``reef_owner`` when configured."""
+    """Build E2B trial sandbox metadata, attaching ``reef="trial"`` and ``reef_owner`` when configured."""
     resolved = os.environ.get(TRIAL_OWNER_ENV, "").strip() if owner is None else owner.strip()
-    metadata = {"environment_name": environment_name, "session_id": session_id}
+    metadata = {
+        "environment_name": environment_name,
+        "session_id": session_id,
+        TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE,
+    }
     if resolved:
         metadata[TRIAL_OWNER_METADATA_KEY] = resolved
     return metadata
@@ -586,7 +592,10 @@ class _E2BTrialSandboxClient(TrialSandboxClient):
         from e2b import Sandbox, SandboxQuery, SandboxState
 
         query = SandboxQuery(
-            metadata={TRIAL_OWNER_METADATA_KEY: owner},
+            metadata={
+                TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE,
+                TRIAL_OWNER_METADATA_KEY: owner,
+            },
             state=[SandboxState.RUNNING, SandboxState.PAUSED],
         )
         found: list[Any] = []
@@ -614,7 +623,10 @@ def reap_trial_sandboxes(owner: str, *, client: TrialSandboxClient | None = None
     stopped = 0
     for sandbox in active_client.list_by_owner(resolved_owner):
         metadata = getattr(sandbox, "metadata", None)
-        if isinstance(metadata, dict) and metadata.get(TRIAL_OWNER_METADATA_KEY) != resolved_owner:
+        if not isinstance(metadata, dict) or (
+            metadata.get(TRIAL_OWNER_METADATA_KEY) != resolved_owner
+            or metadata.get(TRIAL_ROLE_METADATA_KEY) != TRIAL_ROLE_METADATA_VALUE
+        ):
             continue
         sandbox_id = getattr(sandbox, "sandbox_id", None)
         if not isinstance(sandbox_id, str) or not sandbox_id:
