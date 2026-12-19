@@ -1026,3 +1026,31 @@ def test_fail_accepts_retry_delay_and_requeue_at_back_over_http(tmp_path):
             assert local.take("jobs", "w2", [KIND], now=later + 1).id == "first"
 
     asyncio.run(run())
+
+
+def test_oversized_claim_recovery_skips_only_oversized_item_after_requeue_at_back(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            small = replace(job("small"), serial_key=None)
+            large = replace(job("large"), serial_key=None)
+            created_small = local.append(small, now=1)
+            local.append(replace(large, payload={**large.payload, "parameters": {"text": "x" * 9000}}), now=2)
+            taken = local.take("jobs", "w1", [KIND], now=3)
+            assert taken is not None and taken.id == "small"
+            requeued = local.fail(
+                "jobs", "small", "w1", "retry", retryable=True, now=4, claim=taken, requeue_at_back=True
+            )
+            assert requeued.created_sequence == created_small.created_sequence
+            monkeypatch.setattr("reef.data.routes.MAX_REQUEST_BYTES", 5000)
+            response = await client.post(
+                "/internal/v1/training/jobs/claim",
+                headers=headers("training", "claim-skip-large"),
+                json={"worker_id": "w2", "backends": ["tinker"], "limit": 2},
+            )
+            assert response.status == 200, await response.text()
+            assert [row["job_id"] for row in (await response.json())["assignments"]] == ["small"]
+            assert local.read("jobs", "large").state == "queued"
+
+    asyncio.run(run())

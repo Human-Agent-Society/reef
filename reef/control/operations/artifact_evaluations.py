@@ -1014,8 +1014,8 @@ class ArtifactEvaluations:
                 )
         except BaseException as exc:
             error = f"the evaluation was not stored: {type(exc).__name__}: {exc}"
-            if added:
-                self.queue.cancel_items(EVALUATIONS_QUEUE, added, error)
+            for start_index in range(0, len(added), 1000):
+                self.queue.cancel_items(EVALUATIONS_QUEUE, added[start_index : start_index + 1000], error)
             raise
         # The workers can end every rollout before the evaluation exists; the results thread then found nothing to
         # end, so end it here.

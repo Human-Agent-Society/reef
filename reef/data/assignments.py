@@ -8,6 +8,7 @@ Responses contain no lease secret; the wrapper signs committed claim receipts.
 from __future__ import annotations
 
 import time
+from collections.abc import Collection
 from itertools import pairwise
 from typing import Any, cast
 
@@ -149,7 +150,7 @@ def worker_operation(
     secret: str,
     *,
     dispatcher: Dispatcher | None,
-    claim_after: int = 0,
+    exclude_item_ids: Collection[str] = (),
 ) -> dict[str, Any]:
     """Apply one authenticated worker request under the HTTP wrapper's transaction.
 
@@ -195,19 +196,21 @@ def worker_operation(
             raise ValueError(f"unknown fair_group {fair_group_text!r}")
         fair_group = cast(FairGroup | None, fair_group_text)
         assignments: list[dict[str, JsonValue]] = []
+        excluded = set(exclude_item_ids)
         while len(assignments) < limit:
             taken = queue.take(
                 name,
                 worker,
                 kinds,
                 run_scope=run_scope,
-                after_created_sequence=claim_after,
+                exclude_item_ids=excluded,
                 fair_group=fair_group,
             )
             if taken is None:
                 break
             contract.work_kind(taken.kind).payload_of(taken)
             assignments.append(task_response(taken, max_attempts=queue.attempts_allowed(name)))
+            excluded.add(taken.id)
         return {
             "assignments": assignments,
             "server_time": utc_time(time.time()),

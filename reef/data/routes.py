@@ -178,10 +178,9 @@ def queue_request(
         return 200, encode_response(serving_operation(queue, action, body, secret))
 
     recovery_limit = 16
-    claim_after = 0
+    excluded_item_ids: set[str] = set()
 
     def mutate(bound: SQLWorkQueue) -> dict[str, JsonValue]:
-        nonlocal claim_after
         status = 200
         if action == "submit":
             status, reply = submit_task(bound, name, role, body)
@@ -201,7 +200,14 @@ def queue_request(
             reply = {"count": bound.cancel_items(name, read_texts(body, "ids"), read_text(body, "reason"))}
         elif action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
             reply = worker_operation(
-                bound, name, item_id or None, action, body, secret, dispatcher=dispatcher, claim_after=claim_after
+                bound,
+                name,
+                item_id or None,
+                action,
+                body,
+                secret,
+                dispatcher=dispatcher,
+                exclude_item_ids=excluded_item_ids,
             )
             if action == "claims" and not reply["assignments"]:
                 raise EmptyPollError
@@ -220,9 +226,10 @@ def queue_request(
             encode_response(encoded_reply)
         except QueueResponseTooLargeError:
             if action == "claims" and len(assignments) == 1:
-                # The assignment rolls back. Skip this row only for this poll.
-                claim_after = read_int(assignments[0], "created_sequence", minimum=1)
-                logger.warning("Skipping oversized %s assignment at sequence %d", name, claim_after)
+                # The assignment rolls back. Skip only this oversized row for this poll.
+                skipped_id = read_text(assignments[0], RESOURCES[name].id_field)
+                excluded_item_ids.add(skipped_id)
+                logger.warning("Skipping oversized %s assignment %s", name, skipped_id)
             if action != "requeue-expired" or recovery_limit != 1:
                 raise
             # A legacy SQL row may exceed the wire limit by itself. Commit the
@@ -236,12 +243,12 @@ def queue_request(
     # Keep receipt identities distinct from any earlier, differently shaped transport.
     path = ROOT + canonical_json([name, item_id, action])
     while True:
-        previous = claim_after
+        previous_excluded = len(excluded_item_ids)
         try:
             receipt, replayed = queue.request_transaction(principal, "POST", path, key, fingerprint, mutate)
             break
         except QueueResponseTooLargeError:
-            if action == "claims" and (claim_after > previous or body.get("limit", 1) != 1):
+            if action == "claims" and (len(excluded_item_ids) > previous_excluded or body.get("limit", 1) != 1):
                 body = {**body, "limit": 1}
             elif action == "requeue-expired" and recovery_limit > 1:
                 recovery_limit = 1

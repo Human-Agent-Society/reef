@@ -518,10 +518,10 @@ class SQLWorkQueue(WorkQueue):
         *,
         now: float | None = None,
         run_scope: str | None = None,
-        after_created_sequence: int = 0,
+        exclude_item_ids: Collection[str] = (),
         fair_group: FairGroup | None = None,
     ) -> WorkItem | None:
-        """Claim after a cursor, keeping earlier serial predecessors in the blocking query."""
+        """Claim an eligible item, keeping earlier serial predecessors in the blocking query."""
         require_text(worker_id, "worker_id")
         if run_scope is not None:
             require_text(run_scope, "run_scope")
@@ -540,14 +540,16 @@ class SQLWorkQueue(WorkQueue):
                 earlier.c.state.not_in(sorted(FINAL_STATES)),
             )
         )
-        base_query = select(item).where(
+        conditions = [
             item.c.queue == queue,
-            item.c.created_sequence > after_created_sequence,
             item.c.state == "queued",
             item.c.kind.in_(list(kinds)),
             item.c.available_at <= moment,
             not_(and_(item.c.serial_key.is_not(None), blocked)),
-        )
+        ]
+        if exclude_item_ids:
+            conditions.append(item.c.item_id.not_in(sorted(exclude_item_ids)))
+        base_query = select(item).where(*conditions)
         # Most looks find nothing: read first, so that an idle worker takes no write lock. The write runs the query
         # again, so an item that another worker took meanwhile is not taken twice.
         with self.database.read() as connection:
