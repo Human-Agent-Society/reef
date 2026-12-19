@@ -865,7 +865,12 @@ def test_partial_rollout_record_and_cursor_state_round_trip_and_validation() -> 
             PartialRolloutRecord(**bad_kwargs)  # type: ignore[arg-type]
 
     state = RolloutCursorState()
+    with pytest.raises(ValueError, match="does not match position"):
+        state.begin("e0-c1", dataset_cursor=0, epoch=0)
+    with pytest.raises(ValueError, match="must start at cursor"):
+        state.begin("e0-c1", dataset_cursor=1, epoch=0)
     state.begin("e0-c0", dataset_cursor=0, epoch=0)
+    assert state.dataset_cursor == 1
     with pytest.raises(ValueError, match="already in progress"):
         state.begin("e0-c0", dataset_cursor=0, epoch=0)
     state.advance_turns("e0-c0", 2)
@@ -873,9 +878,26 @@ def test_partial_rollout_record_and_cursor_state_round_trip_and_validation() -> 
         state.advance_turns("e0-c0", 1)
 
     round_tripped = RolloutCursorState.from_record(json.loads(json.dumps(state.to_record())))
-    assert round_tripped.dataset_cursor == 0
+    assert round_tripped.dataset_cursor == 1
     assert round_tripped.epoch == 0
     assert round_tripped.pending["e0-c0"].completed_turns == 2
+
+    with pytest.raises(ValueError, match="does not match position"):
+        RolloutCursorState.from_record(
+            {
+                "dataset_cursor": 2,
+                "epoch": 0,
+                "pending": [{"prompt_id": "e0-c0", "dataset_cursor": 1, "epoch": 0}],
+            }
+        )
+    with pytest.raises(ValueError, match="must precede cursor"):
+        RolloutCursorState.from_record(
+            {
+                "dataset_cursor": 1,
+                "epoch": 0,
+                "pending": [{"prompt_id": "e0-c1", "dataset_cursor": 1, "epoch": 0}],
+            }
+        )
 
     finished = round_tripped.finish("e0-c0", status="completed")
     assert finished is not None and finished.status == "completed"

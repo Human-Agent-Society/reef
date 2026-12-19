@@ -290,16 +290,33 @@ class RolloutCursorState:
             for key, record in pending.items():
                 if key != record.prompt_id:
                     raise ValueError(f"pending key {key!r} does not match prompt_id {record.prompt_id!r}")
+                expected_id = f"e{record.epoch}-c{record.dataset_cursor}"
+                if record.prompt_id != expected_id:
+                    raise ValueError(f"pending prompt_id {record.prompt_id!r} does not match position {expected_id!r}")
+                if (record.epoch, record.dataset_cursor) >= (self.epoch, self.dataset_cursor):
+                    raise ValueError(
+                        f"pending record {key!r} at {(record.epoch, record.dataset_cursor)} "
+                        f"must precede cursor {(self.epoch, self.dataset_cursor)}"
+                    )
                 if record.status != "in_progress":
                     raise ValueError(f"pending record {key!r} must have status 'in_progress', got {record.status!r}")
                 self.pending[key] = record
 
     def begin(self, prompt_id: str, *, dataset_cursor: int, epoch: int) -> PartialRolloutRecord:
-        """Register a newly started rollout; reject duplicate active ``prompt_id`` values."""
+        """Register a newly started rollout at the current cursor position and advance ``dataset_cursor``."""
         if prompt_id in self.pending:
             raise ValueError(f"prompt_id {prompt_id!r} is already in progress")
+        expected_id = f"e{epoch}-c{dataset_cursor}"
+        if prompt_id != expected_id:
+            raise ValueError(f"prompt_id {prompt_id!r} does not match position {expected_id!r}")
+        if (epoch, dataset_cursor) != (self.epoch, self.dataset_cursor):
+            raise ValueError(
+                f"prompt_id {prompt_id!r} must start at cursor {(self.epoch, self.dataset_cursor)}, "
+                f"got {(epoch, dataset_cursor)}"
+            )
         record = PartialRolloutRecord(prompt_id=prompt_id, dataset_cursor=dataset_cursor, epoch=epoch)
         self.pending[prompt_id] = record
+        self.dataset_cursor += 1
         return record
 
     def advance_turns(self, prompt_id: str, completed_turns: int) -> PartialRolloutRecord:
@@ -370,7 +387,6 @@ class RolloutCursorState:
                 continue
             self.begin(prompt_id, dataset_cursor=self.dataset_cursor, epoch=self.epoch)
             batch.append((prompt_id, prompt))
-            self.dataset_cursor += 1
         return batch, resumed_partial
 
     def to_record(self) -> dict[str, Any]:
