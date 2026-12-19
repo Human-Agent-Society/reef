@@ -54,7 +54,7 @@ from reef.deploy.server.startup import (
     open_scenario_storage,
     open_service_coordination,
 )
-from reef.execution.workers import SERVICE_NAMES
+from reef.execution.workers import SERVICE_NAMES, ServiceWorkers
 from reef.inference.api.routed import ReplicaRecords, add_replica_routing
 from reef.inference.api.service import ServedModelsCache, add_inference_routes, deployment_replica
 from reef.observability import build_record_observer
@@ -328,8 +328,16 @@ class QueueServiceApp(ServiceApp):
         self.name = name
 
     def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
-        app = service_application(settings.tokens)
+        workers_ref: list[ServiceWorkers] = []
+
+        def health_check() -> dict[str, object]:
+            if not workers_ref:
+                return {"ok": True, "workers": []}
+            return workers_ref[0].health()
+
+        app = service_application(settings.tokens, health_check=health_check)
         dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({self.name}))
+        workers_ref.append(dispatcher.workers)
 
         async def stop_taking_work(app: web.Application) -> None:
             # Shutdown hooks run right after the signal and before the HTTP drain, so a stop deadline starts here.
