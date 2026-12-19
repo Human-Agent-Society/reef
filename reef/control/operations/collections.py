@@ -40,7 +40,7 @@ def benchmark_tasks(store: DataStore, owner: str, benchmarks: Sequence[str]) -> 
 def collection_tasks(store: DataStore, owner: str, name: str) -> tuple[TaskCollection, dict[str, tuple[str, ...]]]:
     """The collection ``name`` of ``owner``, and the tasks of each of its benchmarks (``collection_benchmarks``,
     ``benchmark_tasks``); ``CollectionNotFoundError`` for an unknown name."""
-    stored = {collection.name: collection for collection in store.collections(owner)}
+    stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
     if name not in stored:
         raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
     return stored[name], benchmark_tasks(store, owner, collection_benchmarks(stored, name))
@@ -58,10 +58,10 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
         raise ValueError("the path gives the name of a collection, not the body")
     collection = TaskCollection.from_json({**body, "name": name})
     store = data.require_store()
-    stored = {other.name: other for other in store.collections(owner)}
+    stored = {other.name: other for other in store.task_collections.read_all(owner)}
     # A new cycle goes through this collection, so the check from it finds every one.
     collection_benchmarks({**stored, name: collection}, name)
-    store.write_collection(owner, collection)
+    store.task_collections.write(owner, collection)
     return {"owner": owner, **collection.to_json()}
 
 
@@ -71,7 +71,7 @@ def list_collections(data: DataAccess, owner: str, *, counts: bool = False) -> d
     With ``counts``, add the distinct benchmark and task counts to each collection.
     """
     store = data.require_store()
-    stored = {collection.name: collection for collection in store.collections(owner)}
+    stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
     records = [collection.to_json() for collection in stored.values()]
     if counts:
         expanded = {name: collection_benchmarks(stored, name) for name in stored}
@@ -107,10 +107,10 @@ def delete_collection(data: DataAccess, owner: str, name: str) -> dict[str, Any]
     Raise ``ValueError`` while another collection of ``owner`` names it.
     """
     store = data.require_store()
-    users = [other.name for other in store.collections(owner) if name in other.collections]
+    users = [other.name for other in store.task_collections.read_all(owner) if name in other.collections]
     if users:
         raise ValueError(f"the collections {users} name the collection {name!r}")
-    if not store.delete_collection(owner, name):
+    if not store.task_collections.delete(owner, name):
         raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
     return {"owner": owner, "name": name, "deleted": True}
 

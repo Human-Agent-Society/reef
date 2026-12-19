@@ -2,12 +2,13 @@
 
 A task item names its benchmarks in its metadata, under ``benchmarks``. A benchmark is not stored: it is every task
 item of an owner whose ``benchmarks`` has the name. A collection is a stored value of one owner that names benchmarks
-and other collections of that owner. This module defines the collection value and the rules that the names follow.
-``DataStore`` keeps the collections.
+and other collections of that owner. This module defines the collection value, the rules that the names follow, and
+``TaskCollectionStore``, the part of ``DataStore`` that keeps the collections.
 """
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -41,7 +42,7 @@ class TaskCollection:
     has no benchmark, and a client can add them later. ``collections`` names other collections of the same owner,
     and does not have ``name``. ``average`` is ``task`` or ``benchmark``: how an evaluation on the collection
     computes its mean score (``EvaluationCollection``).
-    Purpose: a client stores it (``DataStore.write_collection``); the collection routes and an evaluation on the
+    Purpose: a client stores it (``TaskCollectionStore.write``); the collection routes and an evaluation on the
     collection read its benchmarks (``collection_benchmarks``).
     """
 
@@ -106,4 +107,25 @@ def collection_benchmarks(stored: Mapping[str, TaskCollection], name: str) -> tu
     return tuple(found)
 
 
-__all__ = ["CollectionNotFoundError", "TaskCollection", "check_names", "collection_benchmarks"]
+class TaskCollectionStore(ABC):
+    """The collections of the owners of one data store (``DataStore.task_collections``).
+
+    No operation changes an item. The store keeps each collection as it is given; the service checks that the
+    collections of an owner name each other without a cycle (``reef.control.operations.collections``). An invalid
+    owner is a ``ValueError``.
+    """
+
+    @abstractmethod
+    def read_all(self, owner: str) -> tuple[TaskCollection, ...]:
+        """The collections of ``owner``, in name order."""
+
+    @abstractmethod
+    def write(self, owner: str, collection: TaskCollection) -> None:
+        """Store ``collection``, in place of the collection of ``owner`` with its name if there is one."""
+
+    @abstractmethod
+    def delete(self, owner: str, name: str) -> bool:
+        """Remove the collection ``name`` of ``owner`` and return True, or return False for an unknown name."""
+
+
+__all__ = ["CollectionNotFoundError", "TaskCollection", "TaskCollectionStore", "check_names", "collection_benchmarks"]

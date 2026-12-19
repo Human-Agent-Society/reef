@@ -50,16 +50,16 @@ from sqlalchemy.sql.elements import ColumnElement
 from reef.core.errors import ReefError
 from reef.core.records_types import RecordLoss
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
-from reef.storage.data.items import DeletedItem, ItemGroup, ItemKind, ItemUse, NewItem, StoredItem
+from reef.storage.data.items import ItemGroup, ItemKind, ItemUse, NewItem, StoredItem
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
 from reef.storage.data.metadata import RolloutCallTotals
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.sets import ScenarioHold, StoredSet
 from reef.storage.data.store import DataStore, RecordLink
-from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.call_totals import CallTotals
+from reef.storage.sql.data.collections import SQLTaskCollections
 from reef.storage.sql.data.compaction import SegmentCompaction
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
@@ -144,6 +144,8 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         self.item_writes = ItemWrites(self, self.item_uses, self.item_sets, self.call_totals, self.item_deletes)
         self.record_retention = RecordRetention(self)
         self.segment_compaction = SegmentCompaction(self)
+        self.deleted_items = self.item_deletes
+        self.task_collections = SQLTaskCollections(self)
 
     def groups(
         self,
@@ -244,15 +246,6 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:
         return self.item_sets.benchmark_item_ids(owner, benchmarks)
 
-    def collections(self, owner: str) -> tuple[TaskCollection, ...]:
-        return self.item_sets.collections(owner)
-
-    def write_collection(self, owner: str, collection: TaskCollection) -> None:
-        return self.item_sets.write_collection(owner, collection)
-
-    def delete_collection(self, owner: str, name: str) -> bool:
-        return self.item_sets.delete_collection(owner, name)
-
     def scenario_items(
         self,
         owner: str,
@@ -302,9 +295,6 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def update_set(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None:
         return self.item_sets.update_set(owner, kind, name, attributes)
 
-    def scenarios_with_records(self, owner: str) -> tuple[str, ...]:
-        return self.item_uses.scenarios_with_records(owner)
-
     def record_watermarks(self, owner: str) -> dict[str, int]:
         return self.item_uses.record_watermarks(owner)
 
@@ -344,23 +334,6 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def delete(self, owner: str, item_id: str) -> bool:
         return self.item_deletes.delete(owner, item_id)
-
-    def deleted_items(
-        self, owner: str, *, kind: ItemKind | None = None, before: int | None = None, limit: int = MAX_QUERY_LIMIT
-    ) -> tuple[DeletedItem, ...]:
-        return self.item_deletes.deleted_items(owner, kind=kind, before=before, limit=limit)
-
-    def read_deleted(self, owner: str, item_ids: Sequence[str]) -> tuple[DeletedItem, ...]:
-        return self.item_deletes.read_deleted(owner, item_ids)
-
-    def restore(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
-        return self.item_deletes.restore(owner, item_ids)
-
-    def purge(self, owner: str, item_id: str) -> bool:
-        return self.item_deletes.purge(owner, item_id)
-
-    def purge_deleted(self, time: float) -> int:
-        return self.item_deletes.purge_deleted(time)
 
     def maintain(self) -> None:
         super().maintain()

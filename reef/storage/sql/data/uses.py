@@ -80,19 +80,6 @@ class ItemUses:
                     found.setdefault(row.item_id, set()).add(row.split)
         return {item_id: frozenset(splits) for item_id, splits in found.items()}
 
-    def scenarios_with_records(self, owner: str) -> tuple[str, ...]:
-        check_owner(owner)
-        items, uses = self.database.items_table, self.database.uses_table
-        statement = (
-            select(uses.c.scenario)
-            .join(items, (uses.c.owner == items.c.owner) & (uses.c.item_id == items.c.item_id))
-            .where(uses.c.owner == owner, items.c.kind == "record")
-            .distinct()
-            .order_by(uses.c.scenario)
-        )
-        with self.database.transaction(read_only=True) as connection:
-            return tuple(connection.execute(statement).scalars())
-
     def record_watermarks(self, owner: str) -> dict[str, int]:
         check_owner(owner)
         items, uses = self.database.items_table, self.database.uses_table

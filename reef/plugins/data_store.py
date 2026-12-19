@@ -18,6 +18,7 @@ from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import check_owner
 from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
+from reef.storage.data.deleted_items import DeletedItems
 from reef.storage.data.item_kinds import TASK_PARTITION_PREFIX, TaskFilesReference, copied_record, task_partition
 from reef.storage.data.items import (
     DeletedItem,
@@ -37,7 +38,7 @@ from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, Segmen
 from reef.storage.data.sets import ScenarioHold, SetNotFoundError, StoredSet, held_sets
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
-from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection
+from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, TaskCollectionStore
 from reef.storage.data.tasks import (
     MAX_TASK_FILE_BYTES,
     MAX_TASK_FILES,
@@ -74,6 +75,7 @@ __all__ = [
     "DataServiceCredentials",
     "DataStore",
     "DeletedItem",
+    "DeletedItems",
     "Dispatcher",
     "EvaluationCallTotals",
     "FilesDigest",
@@ -112,6 +114,7 @@ __all__ = [
     "StoredItem",
     "StoredSet",
     "TaskCollection",
+    "TaskCollectionStore",
     "TaskConflictError",
     "TaskDirectoryDigest",
     "TaskFileStore",

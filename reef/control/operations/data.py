@@ -670,7 +670,7 @@ def deleted_listing(
     page, or null after the last item."""
     if kind is not None and kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
-    found = data.require_store().deleted_items(
+    found = data.require_store().deleted_items.page(
         owner, kind=None if kind is None else KINDS[kind], before=before, limit=limit
     )
     return {
@@ -699,7 +699,7 @@ def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict
             raise ValueError("an item ID is a non-empty string")
         item_ids.append(item_id)
     store = data.require_store()
-    found = {deleted.item.item_id: deleted.item for deleted in store.read_deleted(owner, item_ids)}
+    found = {deleted.item.item_id: deleted.item for deleted in store.deleted_items.read(owner, item_ids)}
     missing = [item_id for item_id in item_ids if item_id not in found]
     if missing:
         raise ItemNotFoundError(f"{owner!r} has no deleted item {missing[0]!r}")
@@ -708,14 +708,14 @@ def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict
         for scenario, split in item.scenarios.items():
             uses.setdefault(scenario, []).append(new_use(item.kind, split))
     check_uses(data, owner, uses)
-    restored = store.restore(owner, item_ids)
+    restored = store.deleted_items.restore(owner, item_ids)
     synced = sync_touched(data, owner, using_scenarios(store, owner, [item.metadata for item in restored]))
     return {"owner": owner, "items": [item_json(item, content=False) for item in restored], "synced": synced}
 
 
 def purge_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
     """Remove the deleted item ``item_id`` of ``owner`` for good; ``ItemNotFoundError`` when there is none."""
-    if not data.require_store().purge(owner, item_id):
+    if not data.require_store().deleted_items.purge(owner, item_id):
         raise ItemNotFoundError(f"{owner!r} has no deleted item {item_id!r}")
     return {"owner": owner, "id": item_id, "purged": True}
 

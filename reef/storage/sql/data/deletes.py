@@ -11,6 +11,7 @@ from sqlalchemy import Float, bindparam, delete, exists, insert, literal, select
 from sqlalchemy.engine import Connection, RowMapping
 
 from reef.core.values import canonical_json
+from reef.storage.data.deleted_items import DeletedItems
 from reef.storage.data.items import DeletedItem, ItemConflictError, ItemKind, ItemNotFoundError, StoredItem
 from reef.storage.data.metadata import check_owner
 from reef.storage.data.queries import MAX_QUERY_LIMIT, check_deleted_listing
@@ -29,15 +30,15 @@ def deleted_item(row: RowMapping) -> DeletedItem:
     )
 
 
-class ItemDeletes:
+class ItemDeletes(DeletedItems):
     """The deletes, restores and purges of the items of a data store, and the delete of a scenario.
 
     Values: ``database`` is the data store's database; ``item_uses``, ``item_sets`` and ``call_totals`` are the uses,
     sets and call totals that a delete or a restore changes in its transaction. ``data_deleted_item`` has one row for
     each deleted item: the row that it had in ``data_item`` and the time of the delete.
 
-    Purpose: ``SQLDataStore`` delegates ``delete``, ``deleted_items``, ``read_deleted``, ``restore``, ``purge``,
-    ``purge_deleted`` and ``delete_scenario`` of ``DataStore`` to it. ``ItemWrites.replace_trajectories`` deletes the
+    Purpose: ``SQLDataStore`` delegates ``delete`` and ``delete_scenario`` of ``DataStore`` to it, and gives it as
+    ``DataStore.deleted_items``. ``ItemWrites.replace_trajectories`` deletes the
     previous items with ``delete_item`` in its own transaction.
     """
 
@@ -171,7 +172,7 @@ class ItemDeletes:
             connection, [int(row["sequence"]) for row in rows if row["message_field"] is not None]
         )
 
-    def deleted_items(
+    def page(
         self, owner: str, *, kind: ItemKind | None = None, before: int | None = None, limit: int = MAX_QUERY_LIMIT
     ) -> tuple[DeletedItem, ...]:
         check_deleted_listing(owner, kind, before, limit)
@@ -192,7 +193,7 @@ class ItemDeletes:
             rows = connection.execute(statement.order_by(deleted.c.sequence.desc()).limit(limit)).mappings().all()
         return tuple(deleted_item(row) for row in rows)
 
-    def read_deleted(self, owner: str, item_ids: Sequence[str]) -> tuple[DeletedItem, ...]:
+    def read(self, owner: str, item_ids: Sequence[str]) -> tuple[DeletedItem, ...]:
         check_owner(owner)
         with self.database.transaction(read_only=True) as connection:
             rows = self.deleted_rows(connection, owner, item_ids)
@@ -252,7 +253,7 @@ class ItemDeletes:
             self.purge_rows(connection, owner, [row])
         return True
 
-    def purge_deleted(self, time: float) -> int:
+    def purge_before(self, time: float) -> int:
         deleted = self.database.deleted_table
         with self.database.transaction(read_only=True) as connection:
             found = connection.execute(
