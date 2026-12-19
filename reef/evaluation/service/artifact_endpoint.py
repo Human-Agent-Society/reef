@@ -23,7 +23,7 @@ import threading
 import time
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Coroutine, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -256,6 +256,7 @@ class ArtifactEndpoint:
         self._inflight_lock = threading.Lock()
         self._inflight_count = 0
         self._inflight_futures: set[concurrent.futures.Future[Any]] = set()
+        self._inflight_tasks: set[asyncio.Task[Any]] = set()
         self._inflight_done = threading.Event()
         self._inflight_done.set()
         self.url = ""
@@ -551,7 +552,9 @@ class ArtifactEndpoint:
                 relay_future: concurrent.futures.Future[None] | None = None
                 try:
                     try:
-                        answer_future = asyncio.run_coroutine_threadsafe(endpoint.answer(route, payload), active_loop)
+                        answer_future = asyncio.run_coroutine_threadsafe(
+                            endpoint._track_task(endpoint.answer(route, payload)), active_loop
+                        )
                     except RuntimeError:
                         self.reply(503, {"error": {"message": CLOSED_ERROR}})
                         return
@@ -578,7 +581,9 @@ class ArtifactEndpoint:
                         self.reply(status, body)
                         return
                     try:
-                        relay_future = asyncio.run_coroutine_threadsafe(self.relay_and_close(body), active_loop)
+                        relay_future = asyncio.run_coroutine_threadsafe(
+                            endpoint._track_task(self.relay_and_close(body)), active_loop
+                        )
                     except RuntimeError:
                         return
                     with endpoint._inflight_lock:
@@ -659,16 +664,39 @@ class ArtifactEndpoint:
             raise
         return self
 
+    async def _track_task(self, coro: Coroutine[Any, Any, Any]) -> Any:
+        task = asyncio.current_task()
+        if task is not None:
+            self._inflight_tasks.add(task)
+        try:
+            return await coro
+        finally:
+            if task is not None:
+                self._inflight_tasks.discard(task)
+
+    async def _cancel_inflight_tasks(self) -> None:
+        pending = list(self._inflight_tasks)
+        for task in pending:
+            if task.cancelling() == 0:
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
     def _stop_loop(self) -> None:
-        # Let in-flight calls finish returning their final response; cancel stragglers while the loop still runs.
+        # Let in-flight calls finish returning their final response; cancel and drain tasks while the loop still runs.
         if not self._inflight_done.wait(timeout=5.0):
             with self._inflight_lock:
                 pending = list(self._inflight_futures)
             for future in pending:
                 future.cancel()
-            self._inflight_done.wait(timeout=5.0)
         loop = self._loop
         thread = self._loop_thread
+        if loop is not None and not loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(self._cancel_inflight_tasks(), loop).result(timeout=5.0)
+            except (RuntimeError, concurrent.futures.TimeoutError):
+                logger.warning("timed out draining artifact endpoint tasks for %s", self.artifact.artifact_id)
+        self._inflight_done.wait(timeout=5.0)
         self._loop = None
         self._loop_thread = None
         if loop is None:

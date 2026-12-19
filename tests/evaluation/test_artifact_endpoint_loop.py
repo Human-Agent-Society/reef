@@ -100,37 +100,61 @@ def test_artifact_endpoint_reports_handler_runtime_error_as_502() -> None:
             assert "handler failed" in body["error"]["message"]
 
 
-def test_artifact_endpoint_cancels_pending_future_before_stopping_loop() -> None:
+def test_artifact_endpoint_drains_suspended_stream_cleanup_before_stopping_loop() -> None:
     import threading
 
     runtime = SimpleNamespace(serves_any_artifact=True)
     artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1")
     endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
-    started = threading.Event()
-    cleaned_up = threading.Event()
+    stream_started = threading.Event()
+    close_started = threading.Event()
+    close_finished = threading.Event()
+    released = threading.Event()
 
-    async def stuck(path: str, payload: dict):
-        started.set()
-        try:
+    async def slow_stream_answer(path: str, payload: dict):
+        async def chunks():
+            stream_started.set()
+            yield b"data: start\n\n"
             await asyncio.sleep(60.0)
-            return 200, {}
-        finally:
-            cleaned_up.set()
-            with endpoint._inflight_lock:
-                endpoint._inflight_count -= 1
-                if endpoint._inflight_count == 0:
-                    endpoint._inflight_done.set()
 
+        async def close_stream() -> None:
+            close_started.set()
+            await asyncio.sleep(0.05)
+            close_finished.set()
+
+        stream = SimpleNamespace(
+            status=200,
+            headers={"Content-Type": "text/event-stream"},
+            chunks=chunks(),
+            close=close_stream,
+        )
+        admission = SimpleNamespace(release=released.set)
+        return 200, OpenedStream(stream, admission)  # type: ignore[arg-type]
+
+    endpoint.answer = slow_stream_answer  # type: ignore[method-assign]
     with endpoint:
-        assert endpoint._loop is not None
-        with endpoint._inflight_lock:
-            endpoint._inflight_count = 1
-            endpoint._inflight_done.clear()
-        future = asyncio.run_coroutine_threadsafe(stuck("/v1/chat/completions", {}), endpoint._loop)
-        with endpoint._inflight_lock:
-            endpoint._inflight_futures.add(future)
-        assert started.wait(timeout=2.0)
-        # _stop_loop must cancel the pending future while the loop still runs so finally runs.
-        endpoint._stop_loop()
-        assert cleaned_up.is_set()
-        assert future.cancelled()
+        request = urllib.request.Request(
+            f"{endpoint.url}/v1/chat/completions",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        done = threading.Event()
+
+        def read_stream() -> None:
+            try:
+                with urllib.request.urlopen(request, timeout=15) as resp:
+                    resp.read()
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        client = threading.Thread(target=read_stream, daemon=True)
+        client.start()
+        assert stream_started.wait(timeout=2.0)
+        # Exiting the endpoint cancels the in-flight stream and must wait for async close() and release().
+    assert close_started.is_set()
+    assert close_finished.is_set()
+    assert released.is_set()
+    assert done.wait(timeout=2.0)
