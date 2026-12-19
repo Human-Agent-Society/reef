@@ -52,7 +52,7 @@ from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.items import ItemGroup, ItemKind, ItemUse, NewItem, StoredItem
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
 from reef.storage.data.queries import MAX_QUERY_LIMIT
-from reef.storage.data.segments import LocalSegmentStore, SegmentStore
+from reef.storage.data.segments import DirectoryStore, LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore, RecordLink
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.call_totals import CallTotals
@@ -122,13 +122,13 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         ],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
-        job_directories: SegmentStore | None = None,
+        job_directories: DirectoryStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
         job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
         SQLDataDatabase.__init__(self, tables, task_files, segments, job_directories)
         self.job_directories = JobDirectories(
-            self.job_directory_segments,
+            self.job_directory_store,
             task_files,
             SQLJobDirectoryUses(self),
             ttl_seconds=job_directory_ttl_seconds,
@@ -313,7 +313,7 @@ class SQLiteDataStore(SQLDataStore):
         directory: Path | None,
         task_files: TaskFileStore,
         segments: SegmentStore | None = None,
-        job_directories: SegmentStore | None = None,
+        job_directories: DirectoryStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
         job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
@@ -416,7 +416,7 @@ class PostgresDataStore(SQLDataStore):
         *,
         schema: str = "reef_data",
         segments: SegmentStore | None = None,
-        job_directories: SegmentStore | None = None,
+        job_directories: DirectoryStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
         job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:

@@ -22,4 +22,4 @@ def memory_data_store(beside: DataStore | None = None) -> DataStore:
 
     if beside is None:
         return SQLiteDataStore(None, LocalTaskFileStore())
-    return SQLiteDataStore(None, beside.task_files, job_directories=beside.job_directories.segments)
+    return SQLiteDataStore(None, beside.task_files, job_directories=beside.job_directories.directories)

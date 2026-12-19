@@ -68,11 +68,46 @@ def segment_lines(segment_id: str, lines: Sequence[str]) -> tuple[bytes, tuple[S
     return bytes(data), tuple(places)
 
 
-class SegmentStore(Plugin, ABC):
-    """Keeps segments, each an immutable byte string in one partition.
+class DirectoryStore(ABC):
+    """Keeps directories of files, such as the data directories of training jobs (``reef.storage.data.job_data``).
 
-    Values: the state of a store is a finite map from ``(partition, segment_id)`` to bytes. Both keys are non-empty
-    strings.
+    Values: the state of a store is a finite map from keys to directories of files. A key is ``/``-separated words,
+    with no ``.`` or ``..`` (``directory_key``).
+
+    Operations:
+
+    * ``read_directory_uri(key)`` is the URI of the directory ``key``, or None when the store does not hold all of it.
+    * ``write_directory(key, source)`` keeps a copy of the files under ``source`` as the directory ``key`` and returns
+      its URI. A write of a key that the store holds keeps the first copy.
+    * ``open_directory(uri)`` returns a local directory with the files of the directory at ``uri``. A remote store
+      copies them into its local cache.
+    * ``delete_directory(key)`` removes the directory. A missing directory is not an error.
+
+    Purpose: ``JobDirectories`` keeps the data directories of training jobs in one. Each ``SegmentStore`` is one.
+    """
+
+    @abstractmethod
+    def read_directory_uri(self, key: str) -> str | None: ...
+
+    @abstractmethod
+    def write_directory(self, key: str, source: Path) -> str: ...
+
+    @abstractmethod
+    def open_directory(self, uri: str) -> Path: ...
+
+    @abstractmethod
+    def delete_directory(self, key: str) -> None: ...
+
+    def close(self) -> None:
+        """Release the resources of the store. The default holds none."""
+        return
+
+
+class SegmentStore(DirectoryStore, Plugin, ABC):
+    """Keeps segments, each an immutable byte string in one partition, and directories of files (``DirectoryStore``).
+
+    Values: the segments of a store are a finite map from ``(partition, segment_id)`` to bytes. Both keys are
+    non-empty strings.
 
     Operations:
 
@@ -86,18 +121,9 @@ class SegmentStore(Plugin, ABC):
       calls it before it publishes a reference to a segment. The default reads the byte with ``read``. A store whose
       ``read`` can answer from a cache overrides it, so that a cached byte of a deleted segment does not pass.
 
-    The store also keeps directories of files, such as the data directories of training jobs
-    (``reef.storage.data.job_data``). A key names each directory; it is ``/``-separated words, with no ``.`` or ``..``:
-
-    * ``read_directory_uri(key)`` is the URI of the directory ``key``, or None when the store does not hold all of it.
-    * ``write_directory(key, source)`` keeps a copy of the files under ``source`` as the directory ``key`` and returns
-      its URI. A write of a key that the store holds keeps the first copy.
-    * ``open_directory(uri)`` returns a local directory with the files of the directory at ``uri``. A remote store
-      copies them into its local cache.
-    * ``delete_directory(key)`` removes the directory. A missing directory is not an error.
-
     Purpose: a deployment names a subclass in ``storage.segment_backend``. The service builds it at startup, gives it
-    to the data store, and closes it at shutdown.
+    to the data store, and closes it at shutdown. The data store keeps the content of trajectory items in its
+    segments, and the data directories of training jobs in its directories.
     """
 
     @classmethod
@@ -118,26 +144,11 @@ class SegmentStore(Plugin, ABC):
     @abstractmethod
     def delete(self, partition: str, segment_id: str) -> None: ...
 
-    @abstractmethod
-    def read_directory_uri(self, key: str) -> str | None: ...
-
-    @abstractmethod
-    def write_directory(self, key: str, source: Path) -> str: ...
-
-    @abstractmethod
-    def open_directory(self, uri: str) -> Path: ...
-
-    @abstractmethod
-    def delete_directory(self, key: str) -> None: ...
-
     def check_readable(self, partition: str, segment_ids: Sequence[str]) -> None:
         """Raise ``SegmentNotFoundError`` unless each segment of ``segment_ids`` has a readable first byte."""
         first_bytes = self.read(partition, [SegmentLine(segment_id, 0, 1) for segment_id in segment_ids])
         if len(first_bytes) != len(segment_ids) or not all(len(data) == 1 for data in first_bytes):
             raise SegmentNotFoundError(f"a segment of {partition!r} has no readable first byte")
-
-    def close(self) -> None:
-        """Release the resources of the store. The default holds none."""
 
 
 def directory_key(key: str) -> str:
@@ -258,6 +269,7 @@ class LocalSegmentStore(SegmentStore):
 
 
 __all__ = [
+    "DirectoryStore",
     "LocalSegmentStore",
     "SegmentLine",
     "SegmentNotFoundError",

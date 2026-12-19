@@ -8,7 +8,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.job_directories import JobDirectoryUses
-from reef.storage.data.segments import SegmentStore
+from reef.storage.data.segments import DirectoryStore
 from reef.storage.sql.data.database import SQLDataDatabase
 
 
@@ -44,7 +44,7 @@ class SQLJobDirectoryUses(JobDirectoryUses):
         with self.database.transaction(read_only=True) as connection:
             return tuple(connection.execute(select(table.c.key).where(table.c.last_used_at < time)).scalars())
 
-    def delete_expired(self, key: str, cutoff: float, segments: SegmentStore) -> bool:
+    def delete_expired(self, key: str, cutoff: float, directories: DirectoryStore) -> bool:
         """Delete the use row of ``key`` when its last use is before ``cutoff``, and then the directory, in one
         transaction. A writer that registers ``key`` meanwhile waits for the row and then publishes the directory
         again; a failed directory delete rolls the row back, so a later cleanup tries again."""
@@ -53,5 +53,5 @@ class SQLJobDirectoryUses(JobDirectoryUses):
             removed = connection.execute(delete(table).where(table.c.key == key, table.c.last_used_at < cutoff))
             if not removed.rowcount:
                 return False
-            segments.delete_directory(f"{JOB_DATA_PREFIX}/{key}")
+            directories.delete_directory(f"{JOB_DATA_PREFIX}/{key}")
             return True

@@ -29,7 +29,7 @@ from reef.storage.data.job_data import (
     write_job_data,
     write_job_data_batches,
 )
-from reef.storage.data.segments import SegmentStore
+from reef.storage.data.segments import DirectoryStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.data.training_job import TrainingJob
 
@@ -57,15 +57,15 @@ class JobDirectoryUses(ABC):
         """The keys whose last use is before ``time``."""
 
     @abstractmethod
-    def delete_expired(self, key: str, cutoff: float, segments: SegmentStore) -> bool:
-        """When the last use of ``key`` is before ``cutoff``, delete its record and its directory in ``segments``,
+    def delete_expired(self, key: str, cutoff: float, directories: DirectoryStore) -> bool:
+        """When the last use of ``key`` is before ``cutoff``, delete its record and its directory in ``directories``,
         and return True. A failed delete of the directory keeps the record, so that a later cleanup tries again."""
 
 
 class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
     """The job data directories of a data store.
 
-    Values: ``segments`` keeps the directories, each at ``<JOB_DATA_PREFIX>/<key>``. ``task_files`` keeps the
+    Values: ``directories`` keeps the directories, each at ``<JOB_DATA_PREFIX>/<key>``. ``task_files`` keeps the
     directory of each task that a job data directory names. ``uses`` records the last use of each directory.
     ``ttl_seconds`` is how long a directory that no job used stays, and ``writers`` the batches that
     ``write_batches`` reads at the same time.
@@ -77,14 +77,14 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
 
     def __init__(
         self,
-        segments: SegmentStore,
+        directories: DirectoryStore,
         task_files: TaskFileStore,
         uses: JobDirectoryUses,
         *,
         ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
         writers: int = JOB_DATA_WRITERS,
     ) -> None:
-        self.segments = segments
+        self.directories = directories
         self.task_files = task_files
         self.uses = uses
         self.ttl_seconds = ttl_seconds
@@ -96,12 +96,12 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
         key = job_data_key(data)
         name = f"{JOB_DATA_PREFIX}/{key}"
         with self.in_use(key):
-            uri = self.segments.read_directory_uri(name)
+            uri = self.directories.read_directory_uri(name)
             if uri is None:
                 with tempfile.TemporaryDirectory() as staging:
                     directory = Path(staging) / key
                     write_job_data(data, directory)
-                    uri = self.segments.write_directory(name, directory)
+                    uri = self.directories.write_directory(name, directory)
         return JobDataRef(uri, key, data.data_id, data.sample_count, job_data_kind(data), self)
 
     def write_batches(self, data_id: str, batches: SampleBatches, workers: int | None = None) -> JobDataRef:
@@ -109,22 +109,22 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
 
         ``workers`` threads, or ``writers`` when it is None, read the batches at once (``write_job_data_batches``),
         so the call holds at most ``workers`` batches. The key is known only after the last batch, so the call always
-        writes a local directory, and keeps it in the segment store only when the store does not hold that key yet.
+        writes a local directory, and keeps it in the directory store only when it does not hold that key yet.
 
-        It raises what ``write_job_data_batches`` raises, and then writes nothing to the segment store.
+        It raises what ``write_job_data_batches`` raises, and then writes nothing to the directory store.
         """
         with tempfile.TemporaryDirectory() as staging:
             directory = Path(staging) / "job-data"
             written = write_job_data_batches(batches, directory, self.writers if workers is None else workers)
             name = f"{JOB_DATA_PREFIX}/{written.key}"
             with self.in_use(written.key):
-                uri = self.segments.read_directory_uri(name)
+                uri = self.directories.read_directory_uri(name)
                 if uri is None:
-                    uri = self.segments.write_directory(name, directory)
+                    uri = self.directories.write_directory(name, directory)
         return JobDataRef(uri, written.key, data_id, written.sample_count, written.kind, self)
 
     def job_directory(self, uri: str) -> Path:
-        return self.segments.open_directory(uri)
+        return self.directories.open_directory(uri)
 
     def job_task_paths(self, directory: Path) -> tuple[Path, ...]:
         files = job_task_files(directory)
@@ -157,7 +157,7 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
 
     def delete_unused(self, time: float) -> int:
         """Delete each directory whose last use is before ``time``, with its use record. Return how many went."""
-        return sum(self.uses.delete_expired(key, time, self.segments) for key in self.uses.unused_since(time))
+        return sum(self.uses.delete_expired(key, time, self.directories) for key in self.uses.unused_since(time))
 
     @contextmanager
     def in_use(self, key: str) -> Iterator[None]:

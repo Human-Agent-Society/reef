@@ -137,9 +137,9 @@ def test_a_job_data_reference_copies_nothing_until_a_component_reads_it(tmp_path
     task_files = CountingTaskFiles(tmp_path / "task-files")
     store = SQLiteDataStore(None, task_files)
     opened_uris = []
-    open_directory = store.job_directories.segments.open_directory
+    open_directory = store.job_directories.directories.open_directory
     monkeypatch.setattr(
-        store.job_directories.segments, "open_directory", lambda uri: opened_uris.append(uri) or open_directory(uri)
+        store.job_directories.directories, "open_directory", lambda uri: opened_uris.append(uri) or open_directory(uri)
     )
     task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
     task_files.given = 0
@@ -192,7 +192,7 @@ def test_a_batch_that_fails_writes_no_directory(tmp_path):
     with pytest.raises(OSError, match="batch 1 cannot be read"):
         store.job_directories.write_batches("s:data:1", batches, workers=2)
     assert not (
-        store.job_directories.segments.directory / "directories"
+        store.job_directories.directories.directory / "directories"
     ).exists(), "the segment store holds no directory"
 
 

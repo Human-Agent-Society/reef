@@ -1603,14 +1603,14 @@ def test_refresh_after_expiration_scan_preserves_delayed_read(store, monkeypatch
 
 @pytest.mark.parametrize("by_rows", [False, True])
 def test_a_directory_published_before_an_error_remains_eligible_for_cleanup(store, monkeypatch, by_rows):
-    publish = store.job_directories.segments.write_directory
+    publish = store.job_directories.directories.write_directory
     written = []
 
     def publish_then_fail(key, source):
         written.append(publish(key, source))
         raise OSError("lost publication acknowledgement")
 
-    monkeypatch.setattr(store.job_directories.segments, "write_directory", publish_then_fail)
+    monkeypatch.setattr(store.job_directories.directories, "write_directory", publish_then_fail)
     monkeypatch.setattr(time, "time", lambda: 20.0)
     with pytest.raises(OSError, match="publication acknowledgement"):
         if by_rows:
