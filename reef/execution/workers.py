@@ -21,6 +21,7 @@ from reef.core.plugins import PluginConfigError
 from reef.execution.work_logs import capture_log
 from reef.storage.coordination.work_queue import (
     RUN_SCOPE,
+    FairGroup,
     JsonValue,
     LeaseExtender,
     WorkItem,
@@ -223,6 +224,13 @@ class QueueWorker(ServiceWorker):
     keeps_log = False
     first_deferral_seconds = 30.0
     max_deferral_seconds = 600.0
+    #: Exponential retry backoff after a retryable failure; 0.0 requeues immediately.
+    retry_delay_seconds = 0.0
+    retry_delay_max_seconds = 600.0
+    #: Move retried failures to the back of the queue so they do not starve newer items.
+    requeue_failed_at_back = False
+    #: Optional fair-share grouping key passed to ``WorkQueue.take``.
+    fair_group: FairGroup | None = None
 
     def __init__(
         self,
@@ -377,7 +385,13 @@ class QueueWorker(ServiceWorker):
         self.last_poll_at = time.monotonic()
         try:
             self.requeue_expired()
-            item = self.queue.take(self.queue_name, self.worker_id, list(self.kinds), run_scope=self.run_scope)
+            item = self.queue.take(
+                self.queue_name,
+                self.worker_id,
+                list(self.kinds),
+                run_scope=self.run_scope,
+                fair_group=self.fair_group,
+            )
             if item is not None:
                 self.last_lease_at = time.monotonic()
             if item is not None and self.stopped.is_set():
@@ -496,6 +510,13 @@ class QueueWorker(ServiceWorker):
         doublings = min(item.deferred_attempt_count, 32)
         return min(self.first_deferral_seconds * 2**doublings, self.max_deferral_seconds)
 
+    def retry_delay(self, item: WorkItem) -> float:
+        """The wait after a retryable failure of ``item``: ``retry_delay_seconds * 2**(attempt - 1)``, capped."""
+        if self.retry_delay_seconds <= 0:
+            return 0.0
+        doublings = min(max(item.attempt_count - 1, 0), 32)
+        return min(self.retry_delay_seconds * 2**doublings, self.retry_delay_max_seconds)
+
     def fail(
         self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
     ) -> None:
@@ -504,9 +525,19 @@ class QueueWorker(ServiceWorker):
         error text with surrounding spaces or none, and an exception's message can have them, so the worker strips
         ``error`` first."""
         error = error.strip() or "the work item failed"
+        delay = self.retry_delay(item) if retryable else 0.0
+        available_at = time.time() + delay if delay > 0 else None
         try:
             failed = self.queue.fail(
-                self.queue_name, item.id, self.worker_id, error, retryable=retryable, claim=item, metadata=metadata
+                self.queue_name,
+                item.id,
+                self.worker_id,
+                error,
+                retryable=retryable,
+                claim=item,
+                metadata=metadata,
+                available_at=available_at,
+                requeue_at_back=self.requeue_failed_at_back,
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)

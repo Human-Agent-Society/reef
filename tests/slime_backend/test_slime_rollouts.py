@@ -33,6 +33,8 @@ from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
 from reef.train.slime_backend.rollouts import (
     GENERATE_FUNCTION_PATH,
     HarborRolloutSession,
+    PartialRolloutRecord,
+    RolloutCursorState,
     SampleFields,
     TaskJobSource,
     TaskPrompts,
@@ -844,6 +846,97 @@ def test_task_prompts_shuffle_by_seed_and_epoch_only() -> None:
     assert sorted(third) == list("abcdefgh")
     with pytest.raises(ValueError, match="at least one prompt"):
         TaskPrompts([], seed=7)
+
+
+@pytest.mark.unit
+def test_partial_rollout_record_and_cursor_state_round_trip_and_validation() -> None:
+    record = PartialRolloutRecord(prompt_id="e0-c1", dataset_cursor=1, epoch=0, attempt=2, completed_turns=3)
+    restored_record = PartialRolloutRecord.from_record(json.loads(json.dumps(record.to_record())))
+    assert restored_record == record
+
+    for bad_kwargs in (
+        {"prompt_id": "  ", "dataset_cursor": 0, "epoch": 0},
+        {"prompt_id": "p", "dataset_cursor": -1, "epoch": 0},
+        {"prompt_id": "p", "dataset_cursor": True, "epoch": 0},
+        {"prompt_id": "p", "dataset_cursor": 0, "epoch": -1},
+        {"prompt_id": "p", "dataset_cursor": 0, "epoch": 0, "status": "unknown"},
+    ):
+        with pytest.raises(ValueError):
+            PartialRolloutRecord(**bad_kwargs)  # type: ignore[arg-type]
+
+    state = RolloutCursorState()
+    with pytest.raises(ValueError, match="does not match position"):
+        state.begin("e0-c1", dataset_cursor=0, epoch=0)
+    with pytest.raises(ValueError, match="must start at cursor"):
+        state.begin("e0-c1", dataset_cursor=1, epoch=0)
+    state.begin("e0-c0", dataset_cursor=0, epoch=0)
+    assert state.dataset_cursor == 1
+    with pytest.raises(ValueError, match="already in progress"):
+        state.begin("e0-c0", dataset_cursor=0, epoch=0)
+    state.advance_turns("e0-c0", 2)
+    with pytest.raises(ValueError, match="cannot decrease"):
+        state.advance_turns("e0-c0", 1)
+
+    round_tripped = RolloutCursorState.from_record(json.loads(json.dumps(state.to_record())))
+    assert round_tripped.dataset_cursor == 1
+    assert round_tripped.epoch == 0
+    assert round_tripped.pending["e0-c0"].completed_turns == 2
+
+    with pytest.raises(ValueError, match="does not match position"):
+        RolloutCursorState.from_record(
+            {
+                "dataset_cursor": 2,
+                "epoch": 0,
+                "pending": [{"prompt_id": "e0-c0", "dataset_cursor": 1, "epoch": 0}],
+            }
+        )
+    with pytest.raises(ValueError, match="must precede cursor"):
+        RolloutCursorState.from_record(
+            {
+                "dataset_cursor": 1,
+                "epoch": 0,
+                "pending": [{"prompt_id": "e0-c1", "dataset_cursor": 1, "epoch": 0}],
+            }
+        )
+
+    finished = round_tripped.finish("e0-c0", status="completed")
+    assert finished is not None and finished.status == "completed"
+    # Finishing again is idempotent.
+    assert round_tripped.finish("e0-c0", status="aborted") is None
+
+
+@pytest.mark.unit
+def test_rollout_cursor_state_resumes_partials_before_advancing_and_rolls_epochs() -> None:
+    prompts = TaskPrompts(list("abc"), seed=11)
+    state = RolloutCursorState()
+
+    batch1, resumed1 = state.next_batch(prompts, batch_size=2)
+    assert resumed1 is False
+    assert [prompt_id for prompt_id, _ in batch1] == ["e0-c0", "e0-c1"]
+    assert (state.epoch, state.dataset_cursor) == (0, 2)
+
+    # Complete the first prompt, leave the second incomplete, then serialize and resume.
+    state.finish("e0-c0", status="completed")
+    state.advance_turns("e0-c1", 4)
+    resumed_state = RolloutCursorState.from_record(json.loads(json.dumps(state.to_record())))
+
+    # Next batch re-emits e0-c1 first, then pulls e0-c2 without drifting or dropping prompts.
+    prompts_copy = TaskPrompts(list("abc"), seed=11)
+    batch2, resumed2 = resumed_state.next_batch(prompts_copy, batch_size=2)
+    assert resumed2 is True
+    assert batch2[0] == batch1[1]
+    assert batch2[1][0] == "e0-c2"
+    assert (resumed_state.epoch, resumed_state.dataset_cursor) == (0, 3)
+
+    # Finish remaining epoch-0 items and verify deterministic epoch-1 rollover.
+    resumed_state.finish("e0-c1", status="completed")
+    resumed_state.finish("e0-c2", status="aborted")
+    batch3, resumed3 = resumed_state.next_batch(prompts_copy, batch_size=2)
+    assert resumed3 is False
+    assert [prompt_id for prompt_id, _ in batch3] == ["e1-c0", "e1-c1"]
+    expected = TaskPrompts(list("abc"), seed=11)
+    expected.shuffle(1)
+    assert [prompt for _, prompt in batch3] == expected.samples[:2]
 
 
 @pytest.mark.unit

@@ -910,3 +910,147 @@ def test_cancel_allows_progress_but_still_validates_the_revision_and_allocation(
             assert local.read("jobs", "race").cancelled
 
     asyncio.run(run())
+
+
+def test_claims_accept_and_validate_fair_group(tmp_path):
+    from dataclasses import replace
+
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            local.append(replace(job("groupA:0"), serial_key=None), now=0)
+            local.append(replace(job("groupA:1"), serial_key=None), now=1)
+            local.append(replace(job("groupB:0"), serial_key=None), now=2)
+            claim_path = "/internal/v1/training/jobs/claim"
+            bad = await client.post(
+                claim_path,
+                json={"worker_id": "w1", "backends": ["tinker"], "fair_group": "unknown"},
+                headers=headers("training", "claim-bad"),
+            )
+            assert bad.status == 422
+            first = await client.post(
+                claim_path,
+                json={"worker_id": "w1", "backends": ["tinker"], "fair_group": "id_prefix"},
+                headers=headers("training", "claim-1"),
+            )
+            assert first.status == 200, await first.text()
+            assert (await first.json())["assignments"][0]["job_id"] == "groupA:0"
+            second = await client.post(
+                claim_path,
+                json={"worker_id": "w1", "backends": ["tinker"], "fair_group": "id_prefix"},
+                headers=headers("training", "claim-2"),
+            )
+            assert second.status == 200, await second.text()
+            assert (await second.json())["assignments"][0]["job_id"] == "groupB:0"
+            third = await client.post(
+                claim_path,
+                json={"worker_id": "w1", "backends": ["tinker"]},
+                headers=headers("training", "claim-3"),
+            )
+            assert third.status == 200, await third.text()
+            assert (await third.json())["assignments"][0]["job_id"] == "groupA:1"
+
+    asyncio.run(run())
+
+
+def test_fail_accepts_retry_delay_and_requeue_at_back_over_http(tmp_path):
+    from dataclasses import replace
+
+    from reef.core.http.data import utc_time
+
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            first_created = local.append(replace(job("first"), serial_key=None), now=0)
+            local.append(replace(job("second"), serial_key=None), now=1)
+            claim_path = "/internal/v1/training/jobs/claim"
+            claimed = await client.post(
+                claim_path,
+                json={"worker_id": "w1", "backends": ["tinker"]},
+                headers=headers("training", "claim-fail"),
+            )
+            assert claimed.status == 200, await claimed.text()
+            assignment = (await claimed.json())["assignments"][0]
+            assert assignment["job_id"] == "first"
+            claim = {name: value for name, value in assignment["lease"].items() if name != "expires_at"}
+            fail_path = "/internal/v1/training/jobs/first/fail"
+            bad_delay = await client.post(
+                fail_path,
+                json={
+                    "claim": claim,
+                    "error": {"code": "tmp", "message": "boom", "retryable": True},
+                    "available_at": "not-a-timestamp",
+                },
+                headers=headers("training", "fail-bad-delay"),
+            )
+            assert bad_delay.status == 422
+            bad_requeue = await client.post(
+                fail_path,
+                json={
+                    "claim": claim,
+                    "error": {"code": "tmp", "message": "boom", "retryable": True},
+                    "requeue_at_back": "yes",
+                },
+                headers=headers("training", "fail-bad-requeue"),
+            )
+            assert bad_requeue.status == 422
+            later = time.time() + 30.0
+            failed = await client.post(
+                fail_path,
+                json={
+                    "claim": claim,
+                    "error": {"code": "tmp", "message": "boom", "retryable": True},
+                    "available_at": utc_time(later),
+                    "requeue_at_back": True,
+                },
+                headers=headers("training", "fail-ok"),
+            )
+            assert failed.status == 200, await failed.text()
+            stored = local.read("jobs", "first")
+            assert stored is not None and stored.state == "queued"
+            assert abs(stored.available_at - later) < 1.0
+            assert stored.created_sequence == first_created.created_sequence
+            # Logs sent with the original created_sequence are still accepted after requeue_at_back.
+            logs = await client.post(
+                "/internal/v1/training/jobs/first/logs",
+                json={
+                    "claim": claim,
+                    "created_sequence": first_created.created_sequence,
+                    "lines": [
+                        {"number": 0, "at": utc_time(time.time()), "level": "ERROR", "logger": "w", "message": "m"}
+                    ],
+                },
+                headers=headers("training", "logs-ok"),
+            )
+            assert logs.status == 200, await logs.text()
+            # second is claimed before first even when both are eligible.
+            assert local.take("jobs", "w2", [KIND], now=later + 1).id == "second"
+            assert local.take("jobs", "w2", [KIND], now=later + 1).id == "first"
+
+    asyncio.run(run())
+
+
+def test_oversized_claim_recovery_skips_only_oversized_item_after_requeue_at_back(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            small = replace(job("small"), serial_key=None)
+            large = replace(job("large"), serial_key=None)
+            created_small = local.append(small, now=1)
+            local.append(replace(large, payload={**large.payload, "parameters": {"text": "x" * 9000}}), now=2)
+            taken = local.take("jobs", "w1", [KIND], now=3)
+            assert taken is not None and taken.id == "small"
+            requeued = local.fail(
+                "jobs", "small", "w1", "retry", retryable=True, now=4, claim=taken, requeue_at_back=True
+            )
+            assert requeued.created_sequence == created_small.created_sequence
+            monkeypatch.setattr("reef.data.routes.MAX_REQUEST_BYTES", 5000)
+            response = await client.post(
+                "/internal/v1/training/jobs/claim",
+                headers=headers("training", "claim-skip-large"),
+                json={"worker_id": "w2", "backends": ["tinker"], "limit": 2},
+            )
+            assert response.status == 200, await response.text()
+            assert [row["job_id"] for row in (await response.json())["assignments"]] == ["small"]
+            assert local.read("jobs", "large").state == "queued"
+
+    asyncio.run(run())

@@ -8,8 +8,9 @@ Responses contain no lease secret; the wrapper signs committed claim receipts.
 from __future__ import annotations
 
 import time
+from collections.abc import Collection
 from itertools import pairwise
-from typing import Any
+from typing import Any, cast
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.recipe_snapshot import read_command_receipt
@@ -59,6 +60,7 @@ from reef.storage.coordination.contracts import QueueContract
 from reef.storage.coordination.work_queue import (
     MAX_LOG_LINES,
     RUN_SCOPE,
+    FairGroup,
     WorkConflictError,
     WorkItem,
     WorkLeaseLostError,
@@ -148,7 +150,7 @@ def worker_operation(
     secret: str,
     *,
     dispatcher: Dispatcher | None,
-    claim_after: int = 0,
+    exclude_item_ids: Collection[str] = (),
 ) -> dict[str, Any]:
     """Apply one authenticated worker request under the HTTP wrapper's transaction.
 
@@ -171,7 +173,9 @@ def worker_operation(
             raise ValueError("claims does not identify one task")
         resource = RESOURCES[name]
         closed_fields(
-            body, {"worker_id", resource.filter_field}, {"limit", "wait_seconds", "lease_seconds", "run_scope"}
+            body,
+            {"worker_id", resource.filter_field},
+            {"limit", "wait_seconds", "lease_seconds", "run_scope", "fair_group"},
         )
         worker = read_text(body, "worker_id")
         kinds = [resource.kind(operation) for operation in read_texts(body, resource.filter_field)]
@@ -187,13 +191,26 @@ def worker_operation(
         if "lease_seconds" in body and read_number(body, "lease_seconds") != queue.lease_seconds:
             raise ValueError("lease_seconds must match this queue's configured lease")
         run_scope = read_optional_text(body, "run_scope")
+        fair_group_text = read_optional_text(body, "fair_group")
+        if fair_group_text is not None and fair_group_text not in ("scenario", "id_prefix"):
+            raise ValueError(f"unknown fair_group {fair_group_text!r}")
+        fair_group = cast(FairGroup | None, fair_group_text)
         assignments: list[dict[str, JsonValue]] = []
+        excluded = set(exclude_item_ids)
         while len(assignments) < limit:
-            taken = queue.take(name, worker, kinds, run_scope=run_scope, after_created_sequence=claim_after)
+            taken = queue.take(
+                name,
+                worker,
+                kinds,
+                run_scope=run_scope,
+                exclude_item_ids=excluded,
+                fair_group=fair_group,
+            )
             if taken is None:
                 break
             contract.work_kind(taken.kind).payload_of(taken)
             assignments.append(task_response(taken, max_attempts=queue.attempts_allowed(name)))
+            excluded.add(taken.id)
         return {
             "assignments": assignments,
             "server_time": utc_time(time.time()),
@@ -214,7 +231,7 @@ def worker_operation(
         "heartbeat": {"lease_seconds"},
         "progress": {"number", "entry_id", "progress"},
         "complete": {"result"},
-        "fail": {"error", "metadata"},
+        "fail": {"error", "metadata", "available_at", "requeue_at_back"},
         "release": {"reason", "available_at", "error", "deferred", "final", "metadata"},
         "metadata": {"incarnation", "updates"},
     }
@@ -288,6 +305,8 @@ def worker_operation(
             retryable=read_bool(problem, "retryable"),
             claim=item,
             metadata=checked_metadata(contract, item, body["metadata"]) if "metadata" in body else None,
+            available_at=optional_time(body.get("available_at"), "available_at"),
+            requeue_at_back=read_bool(body, "requeue_at_back", default=False),
         )
     elif action == "release":
         reason = read_text(body, "reason")
