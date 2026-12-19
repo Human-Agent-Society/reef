@@ -487,16 +487,27 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     assert ("s", "model") not in evaluations._pending_cancel_cleanup
     assert queue.cancelled_items == [("evaluations", ["r1"])]
 
-    # 4. A resumed evaluation is never cancelled by a stale pending cleanup entry.
+    # 4. Through evaluate_new, a resumed pending-cleanup run is never cancelled by the outer scan.
+    by_id["new"] = make_eval("new", 300.0, state="finished")
     by_id["active-auto"] = make_eval("active-auto", 2.0, state="running")
+    evaluations._automatic_evaluations[("s", "model")] = {"active-auto"}
     evaluations._pending_cancel_cleanup[("s", "model")] = {"active-auto"}
     cancelled_calls: list[str] = []
     monkeypatch.setattr(evaluations, "cancel", lambda scenario, eval_id: cancelled_calls.append(eval_id))
-    evaluations._retry_cancel_cleanup("s", "active-auto")
+    evaluations.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
     assert cancelled_calls == []
+    assert ("s", "model") not in evaluations._pending_cancel_cleanup
 
-    # 5. Prune/supersede failures after accept() still return the accepted evaluation.
+    # 5. With supersede_older=False, evaluate_new still retries pending cancel cleanup.
     supersede = False
+    queue.cancelled_items.clear()
+    by_id["active-auto"] = make_eval("active-auto", 2.0, state="failed", stop_reason="cancelled")
+    evaluations._pending_cancel_cleanup[("s", "model")] = {"active-auto"}
+    evaluations.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
+    assert ("s", "model") not in evaluations._pending_cancel_cleanup
+    assert queue.cancelled_items == [("evaluations", ["r1"])]
+
+    # 6. Prune/supersede failures after accept() still return the accepted evaluation.
     monkeypatch.setattr(
         evaluations, "_prune_automatic_evaluations", lambda s, c: (_ for _ in ()).throw(RuntimeError("boom"))
     )

@@ -280,6 +280,7 @@ class ArtifactEvaluations:
                 logger.exception("could not supersede older automatic evaluations of %s", new.scenario)
         else:
             try:
+                self._retry_pending_cancel_cleanup(new.scenario, accepted.request.component)
                 self._prune_automatic_evaluations(new.scenario, accepted.request.component)
             except Exception:
                 logger.exception("could not prune tracked automatic evaluations of %s", new.scenario)
@@ -324,19 +325,16 @@ class ArtifactEvaluations:
             self.results.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
             self.results.keep_progress(scenario, current.store.evaluations, stored)
 
-    def _supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
-        """Cancel older queued or running automatic evaluations of the same component."""
-        key = (scenario, accepted.request.component)
+    def _retry_pending_cancel_cleanup(self, scenario: str, component: str) -> tuple[set[str], set[str]]:
+        """Retry unfinished cancellation cleanup for ``(scenario, component)``; return ``(pending, cleaned_up)``."""
+        key = (scenario, component)
         with self._automatic_lock:
-            tracked = set(self._automatic_evaluations.get(key, ()))
             pending_cleanup = set(self._pending_cancel_cleanup.get(key, ()))
         cleaned_up: set[str] = set()
-        failed_cleanup: set[str] = set()
         for evaluation_id in pending_cleanup:
             try:
                 self._retry_cancel_cleanup(scenario, evaluation_id)
             except Exception:
-                failed_cleanup.add(evaluation_id)
                 logger.exception(
                     "could not retry cancellation cleanup for automatic evaluation %s of %s",
                     evaluation_id,
@@ -344,12 +342,30 @@ class ArtifactEvaluations:
                 )
             else:
                 cleaned_up.add(evaluation_id)
+        if cleaned_up:
+            with self._automatic_lock:
+                cleanup_set = self._pending_cancel_cleanup.get(key)
+                if cleanup_set is not None:
+                    cleanup_set.difference_update(cleaned_up)
+                    if not cleanup_set:
+                        self._pending_cancel_cleanup.pop(key, None)
+        return pending_cleanup, cleaned_up
+
+    def _supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
+        """Cancel older queued or running automatic evaluations of the same component."""
+        key = (scenario, accepted.request.component)
+        with self._automatic_lock:
+            tracked = set(self._automatic_evaluations.get(key, ()))
+        pending_cleanup, cleaned_up = self._retry_pending_cancel_cleanup(scenario, accepted.request.component)
         with self.dispatcher.locked_scenario(scenario) as current:
             active = current.store.evaluations.active()
         active_tracked: set[str] = {accepted.evaluation_id}
         to_cancel: list[str] = []
         for other in active:
             if other.evaluation_id == accepted.evaluation_id:
+                continue
+            if other.evaluation_id in pending_cleanup:
+                # Never re-cancel an evaluation that was pending cleanup (e.g. resumed by an operator).
                 continue
             if other.evaluation_id in tracked:
                 active_tracked.add(other.evaluation_id)
@@ -380,6 +396,8 @@ class ArtifactEvaluations:
                     if after is not None and after.state == "failed" and evaluation_stop_reason(after) == "cancelled":
                         needs_cleanup.add(evaluation_id)
                 except Exception:
+                    # Retain unresolved cleanup candidate until a later guarded inspection checks its state.
+                    needs_cleanup.add(evaluation_id)
                     logger.exception(
                         "could not inspect failed cancellation state for evaluation %s of %s",
                         evaluation_id,
@@ -388,12 +406,8 @@ class ArtifactEvaluations:
             else:
                 cancelled.add(evaluation_id)
         with self._automatic_lock:
-            if cleaned_up or needs_cleanup:
-                cleanup_set = self._pending_cancel_cleanup.setdefault(key, set())
-                cleanup_set.difference_update(cleaned_up)
-                cleanup_set.update(needs_cleanup)
-                if not cleanup_set:
-                    self._pending_cancel_cleanup.pop(key, None)
+            if needs_cleanup:
+                self._pending_cancel_cleanup.setdefault(key, set()).update(needs_cleanup)
             current_tracked = self._automatic_evaluations.get(key)
             if current_tracked is not None:
                 # Keep IDs added after ``tracked`` was read and retry IDs whose cancel failed.
