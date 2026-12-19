@@ -7,12 +7,13 @@ own builds them the same way. A plugin does not need this module: it needs the m
 - The settings: ``load_service_settings`` reads a deployment file into ``ServiceSettings``. ``config_option`` and
   ``config_metadata`` declare a setting of a plugin, ``PluginSettings`` is the base of a plugin's settings, and
   ``RESERVED_CONFIG_KEYS`` are the keys that Reef keeps for itself.
-- The stores: ``build_data_store``, ``build_task_files``, ``build_artifact_backend``, ``open_scenario_storage`` and
-  ``open_coordination`` open the stores that the settings name. ``postgres_url`` gives the URL of a PostgreSQL
-  database in the form that the stores take.
+- The stores: ``build_data_store``, ``build_task_files``, ``build_artifact_backend`` and ``open_coordination`` open
+  the stores that the settings name. ``ScenarioReads`` reads the owner and the stored evaluations
+  (``StoredEvaluation``) of the scenarios, for a process that runs no control service. ``postgres_url`` gives the
+  URL of a PostgreSQL database in the form that the stores take.
 - The application: ``build_app`` gives the HTTP application of the services that a process runs, and
-  ``build_dispatcher`` the dispatcher behind it (``Dispatcher`` in ``reef.plugins.data_store``). ``service_application`` is an application with Reef's
-  middleware for routes of the deployment. ``get_dispatcher`` reads the dispatcher of an application.
+  ``build_dispatcher`` the dispatcher behind it (``Dispatcher`` in ``reef.plugins.data_store``).
+  ``service_application`` is an application with Reef's middleware for routes of the deployment. ``get_dispatcher`` reads the dispatcher of an application.
   ``own_dispatcher`` makes an application close a dispatcher when the application cleans up, also after a start
   that failed.
 - The services and their workers: ``SERVICE_NAMES``, ``ServiceSet`` and ``ServiceWorkers`` say which services a
@@ -37,14 +38,11 @@ from reef.core.tasks.harbor import RESERVED_CONFIG_KEYS
 from reef.data.worker import DataExport
 from reef.deploy import build_app, build_dispatcher
 from reef.deploy.orchestrator import load_service_settings
-from reef.deploy.server.startup import (
-    build_artifact_backend,
-    build_data_store,
-    build_task_files,
-    open_scenario_storage,
-)
+from reef.deploy.server.scenario_reads import ScenarioReads
+from reef.deploy.server.startup import build_artifact_backend, build_data_store, build_task_files
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.inference.registry import RuntimeRegistry
+from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.setup import postgres_url
 from reef.train.component import build_training_component, training_backend_facts
@@ -57,9 +55,11 @@ __all__ = [
     "DataExport",
     "PluginSettings",
     "RuntimeRegistry",
+    "ScenarioReads",
     "ServiceSet",
     "ServiceSettings",
     "ServiceWorkers",
+    "StoredEvaluation",
     "build_app",
     "build_artifact_backend",
     "build_data_store",
@@ -73,7 +73,6 @@ __all__ = [
     "get_recipe_calls",
     "load_service_settings",
     "open_coordination",
-    "open_scenario_storage",
     "own_dispatcher",
     "postgres_url",
     "recipe_host",

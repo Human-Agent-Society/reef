@@ -12,19 +12,16 @@ import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 from threading import RLock
-from typing import Any, Self
 
 from sqlalchemy import Column, Float, ForeignKey, Integer, MetaData, String, Table, Text, create_engine, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.schema import CreateSchema
 
-from reef.core.config import config_metadata, config_option
 from reef.core.errors import ReefError, ScenarioDeletedError
-from reef.core.plugins import PluginSettings
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
@@ -293,14 +290,6 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
                     self._database.close()
 
 
-@dataclass(frozen=True)
-class PostgresStorageSettings(PluginSettings):
-    """The config of :class:`PostgresScenarioStorage` when a deployment names it as a plugin."""
-
-    database_url: str = field(repr=False, metadata=config_metadata("PostgreSQL connection URL."))
-    schema: str = config_option("reef_records", help="Dedicated SQL schema of this deployment.")
-
-
 class PostgresScenarioStorage(ScenarioStorage):
     """Keep every scenario's commits, settings and tasks in one PostgreSQL schema, and its records as record items in
     ``data`` (``ItemRecordStore``).
@@ -336,13 +325,6 @@ class PostgresScenarioStorage(ScenarioStorage):
         except BaseException:
             self._database.close()
             raise
-
-    @classmethod
-    def from_config(
-        cls, config: Mapping[str, Any], *, directory: Path, task_files: TaskFileStore, data: DataStore | None = None
-    ) -> Self:
-        settings = PostgresStorageSettings.parse(config, plugin_class=cls)
-        return cls(settings.database_url, directory, schema=settings.schema, task_files=task_files, data=data)
 
     @property
     def durable(self) -> bool:

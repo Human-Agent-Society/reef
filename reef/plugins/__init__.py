@@ -13,7 +13,6 @@ docstring says what Reef calls and when. Code outside Reef imports from the modu
 - ``recipe_host``: a recipe, and the process that holds it.
 - ``samples``: how records become samples, and samples become jobs.
 - ``sandbox``: the sandboxes of a rollout, and their handoff when a worker stops.
-- ``scenario_storage``: the records, commits, tasks and state of one scenario.
 - ``task_generator``: what makes new tasks for a scenario.
 - ``training_backend``: what turns a job of samples into a new artifact.
 - ``work_queue``: the queues between the services, their messages and their workers.

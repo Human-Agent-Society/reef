@@ -11,15 +11,11 @@ part of record acceptance or the commit transaction.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
-from pathlib import Path
-from typing import Any, Self
+from collections.abc import Sequence
 
-from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.index import RecordLink
-from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskFileStore, TaskStorage
+from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.records import AppendResult, RecordLoss, RecordStore, StoredRecord
@@ -174,12 +170,6 @@ class ObservedScenarioStorage(ScenarioStorage):
     def __init__(self, inner: ScenarioStorage, observer: RecordObserver) -> None:
         self._inner = inner
         self._observer = observer
-
-    @classmethod
-    def from_config(
-        cls, config: Mapping[str, Any], *, directory: Path, task_files: TaskFileStore, data: DataStore | None = None
-    ) -> Self:
-        raise PluginConfigError(f"{cls.__name__} wraps another storage; deployment assembly applies it")
 
     @property
     def durable(self) -> bool:

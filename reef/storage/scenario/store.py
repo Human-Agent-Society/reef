@@ -12,15 +12,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
-from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 from reef.core.errors import ReefError
-from reef.core.plugins import Plugin
 from reef.core.serving_config import ServingConfig
 from reef.storage.data.metadata import check_owner
-from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskFileStore, TaskStorage
+from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.records import RecordStore
@@ -271,7 +268,7 @@ class ScenarioStore(ABC):
         trainers first, also when the construction or the recovery of the scenario fails."""
 
 
-class ScenarioStorage(Plugin, ABC):
+class ScenarioStorage(ABC):
     """Open sessions and maintain their storage without exposing file paths.
 
     The owner serializes archive and retention with lifecycle changes and
@@ -281,24 +278,8 @@ class ScenarioStorage(Plugin, ABC):
     Every piece of per-scenario state that Reef owns goes through this
     interface: records, commits, generated tasks, training state and evaluations through sessions, settings
     through ``read_settings`` and ``write_settings``. Archiving a scenario
-    retires all of it. A deployment names a subclass in ``storage.record_backend``.
+    retires all of it. Reef keeps scenarios in SQLite or PostgreSQL (``storage.record_backend``).
     """
-
-    @classmethod
-    @abstractmethod
-    def from_config(
-        cls, config: Mapping[str, Any], *, directory: Path, task_files: TaskFileStore, data: DataStore | None = None
-    ) -> Self:
-        """Build the storage a deployment names.
-
-        ``config`` is the plugin's own configuration. ``directory`` is the
-        deployment's ``storage.agent_record_dir``, which the storage may use
-        for local files. ``task_files`` keeps the files of published tasks.
-        The storage owns it: ``archive`` retires the files of a scenario, and
-        ``close`` closes it. ``data`` is the deployment's data store, which keeps
-        each scenario's records as record items (RFC #1219); the storage shares
-        it and does not close it.
-        """
 
     @property
     @abstractmethod
