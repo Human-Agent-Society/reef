@@ -112,6 +112,7 @@ def test_trajectories_json_verifier_skips_read_many_when_no_rollout_matches(monk
 
 def test_trajectories_json_verifier_drops_items_whose_metadata_changed_during_read(monkeypatch) -> None:
     meta_items = [
+        SimpleNamespace(item_id="s/corrupt-scan", kind="trajectory", metadata={"evaluation": {"task_index": None}}),
         _make_item("s/removed", task_index=1, repeat=2, attempt=1, index=0),
         _make_item("s/reordered-a", task_index=1, repeat=2, attempt=1, index=1),
         _make_item("s/reordered-b", task_index=1, repeat=2, attempt=2, index=0),

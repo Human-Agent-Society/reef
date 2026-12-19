@@ -574,15 +574,17 @@ class EvaluationReads:
         written: list[StoredItem] = []
         if place is not None:
             data, owner = place
-            # Filter on metadata first so we only fetch full content for this rollout's trajectories.
-            matched = sorted(
-                (
-                    found
-                    for found in evaluation_trajectory_items(data, owner, scenario, evaluation_id, content=False)
-                    if (found.metadata["evaluation"]["task_index"], found.metadata["evaluation"]["repeat"])
-                    == (task_index, repeat)
-                ),
-                key=lambda found: (found.metadata["evaluation"]["attempt"], found.metadata["evaluation"]["index"]),
+            # Filter on validated metadata first so we only fetch full content for this rollout's trajectories.
+            matched: list[StoredItem] = []
+            for found in evaluation_trajectory_items(data, owner, scenario, evaluation_id, content=False):
+                try:
+                    location = check_evaluation_trajectory(found.metadata.get("evaluation"), evaluation_id)
+                except ValueError:
+                    continue
+                if (location["task_index"], location["repeat"]) == (task_index, repeat):
+                    matched.append(found)
+            matched.sort(
+                key=lambda found: (found.metadata["evaluation"]["attempt"], found.metadata["evaluation"]["index"])
             )
             if matched:
                 # Re-check metadata and sort on loaded items so a concurrent metadata update cannot slip through.
