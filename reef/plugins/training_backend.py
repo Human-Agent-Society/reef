@@ -71,6 +71,7 @@ from reef.train.component import (
     TrainingComponentFactory,
 )
 from reef.train.deployment import EngineWeights, InProcessTrainingDeployment, TrainingDeployment
+from reef.train.harness_backend.agent.method import AgentMethod
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.startup import job_runtime_env
 from reef.train.slime_backend.single_job import (
@@ -86,6 +87,7 @@ __all__ = [
     "JOB_DATA_PREFIX",
     "MANIFEST",
     "SAMPLES_FILE",
+    "AgentMethod",
     "Artifact",
     "ArtifactConflictError",
     "ArtifactError",

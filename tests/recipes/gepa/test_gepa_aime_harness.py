@@ -139,7 +139,7 @@ def test_the_example_config_loads_the_built_in_gepa_method(load):
     from reef.train.jobs.traces import TraceJobData
 
     section = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]
-    assert section["implementation"] == "reef.control.interfaces:HarnessEvolutionRecipe" and "jobs" not in section
+    assert section["implementation"] == "reef.plugins.recipe_host:HarnessEvolutionRecipe" and "jobs" not in section
     evolution = section["config"]["evolution"]
     assert evolution["method"]["module"] == "gepa"
     assert {key: evolution["evaluation"][key] for key in ("policy", "statistic")} == {
@@ -263,7 +263,7 @@ def test_driver_binds_the_example_hooks_to_one_snapshot_and_keeps_other_hooks(lo
     )
     recipe_file = driver.load_config(EXAMPLE_DIR / "recipe.yaml")
     evolution = recipe_file["recipe"]["config"]["evolution"]
-    evolution["evaluation"]["scorer"] = "reef.evaluation.interfaces:VerifierRewardScorer"
+    evolution["evaluation"]["scorer"] = "reef.plugins.evaluation:VerifierRewardScorer"
     evolution["method"]["config"]["feedback"] = "reef.train.harness_backend.methods.gepa:ScoreFeedback"
     read_in_place(monkeypatch, driver, {"recipe.yaml": recipe_file})
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)

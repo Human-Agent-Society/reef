@@ -1,7 +1,8 @@
-"""A file outside ``reef/`` names a Reef class through the interface of its package (RFC #2274).
+"""A file outside ``reef/`` names a Reef class through a public place of Reef (RFC #2274, RFC #2285).
 
 A recipe, a deployment file and a stored setting name a class as ``module:Class``. With the path of the defining
-module, a move of the class inside its package breaks each such file. The interface path stays.
+module, a move of the class breaks each such file. The module of its plugin kind (``reef.plugins.<kind>``),
+``reef.assembly`` and ``reef.protocol`` stay.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ PATHS = ("docs", "recipes", "tutorials", ".github", "README.md", "README.zh.md")
 REFERENCE = re.compile(r"(?<![\w./-])(reef(?:\.[a-z_][a-z0-9_]*)+):([A-Za-z_]\w*)")
 #: References that keep the path of the defining module, each with its reason.
 EXCEPTIONS = {
-    # An interface that lists a Slime loss function would need Slime at import.
+    # A kind that lists a Slime loss function would need Slime at import.
     "reef.train.slime_backend.objectives.sdft.worker:sdft_loss",
     "reef.train.slime_backend.objectives.sdft.worker:sdft_actor_pre_train",
     # The name of an entry point of the package, which SGLang loads. It is not a setting.
@@ -41,24 +42,28 @@ def references() -> dict[str, str]:
     return found
 
 
-def test_a_reference_outside_reef_names_an_interface() -> None:
+def is_public(module_name: str) -> bool:
+    """Whether ``module_name`` is a public place of Reef: a plugin kind, the assembly or the protocol."""
+    return module_name == "reef.assembly" or module_name.startswith(("reef.plugins.", "reef.protocol."))
+
+
+def test_a_reference_outside_reef_names_a_public_place() -> None:
     found = references()
     assert len(found) >= 20
     internal = {
         reference: path
         for reference, path in found.items()
-        if reference not in EXCEPTIONS
-        and not reference.split(":")[0].endswith(".interfaces")
-        and not reference.startswith("reef.protocol.")
+        if reference not in EXCEPTIONS and not is_public(reference.split(":")[0])
     }
     assert internal == {}
     assert set(found) >= EXCEPTIONS, "an exception that no file uses: delete it"
 
 
-def test_each_interface_reference_names_a_listed_name() -> None:
+def test_each_public_reference_names_a_listed_name() -> None:
     missing = []
     for reference in references():
         module_name, name = reference.split(":")
-        if module_name.endswith(".interfaces") and name not in importlib.import_module(module_name).__all__:
+        module = importlib.import_module(module_name) if is_public(module_name) else None
+        if module is not None and name not in getattr(module, "__all__", vars(module)):
             missing.append(reference)
     assert missing == []

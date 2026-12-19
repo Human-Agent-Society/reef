@@ -86,8 +86,8 @@ Each algorithm is a built-in of its backend. A recipe file names it by the name 
 | `reasoning_bank` | Harness | Online learning from usage | Memory items, served as harness skills | [ReasoningBank](reasoning_bank/README.md): [`serve.yaml` and `recipe.yaml`](reasoning_bank/examples/) |
 | `reefine` (beta) | Harness | Requests in plain language | Changes to the harness tree: skills, rules, agent commands or pi extensions | The [Reefine](beta/reefine/README.md) recipe names it |
 
-The examples of a weight algorithm name `reef.control.interfaces:WeightTrainingRecipe` and the stages that the algorithm
-reads. The examples of a harness method name `reef.control.interfaces:HarnessEvolutionRecipe`.
+The examples of a weight algorithm name `reef.plugins.samples:WeightTrainingRecipe` and the stages that the algorithm
+reads. The examples of a harness method name `reef.plugins.recipe_host:HarnessEvolutionRecipe`.
 
 ### Task types
 

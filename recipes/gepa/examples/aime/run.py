@@ -147,7 +147,7 @@ def load_recipe(
     recipe = build_recipe(str(sections["implementation"]), config=sections)
     if not isinstance(recipe, HarnessEvolutionRecipe) or recipe.method_reference().plugin_class is not GEPA:
         raise SystemExit(
-            "recipe.yaml must name the harness evolution recipe, reef.control.interfaces:HarnessEvolutionRecipe, "
+            "recipe.yaml must name the harness evolution recipe, reef.plugins.recipe_host:HarnessEvolutionRecipe, "
             "with evolution.method gepa"
         )
     # The deployment's harness section builds the component; the component builds the method and the scorer of

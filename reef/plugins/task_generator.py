@@ -27,6 +27,8 @@ from reef.samples.generated_tasks.generator import (
     TaskValidationResult,
 )
 from reef.samples.generator.harbor import OracleUnavailableError, oracle_check
+from reef.samples.generator.terminus import VerifiedTerminus2
+
 
 __all__ = [
     "FailedTask",
@@ -44,6 +46,7 @@ __all__ = [
     "RolledOutTask",
     "TaskGenerator",
     "TaskValidationResult",
+    "VerifiedTerminus2",
     "oracle_check",
     "read_harbor_task",
     "task_instruction",

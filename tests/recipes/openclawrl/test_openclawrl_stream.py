@@ -261,7 +261,7 @@ class TestHarness:
         path.write_text(
             "recipe: {implementation: recipe}\n"
             "recipes:\n"
-            "  agent: {protocol: reef.recipe/v1, entrypoint: reef.control.interfaces:Directed.run, config: {max_steps: 3}}\n"
+            "  agent: {protocol: reef.recipe/v1, entrypoint: reef.plugins.recipe_host:Directed.run, config: {max_steps: 3}}\n"
             "run-policy: {entrypoints: [agent]}\n"
         )
         monkeypatch.setattr(agent_module, "RECIPE_FILE", path)

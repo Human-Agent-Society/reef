@@ -9,6 +9,9 @@ The base classes of this kind: ``RecipeHost``, ``ProcessHost``, ``RecipeConnecti
 ``RecipeAlgorithm``, ``RecipeEvent``, ``RecipeDecision``, ``ControlQueries``.
 """
 
+from reef.control.recipe.composite import CompositeRecipe
+from reef.control.recipe.directed import Directed
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.host import (
     FRAME_TIMEOUT_SECONDS,
     ProcessHost,
@@ -49,6 +52,9 @@ from reef.control.recipe.interface.decisions import (
     WriteTaskDocuments,
 )
 from reef.control.recipe.interface.events import RecipeEvent
+from reef.control.recipe.program import Sequence
+from reef.control.recipe.research import AutoResearcher, TrainAndScore
+from reef.control.recipe.rounds import Rounds
 from reef.control.recipe.sources import (
     MAX_SOURCE_BYTES,
     RecipeSourceError,
@@ -92,14 +98,18 @@ __all__ = [
     "FRAME_TIMEOUT_SECONDS",
     "MAX_SOURCE_BYTES",
     "Activate",
+    "AutoResearcher",
     "CallModel",
+    "CompositeRecipe",
     "ControlQueries",
     "DataServiceCredentials",
     "DataServiceReads",
+    "Directed",
     "ExperimentLogger",
     "GenerateTasks",
     "GenerationSettings",
     "GenerationState",
+    "HarnessEvolutionRecipe",
     "Jobs",
     "JobsSettings",
     "KeepInactive",
@@ -139,12 +149,14 @@ __all__ = [
     "RecordSetUnit",
     "RequestSamples",
     "RequestTraining",
+    "Rounds",
     "SampleListing",
     "SampleRequests",
     "SampleStage",
     "SampleSummary",
     "Samples",
     "SaveTaskResults",
+    "Sequence",
     "ServedArtifacts",
     "ServiceSampleListing",
     "ServiceTaskReads",
@@ -163,6 +175,7 @@ __all__ = [
     "TaskReads",
     "TaskStoreError",
     "TaskStoreReads",
+    "TrainAndScore",
     "WithdrawSamples",
     "WriteTaskDocuments",
     "check_source",

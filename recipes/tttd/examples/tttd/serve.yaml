@@ -24,7 +24,7 @@ inference:
     disable-prefill-cuda-graph: true
     cuda-graph-max-bs-decode: "128"
   timeout-s: 7200
-  handler-factory: reef.inference.interfaces:SGLangInferenceHandler
+  handler-factory: reef.plugins.inference_runtime:SGLangInferenceHandler
 training:
   backend: slime
   ready-timeout: 3600

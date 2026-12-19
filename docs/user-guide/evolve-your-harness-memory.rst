@@ -31,7 +31,7 @@ with the built-in method ``reasoning_bank``, sets the options of the method, and
 
    recipe:
      # The harness evolution recipe runs Reef's built-in method reasoning_bank.
-     implementation: reef.control.interfaces:HarnessEvolutionRecipe
+     implementation: reef.plugins.recipe_host:HarnessEvolutionRecipe
      config:
        evolution:
          method:
@@ -52,7 +52,7 @@ with the built-in method ``reasoning_bank``, sets the options of the method, and
    # a run becomes none. Each sample starts one job, so one finished run makes one step.
    pipeline:
      samples:
-       module: reef.samples.interfaces:FinishedRunSamples
+       module: reef.plugins.samples:FinishedRunSamples
 
 .. container:: steps
 

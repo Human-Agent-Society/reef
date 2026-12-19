@@ -63,7 +63,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 Recipe file ([`recipe.yaml`](examples/aime/recipe.yaml),
 [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
-- `recipe.implementation`: `reef.control.interfaces:HarnessEvolutionRecipe`, Reef's harness recipe.
+- `recipe.implementation`: `reef.plugins.recipe_host:HarnessEvolutionRecipe`, Reef's harness recipe.
 - `recipe.config.evolution.method.module`: `gepa`, the built-in method.
 - `recipe.config.evolution.method.config`: the fields of `GEPASettings` in [`algorithm.py`](../../reef/train/harness_backend/methods/gepa/algorithm.py), such
   as `minibatch_size` (3), `max_metric_calls` and `components` (`[rules, skill]`). A job starts when `minibatch_size`

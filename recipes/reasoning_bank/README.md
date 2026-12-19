@@ -66,7 +66,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst#harness
 Recipe file ([`recipe.yaml`](examples/recipe.yaml),
 [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
-- `recipe.implementation`: `reef.control.interfaces:HarnessEvolutionRecipe`, Reef's harness recipe.
+- `recipe.implementation`: `reef.plugins.recipe_host:HarnessEvolutionRecipe`, Reef's harness recipe.
 - `recipe.config.evolution.method.module`: `reasoning_bank`, the built-in method.
 - `recipe.config.evolution.method.config`: the fields of `ReasoningBankSettings` in
   [`algorithm.py`](../../reef/train/harness_backend/methods/reasoning_bank/algorithm.py):
@@ -77,8 +77,8 @@ Recipe file ([`recipe.yaml`](examples/recipe.yaml),
 - `recipe.config.evolution.evaluation.policy`: `none` in the example: every valid tree is kept. With `compare` or `floor`, the bank
   keeps every item that it learned, also from a rejected job, and each job proposes the whole bank again.
 - `recipe.jobs.job-samples`: the runs of one job. The default is 1.
-- `pipeline.samples.module`: `reef.samples.interfaces:FinishedRunSamples` in the example: one sample of each recorded model
-  call that ends a run. Set it to `reef.samples.interfaces:ReportSamples` when clients report a score for each run
+- `pipeline.samples.module`: `reef.plugins.samples:FinishedRunSamples` in the example: one sample of each recorded model
+  call that ends a run. Set it to `reef.plugins.samples:ReportSamples` when clients report a score for each run
   (`POST /reef/report`); the score then sets the outcome of the run.
 
 Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):

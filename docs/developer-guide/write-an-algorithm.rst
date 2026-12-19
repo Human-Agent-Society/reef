@@ -118,7 +118,7 @@ backend's table of built-ins:
   `objectives/__init__.py <../../reef/train/tinker_backend/objectives/__init__.py>`__.
 
 A recipe class then names it in ``algorithm``, such as ``algorithm = "sft"``. A recipe file names it in
-``recipe.config.job-parameters.objective``, with ``reef.control.interfaces:WeightTrainingRecipe``. The algorithm's
+``recipe.config.job-parameters.objective``, with ``reef.plugins.samples:WeightTrainingRecipe``. The algorithm's
 examples go in ``recipes/<name>/examples/``, beside a README (`recipes/AGENTS.md <../../recipes/AGENTS.md>`__). Do not
 put the class in ``recipes/``: the Reef wheel does not hold that directory, so a deployment that installs the wheel
 could not train the algorithm. A class in a package of your own is named by its reference ``package.module:Class``

@@ -121,7 +121,7 @@ sections, and the ``model`` of the scenario. A scenario mounts it. See `The reci
 Recipe reference
 ----------------
 
-The value of ``recipe.implementation``, such as ``reef.control.interfaces:WeightTrainingRecipe``. See `Choose the implementation
+The value of ``recipe.implementation``, such as ``reef.plugins.samples:WeightTrainingRecipe``. See `Choose the implementation
 <../user-guide/recipes/recipe-file.rst#choose-the-implementation>`__.
 
 Report

@@ -164,15 +164,15 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
 
 - A recipe with a class of its own (minimal, TTT-Discover, OpenClaw-RL, CORAL TTT, Reefine) names it, such as
   ``recipes.tttd.recipe:TTTDRecipe``.
-- A weight algorithm without a recipe of its own names ``reef.control.interfaces:WeightTrainingRecipe``. Its recipe file
+- A weight algorithm without a recipe of its own names ``reef.plugins.samples:WeightTrainingRecipe``. Its recipe file
   names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__ and the
   SDFT, OPD, SDPO and SAO examples do.
-- A harness method names ``reef.control.interfaces:HarnessEvolutionRecipe`` and the method in
+- A harness method names ``reef.plugins.recipe_host:HarnessEvolutionRecipe`` and the method in
   ``recipe.config.evolution.method``: a built-in method by its name, such as ``gepa``, with the method's own settings
   in ``recipe.config.evolution.method.config``. A harness recipe whose control is its own names its class, such as
   ``recipes.beta.reefine.recipe:ReefineRecipe``.
 - A task generator (AutoEnvScaling, continual environments, SPADE) names
-  ``reef.control.interfaces:WeightTrainingRecipe`` with the generated-task classes
+  ``reef.plugins.samples:WeightTrainingRecipe`` with the generated-task classes
   (`Generated tasks <recipes/generated-tasks.rst>`__), and the generator in
   ``recipe.samples.generator``. The ``generator`` section of the deployment file starts the generator process that
   the recipe calls.

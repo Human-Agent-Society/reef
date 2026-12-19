@@ -103,7 +103,7 @@ package, to find the owner of a change.
   shape of a module of `reef/plugins`, and the same test checks it.
 - A file outside `reef/` names a Reef class in a `module:Class` reference
   through the interface of its package, such as
-  `reef.samples.interfaces:SFTSamples`. This holds for the documents, the
+  `reef.plugins.samples:SFTSamples`. This holds for the documents, the
   recipes and the workflows. List a built-in class that a user selects by
   reference in the interface of its package.
   `tests/contributing/test_class_references.py` checks the references.

@@ -5,9 +5,9 @@
 # training host.
 model: ${SDPO_MODEL_PATH:?}
 recipe:
-  implementation: reef.control.interfaces:WeightTrainingRecipe
+  implementation: reef.plugins.samples:WeightTrainingRecipe
   # A report holds one attempt: its score, its step, group and rollout, and the environment's feedback.
-  report: reef.core.interfaces:GridRolloutReport
+  report: reef.plugins.samples:GridRolloutReport
   config:
     job-parameters:
       # Slime's built-in sdpo algorithm trains each job.
@@ -66,7 +66,7 @@ recipe:
 pipeline:
   # The reports of one step wait for the complete grid; each attempt becomes one sample.
   samples:
-    module: reef.samples.interfaces:GridSamples
+    module: reef.plugins.samples:GridSamples
   # One grid is one job; a correct sibling's response goes into each teacher's request.
   jobs:
-    module: reef.train.interfaces:SiblingDemonstrationJobData
+    module: reef.plugins.samples:SiblingDemonstrationJobData

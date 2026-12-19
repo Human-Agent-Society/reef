@@ -59,7 +59,7 @@ from reef.train.step_scheduling import StepScheduling
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "sao" / "examples"
 
 #: The samples class that SAO's recipe files name in their ``pipeline`` section.
-SAMPLES_MODULE = "reef.samples.interfaces:ScoredRolloutSamples"
+SAMPLES_MODULE = "reef.plugins.samples:ScoredRolloutSamples"
 
 
 def sao_recipe(pipeline: Mapping[str, Any] | None = None, **sections: Any) -> WeightTrainingRecipe:
