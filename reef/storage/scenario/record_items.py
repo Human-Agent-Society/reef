@@ -484,11 +484,16 @@ class ItemRecordStore(RecordStore):
             references=tuple(content["references"]),
         )
 
-    def stored(self, scenario: str, agent_record_id: str) -> StoredItem | None:
+    def stored(self, scenario: str, agent_record_id: str, *, content: bool = True) -> StoredItem | None:
         """The record item of ``agent_record_id`` that ``scenario`` made and uses, or None."""
         if scenario != self.scenario:
             return None
-        item = self.data.read(self.owner, f"{scenario}/{agent_record_id}")
+        item_id = f"{scenario}/{agent_record_id}"
+        if content:
+            item = self.data.read(self.owner, item_id)
+        else:
+            found = self.data.read_many(self.owner, [item_id], content=False)
+            item = found[0] if found else None
         if item is None or item.kind != "record" or scenario not in item.scenarios:
             return None
         return item
@@ -642,7 +647,7 @@ class ItemRecordStore(RecordStore):
         """The record IDs of the trajectory that the record ends, oldest first, from the data store's links
         (``DataStore.record_links``): one read for each call on its path. A record without a message list is a
         trajectory of one call; ``()`` for a record that the scenario does not store."""
-        if self.stored(scenario, agent_record_id) is None:
+        if self.stored(scenario, agent_record_id, content=False) is None:
             return ()
         path: list[tuple[str, int]] = []
         item_id: str | None = f"{scenario}/{agent_record_id}"

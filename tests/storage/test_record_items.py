@@ -341,3 +341,24 @@ def test_a_scenarios_records_and_its_trainers_never_read_its_evaluation_calls(it
     assert item_records.trajectory("math", "call-1") == ("call-1",)
     assert used_records(data, "acme", "code")[1] == () and used_record(data, "acme", "code", call.item_id) is None
     assert tuple(data.record_watermarks("acme")) == ("math",)
+
+
+@pytest.mark.unit
+def test_trajectory_checks_existence_without_reading_record_content(item_records, monkeypatch: pytest.MonkeyPatch):
+    data = item_records.data
+    item_records.append(conversation("call-1", 1))
+    content_flags: list[bool] = []
+    read_many = data.read_many
+
+    def spy_read_many(owner: str, item_ids, *, content: bool = True):
+        content_flags.append(content)
+        return read_many(owner, item_ids, content=content)
+
+    def fail_read(owner: str, item_id: str):
+        pytest.fail(f"trajectory() must not call data.read({item_id!r}) with content")
+
+    monkeypatch.setattr(data, "read_many", spy_read_many)
+    monkeypatch.setattr(data, "read", fail_read)
+    assert item_records.trajectory("math", "call-1") == ("call-1",)
+    assert item_records.trajectory("math", "missing") == ()
+    assert content_flags == [False, False]
