@@ -60,6 +60,7 @@ from reef.storage.coordination.work_queue import (
     check_log_page,
     check_page,
     check_prefix_state_counts,
+    check_states,
     clock,
     is_finite_time,
 )
@@ -979,6 +980,7 @@ class SQLWorkQueue(WorkQueue):
         scenario: str | None = None,
         kind: str | None = None,
         id_prefix: str | None = None,
+        states: Collection[str] | None = None,
         payload: bool = True,
         after_sequence: int = 0,
         limit: int | None = None,
@@ -999,6 +1001,8 @@ class SQLWorkQueue(WorkQueue):
         if id_prefix is not None:
             check_id_prefix(id_prefix)
             conditions.append(prefix_range(self.database.code_point_order(self.table.c.item_id), id_prefix))
+        if states is not None:
+            conditions.append(self.table.c.state.in_(check_states(states)))
         query = item_columns(self.table, payload).where(*conditions).order_by(self.table.c.created_sequence)
         if limit is not None:
             query = query.limit(limit)

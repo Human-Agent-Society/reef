@@ -922,17 +922,36 @@ def test_an_evaluation_keeps_at_most_its_max_concurrent_rollouts_in_the_queue(tm
                 ("sort", 1, "waiting"),
             ]
             assert queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]).id == first.id
+            states_seen: list[object] = []
+            prefixes_seen: list[tuple[object, object]] = []
+            read_items = queue.items
+
+            def spy_items(*args: Any, id_prefix: Any = None, states: Any = None, **kwargs: Any) -> Any:
+                states_seen.append(states)
+                prefixes_seen.append((id_prefix, states))
+                return read_items(*args, id_prefix=id_prefix, states=states, **kwargs)
+
+            queue.items = spy_items
             running = await client.get(f"{rollouts_route}?limit=2&state=running&calls=false", headers=AUTH)
             page = await running.json()
             assert (page["total"], [row["state"] for row in page["rollouts"]]) == (1, ["assigned"])
+            assert ("assigned", "running") in states_seen
             scored(first, 1.0)
             still_queued, third = await queued_rollouts(2)
             assert still_queued.id == second.id and third.id.endswith(":00001:00000")
             assert queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]).id == second.id
+            states_seen.clear()
+            prefixes_seen.clear()
             running = await client.get(f"{rollouts_route}?limit=2&state=running&calls=false", headers=AUTH)
             page = await running.json()
             assert len(page["rollouts"]) == 1 and page["rollouts"][0]["score"] is None
+            assert ("assigned", "running") in states_seen
+            assert any(
+                isinstance(prefix, str) and prefix.endswith(":00000:") and states == ("finished",)
+                for prefix, states in prefixes_seen
+            )
             assert page["task_means"] == {"0": 1.0}
+            queue.items = read_items
             scored(second, 0.0)
             assert queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]).id == third.id
             scored(third, 0.0)

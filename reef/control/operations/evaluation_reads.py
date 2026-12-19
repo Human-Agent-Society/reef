@@ -14,7 +14,7 @@ import json
 import threading
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any, cast
 
 from reef.control.dispatcher import Dispatcher
@@ -49,7 +49,7 @@ from reef.core.work.evaluation import (
     rollout_item_id,
     rollout_of,
 )
-from reef.storage.coordination.work_queue import JsonValue, WorkItem
+from reef.storage.coordination.work_queue import FINAL_STATES, JsonValue, WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import (
@@ -218,15 +218,21 @@ class EvaluationReads:
         means: dict[int, float | None] = {}
         needs_all_items = state != "all" or lowest_first
         include_task_means = needs_all_items or benchmark is not None
+        filtered_states: Collection[str] | None = None
         if needs_all_items:
-            items = self.results.rollouts(evaluation_id, scenario, payload=False)
+            if not lowest_first:
+                if state == "running":
+                    filtered_states = ("assigned", "running")
+                elif state == "failed":
+                    filtered_states = FINAL_STATES
+            items = self.results.rollouts(evaluation_id, scenario, payload=False, states=filtered_states)
         elif include_task_means:
             page_tasks = task_indexes[offset // per_task : (offset + limit - 1) // per_task + 1]
             item_ids = [
                 rollout_item_id(evaluation_id, index, repeat) for index in page_tasks for repeat in range(per_task)
             ]
             items = self.rollout_items_by_id(item_ids)
-        if include_task_means:
+        if include_task_means and filtered_states is None:
             scores: dict[int, list[RolloutScore]] = {}
             for item in items or ():
                 if item.scenario == scenario and item.state == "finished" and not rollout_waits(item):
@@ -257,6 +263,30 @@ class EvaluationReads:
             matching_positions = [(index, repeat) for index in task_indexes for repeat in matching.get(index, ())]
             total = len(matching_positions)
             positions = matching_positions[offset : offset + limit]
+            if filtered_states is not None and positions:
+                page_task_set = {index for index, _ in positions}
+                if "finished" in filtered_states:
+                    mean_source: list[WorkItem] | tuple[WorkItem, ...] = items or ()
+                else:
+                    # Query existing finished items per page task instead of loading the whole evaluation history
+                    # or synthesizing rollouts_per_task absent IDs.
+                    mean_source = [
+                        found
+                        for index in sorted(page_task_set)
+                        for found in self.queue.items(
+                            EVALUATIONS_QUEUE,
+                            id_prefix=rollout_item_id(evaluation_id, index, 0).rsplit(":", 1)[0] + ":",
+                            payload=False,
+                            states=("finished",),
+                        )
+                    ]
+                scores = {}
+                for item in mean_source:
+                    if item.scenario == scenario and item.state == "finished" and not rollout_waits(item):
+                        index = item_position(item.id)[1]
+                        if index in page_task_set:
+                            scores.setdefault(index, []).append(rollout_result(item).score)
+                means = {index: mean_score(values) for index, values in scores.items()}
         page_ids = {rollout_item_id(evaluation_id, index, repeat) for index, repeat in positions}
         views = self.rollout_views(
             scenario,

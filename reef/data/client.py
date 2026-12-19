@@ -38,6 +38,7 @@ from reef.storage.coordination.work_queue import (
     check_log_page,
     check_page,
     check_prefix_state_counts,
+    check_states,
 )
 
 #: Completed attempts retain their credentials for late diagnostic flushes, within this bounded cache.
@@ -791,20 +792,21 @@ class RemoteWorkQueue(WorkQueue):
         scenario: str | None = None,
         kind: str | None = None,
         id_prefix: str | None = None,
+        states: Collection[str] | None = None,
         payload: bool = True,
     ) -> tuple[WorkItem, ...]:
         if id_prefix is not None:
             check_id_prefix(id_prefix)
-        return self.read_pages(
-            queue,
-            "search",
-            {
-                "scenario": scenario,
-                "operation": None if kind is None else self.resource(queue).operation(kind),
-                "id_prefix": id_prefix,
-                "payload": payload,
-            },
-        )
+        body: dict[str, JsonValue] = {
+            "scenario": scenario,
+            "operation": None if kind is None else self.resource(queue).operation(kind),
+            "id_prefix": id_prefix,
+            "payload": payload,
+        }
+        if states is not None:
+            # Omit the field when unfiltered so older servers remain compatible.
+            body["states"] = list(check_states(states))
+        return self.read_pages(queue, "search", body)
 
     def prefix_state_counts(
         self,
