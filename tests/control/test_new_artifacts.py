@@ -201,6 +201,9 @@ def test_evaluate_new_supersedes_only_older_automatic_same_component(monkeypatch
     stored_list = (newest, older_other_component, older_recipe, older_running_manual, older_running_auto, older_queued)
 
     class EvalStore:
+        def read(self, evaluation_id: str) -> StoredEvaluation | None:
+            return next((item for item in stored_list if item.evaluation_id == evaluation_id), None)
+
         def newest(self, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
             return stored_list[:limit]
 
@@ -526,7 +529,20 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     assert retried_cancels == ["active-auto"]
     assert ("s", "model") not in evaluations._unresolved_cancels
 
-    # 8. Prune/supersede failures after accept() still return the accepted evaluation.
+    # 8. Explicit ownership release (resume/retry) drops the ID from all tracking sets and stops cancellation.
+    by_id["active-auto"] = make_eval("active-auto", 2.0, state="running")
+    evaluations._automatic_evaluations[("s", "model")] = {"active-auto"}
+    evaluations._pending_cancel_cleanup[("s", "model")] = {"active-auto"}
+    evaluations._unresolved_cancels[("s", "model")] = {"active-auto"}
+    evaluations._release_automatic_ownership("s", "model", "active-auto")
+    assert "active-auto" not in evaluations._automatic_evaluations.get(("s", "model"), set())
+    assert "active-auto" not in evaluations._pending_cancel_cleanup.get(("s", "model"), set())
+    assert "active-auto" not in evaluations._unresolved_cancels.get(("s", "model"), set())
+    retried_cancels.clear()
+    evaluations.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
+    assert retried_cancels == []
+
+    # 9. Prune/supersede failures after accept() still return the accepted evaluation.
     supersede = False
     monkeypatch.setattr(
         evaluations, "_prune_automatic_evaluations", lambda s, c: (_ for _ in ()).throw(RuntimeError("boom"))

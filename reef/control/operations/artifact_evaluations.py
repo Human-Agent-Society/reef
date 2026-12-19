@@ -382,6 +382,17 @@ class ArtifactEvaluations:
                         self._automatic_evaluations.pop(key, None)
         return pending_cleanup, cleaned_up
 
+    def _release_automatic_ownership(self, scenario: str, component: str, evaluation_id: str) -> None:
+        """Drop ``evaluation_id`` from automatic tracking once an operator explicitly resumes or retries it."""
+        key = (scenario, component)
+        with self._automatic_lock:
+            for mapping in (self._automatic_evaluations, self._pending_cancel_cleanup, self._unresolved_cancels):
+                entries = mapping.get(key)
+                if entries is not None:
+                    entries.discard(evaluation_id)
+                    if not entries:
+                        mapping.pop(key, None)
+
     def _supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
         """Cancel older queued or running automatic evaluations of the same component."""
         key = (scenario, accepted.request.component)
@@ -414,7 +425,22 @@ class ArtifactEvaluations:
         unresolved_cancels: set[str] = set()
         for evaluation_id in to_cancel:
             try:
-                self.cancel(scenario, evaluation_id)
+                with self.dispatcher.locked_scenario(scenario) as current:
+                    with self._automatic_lock:
+                        still_tracked = evaluation_id in self._automatic_evaluations.get(key, ())
+                        still_pending_cleanup = evaluation_id in self._pending_cancel_cleanup.get(key, ())
+                    if still_pending_cleanup:
+                        continue
+                    candidate = current.store.evaluations.read(evaluation_id)
+                    if candidate is None or candidate.state not in ("queued", "running"):
+                        continue
+                    if candidate.recipe_call is not None or candidate.request.component != accepted.request.component:
+                        continue
+                    if candidate.created_at > accepted.created_at:
+                        continue
+                    if candidate.state != "queued" and not still_tracked:
+                        continue
+                    self.cancel(scenario, evaluation_id)
             except Exception:
                 failed_cancel.add(evaluation_id)
                 logger.exception(
@@ -864,6 +890,8 @@ class ArtifactEvaluations:
                 self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, True)
             for item in runs[:free]:
                 self.queue.retry(EVALUATIONS_QUEUE, item.id)
+            # Transfer ownership out of automatic tracking under this lock so supersession cannot cancel it.
+            self._release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
         operation = "resumes" if resumes else "retries"
         logger.info("evaluation %s of %s %s %d rollouts", evaluation_id, scenario, operation, len(again))
         # The settle starts the rollouts that never started, and ends an evaluation that has only waiting rollouts.
