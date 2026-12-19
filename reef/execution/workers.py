@@ -262,6 +262,8 @@ class QueueWorker(ServiceWorker):
         self.thread: threading.Thread | None = None
         self.last_poll_at: float | None = None
         self.last_lease_at: float | None = None
+        self._active_items = 0
+        self._active_items_lock = threading.Lock()
 
     @abstractmethod
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
@@ -284,14 +286,18 @@ class QueueWorker(ServiceWorker):
         self.thread.start()
 
     def is_healthy(self, *, max_poll_age_seconds: float | None = None) -> bool:
-        """Return False if a started worker thread died or its poll loop exceeded ``max_poll_age_seconds``."""
+        """Return False if a started worker thread died or an idle worker's poll loop exceeded
+        ``max_poll_age_seconds``."""
         thread = self.thread
         if thread is None or self.stopped.is_set():
             return True
         if not thread.is_alive():
             return False
         if max_poll_age_seconds is not None and self.last_poll_at is not None:
-            return (time.monotonic() - self.last_poll_at) <= max_poll_age_seconds
+            with self._active_items_lock:
+                all_slots_busy = self._active_items >= self.slots
+            if not all_slots_busy:
+                return (time.monotonic() - self.last_poll_at) <= max_poll_age_seconds
         return True
 
     def health_snapshot(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
@@ -418,6 +424,8 @@ class QueueWorker(ServiceWorker):
 
     def run_in_slot(self, item: WorkItem) -> None:
         """Run the item that this worker took and end it, then free its slot."""
+        with self._active_items_lock:
+            self._active_items += 1
         try:
             if self.keeps_log:
                 with capture_log(self.queue, item):
@@ -425,6 +433,8 @@ class QueueWorker(ServiceWorker):
             else:
                 self.run_taken(item)
         finally:
+            with self._active_items_lock:
+                self._active_items -= 1
             self.free_slots.release()
 
     def run_taken(self, item: WorkItem) -> None:

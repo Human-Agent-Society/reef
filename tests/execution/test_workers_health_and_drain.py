@@ -83,6 +83,9 @@ def test_worker_health_tracks_poll_lease_and_thread_liveness(tmp_path) -> None:
     assert worker2.is_healthy(max_poll_age_seconds=5.0) is True
     worker2.last_poll_at = time.monotonic() - 10.0
     assert worker2.is_healthy(max_poll_age_seconds=1.0) is False
+    # Busy single-slot work is excluded from stale-poll detection.
+    worker2._active_items = worker2.slots
+    assert worker2.is_healthy(max_poll_age_seconds=1.0) is True
 
 
 def test_graceful_drain_waits_within_deadline_and_validates_argument(tmp_path) -> None:
