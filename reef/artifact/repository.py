@@ -99,6 +99,10 @@ class RepositoryBackend(ArtifactRepository):
 
     A backend shares no snapshot between scenarios.
 
+    A snapshot is published in two steps: ``publish(advance_head=False)`` stores it without moving the head, and
+    ``commit_snapshot`` moves the head to it after the scenario's commit history holds it. A head that a failure
+    left behind is repaired from the commit history; the head never overrides committed scenario state.
+
     Besides its snapshots, the repository holds stored content: named file trees with no parent, no metadata and
     no artifact ID, which no head moves to. The process that has a checkpoint's files stores them
     (``store_content``), and another process commits them as a snapshot by name (``publish_stored``, whose
@@ -330,26 +334,21 @@ class RepositoryBackend(ArtifactRepository):
         *,
         expected_parent: SnapshotRef,
         advance_head: bool = True,
-    ) -> SnapshotRef: ...
+    ) -> SnapshotRef:
+        """Store the files and metadata of ``artifact`` as a snapshot with the parent ``expected_parent``, and
+        return it.
 
-
-class StagedSnapshotRepositoryBackend(RepositoryBackend):
-    """Optional storage contract for publication followed by head promotion.
-
-    ``publish(advance_head=False)`` must store resolvable snapshot bytes and
-    metadata without moving the head. ``commit_snapshot`` then promotes that
-    snapshot without publishing its bytes again.
-    """
+        With ``advance_head`` false the snapshot is staged: it is stored and resolvable, and the head does not
+        move. ``commit_snapshot`` moves the head to it later.
+        """
 
     @abstractmethod
     def commit_snapshot(self, ref: SnapshotRef, *, expected_parent: SnapshotRef) -> None:
-        """Advance a staged durable snapshot after the scenario commits it.
+        """Move the head from ``expected_parent`` to the staged snapshot ``ref``, after the scenario committed it.
 
-        Implementations must accept an already-current snapshot so recovery can
-        repeat an interrupted post-commit mirror update without publishing new
-        bytes. They must reject an unrelated current head.
+        The files of ``ref`` are not stored again. A head that is ``ref`` already changes nothing, so recovery can
+        repeat a move that was interrupted. Raise ``ArtifactConflictError`` when the head is another snapshot.
         """
-        ...
 
 
 @dataclass(frozen=True)
@@ -700,12 +699,7 @@ class Repository(ArtifactRepository):
         if checkpoint.parent_revision is None:
             raise ArtifactConflictError("a committed checkpoint without a parent cannot repair a different head")
         parent = self.backend.resolve_snapshot(checkpoint.parent_revision)
-        self.require_staged_commit_support().commit_snapshot(checkpoint, expected_parent=parent)
-
-    def require_staged_commit_support(self) -> StagedSnapshotRepositoryBackend:
-        if not isinstance(self.backend, StagedSnapshotRepositoryBackend):
-            raise ArtifactPublicationError("repository backend must implement StagedSnapshotRepositoryBackend")
-        return self.backend
+        self.backend.commit_snapshot(checkpoint, expected_parent=parent)
 
     def materialize(self, ref: SnapshotRef) -> Artifact:
         local = self._local_artifacts.get(ref.revision)

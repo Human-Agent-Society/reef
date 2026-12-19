@@ -1,4 +1,4 @@
-"""Commit-history capability is checked before scenario registration or recovery."""
+"""A repository backend of code outside Reef serves a scenario with a durable commit history."""
 
 from collections.abc import Mapping
 from pathlib import Path
@@ -6,22 +6,15 @@ from pathlib import Path
 import pytest
 from tests.support.artifact_backend_plugin import FixedArtifactBackend
 
-from reef.artifact import (
-    Artifact,
-    ArtifactPublicationError,
-    InMemoryRepositoryBackend,
-    RepositoryBackend,
-    SnapshotRef,
-    StagedSnapshotRepositoryBackend,
-)
+from reef.artifact import Artifact, InMemoryRepositoryBackend, RepositoryBackend, SnapshotRef
 from reef.artifact.repository import StoredFiles
 from reef.control.dispatcher import build_default_dispatcher
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
-class BasicBackend(RepositoryBackend):
-    """A custom backend exposing only the base storage contract."""
+class IncompleteBackend(RepositoryBackend):
+    """A custom backend that implements every abstract method but ``commit_snapshot``."""
 
     def __init__(self, delegate: InMemoryRepositoryBackend) -> None:
         self.delegate = delegate
@@ -78,78 +71,20 @@ class BasicBackend(RepositoryBackend):
         )
 
 
-class IncompleteStagedBackend(BasicBackend, StagedSnapshotRepositoryBackend):
-    pass
+class DelegatingBackend(IncompleteBackend):
+    """A custom backend that passes each call to an in-memory backend."""
 
-
-class UndeclaredStagedBackend(BasicBackend):
     def commit_snapshot(self, ref: SnapshotRef, *, expected_parent: SnapshotRef) -> None:
         self.delegate.commit_snapshot(ref, expected_parent=expected_parent)
 
 
-class StagedBackend(UndeclaredStagedBackend, StagedSnapshotRepositoryBackend):
-    pass
-
-
-@pytest.mark.parametrize("backend_type", [BasicBackend, UndeclaredStagedBackend])
-@pytest.mark.parametrize("registered", [False, True])
-def test_commit_history_rejects_basic_backend_before_reading_or_changing_registration(
-    tmp_path, monkeypatch, registered, backend_type
-):
-    backend = backend_type(InMemoryRepositoryBackend("math"))
-    if registered:
-        dispatcher = build_default_dispatcher(
-            backend_factory=FixedArtifactBackend(backend),
-            scenario_storage=SQLiteScenarioStorage(),
-            coordination=memory_coordination(),
-        )
-        try:
-            dispatcher.get_or_create_scenario("math")
-        finally:
-            dispatcher.close()
-    before = backend.metadata()
-
-    def unexpected_metadata():
-        pytest.fail("unsupported backend must be rejected before registration or recovery")
-
-    dispatcher = build_default_dispatcher(
-        backend_factory=FixedArtifactBackend(backend),
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-        coordination=memory_coordination(),
-    )
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(backend, "metadata", unexpected_metadata)
-            with pytest.raises(ArtifactPublicationError, match="StagedSnapshotRepositoryBackend"):
-                dispatcher.get_or_create_scenario("math")
-        assert backend.metadata() == before
-    finally:
-        dispatcher.close()
-
-
-def test_basic_backend_remains_usable_without_commit_log(tmp_path):
-    backend = BasicBackend(InMemoryRepositoryBackend("math"))
-    for _ in range(2):
-        dispatcher = build_default_dispatcher(
-            backend_factory=FixedArtifactBackend(backend),
-            scenario_storage=SQLiteScenarioStorage(),
-            coordination=memory_coordination(),
-        )
-        try:
-            scenario = dispatcher.get_or_create_scenario("math")
-            assert not scenario.store.durable
-            assert scenario.current_snapshot() == backend.current()
-        finally:
-            dispatcher.close()
-
-
-def test_staged_backend_requires_a_commit_implementation(tmp_path):
+def test_backend_requires_a_commit_implementation():
     with pytest.raises(TypeError, match="commit_snapshot"):
-        IncompleteStagedBackend(InMemoryRepositoryBackend("math"))
+        IncompleteBackend(InMemoryRepositoryBackend("math"))  # type: ignore[abstract]
 
 
-def test_custom_staged_backend_can_create_and_recover_scenario_with_commit_log(tmp_path):
-    backend = StagedBackend(InMemoryRepositoryBackend("math"))
+def test_custom_backend_can_create_and_recover_scenario_with_commit_log(tmp_path):
+    backend = DelegatingBackend(InMemoryRepositoryBackend("math"))
     for _ in range(2):
         dispatcher = build_default_dispatcher(
             backend_factory=FixedArtifactBackend(backend),

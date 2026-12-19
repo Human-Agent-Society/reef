@@ -199,8 +199,7 @@ class ScenarioStore(ABC):
     @property
     @abstractmethod
     def durable(self) -> bool:
-        """Whether committed state survives a process restart. A scenario with a durable store needs a repository
-        backend that is a ``StagedSnapshotRepositoryBackend``."""
+        """Whether committed state survives a process restart."""
 
     @property
     @abstractmethod

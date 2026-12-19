@@ -16,22 +16,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from reef.artifact.artifact import (
-    Artifact,
-    ArtifactNotFoundError,
-    ArtifactPublicationError,
-    SnapshotRef,
-    artifact_components,
-)
+from reef.artifact.artifact import Artifact, ArtifactNotFoundError, SnapshotRef, artifact_components
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.composite import compose_snapshot
-from reef.artifact.repository import (
-    ArtifactBackend,
-    Repository,
-    RepositoryBackend,
-    StagedSnapshotRepositoryBackend,
-    selection_digest,
-)
+from reef.artifact.repository import ArtifactBackend, Repository, RepositoryBackend, selection_digest
 from reef.artifact.sources import SourceFiles
 from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe, component_recipes
@@ -519,10 +507,6 @@ class ScenarioFactory:
         (``ArtifactBackend.has_archived_registration``).
         """
         backend = self._backend_factory(scenario)
-        if self._storage.durable and not isinstance(backend, StagedSnapshotRepositoryBackend):
-            raise ArtifactPublicationError(
-                "scenarios with durable commit storage require a backend implementing StagedSnapshotRepositoryBackend"
-            )
         metadata = backend.metadata()
         registration = None if metadata is None else metadata.get(SCENARIO_METADATA_KEY)
         # The deployment declares the components of every scenario.

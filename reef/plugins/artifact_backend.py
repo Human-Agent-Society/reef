@@ -2,11 +2,11 @@
 
 Reef publishes each new version of a scenario's artifact to a ``RepositoryBackend``, which an
 ``ArtifactBackend`` gives for each scenario. A deployment names its ``ArtifactBackend`` class in
-``storage.artifact_backend``. ``StagedSnapshotRepositoryBackend`` is the base of a backend on an object store: it
-keeps a local cache and publishes each version in one step.
+``storage.artifact_backend``. A ``RepositoryBackend`` stores a new version first, and moves its head to the version
+(``commit_snapshot``) after the scenario's commit history holds it.
 ``ArtifactSourceReader`` opens the files of an import (``storage.artifact_sources``) as ``SourceFiles``.
 
-The base classes of this kind: ``ArtifactBackend``, ``RepositoryBackend``, ``StagedSnapshotRepositoryBackend``, ``ArtifactSourceReader``, ``SourceFiles``.
+The base classes of this kind: ``ArtifactBackend``, ``RepositoryBackend``, ``ArtifactSourceReader``, ``SourceFiles``.
 """
 
 from reef.artifact.artifact import (
@@ -34,7 +34,6 @@ from reef.artifact.repository import (
     Repository,
     RepositoryBackend,
     RepositoryBackendContext,
-    StagedSnapshotRepositoryBackend,
     StoredFiles,
 )
 from reef.artifact.sources import (
@@ -92,7 +91,6 @@ __all__ = [
     "SnapshotComponents",
     "SnapshotRef",
     "SourceFiles",
-    "StagedSnapshotRepositoryBackend",
     "StoredFiles",
     "add_signed_download",
     "artifact_components",

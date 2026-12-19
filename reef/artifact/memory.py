@@ -21,12 +21,7 @@ from reef.artifact.artifact import (
 )
 from reef.artifact.composite import link_or_copy
 from reef.artifact.files import directory_checksum
-from reef.artifact.repository import (
-    ArtifactBackend,
-    RepositoryBackendContext,
-    StagedSnapshotRepositoryBackend,
-    StoredFiles,
-)
+from reef.artifact.repository import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles
 
 
 class _InMemoryStorage:
@@ -56,7 +51,7 @@ class _InMemoryStorage:
         return ref
 
 
-class InMemoryRepositoryBackend(StagedSnapshotRepositoryBackend):
+class InMemoryRepositoryBackend(RepositoryBackend):
     """One scenario's snapshots in process memory, with their files under ``directory`` (a new temporary
     directory when ``None``)."""
 
