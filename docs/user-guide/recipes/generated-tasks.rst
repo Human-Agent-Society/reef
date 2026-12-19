@@ -32,8 +32,8 @@ The recipe file, ``recipe.yaml``, runs 20 rounds of generation and rolls out eac
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.interfaces:WeightTrainingRecipe
-     report: reef.core.interfaces:ScoredRolloutReport
+     implementation: reef.plugins.samples:WeightTrainingRecipe
+     report: reef.plugins.samples:ScoredRolloutReport
      config:
        job-parameters:
          objective: my_methods.tinker:MyAlgorithm
@@ -48,9 +48,9 @@ The recipe file, ``recipe.yaml``, runs 20 rounds of generation and rolls out eac
          module: recipes.beta.spade:SpadeTaskGenerator
    pipeline:
      samples:
-       module: reef.samples.interfaces:GeneratedTaskSamples
+       module: reef.plugins.samples:GeneratedTaskSamples
      jobs:
-       module: reef.train.interfaces:GeneratedTaskJobData
+       module: reef.plugins.samples:GeneratedTaskJobData
 
 What each part of the recipe does:
 

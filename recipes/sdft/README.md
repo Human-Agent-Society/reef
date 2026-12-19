@@ -38,8 +38,8 @@ teacher moves 1% toward the policy after each step. Scores do not enter the loss
 
 SDFT has no recipe class. The recipe file names Reef's `WeightTrainingRecipe` with these parts, which ship with Reef:
 
-- `report: reef.core.interfaces:TeacherContextReport`: a report holds the demonstration.
-- `pipeline.samples.module: reef.samples.interfaces:DemonstrationSamples`: each report becomes one sample, and the
+- `report: reef.plugins.samples:TeacherContextReport`: a report holds the demonstration.
+- `pipeline.samples.module: reef.plugins.samples:DemonstrationSamples`: each report becomes one sample, and the
   teacher's request is the student's request with the demonstration block.
 - `recipe.config.job-parameters.objective: sdft`: Slime's built-in `sdft` algorithm trains each job.
 

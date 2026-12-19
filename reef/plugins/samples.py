@@ -11,6 +11,8 @@ The base classes of this kind: ``Samples``, ``SampleStage``, ``RecordSet``, ``Re
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.core.config import Settings
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference, PluginSettings
+from reef.core.reports.grid_rollout import GridRolloutReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.index import RecordLink
 from reef.observability.base import ExperimentLogger
@@ -53,6 +55,7 @@ __all__ = [
     "GeneratedTaskJobData",
     "GeneratedTaskSamples",
     "GenerationState",
+    "GridRolloutReport",
     "GridSamples",
     "InferenceSamples",
     "Jobs",
@@ -78,6 +81,7 @@ __all__ = [
     "SampleRequests",
     "SampleStage",
     "Samples",
+    "ScoredRolloutReport",
     "ScoredRolloutSamples",
     "SetResult",
     "Settings",

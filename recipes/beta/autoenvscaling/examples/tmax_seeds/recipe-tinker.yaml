@@ -4,8 +4,8 @@
 # The model that the scenario serves and Tinker trains a LoRA of.
 model: Qwen/Qwen3.5-9B
 recipe:
-  implementation: reef.control.interfaces:WeightTrainingRecipe
-  report: reef.core.interfaces:ScoredRolloutReport
+  implementation: reef.plugins.samples:WeightTrainingRecipe
+  report: reef.plugins.samples:ScoredRolloutReport
   config:
     job_parameters:
       # AutoEnvScaling's Tinker algorithm (tinker.py): each rollout's reward minus its task's mean reward.
@@ -21,7 +21,7 @@ recipe:
         scaffold_tolerance: 8
         # The Reasoning Agent: the same agent as generator.agent.
         agent:
-          import_path: reef.samples.interfaces:VerifiedTerminus2
+          import_path: reef.plugins.task_generator:VerifiedTerminus2
           model_name: openai/{model}
           kwargs:
             api_base: "{base_url}/v1"
@@ -81,6 +81,6 @@ recipe:
 # of generated tasks a task job.
 pipeline:
   samples:
-    module: reef.samples.interfaces:GeneratedTaskSamples
+    module: reef.plugins.samples:GeneratedTaskSamples
   jobs:
-    module: reef.train.interfaces:GeneratedTaskJobData
+    module: reef.plugins.samples:GeneratedTaskJobData

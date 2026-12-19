@@ -22,7 +22,7 @@ def test_the_example_serves_ace_on_pi_with_no_evaluation(monkeypatch: pytest.Mon
     # The recipe file beside the deployment file, which a scenario mounts.
     config = load_recipe_config(EXAMPLE.with_name("recipe.yaml"))
     # The example names the harness recipe, the built-in method ace, and the none policy.
-    assert config["implementation"] == "reef.control.interfaces:HarnessEvolutionRecipe"
+    assert config["implementation"] == "reef.plugins.recipe_host:HarnessEvolutionRecipe"
     assert config["evolution"]["method"]["module"] == "ace" and config["evolution"]["evaluation"] == {"policy": "none"}
     recipe = build_recipe(config["implementation"], {}, config=config)
     assert type(recipe) is HarnessEvolutionRecipe

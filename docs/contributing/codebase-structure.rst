@@ -8,8 +8,11 @@ Each package's ``__init__.py`` explains how to use and extend the package. Put a
 Extending Reef
 --------------
 
-Code outside Reef imports from ``reef.protocol`` and from the ``interfaces.py`` of a package. When such code needs
-a new name, define it in its module and add it to the ``interfaces.py`` of the same package.
+Code outside Reef imports from four places: ``reef.protocol`` (the values of a recipe or an algorithm),
+``reef.plugins.<kind>`` (one module for each kind of plugin: its base classes, values, errors and built-ins),
+``reef.assembly`` (the parts that build a service) and, in tests, ``reef.testing``. The
+`plugin catalog <../reference/plugins.rst>`__ lists each kind. When such code needs a new name, define it in its
+module and add it to the module of its kind.
 
 - `Python protocols <../reference/python-protocols.rst>`__ for values that recipe and algorithm authors use directly.
   Show how an author uses each new type in an example or contract test. Keep HTTP and queue formats with

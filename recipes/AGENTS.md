@@ -34,8 +34,8 @@ Add the algorithm to its backend as a built-in, with its tests beside the backen
 
 Name a built-in in `snake_case`, such as `slime_dataset` or `reasoning_bank`. Then add `recipes/<name>/` with
 `README.md` and `examples/`. Each example's recipe file names Reef's generic recipe and the algorithm:
-`reef.control.interfaces:WeightTrainingRecipe` with `recipe.config.job-parameters.objective`, or
-`reef.control.interfaces:HarnessEvolutionRecipe` with `recipe.config.evolution.method`. A control class that
+`reef.plugins.samples:WeightTrainingRecipe` with `recipe.config.job-parameters.objective`, or
+`reef.plugins.recipe_host:HarnessEvolutionRecipe` with `recipe.config.evolution.method`. A control class that
 the algorithm needs, such as a samples class, goes into core with a name that says what it does
 (`reef/samples/`, `reef/train/jobs/`, `reef/core/reports/`).
 

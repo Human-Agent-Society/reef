@@ -414,7 +414,7 @@ def test_the_recipe_refuses_a_bad_stage_config_when_the_pipeline_builds(pipeline
 
 @pytest.mark.unit
 def test_the_batches_need_the_openclawrl_sample_stage() -> None:
-    recipe = openclawrl_recipe({"samples": {"module": "reef.samples.interfaces:NoSamples"}})
+    recipe = openclawrl_recipe({"samples": {"module": "reef.plugins.samples:NoSamples"}})
     with pytest.raises(PluginConfigError, match="OpenClawRLJobData needs OpenClawRLSamples"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
 

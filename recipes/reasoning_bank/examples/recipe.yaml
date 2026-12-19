@@ -6,7 +6,7 @@
 # To learn from more runs in one step, set recipe.jobs.job-samples. When the clients report a score for each run
 # (POST /reef/report), name the stage of reported runs in pipeline.samples below:
 #
-#       module: reef.samples.interfaces:ReportSamples
+#       module: reef.plugins.samples:ReportSamples
 #
 # Each trace is then a scored run, and its score decides the outcome instead of the judge.
 
@@ -14,7 +14,7 @@
 model: qwen3-8b
 recipe:
   # The harness evolution recipe runs Reef's built-in method reasoning_bank.
-  implementation: reef.control.interfaces:HarnessEvolutionRecipe
+  implementation: reef.plugins.recipe_host:HarnessEvolutionRecipe
   config:
     evolution:
       method:
@@ -35,4 +35,4 @@ recipe:
 # a run becomes none. Each sample starts one job, so one finished run makes one step.
 pipeline:
   samples:
-    module: reef.samples.interfaces:FinishedRunSamples
+    module: reef.plugins.samples:FinishedRunSamples

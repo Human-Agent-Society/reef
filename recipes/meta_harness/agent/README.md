@@ -1,7 +1,7 @@
 # Meta-Harness with a coding agent as the proposer
 
 This folder runs the upstream form of Meta-Harness: a coding agent with the filesystem of the search proposes each
-tree. It is a method made of prompts (`reef.train.interfaces:AgentMethod`), not Python code.
+tree. It is a method made of prompts (`reef.plugins.training_backend:AgentMethod`), not Python code.
 Reef's built-in method `meta_harness` is the same search with one model call per job, which sees an excerpt of the
 history in its prompt.
 
@@ -23,12 +23,12 @@ selects. The recipe file (`recipe.yaml`) sets both:
 ```yaml
 # The recipe file: the recipe section that a scenario mounts.
 recipe:
-  implementation: reef.control.interfaces:HarnessEvolutionRecipe
+  implementation: reef.plugins.recipe_host:HarnessEvolutionRecipe
   config:
     training-mode: manual        # each POST /reef/train runs one job
     evolution:
       method:
-        module: reef.train.interfaces:AgentMethod
+        module: reef.plugins.training_backend:AgentMethod
         config:
           prompts: recipes/meta_harness/agent
           model: proposer          # a harness.models entry of the deployment file, never the model under test

@@ -25,7 +25,7 @@ generator:
   # The agent of the calibration rollouts: the training rollouts' agent, so both measure the same thing.
   agent:
     # A training rollout whose context fills ends and is scored; terminus-2 gives it no reward, which trains as 0.
-    import_path: reef.samples.interfaces:VerifiedTerminus2
+    import_path: reef.plugins.task_generator:VerifiedTerminus2
     model_name: openai/{model}
     # Optional: an upstream that serves only the Responses API needs model_name: "openai/responses/{model}".
     kwargs:

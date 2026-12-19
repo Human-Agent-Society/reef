@@ -5,9 +5,9 @@
 # training host.
 model: ~/models/Qwen2.5-1.5B-Instruct
 recipe:
-  implementation: reef.control.interfaces:WeightTrainingRecipe
+  implementation: reef.plugins.samples:WeightTrainingRecipe
   # A report holds one rollout and its score.
-  report: reef.core.interfaces:ScoredRolloutReport
+  report: reef.plugins.samples:ScoredRolloutReport
   config:
     job-parameters:
       # Slime's built-in SAO algorithm trains each job.
@@ -43,4 +43,4 @@ recipe:
 pipeline:
   # Each scored rollout is one sample, which trains by itself; a job holds the samples as they come.
   samples:
-    module: reef.samples.interfaces:ScoredRolloutSamples
+    module: reef.plugins.samples:ScoredRolloutSamples

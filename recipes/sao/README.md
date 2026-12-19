@@ -55,8 +55,8 @@ Use another algorithm or recipe for other feedback:
 
 Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
-- `recipe.implementation`: `reef.control.interfaces:WeightTrainingRecipe`, with `recipe.report`
-  `reef.core.interfaces:ScoredRolloutReport` and `pipeline.samples` `reef.samples.interfaces:ScoredRolloutSamples`.
+- `recipe.implementation`: `reef.plugins.samples:WeightTrainingRecipe`, with `recipe.report`
+  `reef.plugins.samples:ScoredRolloutReport` and `pipeline.samples` `reef.plugins.samples:ScoredRolloutSamples`.
 - `recipe.config.job-parameters.objective`: `sao`, the built-in algorithm of Slime.
 - `recipe.config.job-parameters.algorithm_options`: the options of
   [`SaoSettings`](../../reef/train/slime_backend/objectives/sao/algorithm.py), such as `length-adaptive-lambda` and

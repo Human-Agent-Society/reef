@@ -4,7 +4,7 @@
 # The model that the scenario serves and its runs call.
 model: ${REEF_MODEL}
 recipe:
-  implementation: reef.control.interfaces:HarnessEvolutionRecipe
+  implementation: reef.plugins.recipe_host:HarnessEvolutionRecipe
   config:
     training-mode: manual
     evolution:

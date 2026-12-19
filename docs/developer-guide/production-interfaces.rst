@@ -67,17 +67,18 @@ Each section below has the same five parts, in this order:
 - **Minimal example:** the smallest class of your own, and the setting that names it.
 - **Guarantees and limits:** what Reef checks and tests, and what it does not do.
 
-Import from a package's interface
----------------------------------
+Import from the module of a plugin kind
+---------------------------------------
 
-Each Reef package lists the names for code outside Reef in its ``interfaces.py``. Import the base classes, their
-values and their errors from there, and the values of a recipe or an algorithm from ``reef.protocol``. For example,
-``reef.inference.interfaces`` has ``InferenceRuntime`` and ``RuntimeFactory``, ``reef.storage.interfaces`` has
-``DataStore`` and ``TaskFileStore``, and ``reef.protocol.samples`` has ``TaskFiles``.
+Each kind of plugin has one module, ``reef.plugins.<kind>``, which lists its base classes, their values, their
+errors and its built-ins (`plugin catalog <../reference/plugins.rst>`__). Import from there, and the values of a
+recipe or an algorithm from ``reef.protocol``. For example, ``reef.plugins.inference_runtime`` has
+``InferenceRuntime`` and ``RuntimeFactory``, ``reef.plugins.data_store`` has ``DataStore``,
+``reef.plugins.scenario_storage`` has ``TaskFileStore``, and ``reef.protocol.samples`` has ``TaskFiles``.
 
-A package without ``interfaces.py`` has no such names. Each section below links the file that defines a class, so
-you can read its docstrings. Do not import from that file: Reef can move or rename a module that no interface
-lists. When your code needs a name that no interface lists, open an issue.
+Each section below links the file that defines a class, so you can read its docstrings. Do not import from that
+file: Reef can move or rename a module that no kind lists. When your code needs a name that no kind lists, open an
+issue.
 
 Name a class in a setting
 -------------------------
@@ -86,10 +87,10 @@ A setting that takes a class of your own takes one of these forms:
 
 - A built-in name, such as ``training.backend: tinker``.
 - A reference ``package.module:ClassName``. The module must import in every Reef process: install its package, or
-  put its directory on ``PYTHONPATH``. Name a class of Reef through the interface of its package, such as
-  ``reef.samples.interfaces:SFTSamples``, and not through the module that defines it. Reef can move the class to
-  another module of the package, and the interface path stays. A recipe entry point has the same form:
-  ``reef.control.interfaces:Rounds.run``.
+  put its directory on ``PYTHONPATH``. Name a class of Reef through the module of its kind, such as
+  ``reef.plugins.samples:SFTSamples``, and not through the module that defines it. Reef can move the class to
+  another module, and the path of its kind stays. A recipe entry point has the same form:
+  ``reef.plugins.recipe_host:Rounds.run``.
 - A mapping with ``module``, the reference, and ``config``. Reef gives ``config`` to the class method
   ``from_config``. The ``activation`` section of the recipe file and the ``storage`` settings take this form.
 - The name of an installed entry point, for the two settings that have an entry point group:
@@ -1235,7 +1236,7 @@ hosts must all reach the same ones.
      - ``config`` and ``directory``, the value of ``storage.task-file-dir``
      - ``LocalTaskFileStore``, in the same file
 
-A ``DataStore`` of your own imports its base, the item values and their errors from ``reef.storage.interfaces``.
+A ``DataStore`` of your own imports its base, the item values and their errors from ``reef.plugins.data_store``.
 The definitions live beside the base: the item values and ``ITEM_KINDS`` in ``reef.storage.data.items``,
 the sets and their errors in ``reef.storage.data.sets``, the metadata rules in ``reef.storage.data.metadata``,
 and the checks of a read's arguments in ``reef.storage.data.queries``.

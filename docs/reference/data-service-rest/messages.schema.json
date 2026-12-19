@@ -2914,7 +2914,7 @@
           "payload": {
             "component": "weights",
             "trainer": "",
-            "samples": "reef.samples.interfaces:InferenceSamples",
+            "samples": "reef.plugins.samples:InferenceSamples",
             "samples_config": {},
             "report_type": null,
             "sets": [
@@ -2934,7 +2934,7 @@
           "payload": {
             "component": "weights",
             "trainer": "",
-            "samples": "reef.samples.interfaces:GeneratedTaskSamples",
+            "samples": "reef.plugins.samples:GeneratedTaskSamples",
             "samples_config": {},
             "report_type": null,
             "generation": 0,
@@ -3116,7 +3116,7 @@
           "payload": {
             "component": "weights",
             "trainer": "",
-            "samples": "reef.samples.interfaces:GeneratedTaskSamples",
+            "samples": "reef.plugins.samples:GeneratedTaskSamples",
             "samples_config": {},
             "report_type": null,
             "generation": null,

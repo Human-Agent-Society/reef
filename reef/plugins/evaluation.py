@@ -15,6 +15,7 @@ from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, Plugi
 from reef.core.work.images import PreparedImage
 from reef.deploy.server.startup import TEMPLATE_BUILD_SLOTS
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
+from reef.evaluation.harness.scoring import VerifierRewardScorer
 from reef.evaluation.service.calls import SERVICE_FAILURE_SHARE
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness
@@ -55,6 +56,7 @@ __all__ = [
     "TemplateNotPreparedError",
     "TreeHarness",
     "TrialObserver",
+    "VerifierRewardScorer",
     "build_task_template",
     "ensure_template",
     "run_while_held",

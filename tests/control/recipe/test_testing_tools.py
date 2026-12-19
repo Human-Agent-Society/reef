@@ -33,8 +33,8 @@ def test_a_recipe_file_loads_as_control_loads_a_mounted_recipe(settings, tmp_pat
     # The sections of the file apply: the stages and the activation rule are the ones that it names.
     file = tmp_path / "recipe.yaml"
     file.write_text(
-        "recipe:\n  implementation: reef.control.interfaces:WeightTrainingRecipe\n"
-        "pipeline:\n  jobs:\n    module: reef.train.interfaces:SFTJobData\n"
+        "recipe:\n  implementation: reef.plugins.samples:WeightTrainingRecipe\n"
+        "pipeline:\n  jobs:\n    module: reef.plugins.samples:SFTJobData\n"
         "activation:\n  module: never\n",
         encoding="utf-8",
     )
@@ -46,6 +46,6 @@ def test_a_recipe_file_loads_as_control_loads_a_mounted_recipe(settings, tmp_pat
 @pytest.mark.unit
 def test_a_recipe_file_that_does_not_load_is_refused(settings, tmp_path) -> None:
     file = tmp_path / "recipe.yaml"
-    file.write_text("recipe:\n  implementation: reef.control.interfaces:NoSuchRecipe\n", encoding="utf-8")
+    file.write_text("recipe:\n  implementation: reef.plugins.recipe_host:NoSuchRecipe\n", encoding="utf-8")
     with pytest.raises(ValueError, match="NoSuchRecipe"):
         mounted_recipe(file, settings)
