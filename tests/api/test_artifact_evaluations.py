@@ -4643,3 +4643,31 @@ def test_client_evaluation_types_have_one_definition() -> None:
     assert evaluation.EvaluationCollection is collection.EvaluationCollection
     assert evaluation.EvaluationCall is calls.EvaluationCall
     assert evaluation.RolloutScores is scores.RolloutScores
+
+
+@pytest.mark.integration
+def test_partial_append_many_failure_cancels_already_queued_rollouts(tmp_path: Path, monkeypatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    queue = dispatcher.queue
+    real_append_many = queue.append_many
+
+    def fail_after_first(works, *, now=None):
+        real_append_many(works[:1], now=now)
+        raise RuntimeError("second append failed")
+
+    async def run() -> None:
+        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            monkeypatch.setattr(queue, "append_many", fail_after_first)
+            response = await client.post(
+                "/reef/scenarios/s/evaluations",
+                headers=AUTH,
+                json={"artifact_id": artifact_id, "harness": {"name": "terminus-2"}},
+            )
+            assert response.status == 500
+            items = queue.items(EVALUATIONS_QUEUE, scenario="s")
+            assert len(items) == 1
+            assert items[0].state == "failed" and items[0].cancelled
+
+    asyncio.run(run())

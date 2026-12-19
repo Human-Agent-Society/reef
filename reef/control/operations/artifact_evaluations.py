@@ -1000,11 +1000,9 @@ class ArtifactEvaluations:
             if request.sandbox == "e2b"
             else [rollout_work(rollout) for rollout in rollouts[: request.max_concurrent_rollouts]]
         )
-        added: list[str] = []
+        added = [work.id for work in initial_work]
         try:
-            for work in initial_work:
-                self.queue.append(work)
-                added.append(work.id)
+            self.queue.append_many(initial_work)
             with self.dispatcher.locked_scenario(scenario) as current:
                 stored = current.store.evaluations.create(
                     evaluation_id=evaluation_id,
@@ -1016,8 +1014,8 @@ class ArtifactEvaluations:
                 )
         except BaseException as exc:
             error = f"the evaluation was not stored: {type(exc).__name__}: {exc}"
-            for item_id in added:
-                self.queue.cancel(EVALUATIONS_QUEUE, item_id, error)
+            for start_index in range(0, len(added), 1000):
+                self.queue.cancel_items(EVALUATIONS_QUEUE, added[start_index : start_index + 1000], error)
             raise
         # The workers can end every rollout before the evaluation exists; the results thread then found nothing to
         # end, so end it here.

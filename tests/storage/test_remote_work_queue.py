@@ -450,6 +450,64 @@ def test_claims_name_domain_resources_and_business_operations(queue_name, kinds,
     ]
 
 
+def test_remote_take_and_fail_forward_fair_group_and_retry_options():
+    import time
+    from dataclasses import replace
+
+    from reef.core.http.data import task_incarnation, utc_time
+
+    requests = []
+    item = replace(
+        queued_item(1),
+        state="assigned",
+        worker_id="worker-1",
+        attempt_count=1,
+        lease_expires_at=time.time() + 60.0,
+    )
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append((request.url.path, body))
+        if request.url.path.endswith("/claim"):
+            return httpx.Response(
+                200,
+                json={
+                    "assignments": [
+                        {
+                            **task_response(item),
+                            "lease": {
+                                "token": "tok",
+                                "incarnation": task_incarnation(item),
+                                "attempt": 1,
+                                "worker_id": "worker-1",
+                                "expires_at": utc_time(time.time() + 60.0),
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json=task_response(item))
+
+    with closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    ) as queue:
+        claimed = queue.take("jobs", "worker-1", ["training_job:tinker"], fair_group="id_prefix")
+        assert claimed is not None
+        queue.fail(
+            "jobs",
+            claimed.id,
+            "worker-1",
+            "transient",
+            retryable=True,
+            claim=claimed,
+            available_at=100.0,
+            requeue_at_back=True,
+        )
+    assert requests[0][1]["fair_group"] == "id_prefix"
+    assert requests[1][1]["available_at"] == utc_time(100.0)
+    assert requests[1][1]["requeue_at_back"] is True
+
+
 def test_job_submission_progress_and_completion_have_domain_request_bodies():
     payload = {
         "backend": "tinker",

@@ -101,6 +101,14 @@ class CoordinationDatabase(CoordinationResource):
             connection.exec_driver_sql(
                 f"ALTER TABLE {table_name} ADD COLUMN submission_mode VARCHAR(8) NOT NULL DEFAULT 'append'"
             )
+        if not any(column["name"] == "queue_sequence" for column in columns):
+            connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN queue_sequence BIGINT")
+        # Create the expression index with IF NOT EXISTS because SQLAlchemy skips expression-based indexes during
+        # SQLite reflection.
+        connection.exec_driver_sql(
+            f"CREATE INDEX IF NOT EXISTS work_item_by_queue_order ON {table_name} "
+            "(queue, state, coalesce(queue_sequence, created_sequence))"
+        )
         # ``create_all`` makes the missing tables only: a work_item table that an earlier Reef made gets the later
         # indexes here.
         for index in self.tables.work_item.indexes:

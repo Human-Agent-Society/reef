@@ -27,7 +27,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import ClassVar
+from typing import ClassVar, Literal
+
+FairGroup = Literal["scenario", "id_prefix"]
 
 from reef.core.errors import ReefError
 from reef.core.values import JsonValue, require_text
@@ -112,6 +114,11 @@ class WorkQueue(ABC):
         """Add ``work`` as a queued item and return it. When an item with the same queue and ID exists, return it
         unchanged if its payload equals ``work.payload``, else raise ``WorkConflictError``."""
 
+    def append_many(self, works: Sequence[NewWork], *, now: float | None = None) -> tuple[WorkItem, ...]:
+        """Add each item of ``works`` as ``append`` does and return the stored items in the same order."""
+        moment = clock(now)
+        return tuple(self.append(work, now=moment) for work in works)
+
     @abstractmethod
     def request(
         self,
@@ -154,12 +161,16 @@ class WorkQueue(ABC):
         *,
         now: float | None = None,
         run_scope: str | None = None,
+        fair_group: FairGroup | None = None,
     ) -> WorkItem | None:
-        """Assign the queued item of ``queue`` that ``worker_id`` can take with the lowest ``created_sequence`` and
-        return it, or None when there is none.
+        """Assign a queued item of ``queue`` that ``worker_id`` can take and return it, or None when there is none.
 
         A worker can take an item when its ``kind`` is in ``kinds``, its ``available_at`` is not after ``now``,
-        and every item with the same ``serial_key`` and a lower ``created_sequence`` is final. The item becomes
+        and every item with the same ``serial_key`` and a lower ``created_sequence`` is final. When ``fair_group``
+        is None, takes the eligible item with the lowest queue order (``created_sequence``, or the requeue sequence
+        set by ``requeue_at_back``). When ``fair_group`` is ``"scenario"``
+        or ``"id_prefix"`` (the substring before the first ``":"`` of ``item_id``), prefers the group with the fewest
+        ``assigned`` or ``running`` items in ``queue``, breaking ties by lowest queue order. The item becomes
         ``assigned``, with ``worker_id``, ``lease_expires_at = now + lease_seconds``, and one more attempt. Its
         ``started_at`` becomes ``now`` when it has none, so it stays the time of the first take. A nonempty run_scope
         identifies the worker's local runs in this assignment (WorkItem.run_scope).
@@ -224,12 +235,16 @@ class WorkQueue(ABC):
         attempt: int | None = None,
         claim: WorkItem | None = None,
         metadata: Mapping[str, JsonValue] | None = None,
+        available_at: float | None = None,
+        requeue_at_back: bool = False,
     ) -> WorkItem:
         """End the held attempt with ``error``: the item becomes ``queued`` when ``retryable`` and it has attempts
-        left, else ``failed``, ended at ``now``. ``metadata`` sets those keys in the same change, in either state,
-        so no other end of the attempt sets them. The queue reserves RUN_SCOPE for take: a ``metadata`` with it raises
-        ValueError. Raise ``WorkLeaseLostError`` unless ``worker_id`` holds the item and, if specified, ``attempt``
-        equals its attempt count."""
+        left, else ``failed``, ended at ``now``. When requeued, ``available_at`` (a finite time) delays the next take
+        and ``requeue_at_back=True`` moves the item to the back of the queue order without changing
+        ``created_sequence``. ``metadata``
+        sets those keys in the same change, in either state, so no other end of the attempt sets them. The queue
+        reserves RUN_SCOPE for take: a ``metadata`` with it raises ValueError. Raise ``WorkLeaseLostError`` unless
+        ``worker_id`` holds the item and, if specified, ``attempt`` equals its attempt count."""
 
     @abstractmethod
     def give_back(
@@ -538,6 +553,7 @@ __all__ = [
     "MAX_LOG_MESSAGE",
     "RUN_SCOPE",
     "WORK_STATES",
+    "FairGroup",
     "JsonValue",
     "LeaseExtender",
     "NewWork",
