@@ -21,9 +21,9 @@ from reef.core.messages import (
 from reef.core.values import JsonValue, require_text
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.data import (
-    ARTIFACT_COPY_KIND,
     DATA_EXPORT_KIND,
     OWNER_SCOPED_KINDS,
+    ArtifactCopyRequest,
     DataExportRequest,
     DataImportRequest,
     DataSyncRequest,
@@ -171,9 +171,10 @@ def submit_task(
         shared_key = {
             DELETE_KIND: cleanup_key(scenario),
             INFERENCE_OWNER_QUEUE: INFERENCE_OWNER_QUEUE,
-            ARTIFACT_COPY_KIND: artifact_copy_key(scenario),
         }.get(kind)
-        if isinstance(parsed, RecordSelection):
+        if isinstance(parsed, ArtifactCopyRequest):
+            shared_key = artifact_copy_key(scenario, parsed.artifact_ids)
+        elif isinstance(parsed, RecordSelection):
             shared_key = selection_key(scenario, parsed.component)
         elif isinstance(parsed, DataSyncRequest):
             shared_key = data_sync_key(scenario, parsed.owner)

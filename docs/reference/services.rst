@@ -703,7 +703,12 @@ Work on the data store that runs apart from control: artifact copies after a com
 
 Store an artifact item in the owner's data store for each artifact that the item's scenario lists.
 
-**Payload**: an empty object, ``{}``.
+**Payload**
+
+.. container:: config
+
+   ``artifact_ids`` : list of strings, optional
+       when present, copy only those non-empty artifact IDs from the scenario; when omitted or null, copy every artifact that the scenario lists (full repair pass).
 
 **Result**
 

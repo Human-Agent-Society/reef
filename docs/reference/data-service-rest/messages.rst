@@ -186,7 +186,7 @@ empty progress entries.
      - `EmptyMessage`_
    * - ``data``
      - ``artifact_copy``
-     - `EmptyMessage`_
+     - `ArtifactCopyRequest`_
      - `ItemCount`_
      - `EmptyMessage`_
    * - ``data``
@@ -552,8 +552,13 @@ cancel or retry that request. It waits for the result before it queues
 any rollout. Workers read the same result for every trial. Shared and
 older evaluations still let the evaluation worker request its own candidate.
 
-``artifact_copy`` and ``scenario_delete`` have empty payloads: the envelope
-scenario identifies their subject. ``data_import`` and ``data_export`` instead
+``scenario_delete`` has an empty payload: the envelope scenario identifies its
+subject. ``artifact_copy`` takes a JSON object: the canonical full-pass
+submission form is ``{}`` (``{"artifact_ids": null}`` is accepted only when
+parsing stored messages and rejected by ``submit_task()``), and a non-empty
+``artifact_ids`` list of unique non-empty strings copies only those artifacts
+(duplicates are rejected by ``submit_task()``). ``data_import`` and
+``data_export`` instead
 store the owner in that envelope field. Keep this existing exception explicit.
 An import requires ``owner``, ``uri`` and ``metadata.kind`` equal to ``task`` or
 ``trajectory``. Its ``ItemCount`` result and progress count stored items.
@@ -744,6 +749,7 @@ round-trip through the actual ``Message`` classes. That check establishes wire
 shape, not the existence of the example's artifacts, backends or tasks. The
 examples above are copied from those validated fragments.
 
+.. _ArtifactCopyRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L326
 .. _CheckPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L436
 .. _CheckResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L475
 .. _DataExportRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L162
