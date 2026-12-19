@@ -173,6 +173,7 @@ def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_t
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     e2b = pytest.importorskip("e2b")
+    monkeypatch.delenv("REEF_TRIAL_SANDBOX_OWNER", raising=False)
     environments = harbor_e2b_environments(tmp_path)
     calls: dict[str, list[dict[str, object]]] = {name: [] for name in environments}
     created = object()
