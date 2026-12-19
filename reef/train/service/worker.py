@@ -432,6 +432,7 @@ class JobQueueComponent(TrainingComponent):
     def __init__(self, facts: TrainingBackendFacts, queue: WorkQueue, *, answer_seconds: float = 60.0) -> None:
         if not isinstance(facts, TrainingBackendFacts):
             raise TypeError(f"facts must be TrainingBackendFacts, got {type(facts).__name__}")
+        facts.check_data()
         if answer_seconds <= 0:
             raise ValueError("answer_seconds is positive")
         self.facts = facts

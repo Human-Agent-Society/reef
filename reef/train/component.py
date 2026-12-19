@@ -182,7 +182,8 @@ class TrainingBackendFacts(ABC):
 
     Data: a concrete type sets each of the members below to a value of its annotated type and of the domain that
     the list states. It sets a member as a class attribute when all its values have the same one. When its
-    settings decide a member, it sets the member when a value is made.
+    settings decide a member, it sets the member when a value is made. ``check_data`` checks these members where a
+    value enters Reef.
 
     - ``name``: the non-empty backend name that jobs for the component carry.
     - ``artifact_format``: the weight files that each saved checkpoint's snapshot holds, or None when an engine
@@ -245,6 +246,51 @@ class TrainingBackendFacts(ABC):
     start_files: tuple[str, ...] | None
     algorithm_backend: str | None = None
     trains_scenario_models: bool = False
+
+    def check_data(self) -> None:
+        """Raise ``TypeError`` naming the type and the member when a data member is missing or outside its domain.
+
+        Every place where a value enters Reef calls it: ``training_backend_facts``, ``LiveObjects``,
+        ``TrainingArtifactLayout`` and ``JobQueueComponent``. A missing member then fails there, not when a
+        caller first reads it.
+        """
+        owner = type(self).__name__
+        try:
+            name, artifact_format, builtin_algorithms, start_files, algorithm_backend = (
+                self.name,
+                self.artifact_format,
+                self.builtin_algorithms,
+                self.start_files,
+                self.algorithm_backend,
+            )
+            flags = {
+                "shares_scenarios": self.shares_scenarios,
+                "concurrent_jobs": self.concurrent_jobs,
+                "trains_scenario_models": self.trains_scenario_models,
+            }
+        except AttributeError as exc:
+            raise TypeError(f"{owner} sets no data member {exc.name}") from exc
+        if not isinstance(name, str) or not name:
+            raise TypeError(f"{owner}.name must be a non-empty string, got {name!r}")
+        if artifact_format is not None and not isinstance(artifact_format, ArtifactFormat):
+            raise TypeError(f"{owner}.artifact_format must be an ArtifactFormat or None, got {artifact_format!r}")
+        for flag, value in flags.items():
+            if not isinstance(value, bool):
+                raise TypeError(f"{owner}.{flag} must be a bool, got {value!r}")
+        if builtin_algorithms is not None and (
+            not isinstance(builtin_algorithms, frozenset)
+            or not all(isinstance(each, str) and each and ":" not in each for each in builtin_algorithms)
+        ):
+            raise TypeError(
+                f"{owner}.builtin_algorithms must be None or a frozenset of non-empty names without ':', "
+                f"got {builtin_algorithms!r}"
+            )
+        if start_files is not None and (
+            not isinstance(start_files, tuple) or not all(isinstance(path, str) and path for path in start_files)
+        ):
+            raise TypeError(f"{owner}.start_files must be None or a tuple of non-empty paths, got {start_files!r}")
+        if algorithm_backend is not None and (not isinstance(algorithm_backend, str) or not algorithm_backend):
+            raise TypeError(f"{owner}.algorithm_backend must be None or a non-empty string, got {algorithm_backend!r}")
 
     @property
     @abstractmethod
@@ -612,6 +658,7 @@ class TrainingArtifactLayout(ArtifactLayout):
     def __post_init__(self) -> None:
         if not isinstance(self.facts, TrainingBackendFacts):
             raise TypeError(f"facts must be TrainingBackendFacts, got {type(self.facts).__name__}")
+        self.facts.check_data()
         if self.remote is not None and not isinstance(self.remote, TrainingComponent):
             raise TypeError(f"remote must be a TrainingComponent or None, got {type(self.remote).__name__}")
 
@@ -679,6 +726,7 @@ def training_backend_facts(
     facts = factory.facts(factory.parse_config(config, values), model_path, values)
     if not isinstance(facts, TrainingBackendFacts):
         raise TypeError(f"training component type {reference!r} must state TrainingBackendFacts")
+    facts.check_data()
     return facts
 
 
