@@ -274,9 +274,15 @@ class ArtifactEvaluations:
         with self._automatic_lock:
             self._automatic_evaluations.setdefault(key, set()).add(accepted.evaluation_id)
         if getattr(settings, "supersede_older", False):
-            self._supersede_older_automatic(new.scenario, accepted)
+            try:
+                self._supersede_older_automatic(new.scenario, accepted)
+            except Exception:
+                logger.exception("could not supersede older automatic evaluations of %s", new.scenario)
         else:
-            self._prune_automatic_evaluations(new.scenario, accepted.request.component)
+            try:
+                self._prune_automatic_evaluations(new.scenario, accepted.request.component)
+            except Exception:
+                logger.exception("could not prune tracked automatic evaluations of %s", new.scenario)
         return accepted
 
     def _prune_automatic_evaluations(self, scenario: str, component: str) -> None:
@@ -301,15 +307,13 @@ class ArtifactEvaluations:
                 self._automatic_evaluations[key] = current_tracked - stale
 
     def _retry_cancel_cleanup(self, scenario: str, evaluation_id: str) -> None:
-        """Retry cancellation or remaining queue cleanup for a superseded automatic evaluation."""
+        """Retry remaining queue cleanup for an evaluation already marked failed/cancelled.
+
+        Never calls ``cancel`` on a running evaluation so a resumed run cannot be revoked by a stale cleanup entry.
+        """
         with self.dispatcher.locked_scenario(scenario) as current:
             stored = current.store.evaluations.read(evaluation_id)
-            if stored is None:
-                return
-            if stored.state in ("queued", "running"):
-                self.cancel(scenario, evaluation_id)
-                return
-            if stored.state != "failed" or evaluation_stop_reason(stored) != "cancelled":
+            if stored is None or stored.state != "failed" or evaluation_stop_reason(stored) != "cancelled":
                 return
             self.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
             items = self.results.rollouts(evaluation_id, scenario, payload=False)
@@ -359,6 +363,7 @@ class ArtifactEvaluations:
                 to_cancel.append(other.evaluation_id)
         cancelled: set[str] = set()
         failed_cancel: set[str] = set()
+        needs_cleanup: set[str] = set()
         for evaluation_id in to_cancel:
             try:
                 self.cancel(scenario, evaluation_id)
@@ -369,13 +374,24 @@ class ArtifactEvaluations:
                     evaluation_id,
                     scenario,
                 )
+                try:
+                    with self.dispatcher.locked_scenario(scenario) as current:
+                        after = current.store.evaluations.read(evaluation_id)
+                    if after is not None and after.state == "failed" and evaluation_stop_reason(after) == "cancelled":
+                        needs_cleanup.add(evaluation_id)
+                except Exception:
+                    logger.exception(
+                        "could not inspect failed cancellation state for evaluation %s of %s",
+                        evaluation_id,
+                        scenario,
+                    )
             else:
                 cancelled.add(evaluation_id)
         with self._automatic_lock:
-            if cleaned_up or failed_cancel:
+            if cleaned_up or needs_cleanup:
                 cleanup_set = self._pending_cancel_cleanup.setdefault(key, set())
                 cleanup_set.difference_update(cleaned_up)
-                cleanup_set.update(failed_cancel)
+                cleanup_set.update(needs_cleanup)
                 if not cleanup_set:
                     self._pending_cancel_cleanup.pop(key, None)
             current_tracked = self._automatic_evaluations.get(key)

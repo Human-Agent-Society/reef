@@ -302,6 +302,9 @@ def test_evaluate_new_continues_cancelling_when_one_cancel_fails(monkeypatch) ->
     old_1, old_2, newest = make_eval("old-1", 1.0), make_eval("old-2", 2.0), make_eval("new", 3.0)
 
     class EvalStore:
+        def read(self, evaluation_id: str) -> StoredEvaluation | None:
+            return {"new": newest, "old-2": old_2, "old-1": old_1}.get(evaluation_id)
+
         def newest(self, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
             return (newest, old_2, old_1)[:limit]
 
@@ -345,7 +348,7 @@ def test_evaluate_new_continues_cancelling_when_one_cancel_fails(monkeypatch) ->
     evaluations.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
     assert attempted == ["old-2", "old-1"]
     assert evaluations._automatic_evaluations[("s", "model")] == {"new", "old-2"}
-    assert evaluations._pending_cancel_cleanup[("s", "model")] == {"old-2"}
+    assert ("s", "model") not in evaluations._pending_cancel_cleanup
 
 
 def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_cancel_cleanup(monkeypatch) -> None:
@@ -483,3 +486,23 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     evaluations.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
     assert ("s", "model") not in evaluations._pending_cancel_cleanup
     assert queue.cancelled_items == [("evaluations", ["r1"])]
+
+    # 4. A resumed evaluation is never cancelled by a stale pending cleanup entry.
+    by_id["active-auto"] = make_eval("active-auto", 2.0, state="running")
+    evaluations._pending_cancel_cleanup[("s", "model")] = {"active-auto"}
+    cancelled_calls: list[str] = []
+    monkeypatch.setattr(evaluations, "cancel", lambda scenario, eval_id: cancelled_calls.append(eval_id))
+    evaluations._retry_cancel_cleanup("s", "active-auto")
+    assert cancelled_calls == []
+
+    # 5. Prune/supersede failures after accept() still return the accepted evaluation.
+    supersede = False
+    monkeypatch.setattr(
+        evaluations, "_prune_automatic_evaluations", lambda s, c: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    assert evaluations.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3")) is next_eval
+    supersede = True
+    monkeypatch.setattr(
+        evaluations, "_supersede_older_automatic", lambda s, a: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    assert evaluations.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3")) is next_eval
