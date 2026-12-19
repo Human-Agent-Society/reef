@@ -160,3 +160,5 @@ def test_artifact_copy_request_normalizes_duplicates_and_http_admission_key() ->
     assert status_full == 200
     assert captured[-1][3] == artifact_copy_key("scen")
     assert artifact_copy_key("scen", ("a", "b,c")) != artifact_copy_key("scen", ("a,b", "c"))
+    multi_digest = artifact_copy_key("scen", ("a", "b")).rsplit(":", 1)[-1]
+    assert artifact_copy_key("scen", ("a", "b")) != artifact_copy_key("scen", (multi_digest,))

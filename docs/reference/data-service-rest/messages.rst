@@ -556,8 +556,9 @@ older evaluations still let the evaluation worker request its own candidate.
 subject. ``artifact_copy`` takes a JSON object: the canonical full-pass
 submission form is ``{}`` (``{"artifact_ids": null}`` is accepted only when
 parsing stored messages and rejected by ``submit_task()``), and a non-empty
-``artifact_ids`` list of non-empty strings copies only those artifacts.
-``data_import`` and ``data_export`` instead
+``artifact_ids`` list of unique non-empty strings copies only those artifacts
+(duplicates are rejected by ``submit_task()``). ``data_import`` and
+``data_export`` instead
 store the owner in that envelope field. Keep this existing exception explicit.
 An import requires ``owner``, ``uri`` and ``metadata.kind`` equal to ``task`` or
 ``trajectory``. Its ``ItemCount`` result and progress count stored items.

@@ -74,9 +74,9 @@ def artifact_copy_key(scenario: str, artifact_ids: Sequence[str] | None = None) 
         return f"{ARTIFACT_COPY_KIND}:{scenario}"
     unique = tuple(dict.fromkeys(artifact_ids))
     if len(unique) == 1:
-        return f"{ARTIFACT_COPY_KIND}:{scenario}:{unique[0]}"
+        return f"{ARTIFACT_COPY_KIND}:{scenario}:id:{unique[0]}"
     digest = hashlib.sha256(json.dumps(sorted(unique), separators=(",", ":")).encode()).hexdigest()[:16]
-    return f"{ARTIFACT_COPY_KIND}:{scenario}:{digest}"
+    return f"{ARTIFACT_COPY_KIND}:{scenario}:set:{digest}"
 
 
 def request_artifact_copy(queue: WorkQueue, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> WorkItem:
