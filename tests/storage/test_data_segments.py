@@ -11,6 +11,7 @@ from tests.support.conversations import conversation
 
 from reef.config.settings import ServiceSettings
 from reef.deploy.server.startup import build_dispatcher
+from reef.storage.data import segments as segments_module
 from reef.storage.data.items import NewItem
 from reef.storage.data.segments import (
     LocalSegmentStore,
@@ -504,3 +505,21 @@ def test_cleanup_waits_for_a_postgres_reader_of_a_replaced_segment(postgres_conf
         assert reader.result(timeout=10).content == a.content
         assert cleanup.result(timeout=10) == 1
         assert store.read("acme", "t").content == b.content
+
+
+def test_a_local_directory_delete_that_fails_raises_and_a_missing_one_does_not(tmp_path, monkeypatch):
+    """A failed delete keeps the use record of the job directory, so a later cleanup tries again."""
+    store = LocalSegmentStore(tmp_path)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "job.json").write_text("{}")
+    store.write_directory("job-data/k", source)
+    store.delete_directory("job-data/missing")
+
+    def fail(path, *args, **kwargs):
+        raise PermissionError(f"cannot remove {path}")
+
+    monkeypatch.setattr(segments_module.shutil, "rmtree", fail)
+    with pytest.raises(PermissionError):
+        store.delete_directory("job-data/k")
+    assert store.read_directory_uri("job-data/k") is not None

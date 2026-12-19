@@ -265,7 +265,12 @@ class LocalSegmentStore(SegmentStore):
         return path
 
     def delete_directory(self, key: str) -> None:
-        shutil.rmtree(self.directory_path(key), ignore_errors=True)
+        # A missing directory is not an error. Another failure raises, so a caller that deletes the directory's
+        # record in the same transaction keeps the record, and a later cleanup tries again.
+        try:
+            shutil.rmtree(self.directory_path(key))
+        except FileNotFoundError:
+            return
 
 
 __all__ = [
