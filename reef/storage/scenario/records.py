@@ -166,6 +166,10 @@ class RecordStore(ABC):
     def count(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> int:
         """Count training-visible records by optional type and append sequence."""
 
+    def has_records(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> bool:
+        """Return whether at least one training-visible record matches the optional type and append sequence."""
+        return self.count(scenario, request_type=request_type, after_sequence=after_sequence) > 0
+
     @abstractmethod
     def last_sequence(self, scenario: str) -> int:
         """The append sequence of the newest training-visible record of ``scenario``; 0 when it has none."""

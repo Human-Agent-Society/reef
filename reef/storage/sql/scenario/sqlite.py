@@ -39,7 +39,7 @@ from reef.storage.sql.scenario.evaluations import (
     evaluation_stop_reason_table,
     evaluation_table,
 )
-from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_table
+from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
 from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
 from reef.storage.sql.setup import enable_wal
 from reef.storage.sql.tables import ScopedTable
@@ -57,6 +57,7 @@ _SCENARIO_SETTING = Table(
 )
 TASK_TABLES = task_tables(_METADATA)
 STAGE_RECORD_TABLE = ScopedTable(stage_record_table(_METADATA))
+STAGE_RECORD_LOG_TABLE = ScopedTable(stage_record_log_table(_METADATA))
 EVALUATION_TABLE = ScopedTable(evaluation_table(_METADATA))
 EVALUATION_START_TABLE = ScopedTable(evaluation_start_table(_METADATA))
 EVALUATION_DIGEST_TABLE = evaluation_digest_table(_METADATA)
@@ -184,7 +185,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
 
     def training_state(self) -> SQLTrainingState:
         """Open the training state of the scenario in this database."""
-        return SQLTrainingState(self, COMMIT_TABLE, STAGE_RECORD_TABLE)
+        return SQLTrainingState(self, COMMIT_TABLE, STAGE_RECORD_TABLE, STAGE_RECORD_LOG_TABLE)
 
     def evaluation_store(self) -> SQLEvaluationStore:
         """Open the artifact evaluations in this database."""

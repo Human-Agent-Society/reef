@@ -352,6 +352,7 @@ class Trainer:
         self._used_sequence = 0
         self._used_read = 0
         self.consumed_record_ids: set[str] = set()
+        self._consumed_record_sequence: int = 0
         self.skipped_record_ids: set[str] = set()
         #: The record IDs that a commit of this trainer named; the next commit names the other consumed records.
         self.committed_record_ids: set[str] = set()
@@ -612,7 +613,7 @@ class Trainer:
                 return True
             if self._pipeline.has_unread_samples():
                 return True
-            if self._records.count(self.scenario, after_sequence=self._data_sequence) > 0:
+            if self._records.has_records(self.scenario, after_sequence=self._data_sequence):
                 return True
             samples = self._pipeline.store.store
             used = used_records(
@@ -700,7 +701,10 @@ class Trainer:
             self.read_job_end(JobLoopState.from_dict(self._state))
             # Another samples process can have stored the samples of later records since this trainer loaded;
             # the records that stored samples consumed never form a record set again.
-            self.consumed_record_ids.update(self._pipeline.store.consumed_record_ids())
+            newly_consumed, self._consumed_record_sequence = self._pipeline.store.consumed_record_ids_after(
+                after_sequence=self._consumed_record_sequence
+            )
+            self.consumed_record_ids.update(newly_consumed)
             before_records = self._data_offset + self._used_read
             before_samples = self._pipeline.stored_sample_count
 
