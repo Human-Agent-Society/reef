@@ -41,7 +41,6 @@ from reef.execution.workers import (
 )
 from reef.storage.coordination.store import instance_id
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue
-from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 
@@ -67,7 +66,6 @@ __all__ = [
     "ItemHandedBackError",
     "JobPayload",
     "JobRequestSummary",
-    "MemoryDataStore",
     "Message",
     "NewWork",
     "PostgresDataStore",

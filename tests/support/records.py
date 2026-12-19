@@ -7,9 +7,10 @@ open the record items of one scenario in a data store.
 from __future__ import annotations
 
 from reef.core import AgentRecord, RequestType
-from reef.storage.data.store import DataStore, MemoryDataStore
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import ItemRecordStore
+from reef.storage.sql.data.store import SQLiteDataStore
 
 
 def item_records(data: DataStore, scenario: str = "math", owner: str | None = None) -> ItemRecordStore:
@@ -19,8 +20,8 @@ def item_records(data: DataStore, scenario: str = "math", owner: str | None = No
 
 
 def memory_records(scenario: str = "math", owner: str | None = None) -> ItemRecordStore:
-    """The ``ItemRecordStore`` of ``scenario`` in a new ``MemoryDataStore``."""
-    return item_records(MemoryDataStore(LocalTaskFileStore(None)), scenario, owner)
+    """The ``ItemRecordStore`` of ``scenario`` in a new in-memory ``SQLiteDataStore``."""
+    return item_records(SQLiteDataStore(None, LocalTaskFileStore(None)), scenario, owner)
 
 
 def inference(record_id: str, *, scenario: str = "math", **payload: object) -> AgentRecord:

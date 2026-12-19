@@ -41,7 +41,7 @@ from reef.storage.data.items import (
 )
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.sets import ScenarioHold
-from reef.storage.data.store import MemoryDataStore, RecordLink
+from reef.storage.data.store import RecordLink
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFilesNotFoundError, files_digest
 from reef.storage.scenario.record_items import (
@@ -83,12 +83,10 @@ def trajectory(item_id: str, text: str = "hi", **metadata) -> NewItem:
     return NewItem(item_id, content, {"kind": "trajectory", **metadata})
 
 
-@pytest.fixture(params=["memory", "sqlite-memory", "sqlite", "postgres"])
+@pytest.fixture(params=["sqlite-memory", "sqlite", "postgres"])
 def store(request, tmp_path):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
-    if request.param == "memory":
-        opened = MemoryDataStore(task_files)
-    elif request.param == "sqlite-memory":
+    if request.param == "sqlite-memory":
         opened = SQLiteDataStore(None, task_files)
     elif request.param == "sqlite":
         opened = SQLiteDataStore(tmp_path / "data", task_files)
@@ -227,14 +225,6 @@ def test_trajectory_publication_preserves_the_previous_revision_on_interruption_
     assert ids() == ["a", "b"] and store.read("acme", "old") is None
     store.replace_trajectories("acme", iter(()), ["a", "b"])
     assert ids() == []
-
-
-def test_a_store_without_atomic_publication_keeps_its_existing_api(tmp_path):
-    with closing(LocalTaskFileStore(tmp_path)) as files, closing(MemoryDataStore(files)) as store:
-        store.create("acme", [trajectory("existing")])
-        with pytest.raises(NotImplementedError, match="atomic trajectory publication"):
-            store.replace_trajectories("acme", iter([trajectory("new")]), ["existing"])
-        assert [item.item_id for item in store.query("acme")] == ["existing"]
 
 
 def test_a_concurrent_unrelated_write_survives_trajectory_publication(open_durable_store):
@@ -1218,8 +1208,7 @@ def test_pruning_deletes_the_oldest_record_items_and_counts_the_loss(store):
     assert store.query("acme", kind="record") == () and store.query("globex") == ()
     assert [item.item_id for item in store.query("acme")] == ["t1"]
     assert store.record_loss("acme", "coding").record_count == 5
-    if not isinstance(store, MemoryDataStore):
-        assert node_counts(store)[0] == 0
+    assert node_counts(store)[0] == 0
 
 
 def test_the_store_lists_the_scenarios_with_record_items(store):
@@ -1513,8 +1502,8 @@ def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, d
     [
         ("unknown", "storage.data_store must be sqlite or postgres"),
         # Reef keeps the items in its own storage: no class takes its place.
-        ("reef.storage.data.store:MemoryDataStore", "storage.data_store must be sqlite or postgres"),
-        ({"module": "reef.storage.data.store:MemoryDataStore"}, "storage.data_store must be sqlite or postgres"),
+        ("reef.storage.sql.data.store:SQLiteDataStore", "storage.data_store must be sqlite or postgres"),
+        ({"module": "reef.storage.sql.data.store:SQLiteDataStore"}, "storage.data_store must be sqlite or postgres"),
         ("postgres", "needs storage.data_database_url, or record_backend: postgres"),
     ],
 )
@@ -1554,7 +1543,7 @@ def test_a_postgres_data_store_takes_its_own_database():
 
 def test_archiving_a_scenario_never_moves_an_owners_task_files(tmp_path):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
-    with closing(task_files), closing(MemoryDataStore(task_files)) as store:
+    with closing(task_files), closing(SQLiteDataStore(None, task_files)) as store:
         task = tmp_path / "fix-bug"
         task.mkdir()
         (task / "instruction.md").write_text("Fix the bug.\n")
@@ -1645,7 +1634,7 @@ def test_a_directory_published_before_an_error_remains_eligible_for_cleanup(stor
 
 def test_a_private_job_directory_ends_with_its_store_and_a_shared_one_survives(tmp_path):
     with closing(LocalTaskFileStore(tmp_path / "tasks")) as files:
-        memory = MemoryDataStore(files)
+        memory = SQLiteDataStore(None, files)
         private = memory.write_job_directory(JobData("empty")).path
         memory.close()
         memory.close()
@@ -1958,16 +1947,15 @@ def test_an_evaluation_call_links_only_within_its_attempt_and_is_no_scenarios_da
     }
     for call, item in (first, second, no_reply, error, retried):
         assert stored_evaluation_call(store.read("acme", item.item_id)) == call
-    if not isinstance(store, MemoryDataStore):
-        # The node of a continued call keeps only the messages after its parent's.
-        nodes, items = store.nodes_table, store.items_table
-        with store.transaction() as connection:
-            kept = connection.execute(
-                select(nodes.c.entries_json)
-                .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
-                .where(items.c.item_id == "coding/e1:0:0:1:1")
-            ).scalar_one()
-        assert len(json.loads(kept)) == entries[2] - entries[1]
+    # The node of a continued call keeps only the messages after its parent's.
+    nodes, items = store.nodes_table, store.items_table
+    with store.transaction() as connection:
+        kept = connection.execute(
+            select(nodes.c.entries_json)
+            .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
+            .where(items.c.item_id == "coding/e1:0:0:1:1")
+        ).scalar_one()
+    assert len(json.loads(kept)) == entries[2] - entries[1]
 
     found = store.query("acme", kind="record", origin="coding", group=("evaluation_id", "e1"), content=False)
     assert [item.item_id for item in found] == ids
@@ -1981,18 +1969,17 @@ def test_an_evaluation_call_links_only_within_its_attempt_and_is_no_scenarios_da
         store.update("acme", [ids[0]], {"scenarios": {"coding": "train"}})
     with pytest.raises(ValueError, match="never changes"):
         store.update("acme", [ids[0]], {"evaluation_id": "e2"})
-    if not isinstance(store, MemoryDataStore):
-        # The budget holds the bytes of the scenario's own calls and of their nodes, not of the evaluation calls.
-        items, nodes = store.items_table, store.nodes_table
-        own = items.c.item_id.in_(["coding/call-1", "coding/call-2"])
-        with store.transaction(read_only=True) as connection:
-            held = connection.execute(select(func.sum(func.length(items.c.content_json))).where(own)).scalar_one()
-            held += connection.execute(
-                select(func.sum(nodes.c.body_bytes))
-                .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
-                .where(own)
-            ).scalar_one()
-        assert store.prune_records(held) == 0
+    # The budget holds the bytes of the scenario's own calls and of their nodes, not of the evaluation calls.
+    items, nodes = store.items_table, store.nodes_table
+    own = items.c.item_id.in_(["coding/call-1", "coding/call-2"])
+    with store.transaction(read_only=True) as connection:
+        held = connection.execute(select(func.sum(func.length(items.c.content_json))).where(own)).scalar_one()
+        held += connection.execute(
+            select(func.sum(nodes.c.body_bytes))
+            .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
+            .where(own)
+        ).scalar_one()
+    assert store.prune_records(held) == 0
     # Pruning deletes and counts the scenario's own calls only; evaluation calls stay.
     assert store.prune_records(0) == 2
     assert store.record_loss("acme", "coding").record_count == 2

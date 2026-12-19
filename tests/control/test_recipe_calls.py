@@ -17,6 +17,7 @@ from reef.control.recipe.interface import (
     RequestTraining,
     StartEvaluation,
 )
+from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import PipelineStores
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.job_data import JobOutcome, TrajectorySample
@@ -92,7 +93,7 @@ def test_a_pipeline_keeps_the_evaluation_that_its_recipe_asks_for_and_gives_the_
 @pytest.mark.parametrize("trainer", ["", "a:b"])
 def test_a_job_end_identifies_only_the_receiving_trainers_own_recipe_call(trainer: str) -> None:
     pipeline = threshold_pipeline(PipelineContext("s"))
-    pipeline.use_stores(PipelineStores(samples=memory_samples("s").for_trainer(trainer)))
+    pipeline.use_stores(PipelineStores(samples=memory_samples("s", memory_data_store()).for_trainer(trainer)))
     pipeline.use_recipe_calls(RecipeCalls())
     recipe = EvaluatingRecipe(pipeline.recipe)
     pipeline.recipe = recipe

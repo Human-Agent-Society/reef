@@ -29,6 +29,7 @@ from reef.control.scenario.registry import CommitFollower, InstanceState, Scenar
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
+from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import RECIPE_STATE_STORE_NAME
 from reef.control.trainers.procedure import ProcedureTransitions, read_receipt
 from reef.control.training_errors import TrainingErrors
@@ -64,9 +65,8 @@ from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.artifact_items import request_artifact_copy
 from reef.storage.data.metadata import check_owner
-from reef.storage.data.store import DataStore, MemoryDataStore
+from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
-from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.records import RecordAccess, RecordRetention
 from reef.storage.scenario.samples import ListedSample, StoredSample
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
@@ -192,7 +192,7 @@ class Dispatcher(
         embedded dispatcher, gives it ``reef.storage.sql.coordination.store.memory_coordination()``.
 
         The data store keeps the data directory of each training job (``reef.storage.data.job_data``): control writes
-        it, and the training service opens it. Without a data store, a ``MemoryDataStore`` keeps them.
+        it, and the training service opens it. Without a data store, ``memory_data_store`` keeps them.
         The constructor starts the workers; ``close`` stops them first and closes the store last. Control deletes
         the work items that ended more than ``work_retention_seconds`` ago, and cleans up the deleted scenarios
         (``EndedWorkSweeper``).
@@ -235,9 +235,7 @@ class Dispatcher(
         #: The store of the job data directories of the training jobs.
         live = LiveObjects() if live is None else live
         data_store = live.data_store
-        self.job_directory_store: DataStore = (
-            MemoryDataStore(LocalTaskFileStore()) if data_store is None else data_store
-        )
+        self.job_directory_store: DataStore = memory_data_store() if data_store is None else data_store
         #: The components that the process built. Its training workers run their jobs and close them; a process
         #: that runs no training service should hold none, and the dispatcher closes those that it holds.
         self.job_components = live.job_components()
@@ -1384,11 +1382,11 @@ class Dispatcher(
                 scenario.close()
             except BaseException as exc:
                 errors.append(exc)
-        if self.data_store is not None:
-            try:
-                self.data_store.close()
-            except BaseException as exc:
-                errors.append(exc)
+        # The store of the job data directories is the data store, or one that the dispatcher made without one.
+        try:
+            self.job_directory_store.close()
+        except BaseException as exc:
+            errors.append(exc)
         try:
             self.storage.close()
         except BaseException as exc:

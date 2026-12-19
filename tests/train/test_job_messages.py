@@ -12,8 +12,8 @@ from reef.core.work import jobs
 from reef.core.work import training as queues
 from reef.observability.base import ExperimentRun
 from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob, job_id_for
 from reef.train.service.messages import (
     ArchiveCheckPayload,
@@ -100,13 +100,13 @@ def test_each_message_writes_the_json_of_before_and_reads_it_back(old: dict, mes
 
 @pytest.mark.unit
 def test_a_job_payload_gives_back_the_training_job_with_its_data_opened() -> None:
-    store = MemoryDataStore(LocalTaskFileStore())
+    store = SQLiteDataStore(None, LocalTaskFileStore())
     payload = jobs.JobPayload.from_json(old_job_payload(JOB, SUMMARY))
-    assert not store.job_directory_uses
+    assert store.job_directories_unused_since(float("inf")) == ()
     bound = payload.training_job("j1", "s", store)
     assert bound == JOB
     assert bound.data.reader is store
-    assert set(store.job_directory_uses) == {JOB.data.key}
+    assert store.job_directories_unused_since(float("inf")) == (JOB.data.key,)
     assert (payload.sample_count, payload.sample_kind) == (0, None)
 
 

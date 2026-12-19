@@ -29,7 +29,9 @@ from reef.evaluation.harness import History
 from reef.harness.adapters import get_adapter
 from reef.harness.tree import HarnessTree, render_tree
 from reef.inference.http import InferenceProxyRuntime
+from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.store import open_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
 from reef.train.harness_backend.methods.meta_harness import MetaHarness
@@ -104,28 +106,34 @@ def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[HarnessEv
 
 
 def open_campaign(recipe: HarnessEvolutionRecipe, live: LiveObjects, directory: Path) -> Dispatcher:
-    """Use persistent artifacts and SQLite records so a new process can resume.
+    """Use persistent artifacts, SQLite records and a SQLite data store, so a new process can resume.
 
     The recipe's seed is the root snapshot of a new scenario, as the service makes it, so the search starts there.
 
     ``search`` prepares and commits every step itself, so the dispatcher runs no training cycle of its own: a
     cycle would commit the same step a second time.
     """
-    return Dispatcher(
-        GitLFSRepositoryBackend.factory(
-            directory / "artifacts.git",
-            work_dir=directory / "artifact-work",
-            cache_dir=directory / "artifact-cache",
-        ),
-        live=live,
-        scenario_storage=SQLiteScenarioStorage(directory / "reef-data"),
-        hold_local_cycles=True,
-        # The jobs queue is on disk, so a restarted campaign finds the job of its step.
-        coordination=open_coordination(
-            "sqlite", agent_record_dir=str(directory / "reef-data"), record_database_url=None
-        ),
-        recipes=FixedRecipe(recipe),
-    )
+    # The data store keeps the jobs' data directories on disk too, so a restarted campaign reads the job's data.
+    data_store = SQLiteDataStore(directory / "reef-data", LocalTaskFileStore(directory / "task-files"))
+    try:
+        return Dispatcher(
+            GitLFSRepositoryBackend.factory(
+                directory / "artifacts.git",
+                work_dir=directory / "artifact-work",
+                cache_dir=directory / "artifact-cache",
+            ),
+            live=dataclasses.replace(live, data_store=data_store),
+            scenario_storage=SQLiteScenarioStorage(directory / "reef-data"),
+            hold_local_cycles=True,
+            # The jobs queue is on disk, so a restarted campaign finds the job of its step.
+            coordination=open_coordination(
+                "sqlite", agent_record_dir=str(directory / "reef-data"), record_database_url=None
+            ),
+            recipes=FixedRecipe(recipe),
+        )
+    except BaseException:
+        data_store.close()
+        raise
 
 
 def steps_done(scenario: Scenario) -> int:

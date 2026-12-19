@@ -38,7 +38,7 @@ from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import ITEM_KINDS, DeletedItem, ItemKind, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import check_item_id, check_owner, check_scenarios, created_metadata, patched_metadata
-from reef.storage.data.queries import MAX_QUERY_LIMIT, check_sets
+from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.sets import SetNotFoundError, StoredSet, held_sets
 from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS, DataStore
 from reef.storage.data.sync import ScenarioUses, request_data_sync
@@ -509,14 +509,8 @@ def set_listing(
     set. A caller that gives both gets each set once. A caller that gives only ``next`` misses each other set that
     begins with the same item as the last set of the page.
     """
-    # Check here too, so that a store with an older ``sets`` refuses a bad request as a store of Reef does.
-    check_sets(owner, kind, scenario, before, before_name, limit)
     store = data.require_store()
-    if before_name is None:
-        # A store that overrides ``sets`` without ``before_name`` still serves each listing that does not use it.
-        found = store.sets(owner, kind, scenario=scenario, before=before, limit=limit)
-    else:
-        found = store.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
+    found = store.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
     names = [group.value for group in found if group.value is not None]
     stored = {each.name: each for each in store.stored_sets(owner, kind, names=names)} if names else {}
     no_object: dict[str, Any] = {"source_key": None, "attributes": None, "created_at": None}

@@ -28,8 +28,8 @@ from typing import Any, cast
 from reef.core.job_data import SAMPLE_KINDS, Sample, SampleKind, TaskSample, TrajectorySample
 from reef.storage.data.items import ItemConflictError, ItemUse, NewItem, StoredItem
 from reef.storage.data.queries import MAX_QUERY_LIMIT
-from reef.storage.data.store import DataStore, MemoryDataStore
-from reef.storage.data.tasks import LocalTaskFileStore, SplitName, TaskFileStore
+from reef.storage.data.store import DataStore
+from reef.storage.data.tasks import SplitName
 
 #: Marks the ID of a consumed sample in a commit, so that it cannot be a record ID.
 CONSUMED_SAMPLE_PREFIX = "sample:"
@@ -431,12 +431,10 @@ class SampleStore(SampleListing):
         return tuple(found)
 
 
-def memory_samples(scenario: str, task_files: TaskFileStore | None = None) -> SampleStore:
-    """The sample store of ``scenario`` in process memory, for a trainer without a scenario session: a new data store
-    whose owner is the scenario, and a training state in memory. The store keeps its task files in ``task_files``;
-    ``None`` gives a temporary directory. A trainer that trains passes the task file store of its job loop's data
-    store, so that the store that writes a job's data holds the files of the job's tasks."""
-    store = MemoryDataStore(LocalTaskFileStore() if task_files is None else task_files)
+def memory_samples(scenario: str, store: DataStore) -> SampleStore:
+    """The sample store of ``scenario`` for a trainer without a scenario session: the samples go to ``store``, a data
+    store of this process (``reef.control.trainers.memory_store.memory_data_store``), with the scenario as their
+    owner, and the training state stays in memory."""
     return SampleStore(store, scenario, scenario, MemoryTrainingState())
 
 

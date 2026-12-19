@@ -9,9 +9,9 @@ from reef_client.serve import CapturedTurn
 
 from reef.core.trajectory.index import RecordLink
 from reef.harness.run_calls import CallWriters, RunCalls
-from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import RunCallStore
+from reef.storage.sql.data.store import SQLiteDataStore
 
 
 def turn(messages: list[dict[str, str]], reply: str, *, status: int = 200) -> CapturedTurn:
@@ -26,7 +26,7 @@ def turn(messages: list[dict[str, str]], reply: str, *, status: int = 200) -> Ca
 
 
 def test_each_captured_call_becomes_a_record_item_of_its_session(tmp_path):
-    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     first = [{"role": "user", "content": "hi"}]
     second = [*first, {"role": "assistant", "content": "hello"}, {"role": "user", "content": "go on"}]
     calls = RunCalls(
@@ -86,7 +86,7 @@ def test_each_captured_call_becomes_a_record_item_of_its_session(tmp_path):
 
 
 def test_a_call_that_the_store_refuses_does_not_stop_the_session(tmp_path, caplog):
-    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     calls = RunCalls(RunCallStore(store, "acme", "coding", "generation", "r:1", "s1"))
     calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
     calls.close()
@@ -95,7 +95,7 @@ def test_a_call_that_the_store_refuses_does_not_stop_the_session(tmp_path, caplo
 
 
 def test_a_call_after_the_end_of_a_generation_goes_to_the_current_one(tmp_path):
-    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     session = RunCallStore(store, "acme", "coding", "generation", "r1", "s1")
     calls = RunCalls(session)
     ended = session.generation

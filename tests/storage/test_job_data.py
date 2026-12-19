@@ -23,8 +23,8 @@ from reef.storage.data.job_data import (
     write_job_data,
     write_job_data_batches,
 )
-from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskStoreError
+from reef.storage.sql.data.store import SQLiteDataStore
 
 
 def task_dir(root, name, text="exit 0"):
@@ -102,7 +102,7 @@ def test_the_key_names_the_samples_and_the_digest_of_each_task_without_a_read_of
 
 def test_the_data_store_gives_each_task_of_a_job_its_directory_from_the_task_file_store(tmp_path):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
-    store = MemoryDataStore(task_files)
+    store = SQLiteDataStore(None, task_files)
     task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
     other = stored_task(task_files, "one", task_dir(tmp_path / "b", "sub"))
     first = store.write_job_directory(JobData("s:data:1", (task, other)))
@@ -135,7 +135,7 @@ def test_a_job_data_reference_copies_nothing_until_a_component_reads_it(tmp_path
             return super().path(partition, digest)
 
     task_files = CountingTaskFiles(tmp_path / "task-files")
-    store = MemoryDataStore(task_files)
+    store = SQLiteDataStore(None, task_files)
     opened_uris = []
     open_directory = store.job_directories.open_directory
     monkeypatch.setattr(
@@ -165,7 +165,7 @@ def trajectories(count):
 
 def test_parallel_batches_give_the_directory_of_the_samples_whatever_order_their_reads_end_in(tmp_path):
     samples = trajectories(5)
-    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks"))
+    store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks"))
     # Batch 0 reads only after batches 1 and 2 ended their reads, so the reads overlap and batch 0 ends last.
     batches = FixedBatches((samples[:2], samples[2:3], samples[3:]), waits={0: (1, 2)})
     written = store.write_job_directory_batches("s:data:1", batches, workers=3)
@@ -188,7 +188,7 @@ def test_a_batch_that_fails_writes_no_directory(tmp_path):
         write_job_data_batches(batches, tmp_path / "job-data", workers=2)
     assert list(tmp_path.iterdir()) == [], "no directory and no staged copy"
 
-    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks"))
+    store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks"))
     with pytest.raises(OSError, match="batch 1 cannot be read"):
         store.write_job_directory_batches("s:data:1", batches, workers=2)
     assert not (store.job_directories.directory / "directories").exists(), "the segment store holds no directory"
@@ -197,7 +197,7 @@ def test_a_batch_that_fails_writes_no_directory(tmp_path):
 def test_batches_of_trajectories_and_tasks_are_refused(tmp_path):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
-    store = MemoryDataStore(task_files)
+    store = SQLiteDataStore(None, task_files)
     with pytest.raises(ValueError, match="both trajectories and tasks"):
         store.write_job_directory_batches("s:data:1", FixedBatches((trajectories(1), (task,))), workers=2)
 

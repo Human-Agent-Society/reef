@@ -20,9 +20,9 @@ from reef.core.trajectory.atif import CONVERSATION_FIELDS
 from reef.evaluation.service.messages import EVALUATION_ROLLOUT_KIND, EvaluationRollout
 from reef.evaluation.service.worker import EVALUATIONS_QUEUE
 from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data.store import MemoryDataStore
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import evaluation_call_item
+from reef.storage.sql.data.store import SQLiteDataStore
 
 
 def chat_call(attempt: int, index: int, messages: list[dict[str, str]], reply: str, status: int = 200):
@@ -192,7 +192,7 @@ def test_an_attempt_is_stitched_with_one_call_at_a_time_and_can_leave_out_the_ra
     assert "records" not in lean["extra"]["reef"] and lean["extra"]["reef"]["reward"] == 1.0
 
 
-class CountedReads(MemoryDataStore):
+class CountedReads(SQLiteDataStore):
     """A memory data store that counts its reads of items."""
 
     reads = 0
@@ -222,7 +222,7 @@ def test_stored_calls_are_read_in_batches_and_stitched_like_calls_in_memory() ->
         name = ("Ann", "Ben")[index % 2]
         calls.append(chat_call(1, index, list(roles[name]), f"{name} {index}"))
         roles[name] += [{"role": "assistant", "content": f"{name} {index}"}, {"role": "user", "content": "go on"}]
-    store = CountedReads(LocalTaskFileStore())
+    store = CountedReads(None, LocalTaskFileStore())
     stored = store.create("o", [evaluation_call_item("s", "a1", "e1", call) for call in calls])
     store.reads = 0
     read = attempt_trajectories("s", "e1", item, StoredCalls(store, "o", stored), include_records=False)
