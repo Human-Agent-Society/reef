@@ -1,0 +1,118 @@
+"""Unit tests for AsyncRolloutScheduler separate limits, shared HTTP session, and drain."""
+
+from __future__ import annotations
+
+import asyncio
+
+import aiohttp
+import pytest
+
+from reef.execution.scheduler import AsyncRolloutScheduler
+
+
+def test_scheduler_validates_limits_and_timeout() -> None:
+    for bad in (0, -1, True, False, 1.5):
+        with pytest.raises(ValueError):
+            AsyncRolloutScheduler(max_sandboxes=bad, max_model_calls=1)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=bad)  # type: ignore[arg-type]
+    for bad_timeout in (0.0, -1.0, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1, request_timeout_seconds=bad_timeout)  # type: ignore[arg-type]
+
+
+def test_separate_sandbox_and_model_call_limits_and_shared_session() -> None:
+    async def run() -> None:
+        max_sbx_seen = 0
+        max_model_seen = 0
+        current_sbx = 0
+        current_model = 0
+        sessions: list[aiohttp.ClientSession] = []
+        sandboxes_filled = asyncio.Event()
+        release_sandboxes = asyncio.Event()
+
+        async with AsyncRolloutScheduler(max_sandboxes=2, max_model_calls=4) as scheduler:
+            assert scheduler.stats().completed == 0
+
+            async def sandbox_job() -> int:
+                nonlocal current_sbx, max_sbx_seen
+                current_sbx += 1
+                max_sbx_seen = max(max_sbx_seen, current_sbx)
+                if current_sbx == 2:
+                    sandboxes_filled.set()
+                try:
+                    await release_sandboxes.wait()
+                    return 1
+                finally:
+                    current_sbx -= 1
+
+            async def model_job(session: aiohttp.ClientSession) -> int:
+                nonlocal current_model, max_model_seen
+                sessions.append(session)
+                current_model += 1
+                max_model_seen = max(max_model_seen, current_model)
+                try:
+                    await asyncio.sleep(0.03)
+                    return 2
+                finally:
+                    current_model -= 1
+
+            sbx_tasks = [scheduler.submit(scheduler.run_sandbox(sandbox_job)) for _ in range(3)]
+            await sandboxes_filled.wait()
+            # All 4 model calls run concurrently even while sandbox slots are saturated.
+            model_results = await asyncio.gather(*(scheduler.run_model_call(model_job) for _ in range(4)))
+            assert model_results == [2, 2, 2, 2]
+            assert max_model_seen == 4
+            assert max_sbx_seen == 2
+            assert len({id(s) for s in sessions}) == 1
+            assert not sessions[0].closed
+
+            release_sandboxes.set()
+            assert await asyncio.gather(*sbx_tasks) == [1, 1, 1]
+            stats = scheduler.stats()
+            assert stats.completed == 7
+            assert stats.failed == 0
+            assert stats.cancelled == 0
+            assert stats.active_sandboxes == 0
+            assert stats.active_model_calls == 0
+
+        assert sessions[0].closed
+
+    asyncio.run(run())
+
+
+def test_drain_refuses_new_work_finishes_in_grace_and_cancels_stragglers() -> None:
+    async def run() -> None:
+        scheduler = AsyncRolloutScheduler(max_sandboxes=2, max_model_calls=2)
+        await scheduler.open()
+
+        async def fast() -> str:
+            await asyncio.sleep(0.02)
+            return "ok"
+
+        t_fast = scheduler.submit_sandbox(fast)
+        assert await scheduler.drain(1.0) is True
+        assert t_fast.result() == "ok"
+        assert scheduler.draining is True
+        with pytest.raises(RuntimeError, match="draining"):
+            await scheduler.run_sandbox(fast)
+        with pytest.raises(RuntimeError, match="draining"):
+            scheduler.submit(fast())
+
+        # Straggler beyond grace_seconds is cancelled and reported cleanly.
+        scheduler2 = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+        with pytest.raises(ValueError):
+            await scheduler2.drain(-0.5)
+        with pytest.raises(ValueError):
+            await scheduler2.drain(True)  # type: ignore[arg-type]
+
+        async def slow() -> None:
+            await asyncio.sleep(10.0)
+
+        t_slow = scheduler2.submit(scheduler2.run_sandbox(slow))
+        await asyncio.sleep(0.01)
+        assert await scheduler2.drain(0.05) is False
+        assert t_slow.cancelled()
+        assert scheduler2.stats().cancelled == 1
+
+    asyncio.run(run())

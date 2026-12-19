@@ -1,0 +1,225 @@
+"""Shared async rollout scheduler with separate sandbox and model-call limits and one HTTP session."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass
+from typing import Any, TypeVar
+
+import aiohttp
+
+T = TypeVar("T")
+
+
+def _require_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _require_non_negative_finite(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return float(value)
+
+
+def _require_positive_finite(value: object, name: str) -> float:
+    number = _require_non_negative_finite(value, name)
+    if number <= 0:
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    return number
+
+
+@dataclass(frozen=True)
+class SchedulerStats:
+    """Snapshot of scheduler concurrency and terminal task counts."""
+
+    active_sandboxes: int
+    active_model_calls: int
+    queued_sandboxes: int
+    queued_model_calls: int
+    completed: int
+    failed: int
+    cancelled: int
+
+
+class AsyncRolloutScheduler:
+    """Run sandbox operations and model calls on one event loop with independent limits.
+
+    Sandbox slots and model-call slots use separate semaphores so slow sandboxes never starve model calls and
+    model-call backpressure never blocks sandbox cleanup. All model calls share one ``aiohttp.ClientSession`` pool.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_sandboxes: int,
+        max_model_calls: int,
+        request_timeout_seconds: float = 60.0,
+    ) -> None:
+        self.max_sandboxes = _require_positive_int(max_sandboxes, "max_sandboxes")
+        self.max_model_calls = _require_positive_int(max_model_calls, "max_model_calls")
+        self.request_timeout_seconds = _require_positive_finite(request_timeout_seconds, "request_timeout_seconds")
+        self._sandbox_semaphore = asyncio.Semaphore(self.max_sandboxes)
+        self._model_call_semaphore = asyncio.Semaphore(self.max_model_calls)
+        self._session: aiohttp.ClientSession | None = None
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._draining = False
+        self._active_sandboxes = 0
+        self._active_model_calls = 0
+        self._queued_sandboxes = 0
+        self._queued_model_calls = 0
+        self._completed = 0
+        self._failed = 0
+        self._cancelled = 0
+
+    @property
+    def draining(self) -> bool:
+        """Whether the scheduler has stopped accepting new work."""
+        return self._draining
+
+    async def open(self) -> aiohttp.ClientSession:
+        """Create (or return) the shared ``aiohttp.ClientSession`` bounded by ``max_model_calls``."""
+        if self._session is None or self._session.closed:
+            connector = aiohttp.TCPConnector(limit=self.max_model_calls)
+            timeout = aiohttp.ClientTimeout(total=self.request_timeout_seconds)
+            self._session = aiohttp.ClientSession(connector=connector, timeout=timeout)
+        return self._session
+
+    async def close(self) -> None:
+        """Close the shared HTTP session if it is open."""
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    async def __aenter__(self) -> AsyncRolloutScheduler:
+        await self.open()
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.close()
+
+    def begin_drain(self) -> None:
+        """Stop accepting new work while allowing in-flight operations to finish."""
+        self._draining = True
+
+    def submit(self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+        """Schedule a tracked task on the current loop; refuse once draining."""
+        if self._draining:
+            coro.close()
+            raise RuntimeError("scheduler is draining")
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    def submit_sandbox(self, fn: Callable[[], Awaitable[T]]) -> asyncio.Task[T]:
+        """Admit and schedule one sandbox operation immediately; refuse once draining."""
+        if self._draining:
+            raise RuntimeError("scheduler is draining")
+        return self.submit(self._run_sandbox(fn))
+
+    def submit_model_call(self, fn: Callable[[aiohttp.ClientSession], Awaitable[T]]) -> asyncio.Task[T]:
+        """Admit and schedule one model call immediately; refuse once draining."""
+        if self._draining:
+            raise RuntimeError("scheduler is draining")
+        return self.submit(self._run_model_call(fn))
+
+    async def run_sandbox(self, fn: Callable[[], Awaitable[T]]) -> T:
+        """Run one sandbox operation under ``max_sandboxes`` without consuming a model-call slot."""
+        if self._draining:
+            raise RuntimeError("scheduler is draining")
+        return await self._run_sandbox(fn)
+
+    async def _run_sandbox(self, fn: Callable[[], Awaitable[T]]) -> T:
+        self._queued_sandboxes += 1
+        acquired = False
+        try:
+            async with self._sandbox_semaphore:
+                self._queued_sandboxes -= 1
+                acquired = True
+                self._active_sandboxes += 1
+                try:
+                    result = await fn()
+                except asyncio.CancelledError:
+                    self._cancelled += 1
+                    raise
+                except Exception:
+                    self._failed += 1
+                    raise
+                else:
+                    self._completed += 1
+                    return result
+                finally:
+                    self._active_sandboxes -= 1
+        finally:
+            if not acquired:
+                self._queued_sandboxes -= 1
+
+    async def run_model_call(self, fn: Callable[[aiohttp.ClientSession], Awaitable[T]]) -> T:
+        """Run one model call under ``max_model_calls`` using the shared ``aiohttp.ClientSession``."""
+        if self._draining:
+            raise RuntimeError("scheduler is draining")
+        return await self._run_model_call(fn)
+
+    async def _run_model_call(self, fn: Callable[[aiohttp.ClientSession], Awaitable[T]]) -> T:
+        session = await self.open()
+        self._queued_model_calls += 1
+        acquired = False
+        try:
+            async with self._model_call_semaphore:
+                self._queued_model_calls -= 1
+                acquired = True
+                self._active_model_calls += 1
+                try:
+                    result = await fn(session)
+                except asyncio.CancelledError:
+                    self._cancelled += 1
+                    raise
+                except Exception:
+                    self._failed += 1
+                    raise
+                else:
+                    self._completed += 1
+                    return result
+                finally:
+                    self._active_model_calls -= 1
+        finally:
+            if not acquired:
+                self._queued_model_calls -= 1
+
+    async def drain(self, grace_seconds: float) -> bool:
+        """Stop admissions, wait up to ``grace_seconds`` for tracked tasks, cancel stragglers, and close HTTP."""
+        grace = _require_non_negative_finite(grace_seconds, "grace_seconds")
+        self.begin_drain()
+        drained_cleanly = True
+        pending = list(self._tasks)
+        if pending:
+            done, still_pending = await asyncio.wait(pending, timeout=grace)
+            for task in done:
+                if not task.cancelled():
+                    task.exception()
+            if still_pending:
+                drained_cleanly = False
+                for task in still_pending:
+                    task.cancel()
+                await asyncio.gather(*still_pending, return_exceptions=True)
+        await self.close()
+        return drained_cleanly
+
+    def stats(self) -> SchedulerStats:
+        """Return a snapshot of current concurrency and outcome counters."""
+        return SchedulerStats(
+            active_sandboxes=self._active_sandboxes,
+            active_model_calls=self._active_model_calls,
+            queued_sandboxes=self._queued_sandboxes,
+            queued_model_calls=self._queued_model_calls,
+            completed=self._completed,
+            failed=self._failed,
+            cancelled=self._cancelled,
+        )
+
+
+__all__ = ["AsyncRolloutScheduler", "SchedulerStats"]
