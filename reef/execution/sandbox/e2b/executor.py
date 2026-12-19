@@ -217,7 +217,20 @@ class E2BExecutor(RemoteExecutor):
                 raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
         deadline = time.monotonic() + CREATE_CAPACITY_WAIT_S
         pause_s = CREATE_CAPACITY_FIRST_PAUSE_S
+        last_capacity_error: Exception | None = None
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                detail = last_capacity_error if last_capacity_error is not None else "retry budget exhausted"
+                raise ProgramLaunchError(
+                    f"the E2B sandbox did not start after waiting for capacity: {detail}"
+                ) from last_capacity_error
+            request_timeout = options.get("request_timeout")
+            if isinstance(request_timeout, (int, float)) and not isinstance(request_timeout, bool):
+                bounded_request_timeout = min(float(request_timeout), remaining)
+            else:
+                bounded_request_timeout = remaining
+            call_options = {**options, "request_timeout": bounded_request_timeout}
             try:
                 sandbox = e2b.Sandbox.create(
                     template=self.template,
@@ -225,12 +238,13 @@ class E2BExecutor(RemoteExecutor):
                     timeout=min(int(self.timeout_s + SANDBOX_MARGIN_S), SANDBOX_MAX_TIMEOUT_S),
                     api_key=self.api_key,
                     metadata=self.labels(),
-                    **options,
+                    **call_options,
                 )
                 break
             except Exception as exc:
                 if not _is_capacity_refusal(exc, e2b):
                     raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
+                last_capacity_error = exc
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ProgramLaunchError(
