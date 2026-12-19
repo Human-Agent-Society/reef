@@ -116,3 +116,109 @@ def test_drain_refuses_new_work_finishes_in_grace_and_cancels_stragglers() -> No
         assert scheduler2.stats().cancelled == 1
 
     asyncio.run(run())
+
+
+def test_submit_accepted_before_drain_still_runs_and_direct_calls_are_tracked() -> None:
+    async def run() -> None:
+        scheduler = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+        await scheduler.open()
+        ran: list[str] = []
+
+        async def sbx() -> str:
+            await asyncio.sleep(0.02)
+            ran.append("sbx")
+            return "sbx"
+
+        # Task accepted via submit(run_sandbox(...)) runs even though drain starts before it executes.
+        t_submitted = scheduler.submit(scheduler.run_sandbox(sbx))
+        assert await scheduler.drain(1.0) is True
+        assert ran == ["sbx"]
+        assert t_submitted.result() == "sbx"
+
+        # Direct run_model_call is tracked so drain waits for it before closing the session.
+        scheduler2 = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+        session = await scheduler2.open()
+        model_finished = asyncio.Event()
+
+        async def model(sess: aiohttp.ClientSession) -> bool:
+            await asyncio.sleep(0.03)
+            model_finished.set()
+            return sess.closed
+
+        direct_task = asyncio.create_task(scheduler2.run_model_call(model))
+        await asyncio.sleep(0.01)
+        assert await scheduler2.drain(1.0) is True
+        assert model_finished.is_set()
+        assert await direct_task is False
+        assert session.closed
+
+    asyncio.run(run())
+
+
+def test_queued_cancellation_is_counted_and_drain_bounds_cleanup_and_closes_on_cancel() -> None:
+    async def run() -> None:
+        scheduler = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        async def blocker() -> None:
+            started.set()
+            await release.wait()
+
+        async def queued_op() -> None:
+            raise AssertionError("should have been cancelled while queued")
+
+        t1 = scheduler.submit_sandbox(blocker)
+        await started.wait()
+        t2 = scheduler.submit_sandbox(queued_op)
+        await asyncio.sleep(0.01)
+        assert scheduler.stats().queued_sandboxes == 1
+        t2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t2
+        assert scheduler.stats().queued_sandboxes == 0
+        assert scheduler.stats().cancelled == 1
+        release.set()
+        await t1
+
+        # Cancelling drain() still closes the HTTP session.
+        scheduler2 = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+        session2 = await scheduler2.open()
+        stuck_release = asyncio.Event()
+
+        async def stuck() -> None:
+            await stuck_release.wait()
+
+        t_stuck = scheduler2.submit_sandbox(stuck)
+        drain_task = asyncio.create_task(scheduler2.drain(5.0))
+        await asyncio.sleep(0.01)
+        drain_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await drain_task
+        assert session2.closed
+        stuck_release.set()
+        await t_stuck
+
+        # Unresponsive cleanup after cancel exits within cancel_timeout_seconds and keeps task tracked.
+        scheduler3 = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+        cleanup_release = asyncio.Event()
+        cleanup_entered = asyncio.Event()
+
+        async def stubborn() -> None:
+            try:
+                await asyncio.sleep(10.0)
+            finally:
+                cleanup_entered.set()
+                await cleanup_release.wait()
+
+        t_stubborn = scheduler3.submit_sandbox(stubborn)
+        await asyncio.sleep(0.01)
+        assert await scheduler3.drain(0.02, cancel_timeout_seconds=0.05) is False
+        assert cleanup_entered.is_set()
+        assert t_stubborn in scheduler3._tasks
+        cleanup_release.set()
+        await asyncio.gather(t_stubborn, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert t_stubborn not in scheduler3._tasks
+
+    asyncio.run(run())

@@ -129,9 +129,12 @@ class AsyncRolloutScheduler:
 
     async def run_sandbox(self, fn: Callable[[], Awaitable[T]]) -> T:
         """Run one sandbox operation under ``max_sandboxes`` without consuming a model-call slot."""
+        current = asyncio.current_task()
+        if current in self._tasks:
+            return await self._run_sandbox(fn)
         if self._draining:
             raise RuntimeError("scheduler is draining")
-        return await self._run_sandbox(fn)
+        return await self.submit(self._run_sandbox(fn))
 
     async def _run_sandbox(self, fn: Callable[[], Awaitable[T]]) -> T:
         self._queued_sandboxes += 1
@@ -143,9 +146,6 @@ class AsyncRolloutScheduler:
                 self._active_sandboxes += 1
                 try:
                     result = await fn()
-                except asyncio.CancelledError:
-                    self._cancelled += 1
-                    raise
                 except Exception:
                     self._failed += 1
                     raise
@@ -154,15 +154,21 @@ class AsyncRolloutScheduler:
                     return result
                 finally:
                     self._active_sandboxes -= 1
+        except asyncio.CancelledError:
+            self._cancelled += 1
+            raise
         finally:
             if not acquired:
                 self._queued_sandboxes -= 1
 
     async def run_model_call(self, fn: Callable[[aiohttp.ClientSession], Awaitable[T]]) -> T:
         """Run one model call under ``max_model_calls`` using the shared ``aiohttp.ClientSession``."""
+        current = asyncio.current_task()
+        if current in self._tasks:
+            return await self._run_model_call(fn)
         if self._draining:
             raise RuntimeError("scheduler is draining")
-        return await self._run_model_call(fn)
+        return await self.submit(self._run_model_call(fn))
 
     async def _run_model_call(self, fn: Callable[[aiohttp.ClientSession], Awaitable[T]]) -> T:
         session = await self.open()
@@ -175,9 +181,6 @@ class AsyncRolloutScheduler:
                 self._active_model_calls += 1
                 try:
                     result = await fn(session)
-                except asyncio.CancelledError:
-                    self._cancelled += 1
-                    raise
                 except Exception:
                     self._failed += 1
                     raise
@@ -186,27 +189,43 @@ class AsyncRolloutScheduler:
                     return result
                 finally:
                     self._active_model_calls -= 1
+        except asyncio.CancelledError:
+            self._cancelled += 1
+            raise
         finally:
             if not acquired:
                 self._queued_model_calls -= 1
 
-    async def drain(self, grace_seconds: float) -> bool:
-        """Stop admissions, wait up to ``grace_seconds`` for tracked tasks, cancel stragglers, and close HTTP."""
+    async def drain(self, grace_seconds: float, *, cancel_timeout_seconds: float = 5.0) -> bool:
+        """Stop admissions, wait up to ``grace_seconds`` for tracked tasks, cancel stragglers, and close HTTP.
+
+        The cancellation cleanup wait is bounded by ``cancel_timeout_seconds``. Tasks that still do not exit
+        remain tracked in ``self._tasks`` until they finish. The HTTP session is closed even if ``drain`` is
+        cancelled.
+        """
         grace = _require_non_negative_finite(grace_seconds, "grace_seconds")
+        cancel_timeout = _require_non_negative_finite(cancel_timeout_seconds, "cancel_timeout_seconds")
         self.begin_drain()
         drained_cleanly = True
-        pending = list(self._tasks)
-        if pending:
-            done, still_pending = await asyncio.wait(pending, timeout=grace)
-            for task in done:
-                if not task.cancelled():
-                    task.exception()
-            if still_pending:
-                drained_cleanly = False
-                for task in still_pending:
-                    task.cancel()
-                await asyncio.gather(*still_pending, return_exceptions=True)
-        await self.close()
+        try:
+            pending = list(self._tasks)
+            if pending:
+                done, still_pending = await asyncio.wait(pending, timeout=grace)
+                for task in done:
+                    if not task.cancelled():
+                        task.exception()
+                if still_pending:
+                    drained_cleanly = False
+                    for task in still_pending:
+                        task.cancel()
+                    done_after_cancel, unfinished = await asyncio.wait(still_pending, timeout=cancel_timeout)
+                    for task in done_after_cancel:
+                        if not task.cancelled():
+                            task.exception()
+                    if unfinished:
+                        self._tasks.update(unfinished)
+        finally:
+            await self.close()
         return drained_cleanly
 
     def stats(self) -> SchedulerStats:
