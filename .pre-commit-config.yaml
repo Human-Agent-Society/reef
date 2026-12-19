@@ -35,6 +35,11 @@ repos:
         entry: python .github/scripts/check_python_statements.py
         language: system
         pass_filenames: false
+      - id: python-antipattern-policy
+        name: Check Reef source for unsafe extractall and blocking async time.sleep
+        entry: python .github/scripts/check_antipatterns.py
+        language: system
+        pass_filenames: false
       - id: readme-i18n
         name: Check README translation pairing
         entry: python .github/scripts/check_readme_i18n.py

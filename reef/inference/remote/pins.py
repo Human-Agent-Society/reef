@@ -163,9 +163,18 @@ class RequestPins:
 
     def release(self, task: asyncio.Task[Any]) -> None:
         """Release a relay after completion or quarantine, never as proof that a detached engine stopped."""
+        if task not in self.active:
+            return
         self.active.discard(task)
         if not self.active:
             self.idle.set()
+
+    def transfer(self, old: asyncio.Task[Any], new: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        """Move an active pin from ``old`` to ``new`` so explicit interrupts cancel ``new`` directly."""
+        self.active.discard(old)
+        self.active.add(new)
+        self.idle.clear()
+        return new
 
     async def interrupt(self) -> None:
         """Cancel client relays before engine retirement; cancellation alone does not restore a binding."""

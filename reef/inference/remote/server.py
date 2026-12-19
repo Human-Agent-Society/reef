@@ -222,6 +222,20 @@ class RemoteInferenceServer:
         **P, T
     ](self, group: EngineGroup, function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
         """Keep a blocking control operation of ``group`` inside its caller's lock even if the handler is cancelled."""
+        return await self._control_call(group, function, args, kwargs, mutates=True)
+
+    async def _control_call[
+        T
+    ](
+        self,
+        group: EngineGroup,
+        function: Callable[..., T],
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any],
+        *,
+        mutates: bool,
+    ) -> T:
+        """Run ``function(*args, **kwargs)`` in a worker thread, quarantining on cancel only when ``mutates`` is True."""
         task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
         cancelled = False
         while not task.done():
@@ -229,7 +243,7 @@ class RemoteInferenceServer:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
                 cancelled = True
-                if group.pins.enabled:
+                if mutates and group.pins.enabled:
                     group.pins.quarantine()
             except Exception:
                 break
@@ -455,7 +469,7 @@ class RemoteInferenceServer:
         group = self.control_group(request)
         self.check_owner(request, group)
         async with self.control_lock(request, group):
-            versions = await self.control_call(group, group.running_backend().runtime_load_ids)
+            versions = await self._control_call(group, group.running_backend().runtime_load_ids, (), {}, mutates=False)
         return web.json_response({"runtime_load_ids": [str(version) for version in versions]})
 
     async def initialize_version(self, request: web.Request) -> web.StreamResponse:
@@ -490,9 +504,12 @@ class RemoteInferenceServer:
         pins = group.pins
         async with self.control_lock(request, group):
             backend = group.running_backend()
+            resume = pins.enabled and pins.accepting
+            mutated = False
             try:
                 if pins.enabled:
                     if operation == "abort":
+                        mutated = True
                         await pins.interrupt()
                     elif operation in ("pause", "recover"):
                         await pins.drain()
@@ -503,10 +520,11 @@ class RemoteInferenceServer:
                             text="replace the engine stack to restore an uncertain binding"
                         )
                     if operation == "resume" and pins.layout == "full":
-                        versions = await self.control_call(group, backend.runtime_load_ids)
+                        versions = await self._control_call(group, backend.runtime_load_ids, (), {}, mutates=False)
                         if pins.full_load_id is None or set(versions) != {pins.full_load_id}:
                             raise web.HTTPServiceUnavailable(text="no verified full-weight binding to resume")
                 self.check_owner(request, group)
+                mutated = True
                 if pins.enabled and operation == "pause" and pins.uncertain:
                     # Recovery replaces the whole stack; pausing a dead engine again would prevent reaching it.
                     result = None
@@ -534,7 +552,10 @@ class RemoteInferenceServer:
                         pins.accepting = True
             except BaseException:
                 if pins.enabled:
-                    pins.quarantine()
+                    if mutated:
+                        pins.quarantine()
+                    elif resume and not pins.uncertain:
+                        pins.accepting = True
                 raise
         if operation == "recover":
             return web.json_response({"ok": True, "replaced": result})
@@ -563,8 +584,34 @@ class RemoteInferenceServer:
                 with archive.open("wb") as stream:
                     # Write in a thread: a multi-gigabyte upload must not stall the requests this component forwards.
                     async for chunk in request.content.iter_chunked(UPLOAD_CHUNK_BYTES):
-                        await asyncio.to_thread(stream.write, chunk)
-                await asyncio.to_thread(unpack_archive, archive, directory)
+                        write_task = asyncio.create_task(asyncio.to_thread(stream.write, chunk))
+                        write_cancelled = False
+                        while not write_task.done():
+                            try:
+                                await asyncio.shield(write_task)
+                            except asyncio.CancelledError:
+                                write_cancelled = True
+                            except Exception:
+                                break
+                        if write_cancelled:
+                            with suppress(Exception):
+                                write_task.result()
+                            raise asyncio.CancelledError
+                        write_task.result()
+                extract_task = asyncio.create_task(asyncio.to_thread(unpack_archive, archive, directory))
+                extract_cancelled = False
+                while not extract_task.done():
+                    try:
+                        await asyncio.shield(extract_task)
+                    except asyncio.CancelledError:
+                        extract_cancelled = True
+                    except Exception:
+                        break
+                if extract_cancelled:
+                    with suppress(Exception):
+                        extract_task.result()
+                    raise asyncio.CancelledError
+                extract_task.result()
             except BaseException:
                 shutil.rmtree(directory, ignore_errors=True)
                 raise
@@ -572,6 +619,19 @@ class RemoteInferenceServer:
                 archive.unlink(missing_ok=True)
         files = WeightFiles(directory, "full" if layout == "full" else "adapter")
         loaded = False
+        backend_loaded = False
+        adapter_recorded = False
+
+        def record_adapter() -> None:
+            nonlocal adapter_recorded
+            if adapter_name is None or adapter_recorded:
+                return
+            previous = group.adapters.get(adapter_name)
+            group.adapters[adapter_name] = directory
+            adapter_recorded = True
+            if previous is not None and previous != directory:
+                shutil.rmtree(previous, ignore_errors=True)
+
         try:
             async with self.control_lock(request, group):
                 backend = group.running_backend()
@@ -587,14 +647,14 @@ class RemoteInferenceServer:
                         pins.full_load_id = None
                     elif adapter_name in pins.adapters:
                         raise web.HTTPConflict(text="an adapter name is immutable; load a fresh name")
+
+                def run_load() -> None:
+                    nonlocal backend_loaded
+                    backend.load_weight_files(files, adapter_name=adapter_name, runtime_load_id=runtime_load_id)
+                    backend_loaded = True
+
                 try:
-                    await self.control_call(
-                        group,
-                        backend.load_weight_files,
-                        files,
-                        adapter_name=adapter_name,
-                        runtime_load_id=runtime_load_id,
-                    )
+                    await self.control_call(group, run_load)
                     self.check_owner(request, group)
                     if pins.enabled:
                         versions = await self.control_call(group, backend.runtime_load_ids)
@@ -612,14 +672,13 @@ class RemoteInferenceServer:
                         pins.quarantine()
                     raise
         finally:
+            if backend_loaded and not pins.enabled and adapter_name is not None:
+                loaded = True
+                record_adapter()
             # Engines read full weights once; an adapter's files stay until it is unloaded.
             if uploaded and (adapter_name is None or not loaded):
                 shutil.rmtree(directory, ignore_errors=True)
-        if adapter_name is not None:
-            previous = group.adapters.get(adapter_name)
-            group.adapters[adapter_name] = directory
-            if previous is not None:
-                shutil.rmtree(previous, ignore_errors=True)
+        record_adapter()
         return web.json_response({"ok": True})
 
     async def unload_adapter(self, request: web.Request) -> web.StreamResponse:
@@ -631,17 +690,26 @@ class RemoteInferenceServer:
         async with self.control_lock(request, group):
             backend = group.running_backend()
             resume = pins.enabled and pins.accepting
-            if pins.enabled:
-                await pins.drain()
-                self.check_owner(request, group)
-                if pins.uncertain:
-                    raise web.HTTPServiceUnavailable(text="recover uncertain engines before unloading adapters")
-                pins.adapters.discard(name)
+            mutated = False
+            backend_unloaded = False
+
+            def run_unload() -> None:
+                nonlocal backend_unloaded
+                backend.unload_adapter(name)
+                backend_unloaded = True
+
             try:
                 if pins.enabled:
+                    await pins.drain()
+                    self.check_owner(request, group)
+                    if pins.uncertain:
+                        raise web.HTTPServiceUnavailable(text="recover uncertain engines before unloading adapters")
+                    pins.adapters.discard(name)
+                    mutated = True
                     await self.control_call(group, backend.pause)
                 self.check_owner(request, group)
-                await self.control_call(group, backend.unload_adapter, name)
+                mutated = True
+                await self.control_call(group, run_unload)
                 self.check_owner(request, group)
                 if resume:
                     await self.control_call(group, backend.resume)
@@ -649,11 +717,16 @@ class RemoteInferenceServer:
                     pins.accepting = True
             except BaseException:
                 if pins.enabled:
-                    pins.quarantine()
+                    if mutated:
+                        pins.quarantine()
+                    elif resume and not pins.uncertain:
+                        pins.accepting = True
                 raise
-        directory = group.adapters.pop(name, None)
-        if directory is not None:
-            shutil.rmtree(directory, ignore_errors=True)
+            finally:
+                if backend_unloaded:
+                    directory = group.adapters.pop(name, None)
+                    if directory is not None:
+                        shutil.rmtree(directory, ignore_errors=True)
         return web.json_response({"ok": True})
 
     # -- Inference requests
@@ -691,59 +764,102 @@ class RemoteInferenceServer:
         }
         if pin is not None:
             headers["Accept-Encoding"] = "identity"
-        response: web.StreamResponse | None = None
-        captured = bytearray()
-        connected = True
-        try:
-            async with session.request(request.method, upstream_url + path_qs, headers=headers, data=body) as upstream:
-                response = web.StreamResponse(
-                    status=upstream.status,
-                    headers={
-                        name: value
-                        for name, value in upstream.headers.items()
-                        if name.lower() not in HOP_BY_HOP_HEADERS
-                    },
-                )
-                try:
+        if pin is None:
+            response: web.StreamResponse | None = None
+            try:
+                async with session.request(
+                    request.method, upstream_url + path_qs, headers=headers, data=body
+                ) as upstream:
+                    response = web.StreamResponse(
+                        status=upstream.status,
+                        headers={
+                            name: value
+                            for name, value in upstream.headers.items()
+                            if name.lower() not in HOP_BY_HOP_HEADERS
+                        },
+                    )
                     await response.prepare(request)
-                except ConnectionResetError:
-                    if pin is None:
-                        raise
-                    connected = False
-                async for chunk in upstream.content.iter_any():
-                    if pin is not None:
-                        captured.extend(chunk)
-                    if connected:
+                    async for chunk in upstream.content.iter_any():
+                        await response.write(chunk)
+                    await response.write_eof()
+                return response
+            except BaseException:
+                if response is not None and response.prepared and request.transport is not None:
+                    # A second HTTP response or a clean EOF would turn an upstream failure into apparent success.
+                    request.transport.abort()
+                raise
+
+        # Keep draining a pinned request in a shielded task so a client disconnect cannot drop completion proof.
+        client_gone = False
+        relay_pin = pin
+
+        async def relay_pinned() -> web.StreamResponse:
+            nonlocal client_gone
+            response: web.StreamResponse | None = None
+            captured = bytearray()
+            connected = True
+            try:
+                async with session.request(
+                    request.method, upstream_url + path_qs, headers=headers, data=body
+                ) as upstream:
+                    response = web.StreamResponse(
+                        status=upstream.status,
+                        headers={
+                            name: value
+                            for name, value in upstream.headers.items()
+                            if name.lower() not in HOP_BY_HOP_HEADERS
+                        },
+                    )
+                    if not client_gone:
                         try:
-                            await response.write(chunk)
+                            await response.prepare(request)
                         except ConnectionResetError:
-                            if pin is None:
-                                raise
-                            # The engine may still generate: retain its pin and drain the upstream response.
                             connected = False
-                if pin is not None and not 400 <= upstream.status < 500:
-                    if upstream.status >= 500:
-                        raise ValueError("the upstream failed without establishing whether generation stopped")
-                    if not generation_stopped(bytes(captured), upstream.headers.get("Content-Type", ""), self.engine):
-                        raise ValueError("the upstream ended without a verified native generation")
-                if connected:
-                    try:
-                        await response.write_eof()
-                    except ConnectionResetError:
+                    else:
+                        connected = False
+                    async for chunk in upstream.content.iter_any():
+                        captured.extend(chunk)
+                        if connected and not client_gone:
+                            try:
+                                await response.write(chunk)
+                            except ConnectionResetError:
+                                # The engine may still generate: retain its pin and drain the upstream response.
+                                connected = False
+                    if not 400 <= upstream.status < 500:
+                        if upstream.status >= 500:
+                            raise ValueError("the upstream failed without establishing whether generation stopped")
+                        if not generation_stopped(
+                            bytes(captured), upstream.headers.get("Content-Type", ""), self.engine
+                        ):
+                            raise ValueError("the upstream ended without a verified native generation")
+                    if connected and not client_gone:
                         # Completion was verified above; losing the client now cannot invalidate the weights.
-                        if pin is None:
-                            raise
-            return response
-        except BaseException:
-            if pin is not None:
+                        with suppress(ConnectionResetError):
+                            await response.write_eof()
+                return response
+            except BaseException:
                 pins.quarantine()
-            if response is not None and response.prepared and request.transport is not None:
-                # A second HTTP response or a clean EOF would turn an upstream failure into apparent success.
-                request.transport.abort()
-            raise
-        finally:
-            if pin is not None:
-                pins.release(pin)
+                if response is not None and response.prepared and request.transport is not None:
+                    request.transport.abort()
+                raise
+            finally:
+                pins.release(relay_pin)
+
+        relay_task = asyncio.create_task(relay_pinned())
+        relay_pin = pins.transfer(relay_pin, relay_task)
+        relay_task.add_done_callback(pins.release)
+        while not relay_task.done():
+            try:
+                await asyncio.shield(relay_task)
+            except asyncio.CancelledError:
+                client_gone = True
+            except Exception:
+                break
+        if client_gone:
+            with suppress(BaseException):
+                relay_task.result()
+            raise asyncio.CancelledError
+        return relay_task.result()
 
 
 def unpack_archive(archive: Path, directory: Path) -> None:
