@@ -61,7 +61,7 @@ Import from ``reef.plugins.artifact_backend``.
 - ``ArtifactBackend``: Where a deployment keeps the versions of each scenario's artifact: a deployment names its class in ``storage.artifact_backend``.
   Abstract: ``build_backend``, ``from_config``, ``has_archived_registration``.
 - ``RepositoryBackend``: Durable storage bound to one scenario repository.
-  Abstract: ``artifact_content``, ``artifact_snapshot``, ``bind_artifact_id``, ``commit_snapshot``, ``current``, ``discard_all_content``, ``discard_content``, ``materialize``, ``materialize_content``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``, ``store_content``.
+  Abstract: ``artifact_snapshot``, ``bind_artifact_id``, ``commit_snapshot``, ``current``, ``discard_all_content``, ``discard_content``, ``materialize``, ``materialize_content``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``, ``store_content``.
 - ``ArtifactSourceReader``: Opens the files that a URI names, for an artifact import (RFC #980).
   Abstract: ``open``, ``schemes``.
 - ``SourceFiles``: The files that an import's URI names, where the source keeps them.
