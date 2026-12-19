@@ -251,64 +251,70 @@ class Trainer:
             # jobs' data directories name them in.
             memory_store = memory_data_store(job_loop.data_store.task_files)
             samples = memory_samples(scenario, memory_store).for_trainer("")
-        # The trainer reads the links of its records from its stores; its stages read records again through
-        # ``record_reader`` when one is given.
-        stored_records = None if samples is None else TrainerRecords(records, samples.store)
-        pipeline = pipeline_factory(
-            PipelineContext(
-                scenario=scenario,
-                report_type=report_type,
-                admitted_report_type=admitted_report_type,
-                experiment_logger=(experiment_logger if experiment_logger is not None else NullExperimentLogger()),
-                training_mode=training_mode,
-                task_reads=task_storage if task_reads is None else task_reads,
-                sample_listing=sample_listing if sample_listing is not None or samples is None else samples.store,
-                trainer="" if samples is None else samples.trainer,
-                # None gives every kind empty parameters: the training component's own defaults.
-                job_parameters={kind: {} for kind in SAMPLE_KINDS} if job_parameters is None else job_parameters,
-                # A stage can read again a record that the trainer gives from these stores (push_retained), instead of
-                # keeping every body of a long replay.
-                records=stored_records if record_reader is None or stored_records is None else record_reader,
-            )
-        )
-        # Control writes the stores; the recipe reads only through the context.
-        pipeline.use_stores(PipelineStores(task_storage, samples))
-        if pipeline.training_mode != training_mode:
-            pipeline.close()
-            raise ValueError("pipeline_factory must preserve the requested training_mode")
-        if trains and pipeline.facts.job_samples is None:
-            pipeline.close()
-            raise PluginConfigError(
-                "the recipe's jobs class has no job_samples: set recipe.jobs.job-samples, "
-                "the fewest samples one training job trains"
-            )
         try:
-            initial_state: dict[str, Any]
-            if algorithm_state is not None:
-                initial_state = dict(algorithm_state)
-            elif job_loop is None:
-                initial_state = {}
-            elif root is None:
-                raise ValueError(f"a new trainer of scenario {scenario!r} starts from the scenario's root: give root")
-            else:
-                try:
-                    start = job_loop.component.root_start(root)
-                except ValueError as exc:
-                    raise TrainingStartRefusedError(
-                        f"scenario {scenario!r} cannot train from its root snapshot {root.artifact.ref.revision}: {exc}"
-                    ) from exc
-                initial_state = JobLoopState(start).to_dict()
-            trainer = cls(
-                scenario=scenario,
-                records=records,
-                pipeline=pipeline,
-                job_loop=job_loop,
-                state=initial_state,
-                record_links=stored_records,
-                memory_store=memory_store,
+            # The trainer reads the links of its records from its stores; its stages read records again through
+            # ``record_reader`` when one is given.
+            stored_records = None if samples is None else TrainerRecords(records, samples.store)
+            pipeline = pipeline_factory(
+                PipelineContext(
+                    scenario=scenario,
+                    report_type=report_type,
+                    admitted_report_type=admitted_report_type,
+                    experiment_logger=(experiment_logger if experiment_logger is not None else NullExperimentLogger()),
+                    training_mode=training_mode,
+                    task_reads=task_storage if task_reads is None else task_reads,
+                    sample_listing=sample_listing if sample_listing is not None or samples is None else samples.store,
+                    trainer="" if samples is None else samples.trainer,
+                    # None gives every kind empty parameters: the training component's own defaults.
+                    job_parameters={kind: {} for kind in SAMPLE_KINDS} if job_parameters is None else job_parameters,
+                    # A stage can read again a record that the trainer gives from these stores (push_retained), instead of
+                    # keeping every body of a long replay.
+                    records=stored_records if record_reader is None or stored_records is None else record_reader,
+                )
             )
+            # Control writes the stores; the recipe reads only through the context.
+            pipeline.use_stores(PipelineStores(task_storage, samples))
+            if pipeline.training_mode != training_mode:
+                pipeline.close()
+                raise ValueError("pipeline_factory must preserve the requested training_mode")
+            if trains and pipeline.facts.job_samples is None:
+                pipeline.close()
+                raise PluginConfigError(
+                    "the recipe's jobs class has no job_samples: set recipe.jobs.job-samples, "
+                    "the fewest samples one training job trains"
+                )
+            try:
+                initial_state: dict[str, Any]
+                if algorithm_state is not None:
+                    initial_state = dict(algorithm_state)
+                elif job_loop is None:
+                    initial_state = {}
+                elif root is None:
+                    raise ValueError(
+                        f"a new trainer of scenario {scenario!r} starts from the scenario's root: give root"
+                    )
+                else:
+                    try:
+                        start = job_loop.component.root_start(root)
+                    except ValueError as exc:
+                        raise TrainingStartRefusedError(
+                            f"scenario {scenario!r} cannot train from its root snapshot {root.artifact.ref.revision}: {exc}"
+                        ) from exc
+                    initial_state = JobLoopState(start).to_dict()
+                trainer = cls(
+                    scenario=scenario,
+                    records=records,
+                    pipeline=pipeline,
+                    job_loop=job_loop,
+                    state=initial_state,
+                    record_links=stored_records,
+                    memory_store=memory_store,
+                )
+            except BaseException:
+                pipeline.close()
+                raise
         except BaseException:
-            pipeline.close()
+            # The trainer owns the store of its memory samples only once it exists.
             if memory_store is not None:
                 memory_store.close()
             raise
