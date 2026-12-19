@@ -2,7 +2,7 @@
 
 A collection names benchmarks and other collections of one owner (``reef.storage.data.task_collections``). A client
 stores, lists, reads and deletes the collections of an owner. A scenario holds sets of items: benchmarks, each in one
-split, and trajectory sets. It then uses the items of the set, and no item changes (``DataStore.hold``). A client
+split, and trajectory sets. It then uses the items of the set, and no item changes (``ScenarioHolds.hold``). A client
 holds and releases a set, lists a scenario's holds, and holds each benchmark of a collection in one call. No aiohttp
 types appear here. ``reef.control.api.routes.data`` adapts it to HTTP.
 """
@@ -146,7 +146,7 @@ def hold_set(
         if body.keys() != {"split"}:
             raise ValueError("the body holds only 'split'")
         split = checked_hold(data, owner, scenario, kind, body["split"])
-    hold = data.require_store().hold(owner, scenario, kind, name, split)
+    hold = data.require_store().holds.hold(owner, scenario, kind, name, split)
     return {"owner": owner, **hold.to_json(), "synced": sync_touched(data, owner, [scenario])}
 
 
@@ -164,7 +164,7 @@ def release_set(
         split = "train"
     if split not in SPLIT_NAMES:
         raise ValueError(f"split is one of {', '.join(SPLIT_NAMES)}")
-    released = data.require_store().release(owner, scenario, kind, name, split)
+    released = data.require_store().holds.release(owner, scenario, kind, name, split)
     synced = sync_touched(data, owner, [scenario]) if released else True
     return {
         "owner": owner,
@@ -180,7 +180,7 @@ def release_set(
 def list_holds(data: DataAccess, owner: str, scenario: str, kind: str) -> dict[str, Any]:
     """The sets of ``kind`` that ``scenario`` of ``owner`` holds, by name: ``{owner, scenario, kind, holds}``, each
     ``{scenario, kind, name, split, item_count}``."""
-    holds = [hold for hold in data.require_store().holds(owner, scenario) if hold.kind == kind]
+    holds = [hold for hold in data.require_store().holds.of_scenario(owner, scenario) if hold.kind == kind]
     return {"owner": owner, "scenario": scenario, "kind": kind, "holds": [hold.to_json() for hold in holds]}
 
 
@@ -200,7 +200,7 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     _, tasks = collection_tasks(store, owner, name)
     if not tasks:
         raise ValueError(f"the collection {name!r} has no benchmark")
-    holds = [store.hold(owner, scenario, "benchmark", benchmark, split) for benchmark in tasks]
+    holds = [store.holds.hold(owner, scenario, "benchmark", benchmark, split) for benchmark in tasks]
     return {
         "owner": owner,
         "name": name,

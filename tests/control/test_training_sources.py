@@ -17,10 +17,10 @@ def test_only_train_uses_of_this_scenario_contribute_and_memberships_can_overlap
         directory.mkdir()
         (directory / "instruction.md").write_text("Do the task.")
         samples.data.create("s", [NewItem(task, directory, {"kind": "task", "benchmarks": groups})])
-    samples.data.hold("s", "s", "benchmark", "a", "train")
-    samples.data.hold("s", "s", "benchmark", "b", "train")
-    samples.data.hold("s", "s", "benchmark", "eval", "eval")
-    samples.data.hold("s", "another", "benchmark", "other", "train")
+    samples.data.holds.hold("s", "s", "benchmark", "a", "train")
+    samples.data.holds.hold("s", "s", "benchmark", "b", "train")
+    samples.data.holds.hold("s", "s", "benchmark", "eval", "eval")
+    samples.data.holds.hold("s", "another", "benchmark", "other", "train")
     request = TrainingRequest("fit", "", "", id="fit")
     for name in ("eval", "other"):
         with pytest.raises(ValueError, match="no training samples"):

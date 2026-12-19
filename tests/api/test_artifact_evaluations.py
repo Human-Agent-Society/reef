@@ -4341,7 +4341,7 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             result = processor.end("s", "s", "run-1")
             assert result == {"set": result["set"], "read": 2, "kept": 1, "trajectory_count": 2}
             store = dispatcher.data_store
-            (written,) = store.stored_sets("s", "trajectory_set", source_key="recipe-run:s:run-1")
+            (written,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-1")
             assert (written.name, written.attributes["title"]) == (result["set"], "rounds round 1")
             items = store.query("s", kind="trajectory", trajectory_set=result["set"])
             assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add", "add"]

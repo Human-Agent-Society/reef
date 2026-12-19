@@ -7,7 +7,8 @@ lists its sets in its metadata (``SET_KEYS``).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -85,7 +86,7 @@ class StoredSet:
     A set can have no item. A set of items that no create made has no ``StoredSet``: it is only the name in the
     metadata of its items, as before RFC #2047.
 
-    Purpose: ``DataStore.create_set``, ``DataStore.stored_sets`` and ``DataStore.update_set`` return it. A writer
+    Purpose: ``StoredSets.create``, ``StoredSets.read`` and ``StoredSets.update`` return it. A writer
     finds the set of a source with ``source_key`` and builds no name, and a reader gets the source from
     ``attributes`` and parses no name.
     """
@@ -144,7 +145,7 @@ class ScenarioHold:
     in ``split`` through the set (``ItemUse.held_set``); the membership is live, so an item that joins the set
     later is used too.
 
-    Purpose: ``DataStore.hold`` and ``DataStore.holds`` return it, and the routes of a scenario's benchmarks and
+    Purpose: ``ScenarioHolds.hold`` and ``ScenarioHolds.of_scenario`` return it, and the routes of a scenario's benchmarks and
     trajectory sets give it to a client.
     """
 
@@ -187,3 +188,66 @@ def in_set(metadata: Mapping[str, Any], set_kind: str, name: str) -> bool:
     """Whether an item with ``metadata`` is in the set ``name`` of ``set_kind`` (``held_sets``)."""
     found = held_sets(metadata)
     return found is not None and found[0] == set_kind and name in found[1]
+
+
+class ScenarioHolds(ABC):
+    """The holds of sets by the scenarios of the owners of one data store (``DataStore.holds``).
+
+    A hold writes no item. An invalid owner, scenario, kind, name or split is a ``ValueError`` (``check_hold``).
+    """
+
+    @abstractmethod
+    def hold(self, owner: str, scenario: str, kind: str, name: str, split: str) -> ScenarioHold:
+        """Make ``scenario`` hold the set ``name`` of ``kind`` in ``split``, and return the hold. A scenario can hold
+        one benchmark in both splits: the two holds are apart, and a hold that exists stays as it is."""
+
+    @abstractmethod
+    def release(self, owner: str, scenario: str, kind: str, name: str, split: str) -> bool:
+        """End the hold in ``split`` and its uses, and return True; return False when the scenario does not hold the
+        set in that split."""
+
+    @abstractmethod
+    def of_scenario(self, owner: str, scenario: str) -> tuple[ScenarioHold, ...]:
+        """The holds of ``scenario``, in the order of their kinds and names."""
+
+    @abstractmethod
+    def holders(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]:
+        """The scenarios that hold one of the sets ``names`` of ``kind``, in name order. A write that changes the
+        items of a set wakes them."""
+
+
+class StoredSets(ABC):
+    """The stored sets of the owners of one data store (``DataStore.stored_sets``, RFC #2047).
+
+    A set needs no item, and no operation writes an item. An invalid owner, kind, name, source key or attributes is a
+    ``ValueError`` (``check_set_key``, ``check_set_attributes``).
+    """
+
+    @abstractmethod
+    def create(
+        self,
+        owner: str,
+        kind: str,
+        *,
+        name: str | None = None,
+        source_key: str | None = None,
+        attributes: Mapping[str, Any] | None = None,
+    ) -> tuple[StoredSet, bool]:
+        """Make the stored set and return it with True. ``name`` None gives the set a new UUID as its name.
+
+        When the owner has a set of ``kind`` with ``source_key`` already, or with ``name``, the store writes nothing
+        and returns that set with False: a create is safe to send again, and the writers of one source get one set.
+        A ``name`` and a ``source_key`` that two different sets have are a ``ValueError``.
+        """
+
+    @abstractmethod
+    def read(
+        self, owner: str, kind: str, *, names: Sequence[str] | None = None, source_key: str | None = None
+    ) -> tuple[StoredSet, ...]:
+        """The stored sets of ``kind`` of ``owner`` in name order: only those in ``names`` when it is given, and only
+        the one with ``source_key`` when it is given."""
+
+    @abstractmethod
+    def update(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None:
+        """Replace the attributes of the stored set and return it, or return None when the owner has no such
+        stored set."""

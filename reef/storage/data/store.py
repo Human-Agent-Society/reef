@@ -33,7 +33,7 @@ from reef.storage.data.items import ItemGroup, ItemKind, ItemNotFoundError, Item
 from reef.storage.data.job_directories import JobDirectories
 from reef.storage.data.metadata import RolloutCallTotals, check_item_id, check_owner, created_metadata, group_value
 from reef.storage.data.queries import MAX_QUERY_LIMIT, check_groups, check_sets
-from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, StoredSet, held_sets
+from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHolds, StoredSets, held_sets
 from reef.storage.data.task_collections import TaskCollectionStore
 from reef.storage.data.tasks import FILES_DIGEST_PATTERN, TaskFileStore
 
@@ -92,12 +92,7 @@ class DataStore(ABC):
       it. With ``excluding_origin``, the record items that this scenario made are left out.
     * ``item_splits(owner, scenario, item_ids)`` maps each ID of ``item_ids`` that ``scenario`` uses to the set of
       the splits of its uses. An ID that the scenario does not use is not a key.
-    * ``hold(owner, scenario, kind, name, split)`` makes ``scenario`` hold the set ``name`` of ``kind`` in ``split``
-      and returns the ``ScenarioHold``. It writes no item. A scenario can hold one benchmark in both splits: the
-      two holds are apart, and a hold that exists stays as it is.
-    * ``release(owner, scenario, kind, name, split)`` ends the hold in ``split`` and its uses, and returns True, or
-      returns False when the scenario does not hold the set in that split.
-    * ``holds(owner, scenario)`` returns the holds of ``scenario``, in the order of their kinds and names.
+    * ``holds`` keeps the holds of sets by scenarios (``ScenarioHolds``).
     * ``sets(owner, kind, scenario, before, before_name, limit)`` returns the sets of ``kind`` (a key of
       ``HOLD_ITEM_KINDS``) that have an item of ``owner``, as ``ItemGroup`` with the set's name as ``value``, at most
       ``limit``. The order is newest first by ``first_sequence``, then by name in code point order: an item in
@@ -107,18 +102,7 @@ class DataStore(ABC):
       set of each page as ``before`` and ``before_name`` gets each set once. With ``scenario``, a set has only the
       items that the scenario uses, and a set without one is left out. The set listing route gives ``before_name``
       only when its client sends it, so an override of ``sets`` without it serves each other listing.
-    * ``create_set(owner, kind, name, source_key, attributes)`` makes the stored set (``StoredSet``, RFC #2047)
-      and returns it with True. ``name`` None gives the set a new UUID as its name. When the owner has a set of
-      ``kind`` with ``source_key`` already, or with ``name``, the store writes nothing and returns that set with
-      False: a create is safe to send again, and the writers of one source get one set. A ``name`` and a
-      ``source_key`` that two different sets have are a ``ValueError``. The set needs no item, and the create writes
-      no item.
-    * ``stored_sets(owner, kind, names, source_key)`` returns the stored sets of ``kind`` of ``owner`` in name
-      order: only those in ``names`` when it is given, and only the one with ``source_key`` when it is given.
-    * ``update_set(owner, kind, name, attributes)`` replaces the attributes of the stored set and returns it, or
-      returns None when the owner has no such stored set.
-    * ``holding_scenarios(owner, kind, names)`` returns the scenarios that hold one of the sets ``names`` of
-      ``kind``, in name order. A write that changes the items of a set wakes them.
+    * ``stored_sets`` keeps the stored sets of items (``StoredSets``, RFC #2047).
     * ``last_use_sequence(owner, scenario)`` returns the sequence of the newest use by ``scenario``, or 0.
     * ``record_watermarks(owner)`` maps each scenario that uses a record item of ``owner`` to the largest item
       ``sequence`` of the record items that it uses: the ``last_sequence(owner, kind="record", scenario=...)`` of each,
@@ -307,37 +291,6 @@ class DataStore(ABC):
     def item_splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]: ...
 
     @abstractmethod
-    def hold(self, owner: str, scenario: str, kind: str, name: str, split: str) -> ScenarioHold: ...
-
-    @abstractmethod
-    def release(self, owner: str, scenario: str, kind: str, name: str, split: str) -> bool: ...
-
-    @abstractmethod
-    def holds(self, owner: str, scenario: str) -> tuple[ScenarioHold, ...]: ...
-
-    @abstractmethod
-    def holding_scenarios(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]: ...
-
-    @abstractmethod
-    def create_set(
-        self,
-        owner: str,
-        kind: str,
-        *,
-        name: str | None = None,
-        source_key: str | None = None,
-        attributes: Mapping[str, Any] | None = None,
-    ) -> tuple[StoredSet, bool]: ...
-
-    @abstractmethod
-    def stored_sets(
-        self, owner: str, kind: str, *, names: Sequence[str] | None = None, source_key: str | None = None
-    ) -> tuple[StoredSet, ...]: ...
-
-    @abstractmethod
-    def update_set(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None: ...
-
-    @abstractmethod
     def last_use_sequence(self, owner: str, scenario: str) -> int: ...
 
     @abstractmethod
@@ -506,6 +459,10 @@ class DataStore(ABC):
     deleted_items: DeletedItems
     #: The collections of task items of the store.
     task_collections: TaskCollectionStore
+    #: The holds of sets by scenarios.
+    holds: ScenarioHolds
+    #: The stored sets of items.
+    stored_sets: StoredSets
     #: The task file store, which keeps the directory of each task item.
     task_files: TaskFileStore
 

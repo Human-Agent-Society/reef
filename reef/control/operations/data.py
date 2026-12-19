@@ -128,7 +128,7 @@ def using_scenarios(store: DataStore, owner: str, metadata: Iterable[Mapping[str
         sets.setdefault(kind, set()).update(names)
     for set_kind, set_names in sorted(sets.items()):
         if set_names:
-            scenarios.update(store.holding_scenarios(owner, set_kind, sorted(set_names)))
+            scenarios.update(store.holds.holders(owner, set_kind, sorted(set_names)))
     return scenarios
 
 
@@ -512,7 +512,7 @@ def set_listing(
     store = data.require_store()
     found = store.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
     names = [group.value for group in found if group.value is not None]
-    stored = {each.name: each for each in store.stored_sets(owner, kind, names=names)} if names else {}
+    stored = {each.name: each for each in store.stored_sets.read(owner, kind, names=names)} if names else {}
     no_object: dict[str, Any] = {"source_key": None, "attributes": None, "created_at": None}
     return {
         "owner": owner,
@@ -540,13 +540,13 @@ def stored_set_fields(stored: StoredSet) -> dict[str, Any]:
 
 def create_stored_set(data: DataAccess, owner: str, kind: str, body: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     """Make a stored set of ``kind`` for ``owner`` from the body ``{name?, source_key?, attributes?}``
-    (``DataStore.create_set``). Return ``{owner, kind, name, source_key, attributes, created_at}`` and
+    (``StoredSets.create``). Return ``{owner, kind, name, source_key, attributes, created_at}`` and
     whether the call made the set: False when the owner had a set with this name or this source key, which the
     answer then is. ``ValueError`` for another key, or for a value that ``create_set`` refuses."""
     unknown = sorted(set(body) - {"name", "source_key", "attributes"})
     if unknown:
         raise ValueError(f"a set is {{name, source_key, attributes}}, got {', '.join(unknown)}")
-    stored, created = data.require_store().create_set(
+    stored, created = data.require_store().stored_sets.create(
         owner, kind, name=body.get("name"), source_key=body.get("source_key"), attributes=body.get("attributes")
     )
     return {"owner": owner, **stored.to_json()}, created
@@ -562,9 +562,9 @@ def read_stored_sets(
         raise ValueError(f"a read of sets names at most {MAX_QUERY_LIMIT} sets")
     store = data.require_store()
     found = (
-        store.stored_sets(owner, kind, source_key=source_key)
+        store.stored_sets.read(owner, kind, source_key=source_key)
         if source_key
-        else store.stored_sets(owner, kind, names=list(names))
+        else store.stored_sets.read(owner, kind, names=list(names))
     )
     return {"owner": owner, "sets": [stored.to_json() for stored in found]}
 
@@ -572,7 +572,7 @@ def read_stored_sets(
 def read_stored_set(data: DataAccess, owner: str, kind: str, name: str) -> dict[str, Any]:
     """The stored set ``name`` of ``kind`` of ``owner`` (``create_stored_set``); ``SetNotFoundError`` when the owner
     has no stored set of this name, also when items name it."""
-    found = data.require_store().stored_sets(owner, kind, names=[name])
+    found = data.require_store().stored_sets.read(owner, kind, names=[name])
     if not found:
         raise SetNotFoundError(f"{owner} has no stored {kind} {name!r}")
     return {"owner": owner, **found[0].to_json()}
@@ -580,11 +580,11 @@ def read_stored_set(data: DataAccess, owner: str, kind: str, name: str) -> dict[
 
 def update_stored_set(data: DataAccess, owner: str, kind: str, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
     """Replace the attributes of the stored set ``name`` of ``kind`` of ``owner`` with ``attributes`` of the body
-    ``{attributes}`` (``DataStore.update_set``), and return the set (``create_stored_set``). ``SetNotFoundError``
+    ``{attributes}`` (``StoredSets.update``), and return the set (``create_stored_set``). ``SetNotFoundError``
     for an unknown set, and ``ValueError`` for another body."""
     if set(body) != {"attributes"}:
         raise ValueError("an update of a set is {attributes}")
-    stored = data.require_store().update_set(owner, kind, name, body["attributes"])
+    stored = data.require_store().stored_sets.update(owner, kind, name, body["attributes"])
     if stored is None:
         raise SetNotFoundError(f"{owner} has no stored {kind} {name!r}")
     return {"owner": owner, **stored.to_json()}
