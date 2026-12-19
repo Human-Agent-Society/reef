@@ -273,12 +273,12 @@ class LocalSegmentStore(SegmentStore):
         keeps the record, and a later cleanup tries again. Files that the removal leaves stay under ``.deleted``
         until the next delete removes them.
         """
-        source = self.directory_path(key)
-        if not source.exists():
-            return
         deleted = self.directory / "directories" / ".deleted"
         for leftover in deleted.iterdir() if deleted.is_dir() else ():
             shutil.rmtree(leftover, ignore_errors=True)
+        source = self.directory_path(key)
+        if not source.exists():
+            return
         deleted.mkdir(parents=True, exist_ok=True)
         # A unique name that no other delete knows: its sweep finds the entry only after the rename made it.
         moved = deleted / uuid.uuid4().hex
