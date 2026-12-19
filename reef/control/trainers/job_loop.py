@@ -308,7 +308,7 @@ class JobLoop:
                 job_id,
                 backend,
                 start,
-                self.data_store.write_job_directory(data) if directory is None else directory,
+                self.data_store.job_directories.write(data) if directory is None else directory,
                 job_parameters,
                 scenario=self.scenario,
                 request_id=None if request is None else request.id,

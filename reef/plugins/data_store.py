@@ -30,6 +30,7 @@ from reef.storage.data.items import (
     StoredItem,
 )
 from reef.storage.data.job_data import JobDataReader, JobDataRef, LocalJobData, SampleBatches
+from reef.storage.data.job_directories import JobDirectories, JobDirectoryUses
 from reef.storage.data.metadata import created_metadata, patched_metadata
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, SegmentStore, directory_key, segment_lines
@@ -82,6 +83,8 @@ __all__ = [
     "ItemUse",
     "JobDataReader",
     "JobDataRef",
+    "JobDirectories",
+    "JobDirectoryUses",
     "JobLoader",
     "JobPayload",
     "JobRequestSummary",

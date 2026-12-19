@@ -51,18 +51,19 @@ from reef.core.errors import ReefError
 from reef.core.records_types import RecordLoss
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.items import DeletedItem, ItemGroup, ItemKind, ItemUse, NewItem, StoredItem
+from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
 from reef.storage.data.metadata import RolloutCallTotals
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.segments import LocalSegmentStore, SegmentStore
 from reef.storage.data.sets import ScenarioHold, StoredSet
-from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, DataStore, RecordLink
+from reef.storage.data.store import DataStore, RecordLink
 from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.compaction import SegmentCompaction
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
-from reef.storage.sql.data.job_directories import JobDirectoryUses
+from reef.storage.sql.data.job_directories import SQLJobDirectoryUses
 from reef.storage.sql.data.reads import ItemReads
 from reef.storage.sql.data.retention import RecordRetention
 from reef.storage.sql.data.schema import (
@@ -100,8 +101,8 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     database transaction on one connection), ``write_new_items`` (an insert that leaves an existing ID alone) and,
     where transactions run at once, ``lock_scenarios``. Each operation of ``DataStore`` is a method of one object of
     the store, which runs its SQL in the store's transactions: ``item_reads``, ``item_writes``, ``item_deletes``,
-    ``item_uses``, ``item_sets``, ``call_totals``, ``record_retention``, ``segment_compaction`` and
-    ``job_directory_records``.
+    ``item_uses``, ``item_sets``, ``call_totals``, ``record_retention`` and ``segment_compaction``. Its
+    ``job_directories`` record their uses in its table ``data_job_directory`` (``SQLJobDirectoryUses``).
 
     Item changes and their scenario uses commit together. A job directory's first use commits before publication.
     A failed publication can leave a use record and files. Expiration removes both after their last use.
@@ -127,10 +128,14 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
         job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
-        SQLDataDatabase.__init__(
-            self, tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers
+        SQLDataDatabase.__init__(self, tables, task_files, segments, job_directories)
+        self.job_directories = JobDirectories(
+            self.job_directory_segments,
+            task_files,
+            SQLJobDirectoryUses(self),
+            ttl_seconds=job_directory_ttl_seconds,
+            writers=job_data_writers,
         )
-        self.job_directory_records = JobDirectoryUses(self)
         self.item_sets = ItemSets(self)
         self.item_uses = ItemUses(self, self.item_sets)
         self.call_totals = CallTotals(self)
@@ -139,18 +144,6 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         self.item_writes = ItemWrites(self, self.item_uses, self.item_sets, self.call_totals, self.item_deletes)
         self.record_retention = RecordRetention(self)
         self.segment_compaction = SegmentCompaction(self)
-
-    def write_job_directory_use(self, key: str, time: float) -> None:
-        return self.job_directory_records.write_job_directory_use(key, time)
-
-    def delete_expired_job_directory(self, key: str, cutoff: float) -> bool:
-        return self.job_directory_records.delete_expired_job_directory(key, cutoff)
-
-    def job_directories_unused_since(self, time: float) -> tuple[str, ...]:
-        return self.job_directory_records.job_directories_unused_since(time)
-
-    def delete_job_directory_record(self, key: str) -> None:
-        return self.job_directory_records.delete_job_directory_record(key)
 
     def groups(
         self,

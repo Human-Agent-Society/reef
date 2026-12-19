@@ -133,7 +133,7 @@ class PlanBatches(SampleBatches):
     the job's data. Batch ``i`` is ``JobPlan(batches[i]).job_data`` of the stored samples of its entries.
 
     Purpose: ``TrainingPipeline.request_job_data`` makes it, and the data store writes the job data directory from it
-    (``DataStore.write_job_directory_batches``), several batches at once.
+    (``JobDirectories.write_batches``), several batches at once.
     """
 
     samples: TrainerSamples
@@ -1264,7 +1264,7 @@ class TrainingPipeline:
             return plan.job_data(samples, groups, data_id, request)
 
         plan_batches = PlanBatches(self.store, tuple(batched(plan.entries, REQUEST_BATCH_SAMPLES)), data_id)
-        directory = self.store.data.write_job_directory_batches(data_id, plan_batches)
+        directory = self.store.data.job_directories.write_batches(data_id, plan_batches)
         self.pending_directory = directory
         written_samples = WrittenSamples(directory.kind, directory.sample_count)
         self.written_request = WrittenRequestJobData(

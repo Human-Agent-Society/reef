@@ -147,7 +147,7 @@ Import from ``reef.plugins.data_store``.
 
 **Other classes and values**
 
-``DataStore``, ``DeletedItem``, ``Dispatcher``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemGroup``, ``ItemUse``, ``JobDataReader``, ``JobDataRef``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioUses``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``TaskCollection``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TrainingJob``.
+``DataStore``, ``DeletedItem``, ``Dispatcher``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemGroup``, ``ItemUse``, ``JobDataReader``, ``JobDataRef``, ``JobDirectories``, ``JobDirectoryUses``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioUses``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``TaskCollection``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TrainingJob``.
 
 **Constants**
 

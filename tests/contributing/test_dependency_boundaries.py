@@ -345,13 +345,19 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.metadata",
             "reef.storage.data.sets",
         ),
-        "reef.storage.data.store": (
+        "reef.storage.data.job_directories": (
             "reef.core",
             "reef.core.work.jobs",
+            "reef.storage.data.job_data",
+            "reef.storage.data.segments",
+            "reef.storage.data.tasks",
             "reef.storage.data.training_job",
+        ),
+        "reef.storage.data.store": (
+            "reef.core",
             "reef.storage.data.item_kinds",
             "reef.storage.data.items",
-            "reef.storage.data.job_data",
+            "reef.storage.data.job_directories",
             "reef.storage.data.metadata",
             "reef.storage.data.queries",
             "reef.storage.data.segments",

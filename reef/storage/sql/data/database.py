@@ -29,7 +29,6 @@ from reef.storage.data.segments import (
     SegmentStore,
     segment_lines,
 )
-from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes, row_line
 from reef.storage.sql.tables import ScopedTable, batches
@@ -41,11 +40,9 @@ class SQLDataDatabase(ABC):
 
     Values: the tables are those of ``data_tables``, in its order, each as ``<name>_table``. ``segments`` is None, or
     the segment store that keeps the content of trajectory items and nodes in the partition of each owner.
-    ``job_directories`` keeps the job data directories: ``job_directories`` when given, else ``segments``, else a
-    local segment store in a new temporary directory, ``private_job_directory``, that the store removes when it
-    closes. ``job_directory_ttl_seconds`` is how long the store keeps a job data directory that no job used, and
-    ``job_data_writers`` the batches that it reads at once to write one. A
-    subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
+    ``job_directory_segments`` keeps the job data directories: ``job_directories`` when given, else ``segments``,
+    else a local segment store in a new temporary directory, ``private_job_directory``, that the store removes when
+    it closes. A subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
     transactions run at once, ``lock_scenarios`` and ``pack_lock``.
 
     Purpose: ``SQLDataStore`` is one, and gives itself to the objects of its operations (``ItemReads``,
@@ -60,8 +57,6 @@ class SQLDataDatabase(ABC):
         task_files: TaskFileStore,
         segments: SegmentStore | None,
         job_directories: SegmentStore | None = None,
-        job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
-        job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
         (
             self.items_table,
@@ -83,14 +78,12 @@ class SQLDataDatabase(ABC):
         self.segments = segments
         self.private_job_directory: Path | None = None
         if job_directories is not None:
-            self.job_directories = job_directories
+            self.job_directory_segments = job_directories
         elif segments is not None:
-            self.job_directories = segments
+            self.job_directory_segments = segments
         else:
             self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
-            self.job_directories = LocalSegmentStore(self.private_job_directory)
-        self.job_directory_ttl_seconds = job_directory_ttl_seconds
-        self.job_data_writers = job_data_writers
+            self.job_directory_segments = LocalSegmentStore(self.private_job_directory)
 
     @abstractmethod
     @contextmanager
