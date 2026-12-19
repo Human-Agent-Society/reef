@@ -14,6 +14,7 @@ refused (``ArtifactEndpoint.answer``). The endpoints of one process share the wa
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
 import math
@@ -254,6 +255,7 @@ class ArtifactEndpoint:
         self._loop_thread: threading.Thread | None = None
         self._inflight_lock = threading.Lock()
         self._inflight_count = 0
+        self._inflight_futures: set[concurrent.futures.Future[Any]] = set()
         self._inflight_done = threading.Event()
         self._inflight_done.set()
         self.url = ""
@@ -537,29 +539,61 @@ class ArtifactEndpoint:
                 if not isinstance(payload, dict):
                     self.reply(400, {"error": {"message": "the request is not a JSON object"}})
                     return
-                active_loop = endpoint._loop
-                if endpoint.closed.is_set() or active_loop is None or active_loop.is_closed():
-                    self.reply(503, {"error": {"message": CLOSED_ERROR}})
-                    return
-                # Share one background event loop so concurrent rollout calls reuse pooled HTTP/TLS connections.
+                # Check closed state and register this call atomically so __exit__ cannot stop the loop mid-submit.
                 with endpoint._inflight_lock:
+                    active_loop = endpoint._loop
+                    if endpoint.closed.is_set() or active_loop is None or active_loop.is_closed():
+                        self.reply(503, {"error": {"message": CLOSED_ERROR}})
+                        return
                     endpoint._inflight_count += 1
                     endpoint._inflight_done.clear()
+                answer_future: concurrent.futures.Future[tuple[int, Mapping[str, Any] | OpenedStream]] | None = None
+                relay_future: concurrent.futures.Future[None] | None = None
                 try:
                     try:
-                        status, body = asyncio.run_coroutine_threadsafe(
-                            endpoint.answer(route, payload), active_loop
-                        ).result()
+                        answer_future = asyncio.run_coroutine_threadsafe(endpoint.answer(route, payload), active_loop)
                     except RuntimeError:
                         self.reply(503, {"error": {"message": CLOSED_ERROR}})
                         return
+                    with endpoint._inflight_lock:
+                        endpoint._inflight_futures.add(answer_future)
+                    try:
+                        status, body = answer_future.result(timeout=3600.0)
+                    except concurrent.futures.CancelledError:
+                        self.reply(503, {"error": {"message": CLOSED_ERROR}})
+                        return
+                    except concurrent.futures.TimeoutError:
+                        answer_future.cancel()
+                        self.reply(504, {"error": {"message": "the model call timed out"}})
+                        return
+                    except Exception as exc:
+                        self.reply(
+                            502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
+                        )
+                        return
+                    finally:
+                        with endpoint._inflight_lock:
+                            endpoint._inflight_futures.discard(answer_future)
                     if not isinstance(body, OpenedStream):
                         self.reply(status, body)
                         return
                     try:
-                        asyncio.run_coroutine_threadsafe(self.relay_and_close(body), active_loop).result()
+                        relay_future = asyncio.run_coroutine_threadsafe(self.relay_and_close(body), active_loop)
                     except RuntimeError:
                         return
+                    with endpoint._inflight_lock:
+                        endpoint._inflight_futures.add(relay_future)
+                    try:
+                        relay_future.result(timeout=3600.0)
+                    except concurrent.futures.CancelledError:
+                        return
+                    except concurrent.futures.TimeoutError:
+                        relay_future.cancel()
+                        logger.warning("a stream of artifact %s timed out", endpoint.artifact.artifact_id)
+                        return
+                    finally:
+                        with endpoint._inflight_lock:
+                            endpoint._inflight_futures.discard(relay_future)
                 finally:
                     with endpoint._inflight_lock:
                         endpoint._inflight_count -= 1
@@ -626,8 +660,13 @@ class ArtifactEndpoint:
         return self
 
     def _stop_loop(self) -> None:
-        # Let in-flight calls that observed ``closed`` finish returning their final response before stopping the loop.
-        self._inflight_done.wait(timeout=5.0)
+        # Let in-flight calls finish returning their final response; cancel stragglers while the loop still runs.
+        if not self._inflight_done.wait(timeout=5.0):
+            with self._inflight_lock:
+                pending = list(self._inflight_futures)
+            for future in pending:
+                future.cancel()
+            self._inflight_done.wait(timeout=5.0)
         loop = self._loop
         thread = self._loop_thread
         self._loop = None
@@ -642,8 +681,9 @@ class ArtifactEndpoint:
             loop.close()
 
     def __exit__(self, *exc_info: object) -> None:
-        # A call that waits to try again ends at once: its rollout no longer reads the answer.
-        self.closed.set()
+        # Mark closed under _inflight_lock so no new call can be registered after _stop_loop begins.
+        with self._inflight_lock:
+            self.closed.set()
         if self.server is not None:
             self.server.shutdown()
             self.server.server_close()
