@@ -511,6 +511,20 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             )
         return tuple(stored_evaluation(row) for row in rows)
 
+    def active(self) -> tuple[StoredEvaluation, ...]:
+        table = self.table.table
+        with self.database._transaction(write=False) as connection:
+            rows = (
+                connection.execute(
+                    self.selection(include_task_digests=False)
+                    .where(self.table.condition(), table.c.state.in_(("queued", "running")))
+                    .order_by(table.c.created_at.desc(), table.c.sequence.desc())
+                )
+                .mappings()
+                .all()
+            )
+        return tuple(stored_evaluation(row) for row in rows)
+
     def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, dict[str, JsonValue] | None]:
         if not evaluation_ids:
             return {}
