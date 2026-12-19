@@ -153,6 +153,24 @@ def test_drain_calls_begin_stop_and_retains_timed_out_workers(tmp_path) -> None:
     assert worker.item_threads == []
 
 
+def test_drain_error_retains_worker_for_cleanup(tmp_path, monkeypatch) -> None:
+    worker = _make_worker(tmp_path)
+    group = ServiceWorkers()
+    group.add(worker)
+
+    def fail_drain(grace_seconds: float) -> bool:
+        raise RuntimeError("drain boom")
+
+    monkeypatch.setattr(worker, "drain", fail_drain)
+    with pytest.raises(RuntimeError, match="drain boom"):
+        group.stop(grace_seconds=0.1)
+    assert worker in group.workers
+
+    monkeypatch.undo()
+    group.stop()
+    assert group.workers == []
+
+
 def test_service_application_healthz_reflects_worker_health(tmp_path) -> None:
     worker = _make_worker(tmp_path)
     group = ServiceWorkers()

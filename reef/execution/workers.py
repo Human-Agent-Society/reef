@@ -398,8 +398,8 @@ class QueueWorker(ServiceWorker):
         )
         with self._item_threads_lock:
             self.item_threads = [existing for existing in self.item_threads if existing.is_alive()]
+            thread.start()
             self.item_threads.append(thread)
-        thread.start()
         return True
 
     def run_in_slot(self, item: WorkItem) -> None:
@@ -589,7 +589,7 @@ class ServiceWorkers:
             workers, self.workers, self.started = list(self.workers), [], False
         deadline = None if grace_seconds is None else time.monotonic() + float(grace_seconds)
         errors: list[BaseException] = []
-        timed_out: list[ServiceWorker] = []
+        incomplete: list[ServiceWorker] = []
         for worker in reversed(workers):
             try:
                 worker.begin_stop()
@@ -598,11 +598,15 @@ class ServiceWorkers:
         for worker in reversed(workers):
             try:
                 if deadline is not None and isinstance(worker, QueueWorker):
-                    drained = worker.drain(max(0.0, deadline - time.monotonic()))
+                    try:
+                        drained = worker.drain(max(0.0, deadline - time.monotonic()))
+                    except BaseException:
+                        incomplete.append(worker)
+                        raise
                     if drained:
                         worker.stop()
                     else:
-                        timed_out.append(worker)
+                        incomplete.append(worker)
                         errors.append(
                             TimeoutError(f"worker {worker.worker_id} did not drain within {grace_seconds} seconds")
                         )
@@ -610,9 +614,9 @@ class ServiceWorkers:
                     worker.stop()
             except BaseException as exc:
                 errors.append(exc)
-        if timed_out:
+        if incomplete:
             with self.lock:
-                self.workers = list(reversed(timed_out)) + self.workers
+                self.workers = list(reversed(incomplete)) + self.workers
         if errors:
             raise errors[0]
 
