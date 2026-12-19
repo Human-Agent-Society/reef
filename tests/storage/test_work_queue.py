@@ -1723,3 +1723,108 @@ def test_caught_validation_before_opening_sql_aborts_receipt_and_work(open_coord
         "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, lambda transaction: {"new": True}, now=1
     )
     assert not replayed and response == {"new": True}
+
+
+def test_append_many_inserts_in_order_is_idempotent_and_rejects_conflicts(open_coordination):
+    queue = open_coordination().queue
+    assert queue.append_many(()) == ()
+    items = [
+        NewWork("jobs", "batch-1", "s1", "job", {"n": 1}),
+        NewWork("jobs", "batch-2", "s1", "job", {"n": 2}),
+        NewWork("jobs", "batch-1", "s1", "job", {"n": 1}),
+    ]
+    added = queue.append_many(items, now=10)
+    assert [item.id for item in added] == ["batch-1", "batch-2", "batch-1"]
+    assert added[0].created_sequence == added[2].created_sequence
+    assert added[0].created_sequence < added[1].created_sequence
+    replayed = queue.append_many(items[:2], now=20)
+    assert [item.created_sequence for item in replayed] == [added[0].created_sequence, added[1].created_sequence]
+    with pytest.raises(WorkConflictError):
+        queue.append_many([NewWork("jobs", "batch-1", "s1", "job", {"n": 99})], now=30)
+    with pytest.raises(WorkConflictError):
+        queue.append_many(
+            [NewWork("jobs", "batch-3", "s1", "job", {"n": 3}), NewWork("jobs", "batch-3", "s1", "job", {"n": 4})],
+            now=30,
+        )
+    assert queue.read("jobs", "batch-3") is None
+
+
+def test_fail_supports_retry_delay_and_requeue_at_back(open_coordination):
+    queue = open_coordination().queue
+    first = queue.append(NewWork("jobs", "first", "s1", "job", {}), now=0)
+    second = queue.append(NewWork("jobs", "second", "s1", "job", {}), now=1)
+    taken = queue.take("jobs", "w1", ["job"], now=2)
+    assert taken is not None and taken.id == "first"
+    failed = queue.fail(
+        "jobs",
+        "first",
+        "w1",
+        "temporary",
+        retryable=True,
+        now=3,
+        claim=taken,
+        available_at=33,
+        requeue_at_back=True,
+    )
+    assert failed.state == "queued"
+    assert failed.available_at == 33
+    assert failed.created_sequence > second.created_sequence
+    # Before available_at, only second is eligible.
+    next_item = queue.take("jobs", "w1", ["job"], now=10)
+    assert next_item is not None and next_item.id == "second"
+    assert queue.take("jobs", "w1", ["job"], now=10) is None
+    # After available_at, first becomes eligible again.
+    retry_item = queue.take("jobs", "w1", ["job"], now=33)
+    assert retry_item is not None and retry_item.id == "first"
+    assert first.created_sequence < second.created_sequence
+
+
+def test_take_fair_group_prefers_group_with_fewest_active_items(open_coordination):
+    queue = open_coordination().queue
+    queue.append(NewWork("jobs", "evalA:0", "s1", "job", {"g": "A"}), now=0)
+    queue.append(NewWork("jobs", "evalA:1", "s1", "job", {"g": "A"}), now=1)
+    queue.append(NewWork("jobs", "evalB:0", "s1", "job", {"g": "B"}), now=2)
+    first = queue.take("jobs", "w1", ["job"], now=3, fair_group="id_prefix")
+    assert first is not None and first.id == "evalA:0"
+    # evalA has 1 active item and evalB has 0, so evalB wins despite newer created_sequence.
+    second = queue.take("jobs", "w1", ["job"], now=4, fair_group="id_prefix")
+    assert second is not None and second.id == "evalB:0"
+    third = queue.take("jobs", "w1", ["job"], now=5, fair_group="id_prefix")
+    assert third is not None and third.id == "evalA:1"
+
+    # Also verify scenario-level fairness.
+    queue.append(NewWork("jobs", "s1-0", "alpha", "job", {}), now=10)
+    queue.append(NewWork("jobs", "s1-1", "alpha", "job", {}), now=11)
+    queue.append(NewWork("jobs", "s2-0", "beta", "job", {}), now=12)
+    a1 = queue.take("jobs", "w2", ["job"], now=13, fair_group="scenario")
+    assert a1 is not None and a1.id == "s1-0"
+    b1 = queue.take("jobs", "w2", ["job"], now=14, fair_group="scenario")
+    assert b1 is not None and b1.id == "s2-0"
+
+
+def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordination):
+    from dataclasses import replace
+
+    class FailingWorker(QueueWorker):
+        retry_delay_seconds = 10.0
+        retry_delay_max_seconds = 25.0
+        requeue_failed_at_back = True
+        fair_group = "id_prefix"
+
+        def run_item(self, item, lease_lost):
+            raise RuntimeError("transient")
+
+    queue = open_coordination().queue
+    first = queue.append(NewWork("jobs", "e1:0", "s1", "job", {}), now=0)
+    second = queue.append(NewWork("jobs", "e2:0", "s1", "job", {}), now=1)
+    worker = FailingWorker(queue, "jobs", ["job"], worker_id="w1")
+    before = time.time()
+    assert worker.run_once() is True
+    after_first = queue.read("jobs", "e1:0")
+    assert after_first is not None and after_first.state == "queued"
+    assert after_first.available_at >= before + 9.0
+    assert after_first.created_sequence > second.created_sequence
+    assert first.created_sequence < second.created_sequence
+    assert worker.retry_delay(replace(after_first, attempt_count=1)) == 10.0
+    assert worker.retry_delay(replace(after_first, attempt_count=2)) == 20.0
+    assert worker.retry_delay(replace(after_first, attempt_count=3)) == 25.0

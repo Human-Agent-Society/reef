@@ -1002,9 +1002,8 @@ class ArtifactEvaluations:
         )
         added: list[str] = []
         try:
-            for work in initial_work:
-                self.queue.append(work)
-                added.append(work.id)
+            stored_items = self.queue.append_many(initial_work)
+            added.extend(item.id for item in stored_items)
             with self.dispatcher.locked_scenario(scenario) as current:
                 stored = current.store.evaluations.create(
                     evaluation_id=evaluation_id,

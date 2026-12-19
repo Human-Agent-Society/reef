@@ -27,6 +27,7 @@ from reef.core.values import JsonValue, require_integer, require_text, strict_js
 from reef.core.work.training import JOBS_QUEUE
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import (
+    FairGroup,
     NewWork,
     WorkConflictError,
     WorkItem,
@@ -340,20 +341,20 @@ class RemoteWorkQueue(WorkQueue):
         *,
         now: float | None = None,
         run_scope: str | None = None,
+        fair_group: FairGroup | None = None,
     ) -> WorkItem | None:
         resource = self.resource(queue)
-        value = self.request_json(
-            "POST",
-            self.collection_path(queue, "claims"),
-            {
-                "worker_id": worker_id,
-                resource.filter_field: [resource.operation(kind) for kind in kinds],
-                "limit": 1,
-                "wait_seconds": 0,
-                "lease_seconds": self.lease_seconds,
-                "run_scope": run_scope,
-            },
-        )
+        body: dict[str, object] = {
+            "worker_id": worker_id,
+            resource.filter_field: [resource.operation(kind) for kind in kinds],
+            "limit": 1,
+            "wait_seconds": 0,
+            "lease_seconds": self.lease_seconds,
+            "run_scope": run_scope,
+        }
+        if fair_group is not None:
+            body["fair_group"] = fair_group
+        value = self.request_json("POST", self.collection_path(queue, "claims"), body)
         items = self.response_items(value, "assignments")
         return items[0] if items else None
 
@@ -452,6 +453,8 @@ class RemoteWorkQueue(WorkQueue):
         attempt: int | None = None,
         claim: WorkItem | None = None,
         metadata: Mapping[str, JsonValue] | None = None,
+        available_at: float | None = None,
+        requeue_at_back: bool = False,
     ) -> WorkItem:
         _, credential = self.held_claim(queue, item_id, worker_id, claim, attempt)
         body: dict[str, object] = {
@@ -460,6 +463,10 @@ class RemoteWorkQueue(WorkQueue):
         }
         if metadata:
             body["metadata"] = dict(metadata)
+        if available_at is not None:
+            body["available_at"] = available_at
+        if requeue_at_back:
+            body["requeue_at_back"] = True
         return self.response_item(self.request_json("POST", self.item_path(queue, item_id, "fail"), body))
 
     def give_back(
