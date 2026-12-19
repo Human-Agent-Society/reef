@@ -27,10 +27,17 @@ class Finding:
 def _unsafe_extractall(node: ast.Call) -> bool:
     if not isinstance(node.func, ast.Attribute) or node.func.attr != "extractall":
         return False
+    has_unpacked_kwargs = False
     for keyword in node.keywords:
         if keyword.arg == "filter":
             return isinstance(keyword.value, ast.Constant) and keyword.value.value in UNSAFE_EXTRACT_FILTERS
-    return True
+        if keyword.arg is None:
+            has_unpacked_kwargs = True
+            if isinstance(keyword.value, ast.Dict):
+                for key, value in zip(keyword.value.keys, keyword.value.values, strict=True):
+                    if isinstance(key, ast.Constant) and key.value == "filter":
+                        return isinstance(value, ast.Constant) and value.value in UNSAFE_EXTRACT_FILTERS
+    return not has_unpacked_kwargs
 
 
 def _is_time_sleep(node: ast.AST) -> bool:
@@ -43,13 +50,13 @@ def _is_time_sleep(node: ast.AST) -> bool:
     )
 
 
-def _direct_time_sleeps(func: ast.AsyncFunctionDef) -> list[ast.AST]:
-    found: list[ast.AST] = []
+def _direct_time_sleeps(func: ast.AsyncFunctionDef) -> list[ast.Call]:
+    found: list[ast.Call] = []
 
     def visit(node: ast.AST) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
             return
-        if _is_time_sleep(node):
+        if isinstance(node, ast.Call) and _is_time_sleep(node):
             found.append(node)
         for child in ast.iter_child_nodes(node):
             visit(child)

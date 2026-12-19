@@ -26,6 +26,9 @@ tar.extractall(path)
 tar.extractall(path, filter="fully_trusted")
 tar.extractall(path, filter=None)
 tar.extractall(path, filter="data")
+tar.extractall(path, **opts)
+tar.extractall(path, **{"filter": "fully_trusted"})
+tar.extractall(path, **{"filter": "data"})
 
 async def handle():
     time.sleep(1)
@@ -36,7 +39,7 @@ async def handle():
 """,
         "reef/example.py",
     )
-    assert [finding.line for finding in findings] == [4, 5, 6, 10, 14]
+    assert [finding.line for finding in findings] == [4, 5, 6, 9, 13, 17]
 
 
 def test_antipattern_policy_passes_on_reef_source() -> None:
@@ -55,5 +58,6 @@ def test_remote_inference_main_enables_handler_cancellation() -> None:
     assert len(calls) == 2
     for call in calls:
         values = {kw.arg: kw.value for kw in call.keywords}
-        assert isinstance(values.get("handler_cancellation"), ast.Constant)
-        assert values["handler_cancellation"].value is True
+        flag = values.get("handler_cancellation")
+        assert isinstance(flag, ast.Constant)
+        assert flag.value is True

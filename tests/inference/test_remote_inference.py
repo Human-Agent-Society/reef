@@ -2110,3 +2110,196 @@ def test_remote_control_routes_and_wire_shapes():
     assert remote.engines_lost({"instance": "r", "engines": True}, "older")
     with pytest.raises(RuntimeError, match="replaced-engine count"):
         remote.replaced_engines({"replaced": False})
+
+
+def test_cancelled_readonly_control_call_does_not_quarantine_pinned_group(server):
+    entered, release = threading.Event(), threading.Event()
+
+    def read_ids():
+        entered.set()
+        assert release.wait(5)
+        return ["v1"]
+
+    async def run():
+        group = default_group(server)
+        group.pins.enabled = True
+        group.pins.layout = "full"
+        task = asyncio.create_task(server._control_call(group, read_ids, (), {}, mutates=False))
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not group.pins.uncertain
+
+    asyncio.run(run())
+
+
+def test_cancelled_non_pinned_adapter_load_records_adapter_and_keeps_files(component, server, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    group = default_group(server)
+    entered, release = threading.Event(), threading.Event()
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        entry = tarfile.TarInfo("marker.txt")
+        entry.size = 1
+        tar.addfile(entry, io.BytesIO(b"A"))
+    data = archive.getvalue()
+
+    class BlockingBackend:
+        def load_weight_files(self, files, *, adapter_name=None, runtime_load_id=None):
+            entered.set()
+            assert release.wait(5)
+
+    group.backend = BlockingBackend()  # type: ignore[assignment]
+
+    async def run():
+        request = SimpleNamespace(
+            headers={"Authorization": f"Bearer {CONTROL_TOKEN}"},
+            match_info={"group": group.name},
+            query={"layout": "adapter", "adapter_name": "ad1"},
+            content=SimpleNamespace(iter_chunked=lambda size: _async_chunks([data])),
+        )
+        task = asyncio.create_task(server.load_weights(request))
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert "ad1" in group.adapters
+        assert group.adapters["ad1"].is_dir()
+
+    async def _async_chunks(items):
+        for item in items:
+            yield item
+
+    asyncio.run(run())
+
+
+def test_cancelled_upload_extraction_waits_for_thread_before_cleanup(server, tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from reef.inference.remote import server as remote_server
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    created_dirs: list[Path] = []
+
+    def slow_unpack(archive_path: Path, directory: Path) -> None:
+        created_dirs.append(directory)
+        directory.mkdir(parents=True)
+        entered.set()
+        assert release.wait(5)
+        (directory / "late.txt").write_text("late")
+        finished.set()
+
+    monkeypatch.setattr(remote_server, "unpack_archive", slow_unpack)
+    server.work_dir.mkdir(parents=True, exist_ok=True)
+    group = default_group(server)
+
+    async def _async_chunks(items):
+        for item in items:
+            yield item
+
+    async def run():
+        request = SimpleNamespace(
+            headers={"Authorization": f"Bearer {CONTROL_TOKEN}"},
+            match_info={"group": group.name},
+            query={"layout": "full"},
+            content=SimpleNamespace(iter_chunked=lambda size: _async_chunks([b"tar"])),
+        )
+        task = asyncio.create_task(server.load_weights(request))
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        # Cleanup must wait until slow_unpack finishes so late.txt is not orphaned.
+        assert not finished.is_set()
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+        assert created_dirs and not created_dirs[0].exists()
+
+    asyncio.run(run())
+
+
+def test_cancelled_unload_adapter_drain_restores_admission(component, server, tmp_path):
+    from types import SimpleNamespace
+
+    backend = pinned_service(component, server, layout="adapter")[1]
+    name = adapter_name("math", "owner:6")
+    load_marker(backend, tmp_path, "A", "owner:6", adapter=name)
+    backend.resume()
+    group = default_group(server)
+    assert group.pins.accepting
+
+    async def run():
+        pin = group.pins.admit(name, {"lora_path": name})
+        request = SimpleNamespace(
+            headers={"Authorization": f"Bearer {CONTROL_TOKEN}", "x-reef-owner-sequence": "1"},
+            match_info={"group": group.name, "name": name},
+        )
+        task = asyncio.create_task(server.unload_adapter(request))
+        await asyncio.sleep(0.05)
+        assert not group.pins.accepting
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        group.pins.release(pin)
+        assert not group.pins.uncertain
+        assert group.pins.accepting
+
+    asyncio.run(run())
+
+
+def test_cancelled_pinned_forward_keeps_draining_and_preserves_binding(component, server, tmp_path):
+    from types import SimpleNamespace
+
+    backend = pinned_service(component, server)[1]
+    load_marker(backend, tmp_path, "A", "owner:6")
+    backend.resume()
+    group = default_group(server)
+    engine = component[3][-1].engines
+
+    async def run():
+        await server.open_session(None)
+        try:
+            from reef.core.http.remote import ENGINE_GROUPS_PATH
+
+            route = "generate" if server.engine == "sglang" else "inference/v1/generate"
+            body = json.dumps({"contract": True, "hold": True}).encode()
+            request = SimpleNamespace(
+                headers={
+                    "Authorization": f"Bearer {INFERENCE_TOKEN}",
+                    "Content-Type": "application/json",
+                    "x-reef-served-model": full_weight_name("toy", "owner:6"),
+                },
+                match_info={"group": group.name, "path": route},
+                method="POST",
+                rel_url=SimpleNamespace(raw_path_qs=f"{ENGINE_GROUPS_PATH}/{group.name}/{route}"),
+                read=lambda: asyncio.sleep(0, result=body),
+                transport=None,
+            )
+            task = asyncio.create_task(server.forward(request))
+            assert await asyncio.to_thread(engine.generation_started.wait, 5)
+            assert len(group.pins.active) == 1
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert len(group.pins.active) == 1
+            assert not group.pins.uncertain
+            engine.release_generation.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert len(group.pins.active) == 0
+            assert not group.pins.uncertain
+        finally:
+            if server.session is not None:
+                await server.session.close()
+            if server.pinned_session is not None:
+                await server.pinned_session.close()
+
+    asyncio.run(run())
