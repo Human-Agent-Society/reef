@@ -23,7 +23,7 @@ from reef.inference.engines.process import (
 from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.engine import ReefSGLangEngine
 from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
-from reef.inference.engines.sglang.process import launch_router, node_address_and_port, wait_ready
+from reef.inference.engines.sglang.process import launch_router, node_address_and_port, typed_options, wait_ready
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +155,9 @@ class SGLangCluster:
 
         configured_port = self.config.router_port
         names = {item.name for item in fields(RouterArgs)}
-        options = {key: value for key, value in self.config.router_options.items() if key in names}
+        options = typed_options(
+            RouterArgs, {key: value for key, value in self.config.router_options.items() if key in names}
+        )
         start_port, metrics_start_port, attempt = 3000, 4000, 1
         while True:
             host, probed_port = node_address_and_port(start_port=start_port)
