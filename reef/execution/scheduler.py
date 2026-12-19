@@ -178,6 +178,7 @@ class AsyncRolloutScheduler:
             finally:
                 if added_child and current is not None:
                     self._tasks.discard(current)
+                    self._counted_cancels.discard(current)
         if self._draining:
             raise RuntimeError("scheduler is draining")
         return await self.submit(self._run_sandbox(fn))
@@ -224,6 +225,7 @@ class AsyncRolloutScheduler:
             finally:
                 if added_child and current is not None:
                     self._tasks.discard(current)
+                    self._counted_cancels.discard(current)
         if self._draining:
             raise RuntimeError("scheduler is draining")
         return await self.submit(self._run_model_call(fn))
@@ -269,22 +271,39 @@ class AsyncRolloutScheduler:
         self.begin_drain()
         drained_cleanly = True
         try:
-            pending = list(self._tasks)
-            if pending:
-                done, still_pending = await asyncio.wait(pending, timeout=grace)
+            loop = asyncio.get_running_loop()
+            grace_deadline = loop.time() + grace
+            still_pending: set[asyncio.Task[Any]] = set()
+            while self._tasks:
+                remaining = grace_deadline - loop.time()
+                if remaining <= 0:
+                    still_pending = set(self._tasks)
+                    break
+                snapshot = set(self._tasks)
+                done, _ = await asyncio.wait(snapshot, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
+                    self._tasks.discard(task)
                     if not task.cancelled():
                         task.exception()
-                if still_pending:
-                    drained_cleanly = False
-                    for task in still_pending:
+            if still_pending or self._tasks:
+                drained_cleanly = False
+                cancelled: set[asyncio.Task[Any]] = set()
+                cancel_deadline = loop.time() + cancel_timeout
+                while self._tasks:
+                    to_cancel = set(self._tasks) - cancelled
+                    for task in to_cancel:
                         task.cancel()
-                    done_after_cancel, unfinished = await asyncio.wait(still_pending, timeout=cancel_timeout)
+                        cancelled.add(task)
+                    remaining = cancel_deadline - loop.time()
+                    if remaining <= 0:
+                        break
+                    done_after_cancel, _ = await asyncio.wait(
+                        set(self._tasks), timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                    )
                     for task in done_after_cancel:
+                        self._tasks.discard(task)
                         if not task.cancelled():
                             task.exception()
-                    if unfinished:
-                        self._tasks.update(unfinished)
         finally:
             self._closed = True
             await self.close()

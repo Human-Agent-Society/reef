@@ -246,6 +246,7 @@ def test_gather_children_immediate_cancel_and_post_drain_closed_guard() -> None:
         await started.wait()
         assert await scheduler.drain(1.0) is True
         assert t_rollout.result() == [1, 2]
+        assert scheduler._counted_cancels == set()
 
         # Immediate cancellation before first event-loop step is counted once.
         scheduler2 = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
