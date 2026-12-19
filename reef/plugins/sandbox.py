@@ -8,6 +8,8 @@ its docstring names. ``SandboxHandoff`` lets a deployment follow the sandboxes o
 The base classes of this kind: ``AttemptSandboxes``, ``SandboxHandoff``, ``PreparedImageHost``.
 """
 
+from reef.core.errors import InternalError
+from reef.core.work.images import IMAGE_REFERENCE, PreparedImage
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.agentenv.build import (
     TRANSIENT_STATUSES,
@@ -30,6 +32,7 @@ from reef.execution.sandbox.agentenv.trial import KillOnTimeoutE2BEnvironment
 from reef.execution.sandbox.config import remote_executor
 from reef.execution.sandbox.e2b import SANDBOX_MAX_TIMEOUT_S, E2BExecutor, E2BSession
 from reef.execution.sandbox.e2b.trial import (
+    CAPACITY_WAIT_SHARE,
     E2BTrialEnvironment,
     TemplateNotPreparedError,
     build_task_templates,
@@ -39,6 +42,7 @@ from reef.execution.sandbox.e2b.trial import (
 )
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.process import (
+    SANDBOX_CAPACITY_ERRORS,
     ProgramLaunchError,
     SandboxCapacityError,
     SandboxCreateError,
@@ -46,10 +50,19 @@ from reef.execution.sandbox.process import (
     SandboxUnavailableError,
 )
 from reef.execution.sandbox.remote import SANDBOX_MARGIN_S, TUNNEL_PORT_BASE, remote_root
+from reef.execution.sandbox.task_environment import (
+    E2B_TRIAL_ENVIRONMENT_VARIABLE,
+    e2b_trial_environment,
+    environment_config,
+)
 
 __all__ = [
     "CAPACITY_ERROR_CODE",
+    "CAPACITY_WAIT_SHARE",
     "CURRENT_PROCESS_SCOPE",
+    "E2B_TRIAL_ENVIRONMENT_VARIABLE",
+    "IMAGE_REFERENCE",
+    "SANDBOX_CAPACITY_ERRORS",
     "SANDBOX_MARGIN_S",
     "SANDBOX_MAX_TIMEOUT_S",
     "TRANSIENT_STATUSES",
@@ -64,7 +77,9 @@ __all__ = [
     "E2BSession",
     "E2BTrialEnvironment",
     "HandoffRecordError",
+    "InternalError",
     "KillOnTimeoutE2BEnvironment",
+    "PreparedImage",
     "PreparedImageHost",
     "ProcessScope",
     "ProgramLaunchError",
@@ -79,6 +94,8 @@ __all__ = [
     "TransientBuildError",
     "build_task_templates",
     "dockerfile_with_copy_modes",
+    "e2b_trial_environment",
+    "environment_config",
     "is_capacity_refusal",
     "is_missing_snapshot",
     "remote_executor",

@@ -28,7 +28,7 @@ _EXPORT_MODULES = {
     "KillOnTimeoutE2BEnvironment": "reef.execution.sandbox.agentenv.trial",
     "TemplateNotPreparedError": "reef.execution.sandbox.e2b.trial",
     "build_task_main_image": "reef.execution.sandbox.agentenv.trial",
-    "build_task_template": "reef.execution.sandbox.agentenv.trial",
+    "build_task_template": "reef.execution.sandbox.e2b.trial",
     "dockerfile_with_copy_modes": "reef.execution.sandbox.e2b.trial",
     "task_template_alias": "reef.execution.sandbox.e2b.trial",
     # Trials look these functions up here so callers can supply their own build and startup operations.

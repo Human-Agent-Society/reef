@@ -62,12 +62,7 @@ from reef.execution.sandbox.agentenv.images import (
     network_body,
     start_prepared_image,
 )
-from reef.execution.sandbox.e2b.trial import (
-    CAPACITY_WAIT_SHARE,
-    E2BTrialEnvironment,
-    TemplateNotPreparedError,
-    build_task_templates,
-)
+from reef.execution.sandbox.e2b.trial import CAPACITY_WAIT_SHARE, E2BTrialEnvironment, TemplateNotPreparedError
 from reef.execution.sandbox.prepared_images import PreparedImage
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxCreateError, SandboxRequestError
 
@@ -525,25 +520,6 @@ class KillOnTimeoutE2BEnvironment(E2BTrialEnvironment, ComposeHost, PreparedImag
         return True
 
 
-async def build_task_template(task_path: Path) -> str:
-    """Build each template of the ``e2b`` trials of the task directory ``task_path`` that does not exist, and return
-    the alias of the template of the task's environment.
-
-    The templates are the ones that a trial of the task builds: the template of the task's environment, which
-    ``KillOnTimeoutE2BEnvironment.start`` builds before the agent, and the template of each separate verifier
-    environment of the task or of its steps, which the trial builds after the agent. Each has the alias, the
-    resources and the build time limit that it has in a trial. A trial after this call finds the templates and does
-    not build them. So a caller that builds each task's templates before its trials keeps the builds out of the
-    trials' environment start limits. With ``REEF_E2B_DOCKERFILE_BUILD`` ``aenv``, a build waits for a free AgentENV
-    builder until its build time limit (``ensure_aenv_template``). Raise what a build raises, such as
-    ``TimeoutError`` at that limit.
-
-    A task environment that runs a Compose project has no template: the call builds the image of its ``main``
-    service, on every call, and still returns the alias (``build_task_main_image``).
-    """
-    return await build_task_templates(KillOnTimeoutE2BEnvironment, task_path)
-
-
 async def build_task_main_image(task_path: Path) -> str | None:
     """Build the image of the ``main`` service of the Compose project of the task directory ``task_path``, and return
     its reference. Return None, and build nothing, when a trial of the task runs no Compose project
@@ -572,5 +548,4 @@ __all__ = [
     "AENV_TEMPLATE_SUFFIX",
     "KillOnTimeoutE2BEnvironment",
     "build_task_main_image",
-    "build_task_template",
 ]
