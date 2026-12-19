@@ -982,11 +982,14 @@ class EvaluationResults:
                     self.due_activations.pop(key)
                     cleared_entries.extend(self.pending_activation_evaluations.pop(key, []))
                 cleared_entries.extend(self.pending_activation_evaluations.pop(activation_key, []))
-            for ev_id, fin_at in dict.fromkeys(cleared_entries):
-                self.clear_pending_activation(scenario, ev_id, fin_at)
             max_finished_at = max((fin_at for _, fin_at in cleared_entries if fin_at is not None), default=None)
             if max_finished_at is not None:
+                # Clear older markers before the winning marker (ascending finished_at) so a partial failure
+                # never leaves an older superseded artifact pending without the newer winner.
                 self.clear_older_pending_activations(scenario, request.component, max_finished_at)
+            for ev_id, fin_at in dict.fromkeys(cleared_entries):
+                if fin_at is None or max_finished_at is None or fin_at > max_finished_at:
+                    self.clear_pending_activation(scenario, ev_id, fin_at)
 
     def clear_older_pending_activations(self, scenario: str, component: str, finished_at: float) -> None:
         """Clear durable pending activations of ``component`` superseded by an activation at ``finished_at``."""
