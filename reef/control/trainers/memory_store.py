@@ -10,7 +10,9 @@ def memory_data_store(beside: DataStore | None = None) -> DataStore:
     """A data store in process memory: SQLite without a file.
 
     With ``beside``, its task files and its job data directories go to those of ``beside``, so that they live as
-    long as that store's. Without it, they go to temporary directories, which the store deletes when it closes.
+    long as that store's. Without it, the job data directories go to a temporary directory that the data store
+    deletes when it closes, and the task files to the temporary directory of a ``LocalTaskFileStore``, which goes
+    when that store closes or is garbage-collected.
 
     A trainer without a scenario session keeps its samples here, beside the store of its job loop, and a job loop
     or a dispatcher without a data store keeps its job data directories here. The SQL store is imported on the call,
