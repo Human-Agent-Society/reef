@@ -13,7 +13,7 @@ from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError,
 from reef.harness.adapters.parts import PLACEHOLDER, TreeLayoutError
 from reef.harness.gateway import AgentGateway, ModelCalls
 from reef.harness.harbor.agent import trial_directory
-from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
+from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.harness.run_calls import CallWriters, RunCalls
 from reef.harness.runs.model_binding import (
     DEFAULT_CONTEXT_WINDOW,
@@ -39,6 +39,7 @@ __all__ = [
     "ModelBindingError",
     "ModelCalls",
     "RenderError",
+    "RolloutRow",
     "RunCalls",
     "TaskLab",
     "TaskRolloutRunner",

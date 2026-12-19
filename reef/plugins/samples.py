@@ -33,9 +33,11 @@ from reef.storage.data.tasks import (
     TaskCandidate,
     TaskConflictError,
     TaskFilesNotFoundError,
+    TaskReads,
     TaskStoreError,
+    TaskStoreReads,
 )
-from reef.storage.scenario.samples import ListedSample
+from reef.storage.scenario.samples import ListedSample, SampleListing
 from reef.train.jobs.base import Jobs, JobsSettings, NoJobData
 from reef.train.jobs.dataset import DatasetJobData
 from reef.train.jobs.distill import DistillJobData
@@ -75,6 +77,7 @@ __all__ = [
     "ReportSamples",
     "SFTJobData",
     "SFTSamples",
+    "SampleListing",
     "SampleRequests",
     "SampleStage",
     "Samples",
@@ -89,7 +92,9 @@ __all__ = [
     "TaskCandidate",
     "TaskConflictError",
     "TaskFilesNotFoundError",
+    "TaskReads",
     "TaskStoreError",
+    "TaskStoreReads",
     "TeacherContextReport",
     "TrainTaskJobData",
     "WeightTrainingRecipe",

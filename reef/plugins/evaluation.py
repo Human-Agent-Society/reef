@@ -3,7 +3,7 @@ each trial.
 
 The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in
 a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's
-directory. ``ModelCalls`` is the budget and the record of the model calls of one run.
+directory. The ``harness`` kind holds ``ModelCalls``, the budget and the record of the model calls of one run.
 
 The base classes of this kind: ``TaskTemplateBuilder``, ``TrialObserver``.
 """

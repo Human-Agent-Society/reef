@@ -18,8 +18,10 @@ from reef.core.messages import Message
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.records_types import RecordLoss
 from reef.core.serving_config import ServingConfig
+from reef.core.snapshot import SnapshotRef
 from reef.core.trajectory.index import RecordLink
-from reef.core.work.jobs import JobPayload, JobRequestSummary
+from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
+from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import (
     DeletedItem,
     ItemConflictError,
@@ -30,8 +32,8 @@ from reef.storage.data.items import (
     ScenarioArchivedError,
     StoredItem,
 )
-from reef.storage.data.job_data import SampleBatches
-from reef.storage.data.segments import SegmentNotFoundError, SegmentStore
+from reef.storage.data.job_data import JobDataReader, JobDataRef, SampleBatches
+from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, SegmentStore
 from reef.storage.data.sets import ScenarioHold, SetNotFoundError, StoredSet
 from reef.storage.data.store import DataStore
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection
@@ -48,6 +50,7 @@ from reef.storage.data.tasks import (
     TaskStoreError,
     TaskStoreReads,
 )
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, CommitSnapshots
 from reef.storage.scenario.data_service import ServiceSampleListing, ServiceTaskReads, ServiceTaskStoreReads
 from reef.storage.scenario.evaluations import (
@@ -90,8 +93,12 @@ __all__ = [
     "ItemGroup",
     "ItemNotFoundError",
     "ItemUse",
+    "JobDataReader",
+    "JobDataRef",
+    "JobLoader",
     "JobPayload",
     "JobRequestSummary",
+    "JobSource",
     "ListedSample",
     "MemoryTrainingState",
     "Message",
@@ -115,6 +122,7 @@ __all__ = [
     "ScenarioStorage",
     "ScenarioStore",
     "ScenarioStoreConflictError",
+    "SegmentLine",
     "SegmentNotFoundError",
     "SegmentStore",
     "ServiceSampleListing",
@@ -122,6 +130,7 @@ __all__ = [
     "ServiceTaskStoreReads",
     "ServingConfig",
     "SetNotFoundError",
+    "SnapshotRef",
     "StoredEvaluation",
     "StoredItem",
     "StoredRecord",
@@ -133,11 +142,13 @@ __all__ = [
     "TaskConflictError",
     "TaskFileStore",
     "TaskFilesNotFoundError",
+    "TaskFilesReference",
     "TaskReads",
     "TaskStorage",
     "TaskStore",
     "TaskStoreError",
     "TaskStoreReads",
     "TrainerSamples",
+    "TrainingJob",
     "TrainingState",
 ]

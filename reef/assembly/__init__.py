@@ -11,13 +11,13 @@ own builds them the same way. A plugin does not need this module: it needs the m
   ``open_coordination`` open the stores that the settings name. ``postgres_url`` gives the URL of a PostgreSQL
   database in the form that the stores take.
 - The application: ``build_app`` gives the HTTP application of the services that a process runs, and
-  ``build_dispatcher`` the ``Dispatcher`` behind it. ``service_application`` is an application with Reef's
+  ``build_dispatcher`` the dispatcher behind it (``Dispatcher`` in ``reef.plugins.data_store``). ``service_application`` is an application with Reef's
   middleware for routes of the deployment. ``get_dispatcher`` reads the dispatcher of an application.
   ``own_dispatcher`` makes an application close a dispatcher when the application cleans up, also after a start
-  that failed. ``LoadedScenario`` is one scenario that a dispatcher holds.
+  that failed.
 - The services and their workers: ``SERVICE_NAMES``, ``ServiceSet`` and ``ServiceWorkers`` say which services a
-  process runs and hold their background workers. ``DataWorker`` and ``DataExport`` are the worker of the data
-  queue and its export.
+  process runs and hold their background workers. ``DataExport`` is the export of the data queue, whose worker is
+  ``DataWorker`` in ``reef.plugins.work_queue``.
 - The backends from the settings: ``RuntimeRegistry`` builds the serving runtime, ``training_deployment_for``,
   ``training_backend_facts`` and ``build_training_component`` the training backend, ``recipe_host`` and
   ``recipe_sources`` the host and the sources of the recipes.

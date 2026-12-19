@@ -11,6 +11,7 @@ import ast
 import importlib
 import inspect
 import pkgutil
+import re
 import subprocess
 import sys
 import typing
@@ -142,28 +143,60 @@ def _classes_named_by(cls: type) -> set[type]:
     for member in members:
         try:
             hints = typing.get_type_hints(member)
-        except (NameError, TypeError):  # a name that only a type checker imports
+        except (NameError, TypeError):  # a name that only a type checker imports: read the text of each annotation
+            found |= _classes_in_annotation_text(member)
             continue
         for annotation in hints.values():
             _reef_classes(annotation, found)
     return {named for named in found if not named.__name__.startswith("_")}
 
 
+def _module_imports(module_name: str) -> dict[str, str]:
+    """The module of each name that the module ``module_name`` imports with ``from ... import``, also in a
+    ``TYPE_CHECKING`` block."""
+    module = importlib.import_module(module_name)
+    tree = ast.parse(inspect.getsource(module))
+    return {
+        alias.asname or alias.name: node.module
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module
+        for alias in node.names
+    }
+
+
+def _classes_in_annotation_text(member: object) -> set[type]:
+    """The Reef classes that the annotations of ``member`` name, read from their text."""
+    found: set[type] = set()
+    module_name = getattr(member, "__module__", None)
+    if not module_name or not module_name.startswith("reef."):
+        return found
+    names = vars(importlib.import_module(module_name))
+    imports = _module_imports(module_name)
+    for annotation in inspect.get_annotations(member).values():
+        text = annotation if isinstance(annotation, str) else repr(annotation)
+        for identifier in set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text)):
+            value = names.get(identifier)
+            if value is None and identifier in imports and imports[identifier].startswith("reef."):
+                value = getattr(importlib.import_module(imports[identifier]), identifier, None)
+            if inspect.isclass(value) and value.__module__.startswith("reef."):
+                found.add(value)
+    return found
+
+
 @pytest.mark.unit
-def test_a_plugin_can_import_each_class_that_a_listed_base_class_names() -> None:
-    # A plugin subclasses the abstract classes of a kind. It must be able to import each class that their methods
-    # take or return, and each class that those name in turn, from a kind, the assembly or the protocol.
-    listed: set[int] = set()
-    bases: list[type] = []
-    for path in [*KINDS, ASSEMBLY]:
-        module = importlib.import_module(module_name(path))
-        for name in module.__all__:
-            value = getattr(module, name)
-            listed.add(id(value))
-            if inspect.isclass(value) and inspect.isabstract(value):
-                bases.append(value)
+@pytest.mark.parametrize("path", [*KINDS, ASSEMBLY], ids=module_name)
+def test_a_plugin_imports_from_its_kind_each_class_that_a_listed_base_class_names(path: Path) -> None:
+    # A plugin subclasses the abstract classes of its kind. It imports each class that their methods take or return,
+    # and each class that those name in turn, from the same kind or from the protocol.
+    module = importlib.import_module(module_name(path))
+    listed = {id(getattr(module, name)) for name in module.__all__}
     for info in pkgutil.walk_packages(reef.protocol.__path__, "reef.protocol."):
         listed.update(id(value) for value in vars(importlib.import_module(info.name)).values())
+    bases = [
+        value
+        for value in (getattr(module, name) for name in module.__all__)
+        if inspect.isclass(value) and inspect.isabstract(value)
+    ]
     missing: set[str] = set()
     seen: set[type] = set()
     while bases:

@@ -18,6 +18,7 @@ from reef.artifact.artifact import (
     ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
+    ArtifactRepository,
     ArtifactSourceError,
 )
 from reef.core.components import ComponentEntry, SnapshotComponents
@@ -99,6 +100,7 @@ __all__ = [
     "ArtifactMaterializationError",
     "ArtifactNotFoundError",
     "ArtifactPublicationError",
+    "ArtifactRepository",
     "ArtifactRequestHeaders",
     "ArtifactSourceError",
     "ComponentEntry",

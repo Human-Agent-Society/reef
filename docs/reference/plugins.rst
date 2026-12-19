@@ -174,7 +174,7 @@ Import from ``reef.plugins.data_store``.
 
 **Other classes and values**
 
-``DeletedItem``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemGroup``, ``ItemUse``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``RecordLink``, ``RecordLoss``, ``RunCallStore``, ``ScenarioHold``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``TaskCollection``, ``TaskDirectoryDigest``, ``TaskFilesReference``.
+``DeletedItem``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemGroup``, ``ItemUse``, ``JobDataRef``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``RecordLink``, ``RecordLoss``, ``RunCallStore``, ``SampleBatches``, ``ScenarioHold``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``TaskCollection``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TrainingJob``.
 
 **Constants**
 
@@ -187,7 +187,7 @@ Import from ``reef.plugins.data_store``.
 evaluation
 ----------
 
-The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's directory. ``ModelCalls`` is the budget and the record of the model calls of one run.
+The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's directory. The ``harness`` kind holds ``ModelCalls``, the budget and the record of the model calls of one run.
 
 Import from ``reef.plugins.evaluation``.
 
@@ -238,7 +238,7 @@ Import from ``reef.plugins.harness``.
 
 **Other classes and values**
 
-``AdapterDescriptor``, ``AgentGateway``, ``CallWriters``, ``HarnessTree``, ``ModelBinding``, ``RunCalls``, ``TaskRolloutRunner``.
+``AdapterDescriptor``, ``AgentGateway``, ``CallWriters``, ``HarnessTree``, ``ModelBinding``, ``RolloutRow``, ``RunCalls``, ``TaskRolloutRunner``.
 
 **Constants**
 
@@ -286,7 +286,7 @@ Import from ``reef.plugins.inference_runtime``.
 
 **Other classes and values**
 
-``Artifact``, ``ComponentEntry``, ``ConfiguredFactory``, ``EngineReplica``, ``EngineReplicaLoad``, ``EngineReplicas``, ``InferenceAdmissionController``, ``InferenceAdmissionHandle``, ``InferenceArtifact``, ``InferenceStream``, ``Message``, ``Plugin``, ``PluginReference``, ``PolicyModel``, ``ProviderConnections``, ``RuntimeLoadId``, ``ServedArtifact``, ``SnapshotComponents``, ``SnapshotRef``, ``StartupReport``, ``StartupStep``, ``StartupSteps``, ``UpstreamLimit``, ``WeightFiles``.
+``Artifact``, ``ArtifactRepository``, ``ComponentEntry``, ``ConfiguredFactory``, ``EngineReplica``, ``EngineReplicaLoad``, ``EngineReplicas``, ``InferenceAdmissionController``, ``InferenceAdmissionHandle``, ``InferenceArtifact``, ``InferenceStream``, ``Message``, ``Plugin``, ``PluginReference``, ``PolicyModel``, ``ProviderConnections``, ``RuntimeLoadId``, ``ServedArtifact``, ``SnapshotComponents``, ``SnapshotRef``, ``StartupReport``, ``StartupStep``, ``StartupSteps``, ``UpstreamLimit``, ``WeightFiles``.
 
 **Constants**
 
@@ -332,7 +332,7 @@ Import from ``reef.plugins.recipe_host``.
 
 **Other classes and values**
 
-``AutoResearcher``, ``CompositeRecipe``, ``DataServiceCredentials``, ``DataServiceReads``, ``Directed``, ``ExperimentLogger``, ``GenerationSettings``, ``GenerationState``, ``HarnessEvolutionRecipe``, ``Jobs``, ``JobsSettings``, ``ListedSample``, ``NamedStage``, ``PipelineContext``, ``PipelineSettings``, ``PipelineSpec``, ``Plugin``, ``PluginReference``, ``PluginSettings``, ``ReadyUnit``, ``RecipeFacts``, ``RecipeProgress``, ``RecordLink``, ``Rounds``, ``SampleSummary``, ``Sequence``, ``ServedArtifacts``, ``ServiceSampleListing``, ``ServiceTaskReads``, ``ServiceTaskStoreReads``, ``SetResult``, ``Settings``, ``StoredTask``, ``TaskCandidate``, ``TrainAndScore``.
+``AutoResearcher``, ``CompositeRecipe``, ``DataServiceCredentials``, ``DataServiceReads``, ``Directed``, ``ExperimentLogger``, ``GenerationSettings``, ``GenerationState``, ``HarnessEvolutionRecipe``, ``Jobs``, ``JobsSettings``, ``ListedSample``, ``NamedStage``, ``PipelineContext``, ``PipelineSettings``, ``PipelineSpec``, ``Plugin``, ``PluginReference``, ``PluginSettings``, ``ReadyUnit``, ``RecipeFacts``, ``RecipeProgress``, ``RecordLink``, ``RecordReader``, ``RecordSet``, ``RecordSetUnit``, ``Rounds``, ``SampleListing``, ``SampleRequests``, ``SampleStage``, ``SampleSummary``, ``Samples``, ``Sequence``, ``ServedArtifacts``, ``ServiceSampleListing``, ``ServiceTaskReads``, ``ServiceTaskStoreReads``, ``SetResult``, ``Settings``, ``StoredTask``, ``TaskCandidate``, ``TaskReads``, ``TaskStoreReads``, ``TrainAndScore``.
 
 **Constants**
 
@@ -376,7 +376,7 @@ Import from ``reef.plugins.samples``.
 
 **Other classes and values**
 
-``ExperimentLogger``, ``GenerationState``, ``GridRolloutReport``, ``JobsSettings``, ``ListedSample``, ``PipelineContext``, ``Plugin``, ``PluginReference``, ``PluginSettings``, ``ReadyUnit``, ``RecordLink``, ``ReportContext``, ``ScoredRolloutReport``, ``SetResult``, ``Settings``, ``SkippedReport``, ``StoredTask``, ``TaskCandidate``, ``TeacherContextReport``, ``WeightTrainingRecipe``.
+``ExperimentLogger``, ``GenerationState``, ``GridRolloutReport``, ``JobsSettings``, ``ListedSample``, ``PipelineContext``, ``Plugin``, ``PluginReference``, ``PluginSettings``, ``ReadyUnit``, ``RecordLink``, ``ReportContext``, ``SampleListing``, ``ScoredRolloutReport``, ``SetResult``, ``Settings``, ``SkippedReport``, ``StoredTask``, ``TaskCandidate``, ``TaskReads``, ``TaskStoreReads``, ``TeacherContextReport``, ``WeightTrainingRecipe``.
 
 **Errors**
 
@@ -452,7 +452,7 @@ Import from ``reef.plugins.scenario_storage``.
 
 **Other classes and values**
 
-``AppendResult``, ``ArtifactEvaluationRequest``, ``ArtifactSelection``, ``CommitRecord``, ``DataStore``, ``DeletedItem``, ``EvaluationCallTotals``, ``EvaluationCollection``, ``EvaluationRecipeCall``, ``GenerationState``, ``ItemGroup``, ``ItemUse``, ``JobPayload``, ``JobRequestSummary``, ``ListedSample``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``, ``RecordLink``, ``RecordLoss``, ``ScenarioHold``, ``ScenarioSettings``, ``SegmentStore``, ``ServingConfig``, ``StoredEvaluation``, ``StoredItem``, ``StoredRecord``, ``StoredSample``, ``StoredSet``, ``StoredTask``, ``TaskCandidate``, ``TaskCollection``, ``TaskFileStore``, ``TrainerSamples``.
+``AppendResult``, ``ArtifactEvaluationRequest``, ``ArtifactSelection``, ``CommitRecord``, ``DataStore``, ``DeletedItem``, ``EvaluationCallTotals``, ``EvaluationCollection``, ``EvaluationRecipeCall``, ``GenerationState``, ``ItemGroup``, ``ItemUse``, ``JobDataReader``, ``JobDataRef``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``ListedSample``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``, ``RecordLink``, ``RecordLoss``, ``ScenarioHold``, ``ScenarioSettings``, ``SegmentLine``, ``SegmentStore``, ``ServingConfig``, ``SnapshotRef``, ``StoredEvaluation``, ``StoredItem``, ``StoredRecord``, ``StoredSample``, ``StoredSet``, ``StoredTask``, ``TaskCandidate``, ``TaskCollection``, ``TaskFileStore``, ``TaskFilesReference``, ``TrainerSamples``, ``TrainingJob``.
 
 **Errors**
 
@@ -516,7 +516,7 @@ Import from ``reef.plugins.training_backend``.
 
 **Other classes and values**
 
-``AgentMethod``, ``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DefaultStart``, ``EngineWeights``, ``JobDataRef``, ``JobPayload``, ``JobRequestSummary``, ``JobStatus``, ``Message``, ``RootSource``, ``SaveRoot``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SlimeJobParameters``, ``SnapshotComponents``, ``SourceFiles``, ``TeacherRequest``, ``TinkerArtifact``, ``TinkerSamplerWeights``, ``TokenizerChatTemplate``, ``TrainingJob``.
+``AgentMethod``, ``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``JobStatus``, ``Message``, ``RootSource``, ``SaveRoot``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SlimeJobParameters``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TeacherRequest``, ``TinkerArtifact``, ``TinkerSamplerWeights``, ``TokenizerChatTemplate``, ``TrainingJob``.
 
 **Constants**
 
