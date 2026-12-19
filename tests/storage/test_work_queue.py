@@ -176,6 +176,31 @@ def test_the_items_of_an_id_prefix_are_the_items_whose_id_starts_with_it(open_co
         queue.items("jobs", id_prefix="")
 
 
+@pytest.mark.unit
+def test_items_filter_by_states_and_validate_states(open_coordination):
+    queue = open_coordination().queue
+    first = queue.append(job("rollout:e1:0", serial_key=None), now=0)
+    second = queue.append(job("rollout:e1:1", serial_key=None), now=0)
+    third = queue.append(job("rollout:e1:2", serial_key=None), now=0)
+    queue.append(job("other:e1:3", serial_key=None), now=0)
+    taken = queue.take("jobs", "w1", ["training_job:tinker"], now=1)
+    assert taken is not None
+    queue.finish("jobs", taken.id, "w1", {"ok": True}, now=2)
+    assigned = queue.take("jobs", "w1", ["training_job:tinker"], now=3)
+    assert assigned is not None
+
+    assert [item.id for item in queue.items("jobs", id_prefix="rollout:e1:", states=("assigned", "assigned"))] == [
+        assigned.id
+    ]
+    assert {item.id for item in queue.items("jobs", id_prefix="rollout:e1:", states=("queued", "finished"))} == {
+        item.id for item in (first, second, third) if item.id != assigned.id
+    }
+    assert [item.id for item in queue.items("jobs", id_prefix="rollout:e1:", states=("running",))] == []
+    for bad in ((), "queued", b"queued", ("queued", "unknown")):
+        with pytest.raises(ValueError):
+            queue.items("jobs", states=bad)
+
+
 def test_item_pages_resume_by_creation_sequence_with_filters_and_without_payload(open_coordination):
     queue = open_coordination().queue
     first = queue.append(NewWork("jobs", "rollout:1", "s", "rollout", {"value": 1}))

@@ -200,8 +200,30 @@ def test_search_walks_creation_order_and_preserves_filters_on_each_page():
     assert all(
         (body["scenario"], body["operation"], body["id_prefix"], body["payload"])
         == ("scenario", "tinker", "job-", False)
+        and "states" not in body
         for body in requests
     )
+
+
+def test_items_sends_states_when_filtered_and_rejects_invalid_states():
+    requests = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        return httpx.Response(200, json={"items": [task_response(queued_item(1))], "has_more": False})
+
+    with closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    ) as queue:
+        found = queue.items("jobs", scenario="scenario", states=("assigned", "running", "assigned"), payload=False)
+        with pytest.raises(ValueError):
+            queue.items("jobs", states=())
+        with pytest.raises(ValueError):
+            queue.items("jobs", states=("bogus",))
+    assert len(found) == 1
+    assert requests[0]["states"] == ["assigned", "running"]
+    assert len(requests) == 1
 
 
 def test_changes_uses_change_order_and_never_exceeds_the_total_requested_limit():

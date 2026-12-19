@@ -16,7 +16,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import replace
 from typing import cast
 
@@ -365,7 +365,14 @@ class EvaluationResults:
             self.thread.join(timeout=5)
             self.thread = None
 
-    def rollouts(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> tuple[WorkItem, ...]:
+    def rollouts(
+        self,
+        evaluation_id: str,
+        scenario: str,
+        *,
+        payload: bool = True,
+        states: Collection[str] | None = None,
+    ) -> tuple[WorkItem, ...]:
         """The rollout items of one evaluation, in task and repeat order. The queue reads only the items of this
         evaluation: their IDs start with one prefix.
 
@@ -375,7 +382,12 @@ class EvaluationResults:
         (``item_position``); the item gives no ``EvaluationRollout``."""
         prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
         found = self.queue.items(
-            EVALUATIONS_QUEUE, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix, payload=payload
+            EVALUATIONS_QUEUE,
+            scenario=scenario,
+            kind=EVALUATION_ROLLOUT_KIND,
+            id_prefix=prefix,
+            states=states,
+            payload=payload,
         )
         return tuple(sorted(found, key=lambda item: item_position(item.id)[1:]))
 

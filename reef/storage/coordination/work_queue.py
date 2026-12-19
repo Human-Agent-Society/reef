@@ -396,11 +396,13 @@ class WorkQueue(ABC):
         scenario: str | None = None,
         kind: str | None = None,
         id_prefix: str | None = None,
+        states: Collection[str] | None = None,
         payload: bool = True,
     ) -> tuple[WorkItem, ...]:
         """The items of ``queue``, optionally of one scenario and kind, in ``created_sequence`` order. ``id_prefix``,
-        a non-empty string, keeps only the items whose ID starts with it; a store reads only those. Raise
-        ``ValueError`` for another ``id_prefix``.
+        a non-empty string, keeps only the items whose ID starts with it; a store reads only those. ``states``, a
+        non-empty collection of known work states, keeps only items in those states. Raise ``ValueError`` for another
+        ``id_prefix`` or ``states``.
 
         Without ``payload``, each item has an empty payload: a store does not read the stored payloads. A reader of
         the states or the results of many items asks for this, so the read does not grow with the payloads. Such an
@@ -462,6 +464,18 @@ def check_id_prefix(id_prefix: object) -> None:
     """Raise ValueError unless ``id_prefix`` is a non-empty string."""
     if not isinstance(id_prefix, str) or not id_prefix:
         raise ValueError("id_prefix must be a non-empty string")
+
+
+def check_states(states: object) -> tuple[str, ...]:
+    """Raise ValueError unless ``states`` is a non-empty collection of known work states."""
+    if isinstance(states, (str, bytes)) or not isinstance(states, Collection):
+        raise ValueError("states must be a non-empty collection of work states")
+    values = tuple(dict.fromkeys(states))
+    if not values:
+        raise ValueError("states must be a non-empty collection of work states")
+    if any(state not in WORK_STATES for state in values):
+        raise ValueError("unknown work state")
+    return values
 
 
 def check_prefix_state_counts(queue: str, scenario: str, kind: str, id_prefix: str, marker: str) -> None:
@@ -565,6 +579,7 @@ __all__ = [
     "WorkState",
     "check_log_page",
     "check_page",
+    "check_states",
     "clock",
     "is_finite_time",
 ]

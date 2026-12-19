@@ -67,7 +67,13 @@ from reef.core.work.training import (
 )
 from reef.data.assignments import checked_metadata
 from reef.data.client import RevisionConflictError, check_path_identifier
-from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, WorkConflictError, WorkItem, WorkQueue
+from reef.storage.coordination.work_queue import (
+    DEFERRED_ATTEMPTS,
+    WorkConflictError,
+    WorkItem,
+    WorkQueue,
+    check_states,
+)
 from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.sync import data_sync_key
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
@@ -307,15 +313,17 @@ def read_tasks(queue: SQLWorkQueue, name: str, action: str, body: dict[str, Json
             kind=kind,
         )
     else:
-        check_fields(body, "scenario", "operation", "id_prefix", "payload", "after_sequence", "limit")
+        check_fields(body, "scenario", "operation", "id_prefix", "states", "payload", "after_sequence", "limit")
         limit = read_int(body, "limit", minimum=1, default=200)
         if limit > 200:
             raise ValueError("at most 200 tasks per search page")
+        states = None if "states" not in body or body["states"] is None else check_states(read_texts(body, "states"))
         items = queue.items(
             name,
             scenario=read_optional_text(body, "scenario"),
             kind=kind,
             id_prefix=read_optional_text(body, "id_prefix"),
+            states=states,
             payload=payload,
             after_sequence=read_int(body, "after_sequence", default=0),
             limit=limit + 1,
