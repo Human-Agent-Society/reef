@@ -403,3 +403,28 @@ def test_open_does_not_retry_non_capacity_error(monkeypatch):
         E2BExecutor(api_key="test-key", template="custom").open()
     assert attempts == 1
     assert sleeps == []
+
+
+def test_open_bounds_zero_request_timeout_and_restores_none(monkeypatch):
+    class ZeroTimeoutExecutor(E2BExecutor):
+        def sandbox_options(self):
+            return {"request_timeout": 0}
+
+    sandbox = Mock()
+    sandbox.connection_config = SimpleNamespace(request_timeout=None)
+    seen_timeouts: list[float] = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            seen_timeouts.append(kwargs["request_timeout"])
+            sandbox.connection_config.request_timeout = kwargs["request_timeout"]
+            return sandbox
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Sandbox=FakeSandbox))
+    session = ZeroTimeoutExecutor(api_key="test-key", template="custom").open()
+    try:
+        assert len(seen_timeouts) == 1 and 0 < seen_timeouts[0] <= 60.0
+        assert sandbox.connection_config.request_timeout is None
+    finally:
+        session.close()

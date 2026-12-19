@@ -226,7 +226,11 @@ class E2BExecutor(RemoteExecutor):
                     f"the E2B sandbox did not start after waiting for capacity: {detail}"
                 ) from last_capacity_error
             request_timeout = options.get("request_timeout")
-            if isinstance(request_timeout, (int, float)) and not isinstance(request_timeout, bool):
+            if (
+                isinstance(request_timeout, (int, float))
+                and not isinstance(request_timeout, bool)
+                and request_timeout > 0
+            ):
                 bounded_request_timeout = min(float(request_timeout), remaining)
             else:
                 bounded_request_timeout = remaining
@@ -261,9 +265,12 @@ class E2BExecutor(RemoteExecutor):
                 getattr(e2b, "connection_config", None), "REQUEST_TIMEOUT", CREATE_CAPACITY_WAIT_S
             )
             configured_timeout = options.get("request_timeout")
-            connection_config.request_timeout = (
-                configured_timeout if configured_timeout is not None else default_timeout
-            )
+            if configured_timeout is None:
+                connection_config.request_timeout = default_timeout
+            elif configured_timeout == 0 and not isinstance(configured_timeout, bool):
+                connection_config.request_timeout = None
+            else:
+                connection_config.request_timeout = configured_timeout
         try:
             self.check_sandbox(sandbox)
         except BaseException:
