@@ -27,16 +27,14 @@ from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
 from reef.control.api.app import get_dispatcher, get_recipe_calls, own_dispatcher
 from reef.control.api.routes.data import download_seconds
-from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.host import recipe_host
 from reef.control.recipe.sources import recipe_sources
-from reef.control.scenario.admission import LoadedScenario
 from reef.core.config import config_metadata, config_option
 from reef.core.http.auth import EVALUATION_ROUTES, PAGE_ROUTES
 from reef.core.http.web import service_application
 from reef.core.plugins import PluginSettings
 from reef.core.tasks.harbor import RESERVED_CONFIG_KEYS
-from reef.data.worker import DataExport, DataWorker
+from reef.data.worker import DataExport
 from reef.deploy import build_app, build_dispatcher
 from reef.deploy.orchestrator import load_service_settings
 from reef.deploy.server.startup import (
@@ -57,9 +55,6 @@ __all__ = [
     "RESERVED_CONFIG_KEYS",
     "SERVICE_NAMES",
     "DataExport",
-    "DataWorker",
-    "Dispatcher",
-    "LoadedScenario",
     "PluginSettings",
     "RuntimeRegistry",
     "ServiceSet",

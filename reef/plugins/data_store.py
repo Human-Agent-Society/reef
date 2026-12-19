@@ -17,7 +17,7 @@ from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import check_owner
-from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
+from reef.core.work.jobs import JobPayload, JobRequestSummary
 from reef.storage.data.item_kinds import TASK_PARTITION_PREFIX, TaskFilesReference, copied_record, task_partition
 from reef.storage.data.items import (
     DeletedItem,
@@ -29,7 +29,7 @@ from reef.storage.data.items import (
     ScenarioArchivedError,
     StoredItem,
 )
-from reef.storage.data.job_data import JobDataReader, JobDataRef, LocalJobData, SampleBatches
+from reef.storage.data.job_data import JobDataReader, LocalJobData
 from reef.storage.data.metadata import created_metadata, patched_metadata
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.segments import SegmentLine, SegmentNotFoundError, SegmentStore, directory_key, segment_lines
@@ -52,7 +52,6 @@ from reef.storage.data.tasks import (
     task_file_order,
     task_limit_errors,
 )
-from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.scenario.record_items import (
     RunCallStore,
@@ -81,11 +80,8 @@ __all__ = [
     "ItemNotFoundError",
     "ItemUse",
     "JobDataReader",
-    "JobDataRef",
-    "JobLoader",
     "JobPayload",
     "JobRequestSummary",
-    "JobSource",
     "LocalJobData",
     "LocalTaskFileStore",
     "MemoryDataStore",
@@ -99,7 +95,6 @@ __all__ = [
     "RecordLoss",
     "RunCallStore",
     "SQLiteDataStore",
-    "SampleBatches",
     "ScenarioArchivedError",
     "ScenarioHold",
     "ScenarioUses",
@@ -116,7 +111,6 @@ __all__ = [
     "TaskFilesNotFoundError",
     "TaskFilesReference",
     "TaskStoreError",
-    "TrainingJob",
     "check_owner",
     "copied_record",
     "created_metadata",

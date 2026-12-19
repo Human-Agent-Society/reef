@@ -25,12 +25,9 @@ from reef.evaluation.service.worker import run_while_held
 from reef.execution.sandbox.e2b import ensure_template
 from reef.execution.sandbox.e2b.trial import TemplateNotPreparedError, build_task_template
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
-from reef.harness.gateway import ModelCalls
 from reef.harness.harbor.rollouts import ReefEvalLab, RolloutRow, TaskLab, TaskRolloutError
 
 __all__ = [
-    "HARBOR_E2B_ENVIRONMENT",
     "SERVICE_FAILURE_SHARE",
     "TEMPLATE_BUILD_SLOTS",
     "AlwaysActivate",
@@ -40,7 +37,6 @@ __all__ = [
     "EvaluationResults",
     "EvaluationTrial",
     "LocalCandidateEndpoints",
-    "ModelCalls",
     "NeverActivate",
     "Plugin",
     "PluginConfigError",

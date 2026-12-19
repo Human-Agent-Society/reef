@@ -16,11 +16,9 @@ from reef.artifact.artifact import (
     ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
-    ArtifactRepository,
     ArtifactSourceError,
-    ArtifactValidator,
 )
-from reef.artifact.components import ArtifactLayout, ComponentSpec, FileTree
+from reef.artifact.components import ComponentSpec
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.repository import DefaultStart
 from reef.artifact.sources import SourceFiles
@@ -28,7 +26,7 @@ from reef.core.components import ComponentEntry, SnapshotComponents
 from reef.core.config import ConfiguredFactory
 from reef.core.errors import DeployConfigError
 from reef.core.messages import Message
-from reef.core.snapshot import RootSource, SnapshotRef
+from reef.core.snapshot import RootSource
 from reef.core.tasks.harbor import primary_reward
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.trajectory.atif import CONVERSATION_FIELDS, atif_messages, exchange_messages, make_trajectory
@@ -46,13 +44,12 @@ from reef.core.trajectory.rendering import (
 )
 from reef.core.values import deep_merge
 from reef.core.weight_layout import ArtifactFormat
-from reef.core.work.jobs import JobPayload, JobRequestSummary, JobSource
+from reef.core.work.jobs import JobPayload, JobRequestSummary
 from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
 from reef.integration.tinker.weights import TinkerSamplerWeights
 from reef.storage.data.job_data import (
     JOB_DATA_PREFIX,
     SAMPLES_FILE,
-    JobDataReader,
     JobDataRef,
     job_data_key,
     job_data_kind,
@@ -93,28 +90,22 @@ __all__ = [
     "ArtifactError",
     "ArtifactFiles",
     "ArtifactFormat",
-    "ArtifactLayout",
     "ArtifactMaterializationError",
     "ArtifactNotFoundError",
     "ArtifactPublicationError",
-    "ArtifactRepository",
     "ArtifactSourceError",
-    "ArtifactValidator",
     "ComponentEntry",
     "ComponentSpec",
     "ConfiguredFactory",
     "DefaultStart",
     "DeployConfigError",
     "EngineWeights",
-    "FileTree",
     "InProcessTrainingDeployment",
     "JobCheckPendingError",
-    "JobDataReader",
     "JobDataRef",
     "JobFailedWithMetricsError",
     "JobPayload",
     "JobRequestSummary",
-    "JobSource",
     "JobStatus",
     "Message",
     "RootSource",
@@ -123,7 +114,6 @@ __all__ = [
     "ScenarioRoot",
     "SlimeJobParameters",
     "SnapshotComponents",
-    "SnapshotRef",
     "SourceFiles",
     "TeacherRequest",
     "TinkerArtifact",

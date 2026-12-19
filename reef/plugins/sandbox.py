@@ -17,9 +17,6 @@ from reef.execution.sandbox.e2b.trial import (
     CAPACITY_WAIT_SHARE,
     E2BTrialEnvironment,
     TemplateNotPreparedError,
-    build_task_templates,
-    dockerfile_with_copy_modes,
-    task_environments,
     task_template_alias,
 )
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
@@ -62,12 +59,9 @@ __all__ = [
     "SandboxRequestError",
     "SandboxUnavailableError",
     "TemplateNotPreparedError",
-    "build_task_templates",
-    "dockerfile_with_copy_modes",
     "e2b_trial_environment",
     "environment_config",
     "remote_executor",
     "remote_root",
-    "task_environments",
     "task_template_alias",
 ]
