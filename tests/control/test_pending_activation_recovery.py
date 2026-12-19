@@ -248,3 +248,38 @@ def test_activation_rule_error_still_finishes_and_later_activation_clears_older_
     results.activate("s", newer)
     with dispatcher.locked_scenario("s") as current:
         assert current.store.evaluations.pending_activations() == ()
+
+
+def test_reopened_evaluation_drops_queued_activation_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    dispatcher.create_scenario("s")
+    results = EvaluationResults(dispatcher)
+    req = _request("a1")
+
+    with dispatcher.locked_scenario("s") as current:
+        current.set_activation_rule(EvaluatedActivation(0.5))
+        current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
+        assert results.end(current, "e1", req, result=_result(0.8), error=None) is True
+
+    calls: list[str] = []
+
+    def activate(scenario: str, artifact_id: str, component: str) -> None:
+        calls.append(artifact_id)
+        raise CommitPendingError("waiting")
+
+    monkeypatch.setattr(dispatcher.serving, "activate", activate)
+    results.activate("s", req)
+    activation_key = ("s", req.component, req.artifact_id)
+    assert activation_key in results.due_activations
+    retry = results.due_activations.pop(activation_key)
+
+    # Reopen the evaluation and finish it again with a non-activating score.
+    with dispatcher.locked_scenario("s") as current:
+        current.store.evaluations.reopen("e1")
+        assert results.end(current, "e1", req, result=_result(0.2), error=None) is False
+        assert current.store.evaluations.pending_activations() == ()
+
+    monkeypatch.setattr(dispatcher.serving, "activate", lambda s, a, c: calls.append(f"activated:{a}"))
+    results.activate_due(activation_key, retry)
+    assert calls == ["a1"]
+    assert activation_key not in results.pending_activation_evaluations

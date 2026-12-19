@@ -437,7 +437,7 @@ class EvaluationResults:
                 # A failed activation of a waiting request ends no evaluation: the reader goes on with the
                 # other evaluations, and logs the failure as ``settle_changed`` logs a failed settle.
                 try:
-                    self.activate(activation_key[0], retry[0], tries=retry[1], order=retry[3])
+                    self.activate_due(activation_key, retry)
                 except Exception:
                     logger.exception("could not activate artifact %s of %s", retry[0].artifact_id, activation_key[0])
             if not changes:
@@ -907,6 +907,39 @@ class EvaluationResults:
             logger.warning(
                 "could not clear pending activation of evaluation %s in %s: %s", evaluation_id, scenario, exc
             )
+
+    def activate_due(
+        self,
+        activation_key: tuple[str, str, str],
+        retry: tuple[ArtifactEvaluationRequest, int, float, int],
+    ) -> None:
+        """Run a queued activation retry after checking that its durable evaluation marker is still pending."""
+        scenario = activation_key[0]
+        with self.due_settles_lock:
+            tracked = list(self.pending_activation_evaluations.get(activation_key, ()))
+        if not tracked:
+            self.activate(scenario, retry[0], tries=retry[1], order=retry[3])
+            return
+        try:
+            with self.dispatcher.locked_scenario(scenario) as current:
+                pending = {
+                    (stored.evaluation_id, stored.finished_at)
+                    for stored in current.store.evaluations.pending_activations()
+                }
+                still_tracked = [entry for entry in tracked if entry in pending]
+                with self.due_settles_lock:
+                    current_entries = self.pending_activation_evaluations.get(activation_key, [])
+                    kept = [entry for entry in current_entries if entry in pending]
+                    if kept:
+                        self.pending_activation_evaluations[activation_key] = kept
+                    else:
+                        self.pending_activation_evaluations.pop(activation_key, None)
+                if not still_tracked:
+                    return
+                self.activate(scenario, retry[0], tries=retry[1], order=retry[3])
+        except ScenarioNotFoundError:
+            with self.due_settles_lock:
+                self.pending_activation_evaluations.pop(activation_key, None)
 
     def activate(self, scenario: str, request: ArtifactEvaluationRequest, *, tries: int = 0, order: int = 0) -> None:
         """Activate the evaluated artifact. While a training result waits for its commit, the activation is refused:
