@@ -410,10 +410,9 @@ def test_a_rollout_that_its_worker_lost_is_not_parked(tmp_path):
 @pytest.mark.parametrize(
     ("exception_type", "state", "error", "given_back"),
     [
-        # A refusal for want of capacity at a sandbox's start, in Reef's names: E2B's and Modal's, and AgentENV
-        # Compose's. The rollout waits, and the attempt does not count.
+        # A refusal for want of capacity at a sandbox's start, in Reef's name. The rollout waits, and the attempt
+        # does not count.
         ("SandboxCapacityError", "failed", CAPACITY_WAIT_ERROR, 1),
-        ("TransientStartError", "failed", CAPACITY_WAIT_ERROR, 1),
         # A sandbox request that the service refused as invalid: the rollout fails at once, with the reason.
         ("SandboxRequestError", "failed", "the sandbox service refused the sandbox: {reason}", 0),
         # Modal's own error, which comes from after the sandbox's creation, such as from a command of the agent: an
@@ -422,7 +421,7 @@ def test_a_rollout_that_its_worker_lost_is_not_parked(tmp_path):
         # A sandbox that did not start in time: also an ordinary failed attempt, with the cause of a failed start.
         ("EnvironmentStartTimeoutError", "queued", "ReefError: the rollout reached no model: {reason}", 0),
     ],
-    ids=["capacity", "compose-capacity", "invalid-request", "other-provider-error", "start-timeout"],
+    ids=["capacity", "invalid-request", "other-provider-error", "start-timeout"],
 )
 def test_the_error_that_ended_a_trial_decides_whether_its_rollout_waits_fails_or_retries(
     tmp_path, exception_type, state, error, given_back

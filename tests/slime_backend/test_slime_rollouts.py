@@ -665,7 +665,7 @@ def test_rollouts_of_a_task_with_prepared_images_start_with_no_build_first(
     }
     images_file = tmp_path / "task-images.json"
     images_file.write_text(json.dumps({path if listed else str(tmp_path / "other" / "add"): [image]}))
-    monkeypatch.setenv("REEF_AGENTENV_TASK_IMAGES", str(images_file))
+    monkeypatch.setenv("REEF_TASK_IMAGES", str(images_file))
     lab = EnvironmentLab()
     session = sessions(source, lab)
 
