@@ -435,7 +435,8 @@ class TaskFileStore(Plugin, ABC):
 
     The store keeps its files in partitions: one for each scenario, under the scenario's name, and
     ``data/<owner>`` (``reef.storage.data.item_kinds.task_partition``) for the task items of each data owner.
-    The ``scenario`` argument of ``write`` and ``path`` names a partition of either kind.
+    The ``partition`` argument of ``write``, ``path``, ``stored_path`` and ``contains`` names a partition of either
+    kind.
     """
 
     @classmethod
@@ -449,7 +450,7 @@ class TaskFileStore(Plugin, ABC):
         """
 
     @abstractmethod
-    def write(self, scenario: str, source: Path) -> str:
+    def write(self, partition: str, source: Path) -> str:
         """Save a copy of the task directory ``source`` and return the digest of its files, ``files_digest(source)``.
 
         The copy is durable when the method returns. Raises ``TaskStoreError``
@@ -457,7 +458,7 @@ class TaskFileStore(Plugin, ABC):
         """
 
     @abstractmethod
-    def path(self, scenario: str, digest: str) -> Path:
+    def path(self, partition: str, digest: str) -> Path:
         """Return a local task directory with the files of ``digest``.
 
         The directory has the name of the saved source directory. The caller
@@ -465,7 +466,7 @@ class TaskFileStore(Plugin, ABC):
         hold the digest.
         """
 
-    def stored_path(self, scenario: str, digest: str) -> Path:
+    def stored_path(self, partition: str, digest: str) -> Path:
         """Return a local task directory with the files of ``digest`` as ``write`` saved them.
 
         A store whose ``path`` gives a view of the files for trials overrides this method. Such a view can rewrite
@@ -473,7 +474,7 @@ class TaskFileStore(Plugin, ABC):
         because the build makes that thing itself. The default is ``path``. Raises ``TaskStoreError`` if the store
         does not hold the digest.
         """
-        return self.path(scenario, digest)
+        return self.path(partition, digest)
 
     def hold(self, path: Path) -> AbstractContextManager[None]:
         """Keep ``path``, a directory that ``path`` returned, on disk until the block ends.
@@ -749,9 +750,9 @@ class LocalTaskFileStore(TaskFileStore):
         NoSettings.parse(config, plugin_class=cls)
         return cls(directory)
 
-    def write(self, scenario: str, source: Path) -> str:
+    def write(self, partition: str, source: Path) -> str:
         digest = files_digest(source)
-        target = self.scenario_directory(scenario) / digest
+        target = self.partition_directory(partition) / digest
         if target.exists():
             return digest
         staging = self.directory / ".staging" / uuid.uuid4().hex
@@ -765,8 +766,8 @@ class LocalTaskFileStore(TaskFileStore):
             shutil.rmtree(staging, ignore_errors=True)
         return digest
 
-    def path(self, scenario: str, digest: str) -> Path:
-        target = self.scenario_directory(scenario) / digest
+    def path(self, partition: str, digest: str) -> Path:
+        target = self.partition_directory(partition) / digest
         entries = list(target.iterdir()) if target.is_dir() else []
         if len(entries) != 1:
             raise TaskStoreError(f"the task file store holds no files with digest {digest}")
@@ -775,12 +776,12 @@ class LocalTaskFileStore(TaskFileStore):
     def contains(self, partition: str, digest: str, name: str) -> bool:
         if not isinstance(digest, str) or not FILES_DIGEST_PATTERN.fullmatch(digest):
             raise ValueError(f"{digest!r} is not a files digest")
-        target = self.scenario_directory(partition) / digest
+        target = self.partition_directory(partition) / digest
         # ``write`` renames a complete copy into place, so a directory in place is complete.
         return target.is_dir() and [entry.name for entry in target.iterdir()] == [name] and (target / name).is_dir()
 
     def archive(self, scenario: str) -> tuple[str, ...]:
-        source = self.scenario_directory(scenario)
+        source = self.partition_directory(scenario)
         if not source.exists():
             return ()
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -793,11 +794,11 @@ class LocalTaskFileStore(TaskFileStore):
         if self.temporary is not None:
             self.temporary.cleanup()
 
-    def scenario_directory(self, scenario: str) -> Path:
-        """Return the directory that holds the task files of one scenario."""
-        if not isinstance(scenario, str) or not scenario:
-            raise ValueError("scenario must be a non-empty string")
-        return self.directory / hashlib.sha256(scenario.encode("utf-8")).hexdigest()
+    def partition_directory(self, partition: str) -> Path:
+        """Return the directory that holds the task files of one partition: a scenario, or a data owner's."""
+        if not isinstance(partition, str) or not partition:
+            raise ValueError("partition must be a non-empty string")
+        return self.directory / hashlib.sha256(partition.encode("utf-8")).hexdigest()
 
 
 def sync_tree(root: Path) -> None:
