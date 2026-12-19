@@ -105,6 +105,8 @@ logger = logging.getLogger(__name__)
 
 #: The owner that every evaluation of the work queue stores: any service instance reads its rollouts.
 QUEUE_OWNER = "evaluations-queue"
+#: How many recent evaluations to inspect when superseding older automatic evaluations of a component.
+SUPERSEDE_SCAN_LIMIT = 200
 
 
 @dataclass(frozen=True)
@@ -216,6 +218,8 @@ class ArtifactEvaluations:
         self.queue = dispatcher.queue
         self.results = EvaluationResults(dispatcher)
         self.reader: threading.Thread | None = None
+        self._automatic_lock = threading.Lock()
+        self._automatic_evaluations: dict[tuple[str, str], set[str]] = {}
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
@@ -264,7 +268,61 @@ class ArtifactEvaluations:
         elif settings.component is not None and new.component not in (None, settings.component):
             # Another component's trainer published the artifact: these settings evaluate their own component.
             return None
-        return self.accept(new.scenario, new.artifact_id, settings, state="queued")
+        accepted = self.accept(new.scenario, new.artifact_id, settings, state="queued")
+        if accepted is None:
+            return None
+        key = (new.scenario, accepted.request.component)
+        with self._automatic_lock:
+            self._automatic_evaluations.setdefault(key, set()).add(accepted.evaluation_id)
+        if getattr(settings, "supersede_older", False):
+            self._supersede_older_automatic(new.scenario, accepted)
+        return accepted
+
+    def _supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
+        """Cancel older queued or running automatic evaluations of the same component."""
+        key = (scenario, accepted.request.component)
+        with self._automatic_lock:
+            tracked = set(self._automatic_evaluations.get(key, ()))
+        with self.dispatcher.locked_scenario(scenario) as current:
+            recent = current.store.evaluations.newest(limit=SUPERSEDE_SCAN_LIMIT)
+        active_tracked: set[str] = {accepted.evaluation_id}
+        to_cancel: list[str] = []
+        for other in recent:
+            if other.evaluation_id == accepted.evaluation_id:
+                continue
+            if other.state not in ("queued", "running"):
+                continue
+            if other.evaluation_id in tracked:
+                active_tracked.add(other.evaluation_id)
+            if other.recipe_call is not None:
+                continue
+            if other.request.component != accepted.request.component:
+                continue
+            if other.created_at > accepted.created_at:
+                continue
+            if other.state == "queued" or other.evaluation_id in tracked:
+                to_cancel.append(other.evaluation_id)
+        cancelled: set[str] = set()
+        failed_cancel: set[str] = set()
+        for evaluation_id in to_cancel:
+            try:
+                self.cancel(scenario, evaluation_id)
+            except Exception:
+                failed_cancel.add(evaluation_id)
+                logger.exception(
+                    "could not cancel superseded automatic evaluation %s of %s",
+                    evaluation_id,
+                    scenario,
+                )
+            else:
+                cancelled.add(evaluation_id)
+        with self._automatic_lock:
+            current_tracked = self._automatic_evaluations.get(key)
+            if current_tracked is not None:
+                # Keep newly added evaluations that raced after ``recent`` was read, drop ended and cancelled ones.
+                known_ids = {item.evaluation_id for item in recent}
+                updated = (current_tracked - known_ids) | ((active_tracked | failed_cancel) - cancelled)
+                self._automatic_evaluations[key] = updated
 
     def supports_keyed_start(self, scenario: str) -> bool:
         """Return whether the scenario store can reserve evaluation start IDs."""

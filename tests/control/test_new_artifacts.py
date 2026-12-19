@@ -138,3 +138,196 @@ def test_automatic_evaluation_skips_a_component_that_an_earlier_commit_made(monk
     evaluations.evaluate_new(NewArtifact("s", "artifact:carried", None, "storage:2"))
     evaluations.evaluate_new(NewArtifact("s", "artifact:new", None, "storage:2"))
     assert accepted == ["artifact:new"]
+
+
+def test_supersede_older_settings_round_trip_and_validation() -> None:
+    default_settings = ArtifactEvaluationSettings(harness={"name": "terminus-2"})
+    assert default_settings.supersede_older is False
+    assert "supersede_older" not in default_settings.to_json()
+    assert ArtifactEvaluationSettings.from_json(default_settings.to_json()).supersede_older is False
+
+    enabled = ArtifactEvaluationSettings(harness={"name": "terminus-2"}, supersede_older=True)
+    encoded = enabled.to_json()
+    assert encoded["supersede_older"] is True
+    assert ArtifactEvaluationSettings.from_json(encoded) == enabled
+
+    with pytest.raises(ValueError, match="supersede_older is a boolean"):
+        ArtifactEvaluationSettings(harness={"name": "terminus-2"}, supersede_older="yes")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("supersede_older", [False, True])
+def test_evaluate_new_supersedes_only_older_automatic_same_component(monkeypatch, supersede_older: bool) -> None:
+    from reef.core.evaluation import ArtifactEvaluationRequest
+    from reef.storage.scenario.evaluations import EvaluationRecipeCall, StoredEvaluation
+
+    def make_eval(
+        eval_id: str,
+        *,
+        component: str = "model",
+        state: str = "queued",
+        created_at: float = 10.0,
+        recipe_call: EvaluationRecipeCall | None = None,
+    ) -> StoredEvaluation:
+        request = ArtifactEvaluationRequest(
+            artifact_id=f"art:{eval_id}",
+            component=component,
+            harness={"name": "terminus-2"},
+            model=None,
+            task_names=(),
+            rollouts_per_task=1,
+            sandbox="docker",
+        )
+        return StoredEvaluation(
+            evaluation_id=eval_id,
+            owner="evaluations-queue",
+            request=request,
+            state=state,  # type: ignore[arg-type]
+            created_at=created_at,
+            recipe_call=recipe_call,
+        )
+
+    older_queued = make_eval("old-q", component="model", state="queued", created_at=1.0)
+    older_running_auto = make_eval("old-run-auto", component="model", state="running", created_at=2.0)
+    older_running_manual = make_eval("old-run-manual", component="model", state="running", created_at=3.0)
+    older_recipe = make_eval(
+        "old-recipe",
+        component="model",
+        state="queued",
+        created_at=4.0,
+        recipe_call=EvaluationRecipeCall("trainer", "call-1"),
+    )
+    older_other_component = make_eval("old-other", component="harness", state="queued", created_at=5.0)
+    newest = make_eval("new", component="model", state="queued", created_at=10.0)
+    stored_list = (newest, older_other_component, older_recipe, older_running_manual, older_running_auto, older_queued)
+
+    class EvalStore:
+        def newest(self, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
+            return stored_list[:limit]
+
+    class Current:
+        store = SimpleNamespace(evaluations=EvalStore())
+
+        def artifact_rows(self) -> tuple[dict[str, object], ...]:
+            return ({"artifact_id": "art:new", "snapshot": SnapshotRef("storage:2", None)},)
+
+    class Dispatcher:
+        queue = None
+
+        def stored_settings(self, scenario: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                artifact_evaluation=ArtifactEvaluationSettings(
+                    component="model", harness={"name": "terminus-2"}, supersede_older=supersede_older
+                ).to_json()
+            )
+
+        @contextlib.contextmanager
+        def locked_scenario(self, scenario: str) -> Iterator[Current]:
+            yield Current()
+
+    evaluations = ArtifactEvaluations(Dispatcher())  # type: ignore[arg-type]
+    # Simulate an automatic evaluation started earlier by this same instance that is now running.
+    evaluations._automatic_evaluations[("s", "model")] = {"old-run-auto"}
+    cancelled: list[str] = []
+    monkeypatch.setattr(evaluations, "accept", lambda scenario, artifact_id, settings, state: newest)
+    monkeypatch.setattr(evaluations, "cancel", lambda scenario, eval_id: cancelled.append(eval_id))
+
+    result = evaluations.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
+    assert result is newest
+    if supersede_older:
+        assert cancelled == ["old-run-auto", "old-q"]
+    else:
+        assert cancelled == []
+
+
+def test_evaluate_new_does_not_cancel_older_when_accept_fails(monkeypatch) -> None:
+    class Current:
+        def artifact_rows(self) -> tuple[dict[str, object], ...]:
+            return ({"artifact_id": "art:new", "snapshot": SnapshotRef("storage:2", None)},)
+
+    class Dispatcher:
+        queue = None
+
+        def stored_settings(self, scenario: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                artifact_evaluation=ArtifactEvaluationSettings(
+                    component="model", harness={"name": "terminus-2"}, supersede_older=True
+                ).to_json()
+            )
+
+        @contextlib.contextmanager
+        def locked_scenario(self, scenario: str) -> Iterator[Current]:
+            yield Current()
+
+    evaluations = ArtifactEvaluations(Dispatcher())  # type: ignore[arg-type]
+    cancelled: list[str] = []
+    monkeypatch.setattr(evaluations, "cancel", lambda scenario, eval_id: cancelled.append(eval_id))
+
+    def fail_accept(*args, **kwargs):
+        raise ValueError("invalid request")
+
+    monkeypatch.setattr(evaluations, "accept", fail_accept)
+    with pytest.raises(ValueError, match="invalid request"):
+        evaluations.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
+    assert cancelled == []
+
+
+def test_evaluate_new_continues_cancelling_when_one_cancel_fails(monkeypatch) -> None:
+    from reef.core.evaluation import ArtifactEvaluationRequest
+    from reef.storage.scenario.evaluations import StoredEvaluation
+
+    def make_eval(eval_id: str, created_at: float) -> StoredEvaluation:
+        return StoredEvaluation(
+            evaluation_id=eval_id,
+            owner="evaluations-queue",
+            request=ArtifactEvaluationRequest(
+                artifact_id=f"art:{eval_id}",
+                component="model",
+                harness={"name": "terminus-2"},
+                model=None,
+                task_names=(),
+                rollouts_per_task=1,
+                sandbox="docker",
+            ),
+            state="queued",
+            created_at=created_at,
+        )
+
+    old_1, old_2, newest = make_eval("old-1", 1.0), make_eval("old-2", 2.0), make_eval("new", 3.0)
+
+    class EvalStore:
+        def newest(self, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
+            return (newest, old_2, old_1)[:limit]
+
+    class Current:
+        store = SimpleNamespace(evaluations=EvalStore())
+
+        def artifact_rows(self) -> tuple[dict[str, object], ...]:
+            return ({"artifact_id": "art:new", "snapshot": SnapshotRef("storage:2", None)},)
+
+    class Dispatcher:
+        queue = None
+
+        def stored_settings(self, scenario: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                artifact_evaluation=ArtifactEvaluationSettings(
+                    component="model", harness={"name": "terminus-2"}, supersede_older=True
+                ).to_json()
+            )
+
+        @contextlib.contextmanager
+        def locked_scenario(self, scenario: str) -> Iterator[Current]:
+            yield Current()
+
+    evaluations = ArtifactEvaluations(Dispatcher())  # type: ignore[arg-type]
+    monkeypatch.setattr(evaluations, "accept", lambda scenario, artifact_id, settings, state: newest)
+    attempted: list[str] = []
+
+    def flaky_cancel(scenario: str, eval_id: str) -> None:
+        attempted.append(eval_id)
+        if eval_id == "old-2":
+            raise RuntimeError("transient cancel failure")
+
+    monkeypatch.setattr(evaluations, "cancel", flaky_cancel)
+    evaluations.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
+    assert attempted == ["old-2", "old-1"]
+    assert evaluations._automatic_evaluations[("s", "model")] == {"new", "old-2"}

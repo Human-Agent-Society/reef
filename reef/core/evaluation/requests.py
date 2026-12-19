@@ -243,6 +243,9 @@ class ArtifactEvaluationSettings:
     other fields select, or a positive int: the most tasks that the evaluation runs (``sampled_task_names``).
     ``sample_seed`` is None, to keep the order of the tasks, or an int: the seed of the random order that the
     evaluation runs them in.
+    ``log_probs`` is whether to capture token log probabilities.
+    ``supersede_older`` is whether an automatic evaluation cancels older queued or running automatic evaluations
+    of the same component when a newer artifact is committed.
     Purpose: a client's evaluation request is these settings and an artifact ID, and a scenario keeps settings to
     evaluate each new artifact with; ``request`` makes the request of one artifact.
     """
@@ -259,6 +262,7 @@ class ArtifactEvaluationSettings:
     num_samples: int | None = None
     sample_seed: int | None = None
     log_probs: bool = False
+    supersede_older: bool = False
 
     def __post_init__(self) -> None:
         if self.component is not None and (not isinstance(self.component, str) or not self.component):
@@ -273,6 +277,8 @@ class ArtifactEvaluationSettings:
             raise ValueError("an artifact evaluation's collection is None or a non-empty collection name")
         if self.collection is not None and self.task_names:
             raise ValueError("an artifact evaluation gives collection or task_names, not both")
+        if not isinstance(self.supersede_older, bool):
+            raise ValueError("an artifact evaluation's supersede_older is a boolean")
         # The request of any snapshot checks every other field.
         checked = self.request("any", self.component or "any", task_sandbox_provider="docker")
         object.__setattr__(self, "harness", checked.harness)
@@ -318,7 +324,7 @@ class ArtifactEvaluationSettings:
         return tuple(name for name in order if name in sampled)
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        encoded: dict[str, Any] = {
             "component": self.component,
             "harness": None if self.harness is None else dict(self.harness),
             "model": self.model,
@@ -332,6 +338,9 @@ class ArtifactEvaluationSettings:
             "sample_seed": self.sample_seed,
             "log_probs": self.log_probs,
         }
+        if self.supersede_older:
+            encoded["supersede_older"] = True
+        return encoded
 
     @classmethod
     def from_json(cls, value: object) -> ArtifactEvaluationSettings:
@@ -359,6 +368,7 @@ class ArtifactEvaluationSettings:
             "num_samples",
             "sample_seed",
             "log_probs",
+            "supersede_older",
         }
         unknown = sorted(set(value) - known)
         if unknown:
@@ -379,6 +389,7 @@ class ArtifactEvaluationSettings:
             value.get("num_samples"),
             value.get("sample_seed"),
             value.get("log_probs", False),
+            value.get("supersede_older", False),
         )
 
 
