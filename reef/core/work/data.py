@@ -326,8 +326,10 @@ class DataSyncRequest(Message):
 class ArtifactCopyRequest(Message):
     """Payload of an ``artifact_copy`` item.
 
-    With ``artifact_ids`` set, copy only those artifact IDs from the scenario.
-    With ``artifact_ids`` omitted (or None), copy every artifact that the scenario lists (full repair pass).
+    JSON keys:
+
+    - ``artifact_ids`` (list of strings, optional): when present, copy only those non-empty artifact IDs from the
+      scenario; when omitted or null, copy every artifact that the scenario lists (full repair pass).
     """
 
     artifact_ids: tuple[str, ...] | None = None
