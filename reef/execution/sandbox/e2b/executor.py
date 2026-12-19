@@ -254,6 +254,16 @@ class E2BExecutor(RemoteExecutor):
                 logger.info("E2B sandbox create waits %.2f s for capacity: %s", wait_s, exc)
                 time.sleep(wait_s)
                 pause_s = min(pause_s * 2, CREATE_CAPACITY_MAX_PAUSE_S)
+        # Sandbox.create keeps request_timeout on connection_config; restore the session timeout before use.
+        connection_config = getattr(sandbox, "connection_config", None)
+        if connection_config is not None and hasattr(connection_config, "request_timeout"):
+            default_timeout = getattr(
+                getattr(e2b, "connection_config", None), "REQUEST_TIMEOUT", CREATE_CAPACITY_WAIT_S
+            )
+            configured_timeout = options.get("request_timeout")
+            connection_config.request_timeout = (
+                configured_timeout if configured_timeout is not None else default_timeout
+            )
         try:
             self.check_sandbox(sandbox)
         except BaseException:

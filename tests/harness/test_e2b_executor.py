@@ -309,6 +309,7 @@ def test_open_retries_capacity_refusals_with_backoff(monkeypatch):
         status_code = 429
 
     sandbox = Mock()
+    sandbox.connection_config = SimpleNamespace(request_timeout=None)
     attempts = 0
     sleeps: list[float] = []
 
@@ -323,6 +324,7 @@ def test_open_retries_capacity_refusals_with_backoff(monkeypatch):
                 raise FakeServiceBusyError("busy")
             if attempts == 3:
                 raise FakeStatusError("too many requests")
+            sandbox.connection_config.request_timeout = kwargs["request_timeout"]
             return sandbox
 
     monkeypatch.setitem(
@@ -341,6 +343,7 @@ def test_open_retries_capacity_refusals_with_backoff(monkeypatch):
         assert session.sandbox is sandbox
         assert attempts == 4
         assert sleeps == [1.0, 2.0, 4.0]
+        assert sandbox.connection_config.request_timeout == 60.0
     finally:
         session.close()
 
