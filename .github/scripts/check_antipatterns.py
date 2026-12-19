@@ -49,9 +49,11 @@ def _unsafe_extractall(node: ast.Call) -> bool:
         if keyword.arg is None:
             if isinstance(keyword.value, ast.Dict):
                 nested = _dict_filter_state(keyword.value)
+                if nested == "unsafe":
+                    return True
                 if nested != "missing":
                     state = nested
-            else:
+            elif state == "missing":
                 state = "unknown"
     return state in ("missing", "unsafe")
 

@@ -2350,3 +2350,52 @@ def test_explicit_interrupt_cancels_pinned_relay_without_waiting_for_upstream(co
                 await server.pinned_session.close()
 
     asyncio.run(run())
+
+
+def test_transferred_pin_is_released_when_relay_is_cancelled_before_start(component, server, tmp_path):
+    from types import SimpleNamespace
+
+    from reef.core.http.remote import ENGINE_GROUPS_PATH
+
+    backend = pinned_service(component, server)[1]
+    load_marker(backend, tmp_path, "A", "owner:6")
+    backend.resume()
+    group = default_group(server)
+
+    async def run():
+        await server.open_session(None)
+        try:
+            route = "generate" if server.engine == "sglang" else "inference/v1/generate"
+            body = json.dumps({"contract": True}).encode()
+
+            async def read_body():
+                return body
+
+            request = SimpleNamespace(
+                headers={
+                    "Authorization": f"Bearer {INFERENCE_TOKEN}",
+                    "Content-Type": "application/json",
+                    "x-reef-served-model": full_weight_name("toy", "owner:6"),
+                },
+                match_info={"group": group.name, "path": route},
+                method="POST",
+                rel_url=SimpleNamespace(raw_path_qs=f"{ENGINE_GROUPS_PATH}/{group.name}/{route}"),
+                read=read_body,
+                transport=None,
+            )
+            task = asyncio.create_task(server.forward(request))
+            # Yield once so forward completes read_body(), transfers the pin, and creates relay_task without starting it.
+            await asyncio.sleep(0)
+            assert len(group.pins.active) == 1
+            await group.pins.interrupt()
+            assert len(group.pins.active) == 0
+            assert group.pins.idle.is_set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+        finally:
+            if server.session is not None:
+                await server.session.close()
+            if server.pinned_session is not None:
+                await server.pinned_session.close()
+
+    asyncio.run(run())

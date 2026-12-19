@@ -163,6 +163,8 @@ class RequestPins:
 
     def release(self, task: asyncio.Task[Any]) -> None:
         """Release a relay after completion or quarantine, never as proof that a detached engine stopped."""
+        if task not in self.active:
+            return
         self.active.discard(task)
         if not self.active:
             self.idle.set()

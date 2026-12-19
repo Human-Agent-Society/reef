@@ -33,6 +33,7 @@ tar.extractall(path, **{})
 tar.extractall(path, **{"other": 1})
 tar.extractall(path, **{"filter": "data", **{"filter": None}})
 tar.extractall(path, **{"filter": None, **{"filter": "data"}})
+tar.extractall(path, **{"filter": None}, **opts)
 
 async def handle():
     time.sleep(1)
@@ -43,7 +44,7 @@ async def handle():
 """,
         "reef/example.py",
     )
-    assert [finding.line for finding in findings] == [4, 5, 6, 9, 11, 12, 13, 17, 18, 21]
+    assert [finding.line for finding in findings] == [4, 5, 6, 9, 11, 12, 13, 15, 18, 19, 22]
 
 
 def test_antipattern_policy_passes_on_reef_source() -> None:

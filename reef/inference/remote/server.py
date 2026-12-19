@@ -584,7 +584,20 @@ class RemoteInferenceServer:
                 with archive.open("wb") as stream:
                     # Write in a thread: a multi-gigabyte upload must not stall the requests this component forwards.
                     async for chunk in request.content.iter_chunked(UPLOAD_CHUNK_BYTES):
-                        await asyncio.to_thread(stream.write, chunk)
+                        write_task = asyncio.create_task(asyncio.to_thread(stream.write, chunk))
+                        write_cancelled = False
+                        while not write_task.done():
+                            try:
+                                await asyncio.shield(write_task)
+                            except asyncio.CancelledError:
+                                write_cancelled = True
+                            except Exception:
+                                break
+                        if write_cancelled:
+                            with suppress(Exception):
+                                write_task.result()
+                            raise asyncio.CancelledError
+                        write_task.result()
                 extract_task = asyncio.create_task(asyncio.to_thread(unpack_archive, archive, directory))
                 extract_cancelled = False
                 while not extract_task.done():
@@ -834,6 +847,7 @@ class RemoteInferenceServer:
 
         relay_task = asyncio.create_task(relay_pinned())
         relay_pin = pins.transfer(relay_pin, relay_task)
+        relay_task.add_done_callback(pins.release)
         while not relay_task.done():
             try:
                 await asyncio.shield(relay_task)
