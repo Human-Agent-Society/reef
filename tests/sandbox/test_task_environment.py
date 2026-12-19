@@ -173,6 +173,7 @@ def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_t
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     e2b = pytest.importorskip("e2b")
+    monkeypatch.delenv("REEF_TRIAL_SANDBOX_OWNER", raising=False)
     environments = harbor_e2b_environments(tmp_path)
     calls: dict[str, list[dict[str, object]]] = {name: [] for name in environments}
     created = object()
@@ -204,7 +205,12 @@ def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_t
 
     key = sandbox_create_key("t__env")
     assert calls["reef"][0]["idempotency_key"] == key and re.fullmatch(r"[a-z0-9-]{1,255}", key)
-    assert calls["reef"][-1] == {**harbor_call, "lifecycle": {"on_timeout": "kill"}, "idempotency_key": key}
+    assert calls["reef"][-1] == {
+        **harbor_call,
+        "metadata": {**harbor_call["metadata"], "reef": "trial"},
+        "lifecycle": {"on_timeout": "kill"},
+        "idempotency_key": key,
+    }
 
 
 @pytest.mark.unit

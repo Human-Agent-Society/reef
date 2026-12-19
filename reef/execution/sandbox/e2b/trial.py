@@ -25,6 +25,7 @@ import re
 import shlex
 import tempfile
 import time
+from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, override
 
@@ -436,7 +437,7 @@ class E2BTrialEnvironment(E2BEnvironment):
             try:
                 self._sandbox: AsyncSandbox | None = await AsyncSandbox.create(
                     template=template,
-                    metadata={"environment_name": self.environment_name, "session_id": self.session_id},
+                    metadata=trial_sandbox_metadata(self.environment_name, self.session_id),
                     envs=self._startup_env(),
                     timeout=self._sandbox_timeout,
                     allow_internet_access=self.network_policy.network_mode != NetworkMode.NO_NETWORK,
@@ -554,18 +555,113 @@ async def build_task_template(task_path: Path) -> str:
     return await build_task_templates(import_class(e2b_trial_environment(os.environ)), task_path)
 
 
+#: Metadata keys separating trial sandboxes from ``ProgramExecutor`` sandboxes (``reef="sandbox"``).
+TRIAL_OWNER_METADATA_KEY = "reef_owner"
+TRIAL_ROLE_METADATA_KEY = "reef"
+TRIAL_ROLE_METADATA_VALUE = "trial"
+TRIAL_OWNER_ENV = "REEF_TRIAL_SANDBOX_OWNER"
+
+
+def trial_sandbox_metadata(environment_name: str, session_id: str, owner: str | None = None) -> dict[str, str]:
+    """Build E2B trial sandbox metadata, attaching ``reef="trial"`` and ``reef_owner`` when configured."""
+    resolved = os.environ.get(TRIAL_OWNER_ENV, "").strip() if owner is None else owner.strip()
+    metadata = {
+        "environment_name": environment_name,
+        "session_id": session_id,
+        TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE,
+    }
+    if resolved:
+        metadata[TRIAL_OWNER_METADATA_KEY] = resolved
+    return metadata
+
+
+class TrialSandboxClient(ABC):
+    """Lists and stops trial sandboxes for orphan reaping."""
+
+    @abstractmethod
+    def list_by_owner(self, owner: str) -> list[Any]:
+        """Return running or paused sandboxes tagged with ``reef_owner == owner``."""
+
+    @abstractmethod
+    def kill(self, sandbox_id: str) -> bool:
+        """Stop the sandbox ``sandbox_id`` and return whether it existed and was stopped."""
+
+
+class _E2BTrialSandboxClient(TrialSandboxClient):
+    def list_by_owner(self, owner: str) -> list[Any]:
+        from e2b import Sandbox, SandboxQuery, SandboxState
+
+        query = SandboxQuery(
+            metadata={
+                TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE,
+                TRIAL_OWNER_METADATA_KEY: owner,
+            },
+            state=[SandboxState.RUNNING, SandboxState.PAUSED],
+        )
+        found: list[Any] = []
+        paginator = Sandbox.list(query=query)
+        while paginator.has_next:
+            found.extend(paginator.next_items())
+        return found
+
+    def kill(self, sandbox_id: str) -> bool:
+        from e2b import Sandbox
+
+        return bool(Sandbox.kill(sandbox_id))
+
+
+def reap_trial_sandboxes(owner: str, *, client: TrialSandboxClient | None = None) -> int:
+    """Stop leftover trial sandboxes tagged with ``reef_owner == owner``.
+
+    Logs and continues when stopping one sandbox fails so one bad item never blocks reaping the rest.
+    """
+    resolved_owner = owner.strip()
+    if not resolved_owner:
+        raise ValueError("owner must be a non-empty string")
+    active_client = _E2BTrialSandboxClient() if client is None else client
+
+    stopped = 0
+    for sandbox in active_client.list_by_owner(resolved_owner):
+        metadata = getattr(sandbox, "metadata", None)
+        if not isinstance(metadata, dict) or (
+            metadata.get(TRIAL_OWNER_METADATA_KEY) != resolved_owner
+            or metadata.get(TRIAL_ROLE_METADATA_KEY) != TRIAL_ROLE_METADATA_VALUE
+        ):
+            continue
+        sandbox_id = getattr(sandbox, "sandbox_id", None)
+        if not isinstance(sandbox_id, str) or not sandbox_id:
+            continue
+        try:
+            killed = active_client.kill(sandbox_id)
+        except Exception as exc:
+            logger.warning(
+                "could not stop leftover trial sandbox %s for owner %s: %s", sandbox_id, resolved_owner, exc
+            )
+            continue
+        if killed:
+            stopped += 1
+    if stopped:
+        logger.warning("stopped %d leftover trial sandbox(es) for owner %s", stopped, resolved_owner)
+    return stopped
+
+
 #: The name of ``E2BTrialEnvironment`` in the trial configs that Reef saved before the class got its own name.
 KillOnTimeoutE2BEnvironment = E2BTrialEnvironment
 
 
 __all__ = [
     "COPY_MODES_TEMPLATE_SUFFIX",
+    "TRIAL_OWNER_ENV",
+    "TRIAL_OWNER_METADATA_KEY",
     "E2BTrialEnvironment",
     "KillOnTimeoutE2BEnvironment",
     "TemplateNotPreparedError",
+    "TrialSandboxClient",
     "build_task_template",
     "build_task_templates",
     "dockerfile_with_copy_modes",
+    "reap_trial_sandboxes",
     "task_environments",
     "task_template_alias",
+    "trial_sandbox_metadata",
 ]
