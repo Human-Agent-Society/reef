@@ -129,3 +129,41 @@ def test_group_retirement_never_signals_reused_owner_pid(monkeypatch):
     monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(create_time=lambda: 2))
     monkeypatch.setattr(process_guard.os, "killpg", lambda *args: pytest.fail("unrelated group signaled"))
     process_guard._retire_group(12345, 1)
+
+
+def test_stop_waiter_wakes_on_owner_eof_and_restores_handlers():
+    from reef.execution.executor.process_guard import _StopWaiter
+
+    previous_term = signal.getsignal(signal.SIGTERM)
+    previous_int = signal.getsignal(signal.SIGINT)
+    read_fd, write_fd = os.pipe()
+    waiter = _StopWaiter(read_fd)
+    try:
+        waiter.install()
+        os.close(write_fd)
+        waiter.wait()
+    finally:
+        waiter.close()
+    assert signal.getsignal(signal.SIGTERM) == previous_term
+    assert signal.getsignal(signal.SIGINT) == previous_int
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_stop_waiter_buffers_signal_before_wait_and_handles_repeated_signals(sig):
+    from reef.execution.executor.process_guard import _StopWaiter
+
+    previous_term = signal.getsignal(signal.SIGTERM)
+    previous_int = signal.getsignal(signal.SIGINT)
+    read_fd, write_fd = os.pipe()
+    waiter = _StopWaiter(read_fd)
+    try:
+        waiter.install()
+        # Simulate owner closing concurrently with repeated stop signals before wait() runs.
+        os.close(write_fd)
+        for _ in range(3):
+            os.kill(os.getpid(), sig)
+        waiter.wait()
+    finally:
+        waiter.close()
+    assert signal.getsignal(signal.SIGTERM) == previous_term
+    assert signal.getsignal(signal.SIGINT) == previous_int
