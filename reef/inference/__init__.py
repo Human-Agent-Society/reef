@@ -1,7 +1,7 @@
 """Inference: its contracts, the serving of saved weights, and the concrete backends.
 
 ``contracts`` defines engine, backend and runtime contracts for inference integrations.
-``interfaces`` lists the names that code outside Reef imports to build a serving runtime.
+``reef.plugins.inference_runtime`` lists the names that code outside Reef imports to build a serving runtime.
 ``api`` is the HTTP entry layer. It serves model requests, selects external
 targets for routed requests and streams responses. Importing the model
 contracts and engines does not load those handlers.
