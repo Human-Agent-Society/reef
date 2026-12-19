@@ -6,7 +6,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -379,6 +379,43 @@ def test_open_stops_retrying_when_capacity_wait_expires(monkeypatch):
     # Stops before issuing another create once the 60s budget is exhausted (0, 1, 3, 7, 15, 31, 47 -> 60).
     assert attempts == 7
     assert seen_request_timeouts == [60.0, 59.0, 57.0, 53.0, 45.0, 29.0, 13.0]
+
+
+def test_open_keeps_a_configured_request_timeout_longer_than_the_capacity_wait(monkeypatch):
+    """The start of a large image can take longer than the capacity window: that window bounds only the retries."""
+    from reef.execution.sandbox.e2b import executor as e2b_executor
+
+    class FakeRateLimitError(Exception):
+        pass
+
+    class SlowStartExecutor(E2BExecutor):
+        def sandbox_options(self):
+            return {"request_timeout": 210}
+
+    now = [0.0]
+    seen_request_timeouts: list[float] = []
+    sandbox = MagicMock()
+    sandbox.connection_config = SimpleNamespace(request_timeout=None)
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            seen_request_timeouts.append(kwargs["request_timeout"])
+            if len(seen_request_timeouts) == 1:
+                raise FakeRateLimitError("full")
+            return sandbox
+
+    monkeypatch.setitem(
+        sys.modules,
+        "e2b",
+        SimpleNamespace(Sandbox=FakeSandbox, RateLimitException=FakeRateLimitError),
+    )
+    monkeypatch.setattr(e2b_executor.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(e2b_executor.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(e2b_executor.random, "uniform", lambda low, high: 1.0)
+    SlowStartExecutor(api_key="test-key", template="custom").open()
+    assert seen_request_timeouts == [210.0, 210.0]
+    assert sandbox.connection_config.request_timeout == 210
 
 
 def test_open_does_not_retry_non_capacity_error(monkeypatch):
