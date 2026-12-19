@@ -265,6 +265,11 @@ record schema that is newer than this version fails, and Reef changes nothing. T
 ``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For older formats, use a new
 deployment directory or schema, and create the scenarios again. Reef leaves the old data.
 
+A deployment file that named the data store by its class (``module: ...PostgresDataStore`` with ``config``) fails at
+startup. Replace that mapping with ``data-store: postgres``, ``data-database-url`` (the old ``database_url``) and
+``data-database-schema`` (the old ``schema``). Keep ``data-database-url``: without it, the store uses
+``record-database-url``, which is not the database that holds the old items.
+
 Train
 -----
 

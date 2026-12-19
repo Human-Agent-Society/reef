@@ -1436,8 +1436,9 @@ The deployment file names it in the mapping form, beside records on PostgreSQL
 **Guarantees and limits.**
 
 - A change of backend does not move the data. Choose the stores before the first training job.
-- Reef has no backend for S3, GCS or Azure Blob Storage: not for the versions, the segments, the task files or the
-  data store. Each one is a class that you write.
+- Reef has no backend for S3, GCS or Azure Blob Storage for the versions, the segments or the task files. Each one is
+  a class that you write. The data items, and the records, commits and settings of the scenarios, are always in
+  Reef's own SQLite or PostgreSQL storage: no class takes its place.
 - Reef has no guide page for a storage class of your own. The base class and its docstrings are the contract.
 - Google Cloud has no built-in integration. AWS has the S3 reader and writer only.
 

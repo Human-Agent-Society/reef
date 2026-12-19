@@ -858,7 +858,7 @@ class ServiceSettings:
                 )
             if self.data_database_url is not None:
                 postgres_url(self.data_database_url, setting="data_database_url")
-            validate_postgres_schema(self.data_database_schema)
+            validate_postgres_schema(self.data_database_schema, setting="data_database_schema")
         elif self.data_database_url is not None or self.data_database_schema != "reef_data":
             raise ValueError("data_database_url and data_database_schema require storage.data_store: postgres")
         if self.segment_backend not in (None, "local"):

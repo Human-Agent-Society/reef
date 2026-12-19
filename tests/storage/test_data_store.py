@@ -1529,7 +1529,10 @@ def test_the_deployment_refuses_an_invalid_data_store(data_store, reason):
         ({"data_database_url": "postgresql:///data"}, "require storage.data_store: postgres"),
         ({"data_database_schema": "other"}, "require storage.data_store: postgres"),
         ({"data_store": "postgres", "data_database_url": "sqlite:///local"}, "data_database_url must be a PostgreSQL"),
-        ({"data_store": "postgres", "data_database_url": "postgresql:///data", "data_database_schema": "bad;sql"}, ""),
+        (
+            {"data_store": "postgres", "data_database_url": "postgresql:///data", "data_database_schema": "bad;sql"},
+            "data_database_schema must be a lowercase SQL identifier",
+        ),
     ],
 )
 def test_the_deployment_refuses_an_invalid_data_database(storage, reason):

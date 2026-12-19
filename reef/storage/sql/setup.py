@@ -102,9 +102,10 @@ def postgres_url(database_url: str, setting: str = "record_database_url") -> URL
     return url.set(drivername="postgresql+psycopg").update_query_dict(defaults)
 
 
-def validate_postgres_schema(schema: str) -> None:
-    """Require a dedicated, portable SQL schema name for deployment isolation."""
+def validate_postgres_schema(schema: str, setting: str = "record_database_schema") -> None:
+    """Require a dedicated, portable SQL schema name for deployment isolation. An invalid name raises ``ValueError``,
+    which names ``setting``."""
     if not isinstance(schema, str) or re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema) is None:
-        raise ValueError("record_database_schema must be a lowercase SQL identifier of at most 63 characters")
+        raise ValueError(f"{setting} must be a lowercase SQL identifier of at most 63 characters")
     if schema == "public" or schema == "information_schema" or schema.startswith("pg_"):
-        raise ValueError("record_database_schema must be a dedicated Reef schema")
+        raise ValueError(f"{setting} must be a dedicated Reef schema")
