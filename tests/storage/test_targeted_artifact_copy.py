@@ -1,0 +1,119 @@
+"""Tests for targeted artifact copy requests and full repair pass compatibility."""
+
+import contextlib
+from collections.abc import Iterator
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from reef.core.messages import MessageError
+from reef.core.work.data import ARTIFACT_COPY_KIND, ArtifactCopyRequest
+from reef.data.worker import ArtifactCopy, copy_scenario_artifacts
+from reef.storage.coordination.work_queue import WorkItem
+from reef.storage.data.artifact_items import artifact_copy_key, request_artifact_copy
+
+
+def test_artifact_copy_request_round_trip_and_validation() -> None:
+    full = ArtifactCopyRequest()
+    assert full.to_json() == {}
+    assert ArtifactCopyRequest.from_json({}) == full
+    assert ArtifactCopyRequest.from_json({"artifact_ids": None}) == full
+
+    targeted = ArtifactCopyRequest(("a1", "a2"))
+    assert targeted.to_json() == {"artifact_ids": ["a1", "a2"]}
+    assert ArtifactCopyRequest.from_json({"artifact_ids": ["a1", "a2", "a1"]}) == targeted
+
+    with pytest.raises(MessageError):
+        ArtifactCopyRequest(())
+    with pytest.raises(MessageError):
+        ArtifactCopyRequest(("",))
+    with pytest.raises(MessageError):
+        ArtifactCopyRequest.from_json({"artifact_ids": []})
+    with pytest.raises(MessageError):
+        ArtifactCopyRequest.from_json({"artifact_ids": [123]})  # type: ignore[list-item]
+    with pytest.raises(MessageError):
+        ArtifactCopyRequest.from_json({"unexpected": True})
+
+
+def test_request_artifact_copy_uses_distinct_serial_keys_for_targeted_ids() -> None:
+    queue = MagicMock()
+    request_artifact_copy(queue, "scen")
+    request_artifact_copy(queue, "scen", artifact_ids=("a1",))
+    request_artifact_copy(queue, "scen", artifact_ids=("a2",))
+    request_artifact_copy(queue, "scen", artifact_ids=("a1", "a2"))
+
+    keys = [call.args[3] for call in queue.request.call_args_list]
+    payloads = [call.args[4] for call in queue.request.call_args_list]
+    assert keys[0] == f"{ARTIFACT_COPY_KIND}:scen"
+    assert payloads[0] == {}
+    assert keys[1] != keys[2]
+    assert len(set(keys)) == 4
+    assert artifact_copy_key("scen", ("a2", "a1")) == artifact_copy_key("scen", ("a1", "a2"))
+    assert payloads[1] == {"artifact_ids": ["a1"]}
+    assert payloads[2] == {"artifact_ids": ["a2"]}
+
+
+def test_copy_scenario_artifacts_filters_before_read_many() -> None:
+    rows = [
+        {"artifact_id": "a1", "component": "model"},
+        {"artifact_id": "a2", "component": "model"},
+        {"artifact_id": "a3", "component": "model"},
+    ]
+    read_calls: list[list[str]] = []
+    created_ids: list[str] = []
+
+    class Store:
+        def read_many(self, owner: str, item_ids: list[str], *, content: bool = True) -> list:
+            assert content is False
+            read_calls.append(list(item_ids))
+            return []
+
+        def create(self, owner: str, items: list) -> None:
+            created_ids.extend(item.item_id for item in items)
+
+    class Current:
+        components = SimpleNamespace(single=True, components={"model": SimpleNamespace(kind="model")})
+        repository = SimpleNamespace(snapshot_uri=lambda ref: f"file:///{ref}/")
+
+        def artifacts(self) -> list[dict]:
+            return rows
+
+        def resolve_artifact(self, artifact_id: str, component: str):
+            return None, SimpleNamespace(ref=artifact_id)
+
+    data_store = Store()
+
+    class Dispatcher:
+        record_storage = SimpleNamespace(read_settings=lambda scenario: SimpleNamespace(owner="owner"))
+        live = SimpleNamespace(options={}, training_facts=None, harness_facts=None)
+        queue = None
+        data_store_ref = data_store
+
+        @contextlib.contextmanager
+        def locked_scenario(self, scenario: str) -> Iterator[Current]:
+            yield Current()
+
+    dispatcher = Dispatcher()
+    dispatcher.data_store = data_store  # type: ignore[attr-defined]
+
+    # Targeted copy reads and creates only a2.
+    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("a2",)) == 1  # type: ignore[arg-type]
+    assert read_calls == [["scen/a2"]]
+    assert created_ids == ["scen/a2"]
+
+    # Missing target ID exits before calling read_many.
+    read_calls.clear()
+    created_ids.clear()
+    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("missing",)) == 0  # type: ignore[arg-type]
+    assert read_calls == []
+    assert created_ids == []
+
+    # Legacy empty payload runs full repair pass through ArtifactCopy.run.
+    job = ArtifactCopy(dispatcher)  # type: ignore[arg-type]
+    item = WorkItem(
+        "data", "c:1", "scen", ARTIFACT_COPY_KIND, {}, state="running", worker_id="w", lease_expires_at=10.0
+    )
+    assert job.run(item).items == 3
+    assert read_calls == [["scen/a1", "scen/a2", "scen/a3"]]
+    assert created_ids == ["scen/a1", "scen/a2", "scen/a3"]

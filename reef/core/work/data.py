@@ -322,11 +322,54 @@ class DataSyncRequest(Message):
         return cls(read_text(value, "owner"))
 
 
-#: An ``artifact_copy`` item: its payload is ``{}``, because the item's scenario names the copy.
+@dataclass(frozen=True)
+class ArtifactCopyRequest(Message):
+    """Payload of an ``artifact_copy`` item.
+
+    With ``artifact_ids`` set, copy only those artifact IDs from the scenario.
+    With ``artifact_ids`` omitted (or None), copy every artifact that the scenario lists (full repair pass).
+    """
+
+    artifact_ids: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.artifact_ids is None:
+            return
+        if not isinstance(self.artifact_ids, tuple) or not self.artifact_ids:
+            raise MessageError("artifact_ids must be a non-empty list of artifact IDs or null")
+        if any(not isinstance(item, str) or not item for item in self.artifact_ids):
+            raise MessageError("artifact_ids must contain non-empty strings")
+
+    def to_json(self) -> dict[str, JsonValue]:
+        if self.artifact_ids is None:
+            return {}
+        return {"artifact_ids": list(self.artifact_ids)}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        if not isinstance(value, Mapping):
+            raise MessageError("an artifact_copy payload must be a JSON object")
+        unknown = sorted(set(value) - {"artifact_ids"})
+        if unknown:
+            raise MessageError(f"an artifact_copy payload takes no {unknown}")
+        raw = value.get("artifact_ids")
+        if raw is None:
+            return cls(None)
+        if not isinstance(raw, list) or not raw:
+            raise MessageError("artifact_ids must be a non-empty list of non-empty strings")
+        ids: list[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item:
+                raise MessageError("artifact_ids must be a non-empty list of non-empty strings")
+            ids.append(item)
+        return cls(tuple(dict.fromkeys(ids)))
+
+
+#: An ``artifact_copy`` item: ``{}`` copies every artifact of the scenario; ``artifact_ids`` targets specific ones.
 ARTIFACT_COPY_KIND_CONTRACT = WorkKind(
     ARTIFACT_COPY_KIND,
     "Store an artifact item in the owner's data store for each artifact that the item's scenario lists.",
-    EmptyMessage,
+    ArtifactCopyRequest,
     ItemCount,
     EmptyMessage,
 )
@@ -401,6 +444,7 @@ __all__ = [
     "ITEM_KINDS",
     "MAX_QUERY_LIMIT",
     "OWNER_SCOPED_KINDS",
+    "ArtifactCopyRequest",
     "DataExportRequest",
     "DataImportRequest",
     "DataSyncRequest",

@@ -29,6 +29,7 @@ from reef.core.work.data import (
     DATA_IMPORT_KIND,
     DATA_IMPORT_KIND_CONTRACT,
     DATA_QUEUE,
+    ArtifactCopyRequest,
     ExportResult,
     ItemCount,
 )
@@ -38,16 +39,20 @@ from reef.storage.data.artifact_items import artifact_item
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem
 
 
-def copy_scenario_artifacts(dispatcher: Dispatcher, scenario: str) -> int:
+def copy_scenario_artifacts(
+    dispatcher: Dispatcher, scenario: str, *, artifact_ids: Sequence[str] | None = None
+) -> int:
     """Store the artifact item of each artifact that ``scenario`` lists and that its owner does not store yet
     (``reef.storage.data.artifact_items``); return how many items it stored.
 
+    When ``artifact_ids`` is given, inspect and copy only those artifact IDs instead of scanning every artifact.
     A scenario without an owner has no store to copy into, and copies nothing. An item that the owner stores already
     stays as it is, so a copy can run again at any time.
     """
     owner = dispatcher.record_storage.read_settings(scenario).owner
     if owner is None:
         return 0
+    wanted = None if not artifact_ids else frozenset(artifact_ids)
     store = DataAccess.of(dispatcher).require_store()
     with dispatcher.locked_scenario(scenario) as current:
         components = current.components
@@ -55,10 +60,12 @@ def copy_scenario_artifacts(dispatcher: Dispatcher, scenario: str) -> int:
         rows = [
             row
             for row in current.artifacts()
-            if not (isinstance(row.get("source"), Mapping) and row["source"].get("item"))
+            if (wanted is None or row["artifact_id"] in wanted)
+            and not (isinstance(row.get("source"), Mapping) and row["source"].get("item"))
         ]
-        # One read for all of them, without content: a copy runs after each commit, and the scenario lists every
-        # artifact that it made.
+        if not rows:
+            return 0
+        # One read for all selected artifacts, without content.
         item_ids = [f"{scenario}/{row['artifact_id']}" for row in rows]
         stored = {item.item_id for item in store.read_many(owner, item_ids, content=False)}
         missing: list[NewItem] = []
@@ -106,7 +113,8 @@ class ArtifactCopy(DataJob):
         self.dispatcher = dispatcher
 
     def run(self, item: WorkItem) -> ItemCount:
-        return ItemCount(copy_scenario_artifacts(self.dispatcher, item.scenario))
+        request = ArtifactCopyRequest.from_json(item.payload)
+        return ItemCount(copy_scenario_artifacts(self.dispatcher, item.scenario, artifact_ids=request.artifact_ids))
 
 
 class DataImport(DataJob):

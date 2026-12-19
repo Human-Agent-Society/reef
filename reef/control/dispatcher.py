@@ -939,7 +939,7 @@ class Dispatcher(
             imported = self.registry.require(scenario).import_artifact(
                 files, component, source=source, directory=directory, item=item
             )
-        self.request_artifact_copy(scenario)
+        self.request_artifact_copy(scenario, artifact_ids=(imported.artifact_id,))
         return imported
 
     def sync_artifact(
@@ -1269,10 +1269,10 @@ class Dispatcher(
             self.command_worker.begin_stop()
         self.local_workers.stop()
 
-    def request_artifact_copy(self, scenario: str) -> None:
-        """Ask the data service to copy the artifacts of ``scenario`` to artifact items, when there is a data store."""
+    def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
+        """Ask the data service to copy artifacts of ``scenario`` to artifact items, when there is a data store."""
         if self.data_store is not None:
-            request_artifact_copy(self.queue, scenario)
+            request_artifact_copy(self.queue, scenario, artifact_ids=artifact_ids)
 
     def records_added(self, current: Scenario) -> None:
         """Another process appended records to ``current``: ask for their samples."""
