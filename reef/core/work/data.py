@@ -341,6 +341,9 @@ class ArtifactCopyRequest(Message):
             raise MessageError("artifact_ids must be a non-empty list of artifact IDs or null")
         if any(not isinstance(item, str) or not item for item in self.artifact_ids):
             raise MessageError("artifact_ids must contain non-empty strings")
+        deduped = tuple(dict.fromkeys(self.artifact_ids))
+        if deduped != self.artifact_ids:
+            object.__setattr__(self, "artifact_ids", deduped)
 
     def to_json(self) -> dict[str, JsonValue]:
         if self.artifact_ids is None:

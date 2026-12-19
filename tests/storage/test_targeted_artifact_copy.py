@@ -117,3 +117,45 @@ def test_copy_scenario_artifacts_filters_before_read_many() -> None:
     assert job.run(item).items == 3
     assert read_calls == [["scen/a1", "scen/a2", "scen/a3"]]
     assert created_ids == ["scen/a1", "scen/a2", "scen/a3"]
+
+
+def test_artifact_copy_request_normalizes_duplicates_and_http_admission_key() -> None:
+    from reef.data.tasks import submit_task
+
+    req = ArtifactCopyRequest(("a1", "a2", "a1"))
+    assert req.artifact_ids == ("a1", "a2")
+    assert ArtifactCopyRequest.from_json(req.to_json()) == req
+
+    captured: list[tuple[str, str, str, str, dict]] = []
+
+    class FakeQueue:
+        def attempts_allowed(self, queue_name: str) -> int:
+            return 3
+
+        def request(self, queue_name, scenario, kind, serial_key, payload, *, available_at=None):
+            captured.append((queue_name, scenario, kind, serial_key, payload))
+            return WorkItem(queue_name, "id:1", scenario, kind, payload, state="queued", serial_key=serial_key)
+
+    fake_queue = FakeQueue()
+    status, _ = submit_task(
+        fake_queue,  # type: ignore[arg-type]
+        "data",
+        "control",
+        {
+            "scenario": "scen",
+            "operation": "copy_artifacts",
+            "ordering_key": artifact_copy_key("scen", ("a1",)),
+            "artifact_ids": ["a1"],
+        },
+    )
+    assert status == 200
+    assert captured[-1][3] == artifact_copy_key("scen", ("a1",))
+
+    status_full, _ = submit_task(
+        fake_queue,  # type: ignore[arg-type]
+        "data",
+        "control",
+        {"scenario": "scen", "operation": "copy_artifacts"},
+    )
+    assert status_full == 200
+    assert captured[-1][3] == artifact_copy_key("scen")

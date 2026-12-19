@@ -553,9 +553,10 @@ any rollout. Workers read the same result for every trial. Shared and
 older evaluations still let the evaluation worker request its own candidate.
 
 ``scenario_delete`` has an empty payload: the envelope scenario identifies its
-subject. ``artifact_copy`` takes an optional ``artifact_ids`` list (non-empty
-strings) to copy only those artifacts, or an empty object / null to copy every
-artifact of the scenario. ``data_import`` and ``data_export`` instead
+subject. ``artifact_copy`` takes a JSON object: an empty object ``{}`` or
+``{"artifact_ids": null}`` copies every artifact of the scenario, and a
+non-empty ``artifact_ids`` list of non-empty strings copies only those
+artifacts. ``data_import`` and ``data_export`` instead
 store the owner in that envelope field. Keep this existing exception explicit.
 An import requires ``owner``, ``uri`` and ``metadata.kind`` equal to ``task`` or
 ``trajectory``. Its ``ItemCount`` result and progress count stored items.
