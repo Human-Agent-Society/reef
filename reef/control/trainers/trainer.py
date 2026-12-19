@@ -1130,11 +1130,15 @@ class Trainer:
         record is being pushed or job data is built on the training thread.
         """
         with self._lock:
-            self._pipeline.close()
-            if self._job_loop is not None:
-                self._job_loop.close()
-            if self.memory_store is not None:
-                self.memory_store.close()
+            try:
+                self._pipeline.close()
+            finally:
+                try:
+                    if self._job_loop is not None:
+                        self._job_loop.close()
+                finally:
+                    if self.memory_store is not None:
+                        self.memory_store.close()
 
     def restore_consumed_records(self, consumed_ids: frozenset[str]) -> None:
         """Set the records that committed job data or stored samples consumed, which a recovered trainer skips.

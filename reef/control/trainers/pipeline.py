@@ -1345,11 +1345,13 @@ class TrainingPipeline:
         After ``close`` returns, no background worker of a stage may touch shared state or deliver further results.
         The generation jobs take no new job.
         """
-        self.recipe.close()
-        if self.generations is not None:
-            self.generations.close()
-        if self.memory_store is not None:
-            self.memory_store.close()
+        try:
+            self.recipe.close()
+            if self.generations is not None:
+                self.generations.close()
+        finally:
+            if self.memory_store is not None:
+                self.memory_store.close()
 
 
 class PipelineQueries(ControlQueries):
