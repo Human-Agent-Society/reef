@@ -9,6 +9,7 @@ worker begins to stop (``ServiceWorker.begin_stop``) before the group waits for 
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -115,6 +116,10 @@ class ServiceWorker(ABC):
         each call after the first changes nothing. ``stop`` still stops the worker. The default does nothing, so
         ``stop`` alone stops the worker."""
         return
+
+    def health_snapshot(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
+        """Report this worker's health for service ``/healthz`` probes."""
+        return {"alive": True, "healthy": True}
 
     @abstractmethod
     def stop(self) -> None:
@@ -246,6 +251,8 @@ class QueueWorker(ServiceWorker):
         self.item_threads: list[threading.Thread] = []
         self.stopped = threading.Event()
         self.thread: threading.Thread | None = None
+        self.last_poll_at: float | None = None
+        self.last_lease_at: float | None = None
 
     @abstractmethod
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
@@ -266,6 +273,62 @@ class QueueWorker(ServiceWorker):
         self.stopped.clear()
         self.thread = threading.Thread(target=self.run, name=f"reef-{self.worker_id}", daemon=True)
         self.thread.start()
+
+    def is_healthy(self, *, max_poll_age_seconds: float | None = None) -> bool:
+        """Return False if a started worker thread died or its poll loop exceeded ``max_poll_age_seconds``."""
+        if self.thread is None or self.stopped.is_set():
+            return True
+        if not self.thread.is_alive():
+            return False
+        if max_poll_age_seconds is not None and self.last_poll_at is not None:
+            return (time.monotonic() - self.last_poll_at) <= max_poll_age_seconds
+        return True
+
+    def health_snapshot(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
+        """Report thread liveness and monotonic poll/lease ages for ``/healthz`` probes."""
+        now = time.monotonic()
+        started = self.thread is not None
+        alive = self.thread.is_alive() if self.thread is not None else False
+        poll_age = None if self.last_poll_at is None else round(max(0.0, now - self.last_poll_at), 3)
+        lease_age = None if self.last_lease_at is None else round(max(0.0, now - self.last_lease_at), 3)
+        return {
+            "worker_id": self.worker_id,
+            "started": started,
+            "alive": alive,
+            "healthy": self.is_healthy(max_poll_age_seconds=max_poll_age_seconds),
+            "stopping": self.stopped.is_set(),
+            "last_poll_age_seconds": poll_age,
+            "last_lease_age_seconds": lease_age,
+        }
+
+    def begin_stop(self) -> None:
+        self.stopped.set()
+
+    def drain(self, grace_seconds: float) -> bool:
+        """Stop taking new work and wait up to ``grace_seconds`` for running threads to finish.
+
+        Return True when the worker thread and all item threads exited before the deadline.
+        """
+        if (
+            isinstance(grace_seconds, bool)
+            or not isinstance(grace_seconds, (int, float))
+            or not math.isfinite(grace_seconds)
+            or grace_seconds < 0
+        ):
+            raise ValueError(f"grace_seconds must be a finite non-negative number, got {grace_seconds!r}")
+        self.stopped.set()
+        deadline = time.monotonic() + float(grace_seconds)
+        if self.thread is not None:
+            self.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if not self.thread.is_alive():
+                self.thread = None
+        remaining_threads: list[threading.Thread] = []
+        for thread in self.item_threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                remaining_threads.append(thread)
+        self.item_threads = remaining_threads
+        return self.thread is None and not self.item_threads
 
     def stop(self) -> None:
         self.stopped.set()
@@ -299,9 +362,12 @@ class QueueWorker(ServiceWorker):
         item, and gives back an item that it took while it began to stop (``WorkQueue.give_back``)."""
         if self.stopped.is_set() or not self.free_slots.acquire(blocking=False):
             return False
+        self.last_poll_at = time.monotonic()
         try:
             self.requeue_expired()
             item = self.queue.take(self.queue_name, self.worker_id, list(self.kinds), run_scope=self.run_scope)
+            if item is not None:
+                self.last_lease_at = time.monotonic()
             if item is not None and self.stopped.is_set():
                 # The stop began during the take: the item has not started, so another worker runs it at once.
                 self.queue.give_back(self.queue_name, item.id, self.worker_id, claim=item)
@@ -339,6 +405,7 @@ class QueueWorker(ServiceWorker):
         try:
             with LeaseExtender(self.queue, item, self.worker_id) as extender:
                 self.queue.start(self.queue_name, item.id, self.worker_id, claim=item)
+                self.last_lease_at = time.monotonic()
                 result = self.run_item(item, extender.lease_lost)
             self.finish_item(item, result)
         except WorkLeaseLostError:
@@ -485,17 +552,43 @@ class ServiceWorkers:
                 # A shutdown hook calls this, and a hook that raises would skip the cleanup that stops the workers.
                 logger.exception("a service worker could not begin to stop")
 
-    def stop(self) -> None:
+    def health(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
+        """Aggregate worker health for HTTP ``/healthz`` responses."""
+        with self.lock:
+            workers = list(self.workers)
+        snapshots = [worker.health_snapshot(max_poll_age_seconds=max_poll_age_seconds) for worker in workers]
+        healthy = all(bool(snapshot.get("healthy", True)) for snapshot in snapshots)
+        return {"ok": healthy, "workers": snapshots}
+
+    def stop(self, *, grace_seconds: float | None = None) -> None:
         """Stop every worker and empty the group. Every worker begins to stop first, the last added first; then each
         one stops in the same order. So a worker whose stop waits does not delay ``begin_stop`` of a worker added
-        before it. Raise the first error after all attempts."""
+        before it. When ``grace_seconds`` is set, share one drain deadline across ``QueueWorker`` instances.
+        Raise the first error after all attempts."""
+        if grace_seconds is not None and (
+            isinstance(grace_seconds, bool)
+            or not isinstance(grace_seconds, (int, float))
+            or not math.isfinite(grace_seconds)
+            or grace_seconds < 0
+        ):
+            raise ValueError(f"grace_seconds must be a finite non-negative number, got {grace_seconds!r}")
         with self.lock:
             workers, self.workers, self.started = list(self.workers), [], False
+        deadline = None if grace_seconds is None else time.monotonic() + float(grace_seconds)
         errors: list[BaseException] = []
-        steps = [worker.begin_stop for worker in reversed(workers)] + [worker.stop for worker in reversed(workers)]
-        for step in steps:
+        for worker in reversed(workers):
             try:
-                step()
+                worker.begin_stop()
+            except BaseException as exc:
+                errors.append(exc)
+        for worker in reversed(workers):
+            try:
+                if deadline is not None and isinstance(worker, QueueWorker):
+                    drained = worker.drain(max(0.0, deadline - time.monotonic()))
+                    if drained:
+                        worker.stop()
+                else:
+                    worker.stop()
             except BaseException as exc:
                 errors.append(exc)
         if errors:

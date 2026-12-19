@@ -3,7 +3,7 @@ size, authenticates the same way, translates errors the same way, and answers ``
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from aiohttp import web
 from aiohttp.typedefs import Handler
@@ -28,18 +28,25 @@ def add_public_route(app: web.Application, operation: str, handler: Handler, *, 
 
 
 def service_application(
-    tokens: str | Iterable[str] | None, *, evaluation_tokens: str | Iterable[str] | None = None
+    tokens: str | Iterable[str] | None,
+    *,
+    evaluation_tokens: str | Iterable[str] | None = None,
+    health_check: Callable[[], dict[str, object]] | None = None,
 ) -> web.Application:
     """An app behind the service ``tokens`` (and ``evaluation_tokens`` on the evaluation routes) that reads bodies of
     up to ``MAX_REQUEST_BYTES``, translates Reef's errors to HTTP statuses, and answers ``/healthz``, which needs no
-    token."""
+    token. When ``health_check`` returns ``{"ok": False, ...}``, ``/healthz`` answers HTTP 503."""
     app = web.Application(
         middlewares=[create_authentication_middleware(tokens, evaluation_tokens=evaluation_tokens), translate_errors],
         client_max_size=MAX_REQUEST_BYTES,
     )
 
     async def health(request: web.Request) -> web.Response:
-        return web.json_response({"ok": True})
+        if health_check is None:
+            return web.json_response({"ok": True})
+        body = health_check()
+        status = 200 if body.get("ok", True) else 503
+        return web.json_response(body, status=status)
 
     add_public_route(app, "service.get_health", health)
     return app
