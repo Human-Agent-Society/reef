@@ -580,8 +580,24 @@ class EvaluationReads:
                 key=lambda found: (found.metadata["evaluation"]["attempt"], found.metadata["evaluation"]["index"]),
             )
             if matched:
-                loaded = {item.item_id: item for item in data.read_many(owner, [found.item_id for found in matched])}
-                written = [loaded[found.item_id] for found in matched if found.item_id in loaded]
+                # Re-check metadata and sort on loaded items so a concurrent metadata update cannot slip through.
+                eligible: list[StoredItem] = []
+                for loaded in data.read_many(owner, [found.item_id for found in matched]):
+                    location = loaded.metadata.get("evaluation")
+                    if (
+                        loaded.kind == "trajectory"
+                        and loaded.item_id.startswith(f"{scenario}/")
+                        and isinstance(location, Mapping)
+                        and location.get("evaluation_id") == evaluation_id
+                        and (location.get("task_index"), location.get("repeat")) == (task_index, repeat)
+                        and "attempt" in location
+                        and "index" in location
+                    ):
+                        eligible.append(loaded)
+                written = sorted(
+                    eligible,
+                    key=lambda found: (found.metadata["evaluation"]["attempt"], found.metadata["evaluation"]["index"]),
+                )
         calls = self.rollout_calls(scenario, evaluation_id, task_index, repeat, "verifier")
         stitched = attempt_trajectories(scenario, evaluation_id, item, calls, "verifier")
         views = [verifier_trajectory(found, rollout) for found in written] + stitched
