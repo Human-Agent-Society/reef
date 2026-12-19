@@ -294,3 +294,95 @@ def test_open_refuses_sandbox_options_that_it_sets_itself(monkeypatch):
     with pytest.raises(ProgramLaunchError, match="must not set metadata, timeout"):
         OverridingE2BExecutor(api_key="test-key", template="custom").open()
     assert created == []
+
+
+def test_open_retries_capacity_refusals_with_backoff(monkeypatch):
+    from reef.execution.sandbox.e2b import executor as e2b_executor
+
+    class FakeRateLimitError(Exception):
+        pass
+
+    class FakeServiceBusyError(Exception):
+        pass
+
+    sandbox = Mock()
+    attempts = 0
+    sleeps = []
+
+    class FakeSandbox:
+        @staticmethod
+        def create(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise FakeRateLimitError("429 too many requests")
+            if attempts == 2:
+                raise FakeServiceBusyError("503 service busy")
+            return sandbox
+
+    monkeypatch.setitem(
+        sys.modules,
+        "e2b",
+        SimpleNamespace(
+            Sandbox=FakeSandbox,
+            RateLimitException=FakeRateLimitError,
+            ServiceBusyException=FakeServiceBusyError,
+        ),
+    )
+    monkeypatch.setattr(e2b_executor.time, "sleep", sleeps.append)
+    session = E2BExecutor(api_key="test-key", template="custom").open()
+    try:
+        assert session.sandbox is sandbox
+        assert attempts == 3
+        assert sleeps == [e2b_executor.CAPACITY_FIRST_PAUSE_S, 2 * e2b_executor.CAPACITY_FIRST_PAUSE_S]
+    finally:
+        session.close()
+
+
+def test_open_raises_immediately_on_non_capacity_error_and_when_budget_exhausted(monkeypatch):
+    from reef.execution.sandbox.e2b import executor as e2b_executor
+
+    class FakeRateLimitError(Exception):
+        pass
+
+    sleeps = []
+
+    class NonCapacitySandbox:
+        @staticmethod
+        def create(**kwargs):
+            raise RuntimeError("bad credentials")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "e2b",
+        SimpleNamespace(Sandbox=NonCapacitySandbox, RateLimitException=FakeRateLimitError),
+    )
+    monkeypatch.setattr(e2b_executor.time, "sleep", sleeps.append)
+    with pytest.raises(ProgramLaunchError, match="bad credentials"):
+        E2BExecutor(api_key="test-key", template="custom").open()
+    assert sleeps == []
+
+    clock = [0.0]
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    class AlwaysBusySandbox:
+        @staticmethod
+        def create(**kwargs):
+            raise FakeRateLimitError("429 rate limited")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "e2b",
+        SimpleNamespace(Sandbox=AlwaysBusySandbox, RateLimitException=FakeRateLimitError),
+    )
+    monkeypatch.setattr(e2b_executor.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(e2b_executor.time, "sleep", fake_sleep)
+    monkeypatch.setattr(e2b_executor, "CAPACITY_FIRST_PAUSE_S", 5.0)
+    monkeypatch.setattr(e2b_executor, "CAPACITY_MAX_PAUSE_S", 10.0)
+    monkeypatch.setattr(e2b_executor, "CAPACITY_WAIT_BUDGET_S", 15.0)
+    with pytest.raises(ProgramLaunchError, match="429 rate limited"):
+        E2BExecutor(api_key="test-key", template="custom").open()
+    assert sleeps == [5.0, 10.0]

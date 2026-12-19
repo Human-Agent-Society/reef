@@ -57,6 +57,27 @@ SANDBOX_RENEW_MARGIN_S = 300
 TRAFFIC_ACCESS_TOKEN_HEADER = "e2b-traffic-access-token"
 #: The arguments of ``Sandbox.create`` that ``E2BExecutor.open`` sets; ``sandbox_options`` must not name them.
 SANDBOX_CREATE_ARGUMENTS = frozenset({"template", "timeout", "api_key", "metadata"})
+#: First pause, longest pause, and total wait budget when E2B refuses a sandbox create for want of capacity.
+CAPACITY_FIRST_PAUSE_S = 5.0
+CAPACITY_MAX_PAUSE_S = 60.0
+CAPACITY_WAIT_BUDGET_S = 300.0
+
+
+def _is_capacity_refusal(exc: Exception, e2b_module: Any) -> bool:
+    capacity_types = tuple(
+        cls
+        for name in ("RateLimitException", "ServiceBusyException")
+        if isinstance(cls := getattr(e2b_module, name, None), type) and issubclass(cls, BaseException)
+    )
+    if capacity_types and isinstance(exc, capacity_types):
+        return True
+    sandbox_exc = getattr(e2b_module, "SandboxException", None)
+    return (
+        isinstance(sandbox_exc, type)
+        and issubclass(sandbox_exc, BaseException)
+        and isinstance(exc, sandbox_exc)
+        and getattr(exc, "status_code", None) in (429, 503)
+    )
 
 
 def template_alias(adapter: str, version: str) -> str:
@@ -184,7 +205,7 @@ class E2BExecutor(RemoteExecutor):
     def open(self) -> E2BSession:
         if not self.template:
             raise ProgramLaunchError("an E2B sandbox needs a template")
-        from e2b import Sandbox
+        import e2b
 
         options = self.sandbox_options()
         reserved = sorted(options.keys() & SANDBOX_CREATE_ARGUMENTS)
@@ -194,16 +215,29 @@ class E2BExecutor(RemoteExecutor):
         try:
             if self.npm_package:
                 ensure_template(self.template, self.npm_package, self.api_key)
-            sandbox = Sandbox.create(
-                template=self.template,
-                # E2B refuses a longer life than its ceiling; the session extends it while the run still needs it.
-                timeout=min(int(self.timeout_s + SANDBOX_MARGIN_S), SANDBOX_MAX_TIMEOUT_S),
-                api_key=self.api_key,
-                metadata=self.labels(),
-                **options,
-            )
         except Exception as exc:
             raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
+
+        wait_ends_at = time.monotonic() + CAPACITY_WAIT_BUDGET_S
+        pause_s = CAPACITY_FIRST_PAUSE_S
+        while True:
+            try:
+                sandbox = e2b.Sandbox.create(
+                    template=self.template,
+                    # E2B refuses a longer life than its ceiling; the session extends it while the run still needs it.
+                    timeout=min(int(self.timeout_s + SANDBOX_MARGIN_S), SANDBOX_MAX_TIMEOUT_S),
+                    api_key=self.api_key,
+                    metadata=self.labels(),
+                    **options,
+                )
+                break
+            except Exception as exc:
+                if _is_capacity_refusal(exc, e2b) and time.monotonic() + pause_s <= wait_ends_at:
+                    logger.info("E2B sandbox create waits %.0f s for capacity: %s", pause_s, exc)
+                    time.sleep(pause_s)
+                    pause_s = min(2 * pause_s, CAPACITY_MAX_PAUSE_S)
+                    continue
+                raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
         try:
             self.check_sandbox(sandbox)
         except BaseException:
