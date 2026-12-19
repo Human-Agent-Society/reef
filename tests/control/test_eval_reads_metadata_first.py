@@ -16,6 +16,7 @@ def _make_item(
     *,
     evaluation_id: str = "eval",
     kind: str = "trajectory",
+    name: str = "traj.json",
     content=None,
 ):
     return SimpleNamespace(
@@ -28,6 +29,7 @@ def _make_item(
                 "repeat": repeat,
                 "attempt": attempt,
                 "index": index,
+                "name": name,
             }
         },
         content=content,
@@ -118,6 +120,8 @@ def test_trajectories_json_verifier_drops_items_whose_metadata_changed_during_re
     full_items = [
         # Metadata removed concurrently via patch {"evaluation": null}.
         SimpleNamespace(item_id="s/removed", kind="trajectory", metadata={}, content={"steps": []}),
+        # Malformed location (missing name / string attempt) is excluded by check_evaluation_trajectory.
+        _make_item("s/missing", task_index=1, repeat=2, attempt=3, index=0, name="", content={"steps": []}),
         # Attempts swapped concurrently before content load.
         _make_item("s/reordered-a", task_index=1, repeat=2, attempt=4, index=0, content={"steps": []}),
         _make_item("s/reordered-b", task_index=1, repeat=2, attempt=1, index=0, content={"steps": []}),

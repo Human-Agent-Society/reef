@@ -52,7 +52,12 @@ from reef.core.work.evaluation import (
 from reef.storage.coordination.work_queue import JsonValue, WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.items import StoredItem
-from reef.storage.data.metadata import RolloutCallTotals, record_source, sum_evaluation_calls
+from reef.storage.data.metadata import (
+    RolloutCallTotals,
+    check_evaluation_trajectory,
+    record_source,
+    sum_evaluation_calls,
+)
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
 from reef.storage.scenario.record_items import (
@@ -583,16 +588,13 @@ class EvaluationReads:
                 # Re-check metadata and sort on loaded items so a concurrent metadata update cannot slip through.
                 eligible: list[StoredItem] = []
                 for loaded in data.read_many(owner, [found.item_id for found in matched]):
-                    location = loaded.metadata.get("evaluation")
-                    if (
-                        loaded.kind == "trajectory"
-                        and loaded.item_id.startswith(f"{scenario}/")
-                        and isinstance(location, Mapping)
-                        and location.get("evaluation_id") == evaluation_id
-                        and (location.get("task_index"), location.get("repeat")) == (task_index, repeat)
-                        and "attempt" in location
-                        and "index" in location
-                    ):
+                    if loaded.kind != "trajectory" or not loaded.item_id.startswith(f"{scenario}/"):
+                        continue
+                    try:
+                        location = check_evaluation_trajectory(loaded.metadata.get("evaluation"), evaluation_id)
+                    except ValueError:
+                        continue
+                    if (location["task_index"], location["repeat"]) == (task_index, repeat):
                         eligible.append(loaded)
                 written = sorted(
                     eligible,
