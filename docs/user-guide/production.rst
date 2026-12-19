@@ -272,8 +272,9 @@ startup. Replace that mapping with ``data-store: postgres``, ``data-database-url
 
 A file that named the SQLite store by its class (``module: ...SQLiteDataStore``) kept the items in
 ``<agent-record-dir>/data-store.sqlite3``; ``data-store: sqlite`` keeps them in
-``<agent-record-dir>/data/data-store.sqlite3``. Stop every Reef process of the deployment, move the file (with its
-``-wal`` and ``-shm`` files, if they exist) into ``data/``, and then start Reef with ``data-store: sqlite``.
+``<agent-record-dir>/data/data-store.sqlite3``. Stop every Reef process of the deployment, create the directory
+``data/`` if it does not exist, move the file (with its ``-wal`` and ``-shm`` files, if they exist) into it, and then
+start Reef with ``data-store: sqlite``.
 
 Train
 -----
