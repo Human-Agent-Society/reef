@@ -566,17 +566,22 @@ class EvaluationReads:
             return self.rollout_trajectories(scenario, evaluation_id, item, every_attempt=True)
         rollout = rollout_of(item)
         place = self.call_store(scenario)
-        written = sorted(
-            (
-                found
-                for found in (
-                    () if place is None else evaluation_trajectory_items(*place, scenario, evaluation_id, content=True)
-                )
-                if (found.metadata["evaluation"]["task_index"], found.metadata["evaluation"]["repeat"])
-                == (task_index, repeat)
-            ),
-            key=lambda found: (found.metadata["evaluation"]["attempt"], found.metadata["evaluation"]["index"]),
-        )
+        written: list[StoredItem] = []
+        if place is not None:
+            data, owner = place
+            # Filter on metadata first so we only fetch full content for this rollout's trajectories.
+            matched = sorted(
+                (
+                    found
+                    for found in evaluation_trajectory_items(data, owner, scenario, evaluation_id, content=False)
+                    if (found.metadata["evaluation"]["task_index"], found.metadata["evaluation"]["repeat"])
+                    == (task_index, repeat)
+                ),
+                key=lambda found: (found.metadata["evaluation"]["attempt"], found.metadata["evaluation"]["index"]),
+            )
+            if matched:
+                loaded = {item.item_id: item for item in data.read_many(owner, [found.item_id for found in matched])}
+                written = [loaded[found.item_id] for found in matched if found.item_id in loaded]
         calls = self.rollout_calls(scenario, evaluation_id, task_index, repeat, "verifier")
         stitched = attempt_trajectories(scenario, evaluation_id, item, calls, "verifier")
         views = [verifier_trajectory(found, rollout) for found in written] + stitched
