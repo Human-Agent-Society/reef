@@ -70,7 +70,7 @@ def test_read_many_query_and_restore_skip_content_columns_when_metadata_only() -
             store.create("owner", [_new_trajectory("t1", "replacement")])
             statements.clear()
             with pytest.raises(ItemConflictError):
-                store.restore("owner", ["t1"])
+                store.deleted_items.restore("owner", ["t1"])
             assert any("FROM data_item" in stmt for stmt in statements)
             selects_on_items = [stmt for stmt in statements if "SELECT" in stmt and "FROM data_item " in stmt]
             assert selects_on_items
