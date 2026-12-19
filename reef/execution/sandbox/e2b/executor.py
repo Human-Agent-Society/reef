@@ -226,15 +226,18 @@ class E2BExecutor(RemoteExecutor):
                     f"the E2B sandbox did not start after waiting for capacity: {detail}"
                 ) from last_capacity_error
             request_timeout = options.get("request_timeout")
+            # A request timeout that the executor sets is the time that one create may take, such as the start of a
+            # large image: the capacity window bounds only the retries. Without one, a create gets the rest of the
+            # window.
             if (
                 isinstance(request_timeout, (int, float))
                 and not isinstance(request_timeout, bool)
                 and request_timeout > 0
             ):
-                bounded_request_timeout = min(float(request_timeout), remaining)
+                call_request_timeout = float(request_timeout)
             else:
-                bounded_request_timeout = remaining
-            call_options = {**options, "request_timeout": bounded_request_timeout}
+                call_request_timeout = remaining
+            call_options = {**options, "request_timeout": call_request_timeout}
             try:
                 sandbox = e2b.Sandbox.create(
                     template=self.template,
