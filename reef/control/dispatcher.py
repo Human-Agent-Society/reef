@@ -1382,11 +1382,11 @@ class Dispatcher(
                 scenario.close()
             except BaseException as exc:
                 errors.append(exc)
-        if self.data_store is not None:
-            try:
-                self.data_store.close()
-            except BaseException as exc:
-                errors.append(exc)
+        # The store of the job data directories is the data store, or one that the dispatcher made without one.
+        try:
+            self.job_directory_store.close()
+        except BaseException as exc:
+            errors.append(exc)
         try:
             self.storage.close()
         except BaseException as exc:

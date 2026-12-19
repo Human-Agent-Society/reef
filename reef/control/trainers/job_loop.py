@@ -205,8 +205,18 @@ class JobLoop:
         self.scenario = scenario
         self.scenario_component = scenario_component
         self.scenario_model = scenario_model
-        self.data_store = memory_data_store() if data_store is None else data_store
+        #: The store that the loop made, which it closes (``close``); None when the caller gave one.
+        self.own_data_store: DataStore | None = None
+        if data_store is None:
+            data_store = memory_data_store()
+            self.own_data_store = data_store
+        self.data_store = data_store
         self.waiting_job: TrainingJob | None = None
+
+    def close(self) -> None:
+        """Close the data store that the loop made. A store that the caller gave stays open."""
+        if self.own_data_store is not None:
+            self.own_data_store.close()
 
     def job_id(
         self,

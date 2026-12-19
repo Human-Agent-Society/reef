@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import tracemalloc
+from contextlib import closing
 from functools import partial
 from pathlib import Path
 
@@ -22,7 +23,7 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
-from reef.core.errors import CommitPendingError, TrainingStartRefusedError
+from reef.core.errors import CommitPendingError, ReefError, TrainingStartRefusedError
 from reef.core.job_data import JobOutcome
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
@@ -30,7 +31,9 @@ from reef.core.weight_layout import ArtifactFormat
 from reef.samples import ReportStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.data.items import NewItem
+from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import ItemRecordStore
+from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import JobStatus, SavedCheckpoint, ScenarioRoot, TrainingComponent, TrainingJob
 from reef.train.jobs import Jobs
 from reef.train.types import JobData
@@ -701,3 +704,14 @@ def test_a_task_in_a_train_benchmark_and_an_eval_benchmark_trains_once(component
     data.hold(owner, "math", "benchmark", "again", "train")
     trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
     assert len(component.jobs) == 1
+
+
+@pytest.mark.unit
+def test_a_job_loop_closes_only_the_data_store_that_it_made(component):
+    made = loop_with(component)
+    made.close()
+    with pytest.raises(ReefError, match="closed"):
+        made.data_store.read("acme", "item")
+    with closing(SQLiteDataStore(None, LocalTaskFileStore())) as given:
+        JobLoop(component, scenario="math", data_store=given).close()
+        assert given.read("acme", "item") is None

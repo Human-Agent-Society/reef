@@ -110,6 +110,7 @@ from reef.samples.staleness import ServedArtifacts
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.job_data import JobDataRef, SampleBatches, StoredJobData, WrittenSamples
 from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.samples import (
@@ -378,7 +379,9 @@ class TrainingPipeline:
         #: The scenario's samples as this trainer reads them; in memory for a trainer without a scenario session.
         #: The stores that control writes for this pipeline (``use_stores``).
         self.stores = PipelineStores()
-        self._store: TrainerSamples | None = None
+        self.trainer_samples: TrainerSamples | None = None
+        #: The data store of the memory samples, which the pipeline made and closes; None before their first use.
+        self.memory_store: DataStore | None = None
         if stores is not None:
             self.use_stores(stores)
         #: The sequence of the last stored sample that the pipeline read.
@@ -1020,16 +1023,20 @@ class TrainingPipeline:
     def store(self) -> TrainerSamples:
         """The trainer's samples: those of ``use_stores``, or else samples in a data store of this process, made on
         the first use."""
-        if self._store is None:
-            self._store = memory_samples(self.scenario, memory_data_store()).for_trainer("")
-        return self._store
+        if self.trainer_samples is None:
+            self.memory_store = memory_data_store()
+            self.trainer_samples = memory_samples(self.scenario, self.memory_store).for_trainer("")
+        return self.trainer_samples
 
     def use_stores(self, stores: PipelineStores) -> None:
         """Write ``stores`` for this pipeline, in place of the memory samples that a pipeline starts with. Call it
         before the pipeline gives a record."""
         self.stores = stores
         if stores.samples is not None:
-            self._store = stores.samples
+            self.trainer_samples = stores.samples
+            if self.memory_store is not None:
+                self.memory_store.close()
+                self.memory_store = None
 
     def use_generations(self, generations: GenerationRequests) -> None:
         """Run the generation and delivery jobs that the recipe asks for (``GenerateTasks``) with ``generations``,
@@ -1341,6 +1348,8 @@ class TrainingPipeline:
         self.recipe.close()
         if self.generations is not None:
             self.generations.close()
+        if self.memory_store is not None:
+            self.memory_store.close()
 
 
 class PipelineQueries(ControlQueries):

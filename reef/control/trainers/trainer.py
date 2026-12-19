@@ -43,6 +43,7 @@ from reef.samples.service.records import TrainerRecords
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.job_data import JobDataRef, StoredJobData
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskReads, TaskStorage
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import used_record, used_records
@@ -244,10 +245,12 @@ class Trainer:
         ``TrainingStartRefusedError``.
         """
         trains = job_loop is not None
+        memory_store = None
         if samples is None and job_loop is not None:
             # Without a scenario session, the samples are in memory. Their task files go to the store that the
             # jobs' data directories name them in.
-            samples = memory_samples(scenario, memory_data_store(job_loop.data_store.task_files)).for_trainer("")
+            memory_store = memory_data_store(job_loop.data_store.task_files)
+            samples = memory_samples(scenario, memory_store).for_trainer("")
         # The trainer reads the links of its records from its stores; its stages read records again through
         # ``record_reader`` when one is given.
         stored_records = None if samples is None else TrainerRecords(records, samples.store)
@@ -302,9 +305,12 @@ class Trainer:
                 job_loop=job_loop,
                 state=initial_state,
                 record_links=stored_records,
+                memory_store=memory_store,
             )
         except BaseException:
             pipeline.close()
+            if memory_store is not None:
+                memory_store.close()
             raise
         return trainer
 
@@ -317,8 +323,12 @@ class Trainer:
         state: Mapping[str, Any],
         job_loop: JobLoop | None = None,
         record_links: RecordReader | None = None,
+        memory_store: DataStore | None = None,
     ) -> None:
         self._scenario = scenario
+        #: The store of the samples that ``build`` made for a trainer without a scenario session, which the trainer
+        #: closes; None otherwise.
+        self.memory_store = memory_store
         #: Reads the store's links of the records that the trainer reads (``page_links``); None without a sample
         #: store.
         self._record_links = record_links
@@ -1115,6 +1125,10 @@ class Trainer:
         """
         with self._lock:
             self._pipeline.close()
+            if self._job_loop is not None:
+                self._job_loop.close()
+            if self.memory_store is not None:
+                self.memory_store.close()
 
     def restore_consumed_records(self, consumed_ids: frozenset[str]) -> None:
         """Set the records that committed job data or stored samples consumed, which a recovered trainer skips.
