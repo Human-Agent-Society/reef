@@ -204,6 +204,13 @@ def test_evaluate_new_supersedes_only_older_automatic_same_component(monkeypatch
         def newest(self, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
             return stored_list[:limit]
 
+        def active(self) -> tuple[StoredEvaluation, ...]:
+            return tuple(item for item in stored_list if item.state in ("queued", "running"))
+
+        def read_for_list(self, evaluation_ids) -> tuple[StoredEvaluation, ...]:
+            wanted = set(evaluation_ids)
+            return tuple(item for item in stored_list if item.evaluation_id in wanted)
+
     class Current:
         store = SimpleNamespace(evaluations=EvalStore())
 
@@ -298,6 +305,13 @@ def test_evaluate_new_continues_cancelling_when_one_cancel_fails(monkeypatch) ->
         def newest(self, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
             return (newest, old_2, old_1)[:limit]
 
+        def active(self) -> tuple[StoredEvaluation, ...]:
+            return (newest, old_2, old_1)
+
+        def read_for_list(self, evaluation_ids) -> tuple[StoredEvaluation, ...]:
+            wanted = set(evaluation_ids)
+            return tuple(item for item in (newest, old_2, old_1) if item.evaluation_id in wanted)
+
     class Current:
         store = SimpleNamespace(evaluations=EvalStore())
 
@@ -331,3 +345,141 @@ def test_evaluate_new_continues_cancelling_when_one_cancel_fails(monkeypatch) ->
     evaluations.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
     assert attempted == ["old-2", "old-1"]
     assert evaluations._automatic_evaluations[("s", "model")] == {"new", "old-2"}
+    assert evaluations._pending_cancel_cleanup[("s", "model")] == {"old-2"}
+
+
+def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_cancel_cleanup(monkeypatch) -> None:
+    from reef.core.evaluation import (
+        ArtifactEvaluationRequest,
+        PolicyEvaluation,
+        PolicyHarness,
+        PolicyModel,
+        RolloutScore,
+        RolloutScores,
+    )
+    from reef.storage.scenario.evaluations import StoredEvaluation
+
+    sample_result = PolicyEvaluation(
+        PolicyHarness("terminus-2"), PolicyModel("m"), RolloutScores.by_task(["task-1"], [RolloutScore(0.5)])
+    )
+
+    def make_eval(
+        eval_id: str,
+        created_at: float,
+        *,
+        state: str = "queued",
+        stop_reason: str | None = None,
+    ) -> StoredEvaluation:
+        ended = state in ("finished", "failed")
+        return StoredEvaluation(
+            evaluation_id=eval_id,
+            owner="evaluations-queue",
+            request=ArtifactEvaluationRequest(
+                artifact_id=f"art:{eval_id}",
+                component="model",
+                harness={"name": "terminus-2"},
+                model=None,
+                task_names=(),
+                rollouts_per_task=1,
+                sandbox="docker",
+            ),
+            state=state,  # type: ignore[arg-type]
+            created_at=created_at,
+            finished_at=created_at + 1.0 if ended else None,
+            result=sample_result if state == "finished" else None,
+            error="cancelled" if state == "failed" else None,
+            stop_reason=stop_reason,
+        )
+
+    # 1. With supersede_older=False, terminal IDs are pruned while active IDs remain tracked.
+    ended = make_eval("ended-auto", 1.0, state="finished")
+    active_old = make_eval("active-auto", 2.0, state="running")
+    newest = make_eval("new", 300.0, state="queued")
+    by_id: dict[str, StoredEvaluation] = {
+        ended.evaluation_id: ended,
+        active_old.evaluation_id: active_old,
+        newest.evaluation_id: newest,
+    }
+    for i in range(205):
+        manual = make_eval(f"manual-{i}", 10.0 + i, state="running")
+        by_id[manual.evaluation_id] = manual
+
+    class EvalStore:
+        def read(self, evaluation_id: str) -> StoredEvaluation | None:
+            return by_id.get(evaluation_id)
+
+        def active(self) -> tuple[StoredEvaluation, ...]:
+            return tuple(item for item in by_id.values() if item.state in ("queued", "running"))
+
+        def read_for_list(self, evaluation_ids) -> tuple[StoredEvaluation, ...]:
+            return tuple(by_id[eid] for eid in evaluation_ids if eid in by_id)
+
+    class Current:
+        store = SimpleNamespace(evaluations=EvalStore())
+
+        def artifact_rows(self) -> tuple[dict[str, object], ...]:
+            return (
+                {"artifact_id": "art:new", "snapshot": SnapshotRef("storage:2", None)},
+                {"artifact_id": "art:next", "snapshot": SnapshotRef("storage:3", None)},
+            )
+
+    supersede = False
+
+    class Queue:
+        def __init__(self) -> None:
+            self.cancelled_items: list[tuple[str, list[str]]] = []
+
+        def cancel(self, queue: str, item_id: str, error: str) -> None:
+            return None
+
+        def cancel_items(self, queue: str, item_ids: list[str], error: str) -> None:
+            self.cancelled_items.append((queue, list(item_ids)))
+
+    queue = Queue()
+
+    class Dispatcher:
+        def __init__(self) -> None:
+            self.queue = queue
+
+        def stored_settings(self, scenario: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                artifact_evaluation=ArtifactEvaluationSettings(
+                    component="model", harness={"name": "terminus-2"}, supersede_older=supersede
+                ).to_json()
+            )
+
+        @contextlib.contextmanager
+        def locked_scenario(self, scenario: str) -> Iterator[Current]:
+            yield Current()
+
+    evaluations = ArtifactEvaluations(Dispatcher())  # type: ignore[arg-type]
+    evaluations._automatic_evaluations[("s", "model")] = {"ended-auto", "active-auto"}
+    monkeypatch.setattr(evaluations, "accept", lambda scenario, artifact_id, settings, state: newest)
+    evaluations.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
+    assert evaluations._automatic_evaluations[("s", "model")] == {"active-auto", "new"}
+
+    # 2. With >200 newer manual runs, supersede_older=True still cancels active-auto.
+    # Simulate cancel failing after marking active-auto as failed/cancelled.
+    supersede = True
+    next_eval = make_eval("next", 301.0, state="queued")
+    by_id[next_eval.evaluation_id] = next_eval
+
+    def partial_cancel(scenario: str, eval_id: str) -> None:
+        if eval_id == "active-auto":
+            by_id[eval_id] = make_eval(eval_id, 2.0, state="failed", stop_reason="cancelled")
+            raise RuntimeError("cancel_items failed mid-way")
+
+    monkeypatch.setattr(evaluations, "cancel", partial_cancel)
+    monkeypatch.setattr(evaluations.results, "rollouts", lambda eid, s, payload=False: (SimpleNamespace(id="r1"),))
+    monkeypatch.setattr(evaluations.results, "templates", lambda eid, s, payload=False: {})
+    monkeypatch.setattr(evaluations.results, "clear_wait_marks", lambda s, eid, err: None)
+    monkeypatch.setattr(evaluations.results, "keep_progress", lambda s, store, ended_eval: None)
+    evaluations.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
+    assert evaluations._pending_cancel_cleanup[("s", "model")] == {"active-auto"}
+
+    # 3. Next automatic evaluation retries remaining cleanup for failed/cancelled active-auto.
+    monkeypatch.setattr(evaluations, "accept", lambda scenario, artifact_id, settings, state: next_eval)
+    monkeypatch.setattr(evaluations, "cancel", lambda scenario, eval_id: None)
+    evaluations.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
+    assert ("s", "model") not in evaluations._pending_cancel_cleanup
+    assert queue.cancelled_items == [("evaluations", ["r1"])]
