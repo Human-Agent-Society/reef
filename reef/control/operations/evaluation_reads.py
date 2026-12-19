@@ -261,10 +261,20 @@ class EvaluationReads:
             if filtered_states is not None and positions:
                 page_task_set = {index for index, _ in positions}
                 if "finished" in filtered_states:
-                    mean_source = items or ()
+                    mean_source: list[WorkItem] | tuple[WorkItem, ...] = items or ()
                 else:
-                    # Query existing finished items instead of synthesizing rollouts_per_task absent IDs.
-                    mean_source = self.results.rollouts(evaluation_id, scenario, payload=False, states=("finished",))
+                    # Query existing finished items per page task instead of loading the whole evaluation history
+                    # or synthesizing rollouts_per_task absent IDs.
+                    mean_source = [
+                        found
+                        for index in sorted(page_task_set)
+                        for found in self.queue.items(
+                            EVALUATIONS_QUEUE,
+                            id_prefix=rollout_item_id(evaluation_id, index, 0).rsplit(":", 1)[0] + ":",
+                            payload=False,
+                            states=("finished",),
+                        )
+                    ]
                 scores = {}
                 for item in mean_source:
                     if item.scenario == scenario and item.state == "finished" and not rollout_waits(item):
