@@ -24,7 +24,7 @@ from reef.deploy.server.serving import serving_mode, serving_runtime_config
 from reef.deploy.server.startup import DeploymentRecipes
 from reef.execution.sandbox.config import build_executor
 from reef.harness.adapters import get_adapter
-from reef.inference.registry import runtime_factory_for
+from reef.inference.registry import RuntimeFactory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GUIDES = (
@@ -97,7 +97,7 @@ def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_poi
 
     # inference.serving names the factory of the serving runtime, which gets inference.serving-config.
     serving = serving_mode(settings, backend)
-    assert isinstance(runtime_factory_for(serving), LocalServingFactory)
+    assert isinstance(RuntimeFactory.named(serving), LocalServingFactory)
     assert serving_runtime_config(settings, backend, None)["replicas"] == 2
 
     # The activation section of the recipe file names the rule, and its config goes to from_config. The rule is the

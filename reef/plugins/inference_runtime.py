@@ -7,7 +7,7 @@ through an ``InferenceHandler`` to the engine that serves it. A deployment names
 test of a runtime, gives that context with ``serving_work`` and ``reporting_startup``.
 
 The base classes of this kind: ``InferenceRuntime``, ``RuntimeFactory``, ``InferenceHandler``,
-``RequestHeadersFactory``, ``StartupReporter``.
+``UpstreamRequestHeaders``, ``StartupReporter``.
 """
 
 from reef.artifact.artifact import (
@@ -67,7 +67,7 @@ from reef.inference.http import (
     HttpInferenceHandler,
     InferenceProxyRuntime,
     ProviderRequestHeaders,
-    RequestHeadersFactory,
+    UpstreamRequestHeaders,
     upstream_limit,
 )
 from reef.inference.registry import RuntimeFactory
@@ -121,7 +121,6 @@ __all__ = [
     "PolicyModel",
     "ProviderConnections",
     "ProviderRequestHeaders",
-    "RequestHeadersFactory",
     "RuntimeConfigError",
     "RuntimeContractError",
     "RuntimeFactory",
@@ -138,6 +137,7 @@ __all__ = [
     "StartupSteps",
     "StartupStoppedError",
     "UpstreamLimit",
+    "UpstreamRequestHeaders",
     "UpstreamStatusError",
     "WeightFiles",
     "new_runtime_load_id_incarnation",

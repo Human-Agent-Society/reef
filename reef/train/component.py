@@ -21,7 +21,6 @@ service makes the component's start of it when it takes the job.
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 from abc import ABC, abstractmethod
@@ -664,7 +663,8 @@ class TrainingComponentFactory(ConfiguredFactory):
     """Build the training component that a training deployment's component config describes.
 
     ``kind`` is the dotted reference ``package.module:factory`` that the
-    config's ``type`` holds (``TrainingDeployment.component_type``).
+    config's ``type`` holds (``TrainingDeployment.component_type``). ``named`` selects the factory: the reference
+    names a subclass, made with no arguments, or an instance.
     ``__call__`` receives ``(config, model_path, environ)`` and returns a
     :class:`TrainingComponent`; ``build_training_component`` calls it. ``facts`` receives the same arguments and
     returns the backend's :class:`TrainingBackendFacts` without building a component; ``training_backend_facts``
@@ -688,25 +688,7 @@ class TrainingComponentFactory(ConfiguredFactory):
         in place of a component, and control writes a new scenario's root from them.
         """
 
-
-def training_component_factory_for(reference: str) -> TrainingComponentFactory:
-    """The ``TrainingComponentFactory`` that the dotted ``reference`` (``package.module:factory``) names.
-
-    The reference names a factory instance or a subclass, which is made with no
-    arguments. ``RuntimeConfigError`` for another reference.
-    """
-    module_name, separator, attribute = reference.partition(":")
-    if not separator or not module_name or not attribute:
-        raise RuntimeConfigError(f"training component type {reference!r} must be 'package.module:factory'")
-    try:
-        candidate = getattr(importlib.import_module(module_name), attribute)
-    except (ImportError, AttributeError) as exc:
-        raise RuntimeConfigError(f"cannot import training component type {reference!r}: {exc}") from exc
-    if isinstance(candidate, type) and issubclass(candidate, TrainingComponentFactory):
-        candidate = candidate()
-    if not isinstance(candidate, TrainingComponentFactory):
-        raise RuntimeConfigError(f"training component type {reference!r} is not a TrainingComponentFactory")
-    return candidate
+    SETTING = "training component type"
 
 
 def training_backend_facts(
@@ -720,7 +702,7 @@ def training_backend_facts(
     reference = config.get("type")
     if not isinstance(reference, str) or not reference:
         raise RuntimeConfigError("a training component config needs its factory's dotted reference as type")
-    factory = training_component_factory_for(reference)
+    factory = TrainingComponentFactory.named(reference)
     values = os.environ if environ is None else environ
     facts = factory.facts(factory.parse_config(config, values), model_path, values)
     if not isinstance(facts, TrainingBackendFacts):
@@ -731,14 +713,14 @@ def training_backend_facts(
 def build_training_component(
     config: Mapping[str, Any], *, model_path: str, environ: Mapping[str, str] | None = None
 ) -> TrainingComponent:
-    """The training component of ``config``, whose ``type`` names its factory (``training_component_factory_for``).
+    """The training component of ``config``, whose ``type`` names its factory (``TrainingComponentFactory.named``).
 
     ``TypeError`` when the factory builds anything but a ``TrainingComponent``.
     """
     reference = config.get("type")
     if not isinstance(reference, str) or not reference:
         raise RuntimeConfigError("a training component config needs its factory's dotted reference as type")
-    factory = training_component_factory_for(reference)
+    factory = TrainingComponentFactory.named(reference)
     values = os.environ if environ is None else environ
     component = factory(factory.parse_config(config, values), model_path, values)
     if not isinstance(component, TrainingComponent):

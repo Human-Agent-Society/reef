@@ -238,7 +238,7 @@ Import from ``reef.plugins.inference_runtime``.
   Abstract: ``__call__``.
 - ``InferenceHandler``: Execute inference for a selected artifact without implicitly materializing it.
   Abstract: ``inference``.
-- ``RequestHeadersFactory``: Produce request headers for one artifact-bound upstream call.
+- ``UpstreamRequestHeaders``: Produce request headers for one artifact-bound upstream call.
   Abstract: ``headers``.
 - ``StartupReporter``: Keeps the startup reports of one serving work (``StartupReport``).
   Abstract: ``add``.
