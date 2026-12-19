@@ -12,6 +12,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -276,13 +277,13 @@ class LocalSegmentStore(SegmentStore):
         for leftover in deleted.iterdir() if deleted.is_dir() else ():
             shutil.rmtree(leftover, ignore_errors=True)
         deleted.mkdir(parents=True, exist_ok=True)
-        moved = Path(tempfile.mkdtemp(prefix="directory-", dir=deleted))
+        # A unique name that no other delete knows: its sweep finds the entry only after the rename made it.
+        moved = deleted / uuid.uuid4().hex
         try:
-            os.replace(self.directory_path(key), moved / "content")
+            os.replace(self.directory_path(key), moved)
         except FileNotFoundError:
             return
-        finally:
-            shutil.rmtree(moved, ignore_errors=True)
+        shutil.rmtree(moved, ignore_errors=True)
 
 
 __all__ = [
