@@ -19,60 +19,31 @@ import stat
 import tempfile
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from reef.core.job_data import JobData, TaskFiles
+from reef.core.job_data import TaskFiles
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
-from reef.core.work.jobs import JobLoader, JobPayload
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
 from reef.storage.data.items import DeletedItem, ItemGroup, ItemKind, ItemNotFoundError, ItemUse, NewItem, StoredItem
-from reef.storage.data.job_data import (
-    JOB_DATA_PREFIX,
-    JobDataReader,
-    JobDataRef,
-    SampleBatches,
-    job_data_key,
-    job_data_kind,
-    job_task_files,
-    write_job_data,
-    write_job_data_batches,
-)
+from reef.storage.data.job_directories import JobDirectories
 from reef.storage.data.metadata import RolloutCallTotals, check_item_id, check_owner, created_metadata, group_value
 from reef.storage.data.queries import MAX_QUERY_LIMIT, check_groups, check_sets
-from reef.storage.data.segments import SegmentStore
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, StoredSet, held_sets
 from reef.storage.data.task_collections import TaskCollection
 from reef.storage.data.tasks import FILES_DIGEST_PATTERN, TaskFileStore
-from reef.storage.data.training_job import TrainingJob
-
-#: The task directories that a data store reads from the task file store at the same time. A remote store downloads
-#: each directory, and one download at a time takes minutes for some thousand tasks.
-TASK_PATH_READERS = 8
-
-
-#: The batches of a job's samples that a data store reads at the same time by default (``storage.job_data_writers``,
-#: ``write_job_directory_batches``). Each holds its batch in memory until it is written.
-JOB_DATA_WRITERS = 4
-
 
 logger = logging.getLogger(__name__)
-
-
-#: How long a data store keeps a job data directory that no job used: 7 days.
-JOB_DIRECTORY_TTL_SECONDS = 7 * 24 * 3600.0
 
 
 #: How long a data store keeps a deleted item before ``maintain`` purges it: 30 days.
 DELETED_ITEM_TTL_SECONDS = 30 * 24 * 3600.0
 
 
-class DataStore(JobDataReader, JobLoader[TrainingJob], ABC):
+class DataStore(ABC):
     """The data of a deployment: items of content and metadata, each in one owner.
 
     Values: the state of a store is a finite set of ``StoredItem`` values. Within one owner, no two items have
@@ -232,34 +203,12 @@ class DataStore(JobDataReader, JobLoader[TrainingJob], ABC):
       ``delete_collection(owner, name)`` removes it and returns True, or returns False for an unknown name. No
       collection operation changes an item. The store keeps each collection as it is given; the service checks that
       the collections of an owner name each other without a cycle (``reef.control.operations.collections``).
-    * ``maintain()`` does the store's periodic work: it deletes the job data directories that no job used for
-      ``job_directory_ttl_seconds``, purges the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or earlier
-      (``purge_deleted``), and a subclass can do more, such as moving content into segments. It changes no item.
-      The data service calls it every few minutes.
+    * ``maintain()`` does the store's periodic work: it deletes the job data directories that no job used for their
+      time to live (``JobDirectories.delete_unused``), purges the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or
+      earlier (``purge_deleted``), and a subclass can do more, such as moving content into segments. It changes no
+      item. The data service calls it every few minutes.
 
-    The store also keeps the data directory of each training job (``reef.storage.data.job_data``), one directory for each
-    content, in the segment store ``job_directories``:
-
-    * ``write_job_directory(data)`` writes the directory of ``data`` if the store does not hold it, records its use,
-      and returns its reference.
-    * ``write_job_directory_batches(data_id, batches, workers)`` does the same for the samples of ``batches``, which
-      ``workers`` threads read at once, one batch each. The caller gives batches when the job's samples do not fit
-      in memory together.
-    * ``open_job_directory(value)`` gives the reference that ``JobDataRef.to_dict`` wrote, and records its use. It
-      reads and copies no file.
-    * The store is the ``JobDataReader`` of these references. ``job_directory(uri)`` gives the local copy of a
-      directory, and ``job_task_paths(directory)`` the local directory of each of its tasks, ``TASK_PATH_READERS``
-      at a time. A reference calls them when a component reads its ``path``, ``task_paths`` or ``read``.
-    * ``delete_unused_job_directories(time)`` deletes each directory that no job used since ``time``, and returns
-      their number.
-
-    A subclass sets ``job_directories`` and ``job_directory_ttl_seconds``, and keeps the time of the last use of each
-    directory, by its key:
-    ``write_job_directory_use(key, time)``, ``job_directories_unused_since(time)`` and
-    ``delete_job_directory_record(key)``. A store that other threads or processes share overrides
-    ``delete_expired_job_directory``, so that the check of the last use and the delete are one step; the default
-    needs its caller to run them alone. A write registers its use before it publishes the directory
-    (``job_directory_use``), so a cleanup whose cutoff is at least ``job_directory_ttl_seconds`` old keeps it.
+    ``job_directories`` keeps the data directory of each training job (``JobDirectories``).
 
     The store checks the form of the metadata. It does not know the scenarios, so the service checks that
     ``scenarios`` names only scenarios of the owner.
@@ -594,84 +543,13 @@ class DataStore(JobDataReader, JobLoader[TrainingJob], ABC):
         """Do the store's periodic work: delete the job data directories that no job used for the time to live, and
         purge the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or earlier."""
         now = time.time()
-        self.delete_unused_job_directories(now - self.job_directory_ttl_seconds)
+        self.job_directories.delete_unused(now - self.job_directories.ttl_seconds)
         self.purge_deleted(now - DELETED_ITEM_TTL_SECONDS)
 
-    #: The segment store of the job data directories.
-    job_directories: SegmentStore
-    #: The task file store, which keeps the directory of each task that a job data directory names.
+    #: The job data directories of the store.
+    job_directories: JobDirectories
+    #: The task file store, which keeps the directory of each task item.
     task_files: TaskFileStore
-    #: How long the store keeps a job data directory that no job used, in seconds.
-    job_directory_ttl_seconds: float
-    #: The batches that ``write_job_directory_batches`` reads at the same time, a positive int.
-    job_data_writers: int
-
-    @abstractmethod
-    def write_job_directory_use(self, key: str, time: float) -> None: ...
-
-    @abstractmethod
-    def job_directories_unused_since(self, time: float) -> tuple[str, ...]: ...
-
-    @abstractmethod
-    def delete_job_directory_record(self, key: str) -> None: ...
-
-    @contextmanager
-    def job_directory_use(self, key: str) -> Iterator[None]:
-        """Record a use of ``key`` now, run the block, and record a use again when the block ends.
-
-        The first use commits before the block publishes the directory. So a cleanup finds the files of a
-        publication that failed after it wrote them, and a cleanup that runs meanwhile keeps a directory whose use
-        is newer than its cutoff.
-        """
-        self.write_job_directory_use(key, time.time())
-        yield
-        self.write_job_directory_use(key, time.time())
-
-    def delete_expired_job_directory(self, key: str, cutoff: float) -> bool:
-        """Remove an expired directory and its use record. Return whether it was removed."""
-        if key not in self.job_directories_unused_since(cutoff):
-            return False
-        self.remove_job_directory(key)
-        return True
-
-    def remove_job_directory(self, key: str) -> None:
-        """Remove the directory before forgetting its key, so cleanup can retry a failed removal."""
-        self.job_directories.delete_directory(f"{JOB_DATA_PREFIX}/{key}")
-        self.delete_job_directory_record(key)
-
-    def write_job_directory(self, data: JobData) -> JobDataRef:
-        key = job_data_key(data)
-        name = f"{JOB_DATA_PREFIX}/{key}"
-        with self.job_directory_use(key):
-            uri = self.job_directories.read_directory_uri(name)
-            if uri is None:
-                with tempfile.TemporaryDirectory() as staging:
-                    directory = Path(staging) / key
-                    write_job_data(data, directory)
-                    uri = self.job_directories.write_directory(name, directory)
-        return JobDataRef(uri, key, data.data_id, data.sample_count, job_data_kind(data), self)
-
-    def write_job_directory_batches(
-        self, data_id: str, batches: SampleBatches, workers: int | None = None
-    ) -> JobDataRef:
-        """The reference of the job data directory of ``batches``, under the data ID ``data_id``.
-
-        ``workers`` threads, or ``job_data_writers`` when it is None, read the batches at once (``write_job_data_batches``), so the call holds at most
-        ``workers`` batches. The key is known only after the last batch, so the call always writes a local
-        directory, and keeps it in the segment store only when the store does not hold that key yet
-        (``job_directory_use``).
-
-        It raises what ``write_job_data_batches`` raises, and then writes nothing to the segment store.
-        """
-        with tempfile.TemporaryDirectory() as staging:
-            directory = Path(staging) / "job-data"
-            written = write_job_data_batches(batches, directory, self.job_data_writers if workers is None else workers)
-            name = f"{JOB_DATA_PREFIX}/{written.key}"
-            with self.job_directory_use(written.key):
-                uri = self.job_directories.read_directory_uri(name)
-                if uri is None:
-                    uri = self.job_directories.write_directory(name, directory)
-        return JobDataRef(uri, written.key, data_id, written.sample_count, written.kind, self)
 
     def task_path_for_digest(self, owner: str, digest: str) -> Path:
         """Materialize the task directory with ``digest`` in ``owner``'s partition.
@@ -694,41 +572,6 @@ class DataStore(JobDataReader, JobLoader[TrainingJob], ABC):
     def item_task_files(self, item: StoredItem) -> TaskFiles:
         """The name in the task file store of the directory of the task item ``item``, which ``task_path`` returns."""
         return TaskFiles(task_partition(item.owner), item.digest)
-
-    def job_directory(self, uri: str) -> Path:
-        return self.job_directories.open_directory(uri)
-
-    def job_task_paths(self, directory: Path) -> tuple[Path, ...]:
-        files = job_task_files(directory)
-        if not files:
-            return ()
-        with ThreadPoolExecutor(max_workers=TASK_PATH_READERS) as readers:
-            return tuple(readers.map(lambda task: self.task_files.path(task.partition, task.digest), files))
-
-    def open_job_directory(self, value: Mapping[str, Any]) -> JobDataRef:
-        ref = JobDataRef.from_dict(value, self)
-        self.write_job_directory_use(ref.key, time.time())
-        return ref
-
-    def open_training_job(self, job_id: str, scenario: str, payload: JobPayload) -> TrainingJob:
-        """Bind a queued job to this store and record the directory use once."""
-        return TrainingJob(
-            job_id,
-            payload.backend,
-            payload.start,
-            self.open_job_directory(payload.data),
-            payload.parameters,
-            scenario=scenario,
-            request_id=None if payload.request is None else payload.request.id,
-            component=payload.component,
-            previous_job_id=payload.previous_job_id,
-            train_from_artifact_id=payload.train_from_artifact_id,
-            model=payload.model,
-        )
-
-    def delete_unused_job_directories(self, time: float) -> int:
-        unused = self.job_directories_unused_since(time)
-        return sum(self.delete_expired_job_directory(key, time) for key in unused)
 
     @abstractmethod
     def close(self) -> None:

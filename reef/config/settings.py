@@ -26,8 +26,8 @@ from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
 from reef.execution.sandbox.task_environment import checked_task_environment
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
+from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS
 from reef.storage.data.segments import SegmentStore
-from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.scenario.records import RecordRetention

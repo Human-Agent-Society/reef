@@ -31,7 +31,7 @@ def job_data_ref(data: JobData) -> JobDataRef:
     )
     store = SQLiteDataStore(None, task_files)
     STORES.append(store)
-    return store.write_job_directory(replace(data, samples=samples))
+    return store.job_directories.write(replace(data, samples=samples))
 
 
 class FixedBatches(SampleBatches):

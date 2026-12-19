@@ -230,7 +230,7 @@ def test_a_queued_job_keeps_its_component_and_previous_job():
     )
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job).to_json(), serial_key="s"))
     taken = JobPayload.from_json(queue.read(JOBS_QUEUE, "j1").payload).training_job(
-        "j1", "s", SQLiteDataStore(None, LocalTaskFileStore())
+        "j1", "s", SQLiteDataStore(None, LocalTaskFileStore()).job_directories
     )
     assert (taken.component, taken.previous_job_id) == ("harness", "j0")
 

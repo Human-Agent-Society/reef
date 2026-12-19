@@ -212,9 +212,9 @@ class JobPayload(Message):
         """The kind of the job's samples, ``"trajectory"`` or ``"task"``; None for data without samples."""
         return read_optional_text(self.data, "kind")
 
-    def training_job(self, job_id: str, scenario: str, data_store: JobLoader[JobT]) -> JobT:
-        """Ask the caller's store to bind this payload to the job's data directory."""
-        return data_store.open_training_job(job_id, scenario, self)
+    def training_job(self, job_id: str, scenario: str, loader: JobLoader[JobT]) -> JobT:
+        """The job of this payload, with its data directory opened by ``loader``."""
+        return loader.open_training_job(job_id, scenario, self)
 
     def to_json(self) -> dict[str, JsonValue]:
         return {

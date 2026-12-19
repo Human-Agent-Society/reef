@@ -25,7 +25,7 @@ access to the store, by the ``files`` of each line. It reads neither path, so Re
 ``key`` is ``job_data_key`` of the samples, so two jobs of the same samples share one directory. A directory does
 not change after it is written. Control writes the directory of a job of many samples in batches: several threads
 read batches at once, and write their lines in job order (``write_job_data_batches``). The data store keeps the
-directories (``DataStore.write_job_directory``), and deletes a directory that no job used for the time to live.
+directories (``JobDirectories.write``), and deletes a directory that no job used for the time to live.
 """
 
 from __future__ import annotations
@@ -171,7 +171,7 @@ class WrittenJobData:
     Values: ``key`` is its ``job_data_key``, 64 hexadecimal characters. ``sample_count`` is its number of samples,
     a non-negative int. ``kind`` is the kind of those samples, or None when it has none.
 
-    Purpose: ``write_job_data_rows`` returns it, and ``DataStore.write_job_directory`` reads it to make the
+    Purpose: ``write_job_data_rows`` returns it, and ``JobDirectories.write`` reads it to make the
     ``JobDataRef`` of the directory.
     """
 
@@ -428,7 +428,7 @@ class JobDataReader(ABC):
       ``directory``, in job order, and nothing for a directory of trajectories. A reader of a remote store copies
       the directories that it does not hold. ``TaskStoreError`` for a task whose files the store does not hold.
 
-    Purpose: ``JobDataRef`` holds the reader of its directory. ``DataStore`` is the reader of the references that
+    Purpose: ``JobDataRef`` holds the reader of its directory. ``JobDirectories`` is the reader of the references that
     it makes, and ``LocalJobData`` the reader in a process that has no data store.
     """
 

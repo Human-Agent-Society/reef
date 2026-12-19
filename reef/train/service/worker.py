@@ -804,7 +804,9 @@ class TrainingJobWorker(QueueWorker):
         stored_names = list(JobMetadata.of(item).stored_content)
         if self.refuses_deleted_scenario(item):
             raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted")
-        queued = JOB_KIND_CONTRACT.payload_of(item).training_job(item.id, item.scenario, self.data_store)
+        queued = JOB_KIND_CONTRACT.payload_of(item).training_job(
+            item.id, item.scenario, self.data_store.job_directories
+        )
         job = resolved_job(self.component, queued, self.backends, self.local_artifact_dir)
         self.check_job_claim(item, self.queue.read(JOBS_QUEUE, item.id))
         self.component.submit(job)
@@ -1007,7 +1009,7 @@ class TrainingCheckWorker(QueueWorker):
         if time.time() - (item.created_at if asked_at is None else asked_at) > UNASKED_CHECK_SECONDS:
             raise ItemFailedError(UNASKED_CHECK_ERROR)
         if isinstance(check, JobCheckPayload):
-            job = check.job.training_job(check.job_id, item.scenario, self.data_store)
+            job = check.job.training_job(check.job_id, item.scenario, self.data_store.job_directories)
             try:
                 self.component.check_job(resolved_job(self.component, job, self.backends, self.local_artifact_dir))
             except ValueError as exc:

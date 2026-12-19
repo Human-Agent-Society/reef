@@ -105,19 +105,19 @@ def test_the_data_store_gives_each_task_of_a_job_its_directory_from_the_task_fil
     store = SQLiteDataStore(None, task_files)
     task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
     other = stored_task(task_files, "one", task_dir(tmp_path / "b", "sub"))
-    first = store.write_job_directory(JobData("s:data:1", (task, other)))
+    first = store.job_directories.write(JobData("s:data:1", (task, other)))
     assert first.task_paths == (task.task_path, other.task_path)
     assert first.read() == JobData("s:data:1", (task, other))
     # A job that shares a task writes no task file: its directory names the same digest.
-    second = store.write_job_directory(JobData("s:data:2", (task,)))
+    second = store.job_directories.write(JobData("s:data:2", (task,)))
     assert second.uri != first.uri and second.task_paths == (task.task_path,)
     assert not any(path.is_dir() for path in second.path.iterdir())
     # A reference from the jobs queue opens with its tasks' directories again.
-    opened = store.open_job_directory(first.to_dict())
+    opened = store.job_directories.open(first.to_dict())
     assert opened.task_paths == first.task_paths and opened.read() == first.read()
     # A task whose files the store does not hold fails the read of the tasks, and not the reference.
-    missing = store.write_job_directory(JobData("s:data:3", (replace(task, files=TaskFiles("one", "0" * 64)),)))
-    unread = store.open_job_directory(missing.to_dict())
+    missing = store.job_directories.write(JobData("s:data:3", (replace(task, files=TaskFiles("one", "0" * 64)),)))
+    unread = store.job_directories.open(missing.to_dict())
     with pytest.raises(TaskStoreError, match="holds no files with digest"):
         unread.read()
 
@@ -137,15 +137,15 @@ def test_a_job_data_reference_copies_nothing_until_a_component_reads_it(tmp_path
     task_files = CountingTaskFiles(tmp_path / "task-files")
     store = SQLiteDataStore(None, task_files)
     opened_uris = []
-    open_directory = store.job_directories.open_directory
+    open_directory = store.job_directories.segments.open_directory
     monkeypatch.setattr(
-        store.job_directories, "open_directory", lambda uri: opened_uris.append(uri) or open_directory(uri)
+        store.job_directories.segments, "open_directory", lambda uri: opened_uris.append(uri) or open_directory(uri)
     )
     task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
     task_files.given = 0
 
-    written = store.write_job_directory(JobData("s:data:1", (task,)))
-    opened = store.open_job_directory(written.to_dict())
+    written = store.job_directories.write(JobData("s:data:1", (task,)))
+    opened = store.job_directories.open(written.to_dict())
     # A component that runs the job elsewhere reads these only.
     assert (opened.uri, opened.key, opened.sample_count, opened.kind) == (written.uri, written.key, 1, "task")
     assert opened == written and opened_uris == [] and task_files.given == 0
@@ -168,7 +168,7 @@ def test_parallel_batches_give_the_directory_of_the_samples_whatever_order_their
     store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks"))
     # Batch 0 reads only after batches 1 and 2 ended their reads, so the reads overlap and batch 0 ends last.
     batches = FixedBatches((samples[:2], samples[2:3], samples[3:]), waits={0: (1, 2)})
-    written = store.write_job_directory_batches("s:data:1", batches, workers=3)
+    written = store.job_directories.write_batches("s:data:1", batches, workers=3)
 
     assert batches.read_order == [1, 2, 0] or batches.read_order == [2, 1, 0]
     assert written.key == job_data_key(JobData("any", samples)), "the key of the samples in one piece"
@@ -177,7 +177,7 @@ def test_parallel_batches_give_the_directory_of_the_samples_whatever_order_their
     assert json.loads((written.path / JOB_FILE).read_text())["key"] == written.key
 
     # Other batches of the same samples give the same directory.
-    again = store.write_job_directory_batches("s:data:2", FixedBatches((samples,)), workers=1)
+    again = store.job_directories.write_batches("s:data:2", FixedBatches((samples,)), workers=1)
     assert (again.uri, again.key) == (written.uri, written.key)
 
 
@@ -190,8 +190,10 @@ def test_a_batch_that_fails_writes_no_directory(tmp_path):
 
     store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks"))
     with pytest.raises(OSError, match="batch 1 cannot be read"):
-        store.write_job_directory_batches("s:data:1", batches, workers=2)
-    assert not (store.job_directories.directory / "directories").exists(), "the segment store holds no directory"
+        store.job_directories.write_batches("s:data:1", batches, workers=2)
+    assert not (
+        store.job_directories.segments.directory / "directories"
+    ).exists(), "the segment store holds no directory"
 
 
 def test_batches_of_trajectories_and_tasks_are_refused(tmp_path):
@@ -199,7 +201,7 @@ def test_batches_of_trajectories_and_tasks_are_refused(tmp_path):
     task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
     store = SQLiteDataStore(None, task_files)
     with pytest.raises(ValueError, match="both trajectories and tasks"):
-        store.write_job_directory_batches("s:data:1", FixedBatches((trajectories(1), (task,))), workers=2)
+        store.job_directories.write_batches("s:data:1", FixedBatches((trajectories(1), (task,))), workers=2)
 
 
 def test_the_samples_of_a_directory_come_one_line_at_a_time(tmp_path):
@@ -223,7 +225,7 @@ def test_the_deployment_sets_how_many_batches_the_data_store_reads_at_once(tmp_p
         try:
             samples = trajectories(2)
             # Batch 0 reads only after batch 1 ended its read, so the write needs two batches at once.
-            written = store.write_job_directory_batches(
+            written = store.job_directories.write_batches(
                 "s:data:1", FixedBatches((samples[:1], samples[1:]), waits={0: (1,)})
             )
             assert written.read().samples == samples

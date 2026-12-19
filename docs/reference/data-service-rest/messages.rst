@@ -108,8 +108,8 @@ other. The API preserves these existing names.
 Use ``reef.core.work.training.job_kind(backend)`` and ``check_kind(backend)``
 to select the two families. The message readers in ``reef.core.work.jobs``
 can inspect a job and its stored checkpoints without opening a data directory.
-A worker calls ``payload.training_job(job_id, scenario, data_store)`` when it
-needs the input files. This records the directory use in the store.
+A worker calls ``payload.training_job(job_id, scenario, data_store.job_directories)``
+when it needs the input files. This records the directory use in the store.
 
 The linked types own their serialization and business validation. ``EmptyMessage``
 means exactly ``{}``. An empty progress type does not require a worker to append

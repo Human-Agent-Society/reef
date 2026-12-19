@@ -102,11 +102,11 @@ def test_each_message_writes_the_json_of_before_and_reads_it_back(old: dict, mes
 def test_a_job_payload_gives_back_the_training_job_with_its_data_opened() -> None:
     store = SQLiteDataStore(None, LocalTaskFileStore())
     payload = jobs.JobPayload.from_json(old_job_payload(JOB, SUMMARY))
-    assert store.job_directories_unused_since(float("inf")) == ()
-    bound = payload.training_job("j1", "s", store)
+    assert store.job_directories.uses.unused_since(float("inf")) == ()
+    bound = payload.training_job("j1", "s", store.job_directories)
     assert bound == JOB
-    assert bound.data.reader is store
-    assert store.job_directories_unused_since(float("inf")) == (JOB.data.key,)
+    assert bound.data.reader is store.job_directories
+    assert store.job_directories.uses.unused_since(float("inf")) == (JOB.data.key,)
     assert (payload.sample_count, payload.sample_kind) == (0, None)
 
 

@@ -1595,55 +1595,55 @@ def test_a_record_retry_with_a_new_time_matches(store):
 def test_refresh_after_expiration_scan_preserves_delayed_read(store, monkeypatch):
     sample = policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0)
     monkeypatch.setattr(time, "time", lambda: 10.0)
-    written = store.write_job_directory(JobData("first", (sample,)))
-    scan = store.job_directories_unused_since
+    written = store.job_directories.write(JobData("first", (sample,)))
+    scan = store.job_directories.uses.unused_since
     opened = []
 
     def refresh_after_scan(cutoff):
         expired = scan(cutoff)
-        opened.append(store.open_job_directory(written.to_dict()))
+        opened.append(store.job_directories.open(written.to_dict()))
         return expired
 
     monkeypatch.setattr(time, "time", lambda: 200.0)
-    monkeypatch.setattr(store, "job_directories_unused_since", refresh_after_scan)
-    assert store.delete_unused_job_directories(100.0) == 0
+    monkeypatch.setattr(store.job_directories.uses, "unused_since", refresh_after_scan)
+    assert store.job_directories.delete_unused(100.0) == 0
     assert opened[0].read().samples == (sample,)
 
 
 @pytest.mark.parametrize("by_rows", [False, True])
 def test_a_directory_published_before_an_error_remains_eligible_for_cleanup(store, monkeypatch, by_rows):
-    publish = store.job_directories.write_directory
+    publish = store.job_directories.segments.write_directory
     written = []
 
     def publish_then_fail(key, source):
         written.append(publish(key, source))
         raise OSError("lost publication acknowledgement")
 
-    monkeypatch.setattr(store.job_directories, "write_directory", publish_then_fail)
+    monkeypatch.setattr(store.job_directories.segments, "write_directory", publish_then_fail)
     monkeypatch.setattr(time, "time", lambda: 20.0)
     with pytest.raises(OSError, match="publication acknowledgement"):
         if by_rows:
-            store.write_job_directory_batches("empty", FixedBatches(()))
+            store.job_directories.write_batches("empty", FixedBatches(()))
         else:
-            store.write_job_directory(JobData("empty"))
-    assert store.job_directory(written[0]).is_dir()
-    assert store.delete_unused_job_directories(21) == 1
+            store.job_directories.write(JobData("empty"))
+    assert store.job_directories.job_directory(written[0]).is_dir()
+    assert store.job_directories.delete_unused(21) == 1
     with pytest.raises(FileNotFoundError):
-        store.job_directory(written[0])
+        store.job_directories.job_directory(written[0])
 
 
 def test_a_private_job_directory_ends_with_its_store_and_a_shared_one_survives(tmp_path):
     with closing(LocalTaskFileStore(tmp_path / "tasks")) as files:
         memory = SQLiteDataStore(None, files)
-        private = memory.write_job_directory(JobData("empty")).path
+        private = memory.job_directories.write(JobData("empty")).path
         memory.close()
         memory.close()
         assert not private.exists()
 
         with closing(SQLiteDataStore(tmp_path / "data", files)) as writer:
-            saved = writer.write_job_directory(JobData("empty")).to_dict()
+            saved = writer.job_directories.write(JobData("empty")).to_dict()
         with closing(SQLiteDataStore(tmp_path / "data", files)) as reader:
-            assert reader.open_job_directory(saved).read() == JobData("empty")
+            assert reader.job_directories.open(saved).read() == JobData("empty")
 
 
 def test_simultaneous_first_uses_of_one_job_directory_keep_the_latest_time(open_durable_store):
@@ -1652,36 +1652,36 @@ def test_simultaneous_first_uses_of_one_job_directory_keep_the_latest_time(open_
 
         def register(store, used_at):
             ready.wait(timeout=10)
-            store.write_job_directory_use("key", used_at)
+            store.job_directories.uses.write_use("key", used_at)
 
         with ThreadPoolExecutor(2) as pool:
             writes = [pool.submit(register, first, 10.0), pool.submit(register, second, 20.0)]
             for write in writes:
                 write.result(timeout=10)
-        assert first.job_directories_unused_since(15.0) == ()
-        assert second.job_directories_unused_since(25.0) == ("key",)
+        assert first.job_directories.uses.unused_since(15.0) == ()
+        assert second.job_directories.uses.unused_since(25.0) == ("key",)
 
 
 def test_the_store_keeps_one_job_data_directory_for_the_same_samples_until_no_job_uses_it(store, monkeypatch):
     monkeypatch.setattr(time, "time", lambda: 10.0)
     sample = policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0)
-    first = store.write_job_directory(JobData("s:data:1", (sample,)))
+    first = store.job_directories.write(JobData("s:data:1", (sample,)))
     # A job of the same samples, under another data ID, uses the same directory.
-    again = store.write_job_directory(JobData("s:request:r1", (sample,)))
+    again = store.job_directories.write(JobData("s:request:r1", (sample,)))
     assert (again.uri, again.data_id, again.sample_count, again.kind) == (first.uri, "s:request:r1", 1, "trajectory")
-    assert store.open_job_directory(again.to_dict()).read().samples == (sample,)
+    assert store.job_directories.open(again.to_dict()).read().samples == (sample,)
     monkeypatch.setattr(time, "time", lambda: 200.0)
-    other = store.write_job_directory(JobData("s:data:2", (sample, sample)))
+    other = store.job_directories.write(JobData("s:data:2", (sample, sample)))
     assert other.uri != first.uri
     # A directory that no job used since the time goes; a used one stays.
-    store.write_job_directory_use(other.key, 1.0)
-    assert store.delete_unused_job_directories(100.0) == 1
+    store.job_directories.uses.write_use(other.key, 1.0)
+    assert store.job_directories.delete_unused(100.0) == 1
     with pytest.raises(FileNotFoundError):
-        store.open_job_directory(first.to_dict()).read()
-    assert store.open_job_directory(other.to_dict()).read().samples == (sample, sample)
+        store.job_directories.open(first.to_dict()).read()
+    assert store.job_directories.open(other.to_dict()).read().samples == (sample, sample)
     # The periodic work keeps a directory that a job used within the time to live.
     store.maintain()
-    assert store.open_job_directory(other.to_dict()).read().samples == (sample, sample)
+    assert store.job_directories.open(other.to_dict()).read().samples == (sample, sample)
 
 
 def evaluation_call(turns: int, attempt: int, index: int, status: int = 200, response: object = "reply"):
