@@ -14,6 +14,7 @@ refused (``ArtifactEndpoint.answer``). The endpoints of one process share the wa
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
 import math
@@ -22,7 +23,7 @@ import threading
 import time
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Coroutine, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,12 +39,14 @@ from reef.core.errors import InferenceUnavailableError, ReefError, UpstreamLimit
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
 from reef.core.serving import ServedArtifact
 from reef.inference.contracts import (
+    REQUEST_PROVIDER_CONNECTIONS,
     REQUEST_SESSION_KEY,
     InferenceAdmissionHandle,
     InferenceArtifact,
     InferenceHandler,
     InferenceRuntime,
     InferenceStream,
+    ProviderConnections,
 )
 from reef.inference.http import upstream_limit
 
@@ -250,6 +253,15 @@ class ArtifactEndpoint:
         self.cooldowns = ProviderCooldowns() if cooldowns is None else cooldowns
         self.session_key = session_key
         self.server: ThreadingHTTPServer | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+        self._connections = ProviderConnections()
+        self._inflight_lock = threading.Lock()
+        self._inflight_count = 0
+        self._inflight_futures: set[concurrent.futures.Future[Any]] = set()
+        self._inflight_tasks: set[asyncio.Task[Any]] = set()
+        self._inflight_done = threading.Event()
+        self._inflight_done.set()
         self.url = ""
         self.closed = threading.Event()
 
@@ -502,6 +514,24 @@ class ArtifactEndpoint:
     def __enter__(self) -> ArtifactEndpoint:
         endpoint = self
         self.closed.clear()
+        loop = asyncio.new_event_loop()
+        loop_ready = threading.Event()
+
+        def run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            loop_ready.set()
+            loop.run_forever()
+
+        loop_thread = threading.Thread(target=run_loop, name="reef-artifact-endpoint-loop", daemon=True)
+        loop_thread.start()
+        loop_ready.wait()
+        self._loop = loop
+        self._loop_thread = loop_thread
+        try:
+            asyncio.run_coroutine_threadsafe(self._connections.open(), loop).result(timeout=5.0)
+        except BaseException:
+            self._stop_loop()
+            raise
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -518,25 +548,100 @@ class ArtifactEndpoint:
                 if not isinstance(payload, dict):
                     self.reply(400, {"error": {"message": "the request is not a JSON object"}})
                     return
-                # Each call runs on its own server thread, so it runs the handler in its own event loop, which also
-                # reads the chunks of a stream: they belong to that loop.
-                asyncio.run(self.answer(route, payload))
-
-            async def answer(self, route: str, payload: dict[str, Any]) -> None:
-                status, body = await endpoint.answer(route, payload)
-                if not isinstance(body, OpenedStream):
-                    self.reply(status, body)
-                    return
+                # Check closed state and register this call atomically so __exit__ cannot stop the loop mid-submit.
+                with endpoint._inflight_lock:
+                    active_loop = endpoint._loop
+                    if endpoint.closed.is_set() or active_loop is None or active_loop.is_closed():
+                        self.reply(503, {"error": {"message": CLOSED_ERROR}})
+                        return
+                    endpoint._inflight_count += 1
+                    endpoint._inflight_done.clear()
+                self._reply_started = False
+                call_future: concurrent.futures.Future[tuple[int, Mapping[str, Any]] | None] | None = None
                 try:
-                    await self.relay(body.stream)
+                    try:
+                        # Run answer, stream relay, and stream close in one coroutine so cancellation cannot drop
+                        # an OpenedStream between separate loop submissions.
+                        call_future = asyncio.run_coroutine_threadsafe(
+                            endpoint._track_task(self.handle_post(route, payload)), active_loop
+                        )
+                    except RuntimeError:
+                        self.reply(503, {"error": {"message": CLOSED_ERROR}})
+                        return
+                    with endpoint._inflight_lock:
+                        endpoint._inflight_futures.add(call_future)
+                    try:
+                        result = call_future.result(timeout=3600.0)
+                    except concurrent.futures.CancelledError:
+                        with endpoint._inflight_lock:
+                            already_started = self._reply_started
+                            if not already_started:
+                                self._reply_started = True
+                        if not already_started:
+                            self.reply(503, {"error": {"message": CLOSED_ERROR}})
+                        return
+                    except concurrent.futures.TimeoutError:
+                        call_future.cancel()
+                        with endpoint._inflight_lock:
+                            already_started = self._reply_started
+                            if not already_started:
+                                self._reply_started = True
+                        if not already_started:
+                            self.reply(504, {"error": {"message": "the model call timed out"}})
+                        else:
+                            logger.warning("a stream of artifact %s timed out", endpoint.artifact.artifact_id)
+                        return
+                    except Exception as exc:
+                        with endpoint._inflight_lock:
+                            already_started = self._reply_started
+                            if not already_started:
+                                self._reply_started = True
+                        if not already_started:
+                            self.reply(
+                                502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
+                            )
+                        return
+                    if result is not None:
+                        status, body = result
+                        with endpoint._inflight_lock:
+                            already_started = self._reply_started
+                            if not already_started:
+                                self._reply_started = True
+                        if not already_started:
+                            self.reply(status, body)
                 finally:
-                    await body.close()
+                    with endpoint._inflight_lock:
+                        if call_future is not None:
+                            endpoint._inflight_futures.discard(call_future)
+                        endpoint._inflight_count -= 1
+                        if endpoint._inflight_count == 0:
+                            endpoint._inflight_done.set()
 
-            async def relay(self, stream: InferenceStream) -> None:
+            async def handle_post(self, route: str, payload: dict[str, Any]) -> tuple[int, Mapping[str, Any]] | None:
+                token = REQUEST_PROVIDER_CONNECTIONS.set(endpoint._connections)
+                try:
+                    status, body = await endpoint.answer(route, payload)
+                    if not isinstance(body, OpenedStream):
+                        return status, body
+                    try:
+                        sent = await self.relay(body.stream)
+                    finally:
+                        await body.close()
+                    if not sent:
+                        return 503, {"error": {"message": CLOSED_ERROR}}
+                    return None
+                finally:
+                    REQUEST_PROVIDER_CONNECTIONS.reset(token)
+
+            async def relay(self, stream: InferenceStream) -> bool:
                 """Send ``stream`` as it comes: the engine's content type and bytes, unchanged. The answer has no length, so
                 it ends when the connection closes, as an HTTP/1.0 answer does. A chunk that the client cannot take,
                 or a rollout that ended, ends it early; so does a stream that fails, which the client reads as a cut
-                answer."""
+                answer. Returns False when shutdown or another branch claimed the response before headers were sent."""
+                with endpoint._inflight_lock:
+                    if endpoint.closed.is_set() or self._reply_started:
+                        return False
+                    self._reply_started = True
                 self.send_response(stream.status)
                 headers = {name.lower(): value for name, value in stream.headers.items()}
                 self.send_header("Content-Type", headers.get("content-type", "text/event-stream"))
@@ -546,8 +651,9 @@ class ArtifactEndpoint:
                 try:
                     async for chunk in stream.chunks:
                         if endpoint.closed.is_set():
-                            return
-                        self.wfile.write(chunk)
+                            return True
+                        # Offload synchronous socket writes so a slow client cannot stall the shared event loop.
+                        await asyncio.to_thread(self.wfile.write, chunk)
                 except Exception as exc:
                     # The client already has the head: a failure can only end the answer.
                     logger.warning(
@@ -558,6 +664,7 @@ class ArtifactEndpoint:
                     )
                 finally:
                     REQUEST_SESSION_KEY.reset(session)
+                return True
 
             def reply(self, status: int, body: Mapping[str, Any]) -> None:
                 data = json.dumps(body).encode()
@@ -575,18 +682,73 @@ class ArtifactEndpoint:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, name="reef-artifact-endpoint", daemon=True).start()
+        try:
+            self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+            threading.Thread(target=self.server.serve_forever, name="reef-artifact-endpoint", daemon=True).start()
+        except BaseException:
+            self._stop_loop()
+            raise
         return self
 
+    async def _track_task(self, coro: Coroutine[Any, Any, Any]) -> Any:
+        task = asyncio.current_task()
+        if task is not None:
+            self._inflight_tasks.add(task)
+        try:
+            return await coro
+        finally:
+            if task is not None:
+                self._inflight_tasks.discard(task)
+
+    async def _cancel_inflight_tasks(self) -> None:
+        pending = list(self._inflight_tasks)
+        for task in pending:
+            if task.cancelling() == 0:
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def _stop_loop(self) -> None:
+        # Let in-flight calls finish returning their final response; cancel and drain tasks while the loop still runs.
+        if not self._inflight_done.wait(timeout=5.0):
+            with self._inflight_lock:
+                pending = list(self._inflight_futures)
+            for future in pending:
+                future.cancel()
+        loop = self._loop
+        thread = self._loop_thread
+        if loop is not None and not loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(self._cancel_inflight_tasks(), loop).result(timeout=5.0)
+            except (RuntimeError, concurrent.futures.TimeoutError):
+                logger.warning("timed out draining artifact endpoint tasks for %s", self.artifact.artifact_id)
+        self._inflight_done.wait(timeout=5.0)
+        if loop is not None and not loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(self._connections.close(), loop).result(timeout=5.0)
+            except (RuntimeError, concurrent.futures.TimeoutError):
+                logger.warning("timed out closing artifact endpoint connections for %s", self.artifact.artifact_id)
+        self._loop = None
+        self._loop_thread = None
+        if loop is None:
+            return
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(loop.stop)
+        if thread is not None:
+            thread.join(timeout=5.0)
+        if not loop.is_closed() and (thread is None or not thread.is_alive()):
+            loop.close()
+
     def __exit__(self, *exc_info: object) -> None:
-        # A call that waits to try again ends at once: its rollout no longer reads the answer.
-        self.closed.set()
+        # Mark closed under _inflight_lock so no new call can be registered after _stop_loop begins.
+        with self._inflight_lock:
+            self.closed.set()
         if self.server is not None:
             self.server.shutdown()
             self.server.server_close()
             self.server = None
+        self._stop_loop()
 
 
 class CandidateArtifacts(ABC):
