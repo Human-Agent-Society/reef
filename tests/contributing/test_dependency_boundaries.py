@@ -113,8 +113,7 @@ def control_import_violations(root: Path) -> list[str]:
             "reef.inference.api",
             "aiohttp",
         ]
-        # ``interfaces.py`` lists names for code outside Reef and calls nothing.
-        if control / "operations" not in path.parents and path.name != "interfaces.py":
+        if control / "operations" not in path.parents:
             forbidden.append("reef.control.operations")
         errors.extend(
             f"{path.relative_to(root)} -> {target}" for prefix in forbidden for target in _imports_of(imported, prefix)
@@ -935,9 +934,8 @@ def test_record_to_sample_stage_depends_only_on_contracts_below_training() -> No
         "reef.samples",
     )
     for path in sorted((REPO_ROOT / "reef" / "samples").glob("*.py")):
-        if path.name in ("context.py", "interfaces.py"):
+        if path.name == "context.py":
             # The pipeline context serves both stages; the next test holds its rule.
-            # ``interfaces.py`` lists names of the whole package for code outside Reef; nothing in Reef imports it.
             continue
         for target in _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package="reef.samples"):
             if target.startswith("reef.samples.generator"):

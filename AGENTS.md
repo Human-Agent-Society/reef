@@ -75,23 +75,18 @@ package, to find the owner of a change.
   show the author task in an example or contract test. Keep this package
   importable with the standard library alone. HTTP, storage, work queues
   and runtime implementations belong in their owning packages.
-- A package's `interfaces.py` lists the names that code outside Reef may
-  import from it: the base classes of a store, a runtime or a backend, their
-  values and errors, and the functions that assemble a service. Such code
-  imports from these modules and from `reef.protocol` only. Define each name
-  in its own module and list it in the `interfaces.py` of the same package.
-  When a listed abstract class names another Reef class in a signature, list
-  that class too. List each public error class of a module that has a listed
-  name.
-  Reef's own code imports from the defining module, never from an
-  `interfaces.py`. To move or rename a listed name, change its line there in
-  the same pull request and say so under Compatibility. To remove one, first
-  move its users. `tests/contributing/test_package_interfaces.py` checks the
-  shape of these modules.
+- Code outside Reef imports from four places only: `reef.protocol`,
+  `reef.plugins.<kind>`, `reef.assembly` and, in tests, `reef.testing`.
+  Reef's own code imports each name from its defining module, never from
+  these lists. To move or rename a listed name, change its line in the list
+  in the same pull request and say so under Compatibility. To remove one,
+  first move its users.
 - `reef/plugins` is the catalog of the plugin kinds (RFC #2285): one module
   for each kind, such as `data_store` or `inference_runtime`. A module lists
   the base classes of the kind, the classes that their signatures name, the
-  errors, and the built-in classes. Its docstring says what Reef calls and
+  errors that a plugin raises or catches, and the built-in classes. When a
+  listed abstract class names another Reef class in a signature, list that
+  class too. Its docstring says what Reef calls and
   when, and ends with the line of its base classes. When you add a base
   class for code outside Reef, add it to the module of its kind, or add a
   kind, and run `.venv/bin/python .github/scripts/check_plugin_reference.py
@@ -102,19 +97,19 @@ package, to find the owner of a change.
   stores, and building the application. A plugin does not use it. It has the
   shape of a module of `reef/plugins`, and the same test checks it.
 - A file outside `reef/` names a Reef class in a `module:Class` reference
-  through the interface of its package, such as
+  through the module of its kind, such as
   `reef.plugins.samples:SFTSamples`. This holds for the documents, the
   recipes and the workflows. List a built-in class that a user selects by
-  reference in the interface of its package.
+  reference in the module of its kind.
   `tests/contributing/test_class_references.py` checks the references.
 - `reef.testing` holds tools for the tests of code outside Reef. Each tool
   is a whole operation for a test, such as "load this recipe file as control
   loads it". Do not use it to list names of other modules. A part of one of
-  Reef's own services belongs in neither `reef.testing` nor an
-  `interfaces.py`: give the test a tool in `reef.testing` that hides the
+  Reef's own services belongs in neither `reef.testing` nor a kind: give
+  the test a tool in `reef.testing` that hides the
   part. A name that a plugin or a worker of a deployment calls in
-  production, such as the context of a serving work, belongs in an
-  `interfaces.py`.
+  production, such as the context of a serving work, belongs in the module
+  of its kind.
 - A package imports only from its own layer and from the layers below, at any
   scope. Fix an import that goes up by moving the shared code down, not by
   moving the import into a function.

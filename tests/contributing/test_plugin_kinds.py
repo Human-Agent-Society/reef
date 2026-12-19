@@ -10,8 +10,10 @@ from __future__ import annotations
 import ast
 import importlib
 import inspect
+import pkgutil
 import subprocess
 import sys
+import typing
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / ".github" / "scripts"))
 import check_plugin_reference as reference
+
+import reef.protocol
 
 KINDS = sorted(path for path in (REPO_ROOT / "reef" / "plugins").glob("*.py") if path.name != "__init__.py")
 #: The parts that build a service. The module has the shape of a kind, and no base classes of its own.
@@ -55,7 +59,6 @@ def test_a_kind_is_a_docstring_imports_and_a_list_of_its_names(path: Path) -> No
         assert isinstance(node, ast.ImportFrom) or is_list, f"line {node.lineno} is not an import or __all__"
         if isinstance(node, ast.ImportFrom):
             assert node.level == 0 and node.module is not None and node.module.startswith("reef.")
-            assert not node.module.endswith(".interfaces")
             assert not node.module.startswith(("reef.plugins", "reef.assembly"))
             imported.update({alias.name: node.module for alias in node.names if alias.asname is None})
     assert sorted(imported) == sorted(module.__all__)
@@ -114,3 +117,62 @@ def test_a_kind_that_a_training_image_imports_needs_no_sqlalchemy(kind: str) -> 
     # runs agents in sandboxes, and reads the formats of a job, so these kinds must import there.
     code = f"import sys; sys.modules['sqlalchemy'] = None; import reef.plugins.{kind}"
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=120)
+
+
+def _reef_classes(annotation: object, found: set[type]) -> None:
+    if inspect.isclass(annotation):
+        if annotation.__module__.startswith("reef."):
+            found.add(annotation)
+        return
+    for argument in typing.get_args(annotation):
+        _reef_classes(argument, found)
+
+
+def _classes_named_by(cls: type) -> set[type]:
+    """The Reef classes that *cls* inherits from or names in an annotation of its body or of a method."""
+    found = {base for base in cls.__mro__[1:] if base.__module__.startswith("reef.")}
+    members: list[object] = [cls]
+    for member in vars(cls).values():
+        if isinstance(member, staticmethod | classmethod):
+            member = member.__func__
+        if isinstance(member, property):
+            member = member.fget
+        if inspect.isfunction(member):
+            members.append(member)
+    for member in members:
+        try:
+            hints = typing.get_type_hints(member)
+        except (NameError, TypeError):  # a name that only a type checker imports
+            continue
+        for annotation in hints.values():
+            _reef_classes(annotation, found)
+    return {named for named in found if not named.__name__.startswith("_")}
+
+
+@pytest.mark.unit
+def test_a_plugin_can_import_each_class_that_a_listed_base_class_names() -> None:
+    # A plugin subclasses the abstract classes of a kind. It must be able to import each class that their methods
+    # take or return, and each class that those name in turn, from a kind, the assembly or the protocol.
+    listed: set[int] = set()
+    bases: list[type] = []
+    for path in [*KINDS, ASSEMBLY]:
+        module = importlib.import_module(module_name(path))
+        for name in module.__all__:
+            value = getattr(module, name)
+            listed.add(id(value))
+            if inspect.isclass(value) and inspect.isabstract(value):
+                bases.append(value)
+    for info in pkgutil.walk_packages(reef.protocol.__path__, "reef.protocol."):
+        listed.update(id(value) for value in vars(importlib.import_module(info.name)).values())
+    missing: set[str] = set()
+    seen: set[type] = set()
+    while bases:
+        cls = bases.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        for named in _classes_named_by(cls):
+            if id(named) not in listed:
+                missing.add(f"{named.__module__}.{named.__name__} (named by {cls.__name__})")
+            bases.append(named)
+    assert sorted(missing) == []
