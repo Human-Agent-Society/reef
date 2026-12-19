@@ -277,7 +277,16 @@ does with it.
   subclass is a subset of its base class: it satisfies every condition of the
   base definition and only adds conditions.
 - Check the invariants when a value is made, in the constructor or in
-  `__post_init__`. A caller must not be able to make a value that breaks them.
+  `__post_init__`: each condition that an annotation cannot express, such as a
+  range, a non-empty value, or a rule between fields. A caller that gives
+  values of the annotated types must not be able to make a value that breaks
+  them.
+- Check the plain type of a field where a value enters Reef without a static
+  check: in `from_json` and `from_dict`, in a reader of configuration or of an
+  HTTP body, and in a type that recipe code constructs. Elsewhere mypy checks
+  the annotation, and the constructor does not repeat it with `isinstance`.
+  Remove such a repeated check only when you change its type for another
+  reason.
 - Give each type one role. Split a type that has two jobs into two types. Do
   not use a base class as a loose category of different things.
 - If two values of the type can hold the same member, state what happens
