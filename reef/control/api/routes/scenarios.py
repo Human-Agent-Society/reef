@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 
 from aiohttp import web
 
@@ -145,33 +144,40 @@ def register_scenario_writes(
         target = None if component is None else component.strip()
         # An existing scenario keeps its root: creation is idempotent.
         item_id = artifact_id.strip() if isinstance(artifact_id, str) and not dispatcher.has_scenario(name) else None
-        if item_id is not None:
-            # The root snapshot holds the item, read from the owner whose data items the scenario uses (RFC #1028).
-            scenario, created = await asyncio.to_thread(
-                imports.create_from_item, dispatcher, name, owner or name, target, item_id, serves=serves
-            )
-        else:
-            start = None if model is None else ModelStart(model.strip())
-            scenario, created = await asyncio.to_thread(
-                functools.partial(dispatcher.create_scenario, name, start, serves=serves, recipe=payload.get("recipe"))
-            )
-            if start is not None and scenario.model != start.model:
-                # An existing scenario keeps the model of its root.
-                raise web.HTTPConflict(
-                    text=f"scenario {name!r} serves the model {scenario.model!r}; a scenario's model is set when it is "
-                    "created"
+
+        # Run creation, owner update, and recipe mount in one worker call so client disconnect cannot stop midway.
+        def run_create() -> tuple[dict[str, object], int]:
+            if item_id is not None:
+                # The root snapshot holds the item, read from the owner whose data items the scenario uses (RFC #1028).
+                scenario, created = imports.create_from_item(
+                    dispatcher, name, owner or name, target, item_id, serves=serves
                 )
-        if owner is not None:
-            # The default owner is the scenario's own name. A new owner loads the scenario again.
-            await asyncio.to_thread(dispatcher.set_scenario_owner, name, owner)
-            scenario = await asyncio.to_thread(dispatcher.registry.require, name)
-        mounted: dict[str, object] = {}
-        if "recipe" in payload:
-            mounted = await asyncio.to_thread(dispatcher.set_recipe, name, payload["recipe"])
-            scenario = await asyncio.to_thread(dispatcher.registry.require, name)
-        components = dict(scenario.artifact_selection().artifact_ids)
-        answer = scenario_response(scenario.name, dispatcher.scenario_owner(name), components, mounted)
-        return web.json_response(answer, status=201 if created else 200)
+            else:
+                start = None if model is None else ModelStart(model.strip())
+                scenario, created = dispatcher.create_scenario(
+                    name, start, serves=serves, recipe=payload.get("recipe")
+                )
+                if start is not None and scenario.model != start.model:
+                    # An existing scenario keeps the model of its root.
+                    raise web.HTTPConflict(
+                        text=f"scenario {name!r} serves the model {scenario.model!r}; a scenario's model is set when it is "
+                        "created"
+                    )
+            if owner is not None:
+                # The default owner is the scenario's own name. A new owner loads the scenario again.
+                dispatcher.set_scenario_owner(name, owner)
+                scenario = dispatcher.registry.require(name)
+            mounted: dict[str, object] = {}
+            if "recipe" in payload:
+                mounted = dispatcher.set_recipe(name, payload["recipe"])
+                scenario = dispatcher.registry.require(name)
+            components = dict(scenario.artifact_selection().artifact_ids)
+            return scenario_response(scenario.name, dispatcher.scenario_owner(name), components, mounted), (
+                201 if created else 200
+            )
+
+        answer, status = await asyncio.to_thread(run_create)
+        return web.json_response(answer, status=status)
 
     async def update_scenario(request: web.Request) -> web.Response:
         payload = await read_object(request)

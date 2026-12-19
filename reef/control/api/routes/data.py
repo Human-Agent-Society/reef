@@ -182,10 +182,24 @@ def register_data_routes(
                 " Content-Type application/json"
             )
         metadata = parsed_metadata(request.query.get("metadata"))
-        with tempfile.TemporaryDirectory(prefix="reef-task-archive-") as work:
-            archive = Path(work) / "tasks.tar.gz"
+        work = tempfile.TemporaryDirectory(prefix="reef-task-archive-")
+        handed_off = False
+        try:
+            archive = Path(work.name) / "tasks.tar.gz"
             await write_body_file(request, archive, max_task_archive_bytes)
-            receipt = await asyncio.to_thread(create_task_items, data, owner, archive, metadata)
+
+            def create_and_cleanup() -> object:
+                # Keep the staged archive alive until the worker thread finishes, even if the handler is cancelled.
+                try:
+                    return create_task_items(data, owner, archive, metadata)
+                finally:
+                    work.cleanup()
+
+            handed_off = True
+            receipt = await asyncio.to_thread(create_and_cleanup)
+        finally:
+            if not handed_off:
+                work.cleanup()
         return web.json_response(receipt, status=201)
 
     async def replace_task(request: web.Request) -> web.Response:
@@ -200,10 +214,24 @@ def register_data_routes(
                 text="a task's files come as a tar.gz archive with Content-Type application/gzip, or as a reference"
                 " with Content-Type application/json"
             )
-        with tempfile.TemporaryDirectory(prefix="reef-task-archive-") as work:
-            archive = Path(work) / "task.tar.gz"
+        work = tempfile.TemporaryDirectory(prefix="reef-task-archive-")
+        handed_off = False
+        try:
+            archive = Path(work.name) / "task.tar.gz"
             await write_body_file(request, archive, max_task_archive_bytes)
-            receipt = await asyncio.to_thread(replace_task_item, data, owner, item_id, archive)
+
+            def replace_and_cleanup() -> object:
+                # Keep the staged archive alive until the worker thread finishes, even if the handler is cancelled.
+                try:
+                    return replace_task_item(data, owner, item_id, archive)
+                finally:
+                    work.cleanup()
+
+            handed_off = True
+            receipt = await asyncio.to_thread(replace_and_cleanup)
+        finally:
+            if not handed_off:
+                work.cleanup()
         return web.json_response(receipt)
 
     async def query(request: web.Request) -> web.Response:
