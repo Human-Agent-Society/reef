@@ -31,7 +31,6 @@ from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS,
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.scenario.records import RecordRetention
-from reef.storage.scenario.store import ScenarioStorage
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 from reef.train.manager import TrainingManager
 
@@ -484,15 +483,14 @@ class ServiceSettings:
             " store, the SQLite coordination tables and the local segments are also under it."
         ),
     )
-    #: ``sqlite``, ``postgres``, or a ``ScenarioStorage`` plugin: ``package.module:ClassName`` or module and config.
-    record_backend: str | Mapping[str, Any] = config_option(
+    #: ``sqlite`` or ``postgres``: where Reef keeps the scenarios' records, commits, tasks and settings.
+    record_backend: str = config_option(
         "sqlite",
         public_path=("storage", "record_backend"),
-        help="Scenario storage backend: sqlite, postgres, or a ScenarioStorage plugin reference.",
+        help="Scenario storage backend: sqlite or postgres (storage.record-database-url).",
     )
     #: ``sqlite``, ``postgres``, or a ``DataStore`` plugin: ``package.module:ClassName`` or module and config.
-    #: Unset follows ``record_backend``: ``postgres`` uses ``record_database_url`` and the schema ``reef_data``, and
-    #: a plugin record backend uses ``sqlite``.
+    #: Unset follows ``record_backend``: ``postgres`` uses ``record_database_url`` and the schema ``reef_data``.
     data_store: str | Mapping[str, Any] | None = config_option(
         None,
         public_path=("storage", "data_store"),
@@ -503,15 +501,13 @@ class ServiceSettings:
         ),
     )
     #: ``sqlite`` or ``postgres``: where the coordination tables (served models, work queues, the control lease) live.
-    #: Unset follows a built-in ``record_backend``; a plugin record backend must name it, because every process of
-    #: the deployment must share these tables. ``postgres`` uses ``record_database_url``.
+    #: Unset follows ``record_backend``. ``postgres`` uses ``record_database_url``.
     coordination_backend: str | None = config_option(
         None,
         public_path=("storage", "coordination_backend"),
         help=(
             "Coordination tables of the services: sqlite (one host) or postgres "
-            "(storage.record-database-url). Unset follows storage.record-backend; a plugin record backend requires "
-            "this key."
+            "(storage.record-database-url). Unset follows storage.record-backend."
         ),
     )
     #: How many times a worker takes one work item before the item fails, for every queue. An attempt that ends
@@ -800,9 +796,7 @@ class ServiceSettings:
         for reader in self.artifact_sources:
             ArtifactSourceReader.reference(reader, setting="storage.artifact_sources")
         if self.record_backend not in ("sqlite", "postgres"):
-            if isinstance(self.record_backend, str) and ":" not in self.record_backend:
-                raise ValueError("storage.record_backend must be sqlite, postgres, or 'package.module:ClassName'")
-            ScenarioStorage.reference(self.record_backend, setting="storage.record_backend")
+            raise ValueError("storage.record_backend must be sqlite or postgres")
         if self.training_manager is not None:
             TrainingManager.reference(self.training_manager, setting="training.manager")
         max_jobs = self.training_max_jobs
@@ -840,11 +834,6 @@ class ServiceSettings:
             raise ValueError("storage.job_data_writers must be at least 1")
         if self.coordination_backend not in (None, "sqlite", "postgres"):
             raise ValueError("storage.coordination_backend must be sqlite or postgres")
-        if self.coordination_backend is None and self.record_backend not in ("sqlite", "postgres"):
-            raise ValueError(
-                "storage.record_backend is a plugin, so name where the services share their coordination tables: "
-                "set storage.coordination_backend to sqlite (processes on one host) or postgres"
-            )
         if self.data_store not in (None, "sqlite", "postgres"):
             if isinstance(self.data_store, str) and ":" not in self.data_store:
                 raise ValueError("storage.data_store must be sqlite, postgres, or 'package.module:ClassName'")

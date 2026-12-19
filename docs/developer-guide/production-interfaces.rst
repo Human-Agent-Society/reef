@@ -73,8 +73,8 @@ Import from the module of a plugin kind
 Each kind of plugin has one module, ``reef.plugins.<kind>``, which lists its base classes, their values, their
 errors and its built-ins (`plugin catalog <../reference/plugins.rst>`__). Import from there, and the values of a
 recipe or an algorithm from ``reef.protocol``. For example, ``reef.plugins.inference_runtime`` has
-``InferenceRuntime`` and ``RuntimeFactory``, ``reef.plugins.data_store`` has ``DataStore``,
-``reef.plugins.scenario_storage`` has ``TaskFileStore``, and ``reef.protocol.samples`` has ``TaskFiles``.
+``InferenceRuntime`` and ``RuntimeFactory``, ``reef.plugins.data_store`` has ``DataStore`` and
+``TaskFileStore``, and ``reef.protocol.samples`` has ``TaskFiles``.
 
 Each section below links the file that defines a class, so you can read its docstrings. Do not import from that
 file: Reef can move or rename a module that no kind lists. When your code needs a name that no kind lists, open an

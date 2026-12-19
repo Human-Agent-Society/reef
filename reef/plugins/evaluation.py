@@ -3,7 +3,9 @@ each trial.
 
 The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in
 a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's
-directory. The ``harness`` kind holds ``ModelCalls``, the budget and the record of the model calls of one run.
+directory. ``ArtifactEvaluationRequest`` is the request of one evaluation, and ``PolicyEvaluation`` its result for a
+harness (``PolicyHarness``) and a model (``PolicyModel``). The ``harness`` kind holds ``ModelCalls``, the budget and
+the record of the model calls of one run.
 
 The base classes of this kind: ``TaskTemplateBuilder``, ``TrialObserver``.
 """
@@ -11,6 +13,8 @@ The base classes of this kind: ``TaskTemplateBuilder``, ``TrialObserver``.
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.core.errors import ScenarioLimitReachedError
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference
 from reef.core.work.images import PreparedImage
 from reef.deploy.server.startup import TEMPLATE_BUILD_SLOTS
@@ -31,6 +35,7 @@ __all__ = [
     "SERVICE_FAILURE_SHARE",
     "TEMPLATE_BUILD_SLOTS",
     "AlwaysActivate",
+    "ArtifactEvaluationRequest",
     "ConfiguredPlugin",
     "DockerfileTemplateBuilder",
     "EvaluationReads",
@@ -41,6 +46,9 @@ __all__ = [
     "Plugin",
     "PluginConfigError",
     "PluginReference",
+    "PolicyEvaluation",
+    "PolicyHarness",
+    "PolicyModel",
     "PreparedImage",
     "ReefEvalLab",
     "RolloutRow",

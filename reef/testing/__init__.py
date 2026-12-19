@@ -17,6 +17,10 @@ tool: the package lists none.
 - ``slime`` — ``complete_rollout`` and ``continues_rollout``: a save root of the Slime backend that holds a saved
   rollout, and the backend's answer to a save root that a process restored. The test of a process that runs one
   Slime job uses them.
+- ``scenarios`` — ``scenario_session``: one scenario of a deployment's stores, opened as control opens it. A test
+  writes the scenario's owner and evaluations with it before it runs code that reads them (``ScenarioReads``).
+- ``samples`` — ``scenario_samples``: the samples of a scenario on a data store, as its trainers read them. A test of
+  code that writes a scenario's data items checks the result with it.
 
 The page "Write a recipe" (``docs/developer-guide/write-a-recipe.rst``) shows a test that uses it.
 """

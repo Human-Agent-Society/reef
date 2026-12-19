@@ -14,7 +14,6 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import RLock
-from typing import Any, Self
 from weakref import WeakValueDictionary
 
 from sqlalchemy import URL, Column, MetaData, Table, Text, create_engine
@@ -22,7 +21,6 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.pool import NullPool
 
 from reef.core.errors import ScenarioDeletedError
-from reef.core.plugins import NoSettings
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
@@ -261,13 +259,6 @@ class SQLiteScenarioStorage(ScenarioStorage):
             if data is None
             else data
         )
-
-    @classmethod
-    def from_config(
-        cls, config: Mapping[str, Any], *, directory: Path, task_files: TaskFileStore, data: DataStore | None = None
-    ) -> Self:
-        NoSettings.parse(config, plugin_class=cls)
-        return cls(directory, task_files=task_files, data=data)
 
     @property
     def durable(self) -> bool:

@@ -47,7 +47,6 @@ from reef.samples.grid import GridSettings
 from reef.samples.sft import SFTSettings
 from reef.samples.trajectories import TrajectorySettings
 from reef.storage.sql.data.store import PostgresDataStoreSettings
-from reef.storage.sql.scenario.postgres import PostgresStorageSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
 from reef.train.harness_backend.methods.ace import ACESettings
 from reef.train.harness_backend.methods.gepa import GEPASettings
@@ -144,7 +143,6 @@ DEPLOYMENT_FILE_SECTIONS = (
         "Deployment storage. Select a built-in backend name or a plugin with ``module`` and ``config``.",
         (
             Table("storage.artifact-backend.config", GitLFSSettings, "With ``module: git_lfs``."),
-            Table("storage.record-backend.config", PostgresStorageSettings, "With ``module: postgres``."),
             Table("storage.data-store.config", PostgresDataStoreSettings, "With ``module: postgres``."),
             Table(
                 "storage.artifact-sources[].config",

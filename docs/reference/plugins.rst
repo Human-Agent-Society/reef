@@ -39,9 +39,6 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
    * - `sandbox`_
      - The sandboxes of a rollout: how a deployment tracks them and takes them over when a worker stops.
      - 2
-   * - `scenario_storage`_
-     - The storage of one scenario: its records, commits, tasks, training state and evaluations.
-     - 12
    * - `task_generator`_
      - A task generator: what makes new tasks for a scenario and learns from their results.
      - 2
@@ -187,7 +184,7 @@ Import from ``reef.plugins.data_store``.
 evaluation
 ----------
 
-The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's directory. The ``harness`` kind holds ``ModelCalls``, the budget and the record of the model calls of one run.
+The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's directory. ``ArtifactEvaluationRequest`` is the request of one evaluation, and ``PolicyEvaluation`` its result for a harness (``PolicyHarness``) and a model (``PolicyModel``). The ``harness`` kind holds ``ModelCalls``, the budget and the record of the model calls of one run.
 
 Import from ``reef.plugins.evaluation``.
 
@@ -208,7 +205,7 @@ Import from ``reef.plugins.evaluation``.
 
 **Other classes and values**
 
-``AlwaysActivate``, ``ConfiguredPlugin``, ``EvaluationReads``, ``EvaluationResults``, ``EvaluationTrial``, ``LocalCandidateEndpoints``, ``NeverActivate``, ``Plugin``, ``PluginReference``, ``PreparedImage``, ``ReefEvalLab``, ``RolloutRow``, ``TaskImages``, ``TaskLab``, ``TreeHarness``, ``VerifierRewardScorer``.
+``AlwaysActivate``, ``ArtifactEvaluationRequest``, ``ConfiguredPlugin``, ``EvaluationReads``, ``EvaluationResults``, ``EvaluationTrial``, ``LocalCandidateEndpoints``, ``NeverActivate``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``, ``PreparedImage``, ``ReefEvalLab``, ``RolloutRow``, ``TaskImages``, ``TaskLab``, ``TreeHarness``, ``VerifierRewardScorer``.
 
 **Constants**
 
@@ -411,52 +408,6 @@ Import from ``reef.plugins.sandbox``.
 **Errors**
 
 ``HandoffRecordError``, ``InternalError``, ``ProgramLaunchError``, ``SandboxCapacityError``, ``SandboxCreateError``, ``SandboxRequestError``, ``SandboxUnavailableError``, ``TemplateNotPreparedError``.
-
-scenario_storage
-----------------
-
-Control opens one ``ScenarioStore`` for each scenario through the deployment's ``ScenarioStorage``, and reads and writes the scenario through the stores of that session. Implement ``ScenarioStorage`` to keep scenarios in another database. The other base classes are the stores of one session.
-
-Import from ``reef.plugins.scenario_storage``.
-
-**Base classes to implement**
-
-- ``ScenarioStorage``: Open sessions and maintain their storage without exposing file paths.
-  Abstract: ``archive``, ``close``, ``durable``, ``from_config``, ``open``, ``read_settings``, ``write_settings``.
-- ``ScenarioStore``: One scenario's storage session, including its record connection.
-  Abstract: ``append_commit``, ``close``, ``durable``, ``evaluations``, ``history``, ``records``, ``recover``, ``tasks``, ``training_run_position``, ``training_state``.
-- ``RecordStore``: Persist records independently of the stages that read them.
-  Abstract: ``append``, ``append_result``, ``audit_page``, ``close``, ``count``, ``existing_receipt``, ``last_sequence``, ``read``, ``read_for_audit``, ``replay``, ``replay_page``.
-- ``CommitSnapshots``: Finds the storage snapshot of each record read from a commit history.
-  Abstract: ``locate``.
-- ``EvaluationStore``: The artifact evaluations of one scenario.
-  Abstract: ``begin``, ``create``, ``fail``, ``finish``, ``limit_rollouts``, ``newest``, ``read``, ``reopen``.
-- ``TaskStorage``: Opens the task stores of one scenario by name.
-  Abstract: ``open``.
-- ``TaskStore``: The generations, published tasks and documents of one named store of a scenario.
-  Abstract: ``begin_generation``, ``complete_generation``, ``delete_state_document``, ``documents``, ``generation``, ``generations``, ``path``, ``publish_task``, ``reject_task``, ``state_document``, ``state_document_keys``, ``task_files``, ``tasks``, ``write_candidates``, ``write_document``, ``write_files``, ``write_state_document``.
-- ``TaskReads``: Opens the reads of the task stores of one scenario by name.
-  Abstract: ``open``.
-- ``TaskStoreReads``: The reads of one named task store of a scenario: its generations, published tasks and documents.
-  Abstract: ``documents``, ``generation``, ``generations``, ``state_document``, ``state_document_keys``, ``tasks``.
-- ``TrainingState``: The training state of one scenario: what its trainers trained and consumed.
-  Abstract: ``consume_records``, ``consumed_record_ids``, ``train_counts``.
-- ``SampleBatches``: The samples of one job, in job order, in batches that threads can read at once.
-  Abstract: ``batch_count``, ``read_batch``.
-- ``SampleListing``: The listing of a scenario's stored samples, without their content.
-  Abstract: ``listing``.
-
-**Built-in classes to build on or to select**
-
-``MemoryTrainingState``, ``SampleStore``, ``ServiceSampleListing``, ``ServiceTaskReads``, ``ServiceTaskStoreReads``.
-
-**Other classes and values**
-
-``AppendResult``, ``ArtifactEvaluationRequest``, ``ArtifactSelection``, ``CommitRecord``, ``DataStore``, ``DeletedItem``, ``EvaluationCallTotals``, ``EvaluationCollection``, ``EvaluationRecipeCall``, ``GenerationState``, ``ItemGroup``, ``ItemUse``, ``JobDataReader``, ``JobDataRef``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``ListedSample``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``, ``RecordLink``, ``RecordLoss``, ``ScenarioHold``, ``ScenarioSettings``, ``SegmentLine``, ``SegmentStore``, ``ServingConfig``, ``SnapshotRef``, ``StoredEvaluation``, ``StoredItem``, ``StoredRecord``, ``StoredSample``, ``StoredSet``, ``StoredTask``, ``TaskCandidate``, ``TaskCollection``, ``TaskFileStore``, ``TaskFilesReference``, ``TrainerSamples``, ``TrainingJob``.
-
-**Errors**
-
-``CollectionNotFoundError``, ``CommitHistoryError``, ``EvaluationStartConflictError``, ``EvaluationStateConflictError``, ``ItemConflictError``, ``ItemNotFoundError``, ``PluginConfigError``, ``RecordConflictError``, ``ScenarioArchivedError``, ``ScenarioStoreConflictError``, ``SegmentNotFoundError``, ``SetNotFoundError``, ``TaskConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
 
 task_generator
 --------------

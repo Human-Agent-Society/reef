@@ -149,14 +149,14 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
    ``storage.agent-record-dir`` : string : .reef/agent-record
        Directory of the SQLite scenario storage: records, commits and settings. The SQLite data store, the SQLite coordination tables and the local segments are also under it.
 
-   ``storage.record-backend`` : plugin : sqlite
-       Scenario storage backend: sqlite, postgres, or a ScenarioStorage plugin reference.
+   ``storage.record-backend`` : string : sqlite
+       Scenario storage backend: sqlite or postgres (storage.record-database-url).
 
    ``storage.data-store`` : plugin : unset
        Data store of the deployment's items: sqlite, postgres, or a DataStore plugin reference. Unset follows storage.record-backend; postgres needs storage.record-backend postgres and uses its URL with the schema reef_data.
 
    ``storage.coordination-backend`` : string : unset
-       Coordination tables of the services: sqlite (one host) or postgres (storage.record-database-url). Unset follows storage.record-backend; a plugin record backend requires this key.
+       Coordination tables of the services: sqlite (one host) or postgres (storage.record-database-url). Unset follows storage.record-backend.
 
    ``storage.work-max-attempts`` : integer : 3
        Attempts of one work item (a job, a selection, a rollout, a data task) before it fails. An attempt that ends because its service stops does not count.
@@ -209,16 +209,6 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
 
    ``storage.artifact-backend.config.token-env`` : string : unset
        The environment variable of a token that authorizes an https:// repository, such as HF_TOKEN.
-
-**storage.record-backend.config.** With ``module: postgres``.
-
-.. container:: config
-
-   ``storage.record-backend.config.database-url`` : string : required
-       PostgreSQL connection URL.
-
-   ``storage.record-backend.config.schema`` : string : reef_records
-       Dedicated SQL schema of this deployment.
 
 **storage.data-store.config.** With ``module: postgres``.
 

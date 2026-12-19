@@ -10,7 +10,7 @@ import pytest
 from reef.config.layout import translate_layout
 from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping
-from reef.config.settings import ServiceSettings, recipe_owned_config, service_config_arguments
+from reef.config.settings import ServiceSettings, recipe_owned_config
 from reef.core.errors import ReefError, ScenarioDeletedError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.snapshot import SnapshotRef
@@ -121,24 +121,15 @@ def test_deployment_rejects_invalid_record_backend(values):
         ServiceSettings(**values)
 
 
-def test_deployment_file_names_a_storage_plugin_with_its_config(tmp_path):
+def test_a_deployment_file_cannot_name_a_storage_class(tmp_path):
+    # Reef keeps scenarios in its own SQLite or PostgreSQL storage; no other class can take their place.
     path = tmp_path / "deployment.yaml"
     path.write_text(
         "storage:\n  record_backend:\n    module: reef.storage.sql.scenario.postgres:PostgresScenarioStorage\n"
-        "    config:\n      database_url: postgresql://user:secret@example.invalid/db\n"
-        "  coordination_backend: postgres\n  record_database_url: postgresql://user:secret@example.invalid/db\n"
+        "  record_database_url: postgresql://user:secret@example.invalid/db\n"
     )
-    settings = service_config_from_mapping(translate_layout(load_config(path)))
-    assert settings.record_backend == {
-        "module": "reef.storage.sql.scenario.postgres:PostgresScenarioStorage",
-        "config": {"database_url": "postgresql://user:secret@example.invalid/db"},
-    }
-    argument = next(argument for argument in service_config_arguments() if argument.name == "record_backend")
-    assert (
-        argument.parse("reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage")
-        == "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage"
-    )
-    assert argument.parse('{"module": "a.b:C"}') == {"module": "a.b:C"}
+    with pytest.raises(ValueError, match=r"record_backend must be a string"):
+        service_config_from_mapping(translate_layout(load_config(path)))
 
 
 def test_config_interpolation_and_credentials(monkeypatch, tmp_path):
@@ -176,34 +167,12 @@ def test_a_postgres_url_ends_connections_to_a_server_that_stopped_answering():
     }
 
 
-@pytest.mark.parametrize("backend", ["sqlite", "postgres", "sqlite-plugin", "postgres-plugin"])
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 def test_deployment_selects_record_backend(backend, request, tmp_path):
     values: dict = {}
     if backend == "postgres":
         url, schema = request.getfixturevalue("postgres_config")
         values = {"record_backend": backend, "record_database_url": url, "record_database_schema": schema}
-    elif backend == "sqlite-plugin":
-        values = {
-            "record_backend": "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage",
-            "coordination_backend": "sqlite",
-        }
-    elif backend == "postgres-plugin":
-        url, schema = request.getfixturevalue("postgres_config")
-        plugin = {
-            "module": "reef.storage.sql.scenario.postgres:PostgresScenarioStorage",
-            "config": {"database_url": url, "schema": schema},
-        }
-        # The records are record items, so a new host needs the data store in PostgreSQL too.
-        values = {
-            "record_backend": plugin,
-            "coordination_backend": "postgres",
-            "data_store": {
-                "module": "reef.storage.sql.data.store:PostgresDataStore",
-                "config": {"database_url": url, "schema": f"{schema}_data"},
-            },
-            "record_database_url": url,
-            "record_database_schema": schema,
-        }
     settings = ServiceSettings(
         agent_record_dir=str(tmp_path / "records"),
         artifact_repository=str(tmp_path / "artifacts.git"),
@@ -212,7 +181,7 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
         **values,
     )
     for restart in (False, True):
-        if restart and backend.startswith("postgres"):
+        if restart and backend == "postgres":
             # PostgreSQL keeps all scenario state, so a new host starts from an empty record directory.
             settings = replace(settings, agent_record_dir=str(tmp_path / "new-host-records"))
         dispatcher = build_dispatcher(settings)

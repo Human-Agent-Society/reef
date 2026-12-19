@@ -452,7 +452,7 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
     segment store of ``storage.segment_backend``.
 
     Unset follows ``storage.record_backend``: ``postgres`` uses ``storage.record_database_url`` and the schema
-    ``reef_data``, and ``sqlite`` or a plugin record backend uses ``sqlite``, in ``<agent_record_dir>/data``.
+    ``reef_data``, and ``sqlite`` uses ``sqlite``, in ``<agent_record_dir>/data``.
     """
     directory = Path(settings.agent_record_dir)
     choice = settings.data_store
@@ -494,13 +494,8 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
 def open_service_coordination(settings: ServiceSettings) -> Coordination:
     """The deployment's coordination store: on ``storage.coordination_backend``, which defaults to the built-in
     record backend, with the record database and schema of ``settings``."""
-    backend = settings.coordination_backend
-    if backend is None:
-        if not isinstance(settings.record_backend, str) or settings.record_backend not in ("sqlite", "postgres"):
-            raise ValueError("a plugin storage.record_backend needs storage.coordination_backend")
-        backend = settings.record_backend
     return open_coordination(
-        backend,
+        settings.coordination_backend or settings.record_backend,
         agent_record_dir=settings.agent_record_dir,
         record_database_url=settings.record_database_url,
         record_database_schema=settings.record_database_schema,
@@ -543,14 +538,8 @@ def open_scenario_storage(settings: ServiceSettings) -> tuple[ScenarioStorage, D
                 task_files=task_files,
                 data=data,
             )
-        elif settings.record_backend == "sqlite":
-            storage = SQLiteScenarioStorage(record_directory, task_files=task_files, data=data)
         else:
-            reference = ScenarioStorage.reference(settings.record_backend, setting="storage.record_backend")
-            storage_class = ScenarioStorage.referenced_class(reference)
-            storage = storage_class.from_config(
-                reference.config, directory=record_directory, task_files=task_files, data=data
-            )
+            storage = SQLiteScenarioStorage(record_directory, task_files=task_files, data=data)
     except BaseException:
         # The storage owns the task file store after it exists. Until then, this code closes it.
         if data is not None:
