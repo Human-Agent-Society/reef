@@ -364,7 +364,7 @@ def started_case(tmp_path: Path, source: Path, *, resolved_image: str | None = N
     router.controller = controller
     controller.management = RouterManagementClient(router.port, MANAGEMENT_TOKEN, timeout_seconds=1)
     # The child already serves the verified startup runtime.
-    control.router_config_hash = controller.check_router_policy()
+    control.router_config_hash = controller.policy_updates.check_router_policy()
     control.accepting = True
     try:
         yield PolicyCase(controller, control, router, source, actions, startup.version)
@@ -413,7 +413,7 @@ def test_reload_waits_for_selection_but_publishes_with_active_requests_and_write
 ) -> None:
     write_source(case.source, keyword="escalate")
     case.control.active_requests, case.control.pending_selections, case.control.pending_writes = 2, 1, 1
-    original = case.controller.status_before
+    original = case.controller.lifecycle.status_before
     selections = []
 
     def finish_selection(control: FakeControl, deadline: float) -> LifecycleStatus | None:
@@ -424,7 +424,7 @@ def test_reload_waits_for_selection_but_publishes_with_active_requests_and_write
             control.pending_selections = 0
         return original(control, deadline)
 
-    monkeypatch.setattr(case.controller, "status_before", finish_selection)
+    monkeypatch.setattr(case.controller.lifecycle, "status_before", finish_selection)
     reload(case)
     assert selections == [1] and len(case.router.puts) == 1
     assert case.control.accepting and case.control.snapshot_version != case.startup_version
@@ -463,7 +463,7 @@ def test_stop_during_selection_wait_leaves_the_policy_closed_before_put(
         case.controller.request_stop()
         return control.status()
 
-    monkeypatch.setattr(case.controller, "status_before", request_stop)
+    monkeypatch.setattr(case.controller.lifecycle, "status_before", request_stop)
     reload(case)
     assert not case.control.accepting and not case.router.puts and "pending" not in case.state()
     assert "control:open" not in case.actions and "control:abort_policy" not in case.actions
@@ -812,7 +812,10 @@ def test_a_lost_readiness_reply_is_read_again_and_the_put_is_never_sent_again(
     candidate = current + "# candidate\n"
     case.router.lost_ready_replies = lost_replies
     started = time.monotonic()
-    assert case.controller.replace_router_document(management, candidate, etag(current), etag(candidate)) == outcome
+    assert (
+        case.controller.policy_updates.replace_router_document(management, candidate, etag(current), etag(candidate))
+        == outcome
+    )
     assert case.router.puts == [candidate]
     # Lost replies are read again only until the observation deadline.
     assert time.monotonic() - started < 3
@@ -826,7 +829,7 @@ def test_an_unknown_writer_is_refused_while_readiness_replies_are_lost(case: Pol
     case.router.lost_ready_replies = 10**6
     case.router.writer_at_lost_ready = "written: elsewhere\n"
     with pytest.raises(RoutingDeploymentError, match="unknown writer"):
-        case.controller.replace_router_document(management, candidate, etag(current), etag(candidate))
+        case.controller.policy_updates.replace_router_document(management, candidate, etag(current), etag(candidate))
     assert case.router.puts == [candidate] and case.router.document == "written: elsewhere\n"
 
 
@@ -889,7 +892,10 @@ def test_a_trickling_router_holds_neither_a_reopening_nor_an_update_past_its_pha
     current = case.router.document
     candidate = current + "# candidate\n"
     started = time.monotonic()
-    assert case.controller.replace_router_document(management, candidate, etag(current), etag(candidate)) == "timeout"
+    assert (
+        case.controller.policy_updates.replace_router_document(management, candidate, etag(current), etag(candidate))
+        == "timeout"
+    )
     assert time.monotonic() - started < 1
     # The PUT was sent once and applied although its reply never arrived: a timeout does not prove it failed.
     assert case.router.puts == [candidate] and case.router.document == candidate
@@ -931,7 +937,7 @@ def test_rollback_journal_failures_stay_closed_and_keep_recovery(
     state = case.state()
     # The committed snapshot and its manifest copy remain the recovery authority.
     assert state["committed"] == committed and "pending" in state
-    assert RoutingSnapshot.load(case.controller.startup_source()).version == case.startup_version
+    assert RoutingSnapshot.load(case.controller.lifecycle.startup_source()).version == case.startup_version
     assert state["pending"]["phase"] == ("replacing" if failing_write == 2 else "restoring")
 
 
@@ -957,7 +963,10 @@ def test_publication_failure_stays_closed_with_the_activated_pair_committed(case
     assert state["pending"]["phase"] == "publishing"
     assert state["committed"]["router_etag"] == etag(case.router.document)
     assert state["committed"]["snapshot_version"] == state["pending"]["snapshot_version"]
-    assert RoutingSnapshot.load(case.controller.startup_source()).version == state["committed"]["snapshot_version"]
+    assert (
+        RoutingSnapshot.load(case.controller.lifecycle.startup_source()).version
+        == state["committed"]["snapshot_version"]
+    )
 
 
 @pytest.mark.parametrize("failing_write", [1, 2, 3])
@@ -1037,16 +1046,16 @@ def test_owner_restart_after_an_interrupted_update_recovers_the_committed_policy
         json.dumps({"committed": {**committed, "generation": "old-generation"}, "pending": {"to_etag": '"b"'}})
     )
 
-    recovered = case.controller.startup_source()
+    recovered = case.controller.lifecycle.startup_source()
     assert RoutingSnapshot.load(recovered).version == case.startup_version
     assert case.controller.validate_candidate() == case.startup_version
     # Not retired before this generation's router runs the committed policy.
     case.router.activation_status, case.router.active = "pending", "loading"
     with pytest.raises(RoutingControlError):
-        case.controller.check_router_policy()
+        case.controller.policy_updates.check_router_policy()
     assert case.state()["pending"] == {"to_etag": '"b"'}
     case.router.active = case.router.generated
-    case.controller.check_router_policy()
+    case.controller.policy_updates.check_router_policy()
     assert "pending" not in case.state()
     assert case.state()["committed"]["generation"] == "generation-one"
     assert case.events()[-1] == "pending_policy_recovered"
@@ -1063,11 +1072,11 @@ def test_interrupted_update_without_a_committed_copy_stays_closed(
     path.write_text(json.dumps({"committed": committed, **journal}))
     Path(committed["source"]).unlink()
     with pytest.raises(RoutingDeploymentError, match="recover the deployment explicitly"):
-        case.controller.startup_source()
+        case.controller.lifecycle.startup_source()
     # A pending update whose committed pair is gone is the same interrupted update, not a schema error.
     path.write_text(json.dumps(journal))
     with pytest.raises(RoutingDeploymentError, match="recover the deployment explicitly"):
-        case.controller.startup_source()
+        case.controller.lifecycle.startup_source()
 
 
 @pytest.mark.parametrize("fault", ["pending_runtime", "not_ready", "other_document"])
@@ -1083,7 +1092,9 @@ def test_reopening_requires_the_committed_runtime_active_and_ready(case: PolicyC
     case.controller.ready_deadline = time.monotonic() + 0.3
     with pytest.raises(RoutingDeploymentError):
         # Rollback with the committed ETag, then the reopening check used by every path.
-        case.controller.restore_committed(case.controller.management, committed, "timeout", '"candidate"')
+        case.controller.policy_updates.restore_committed(
+            case.controller.management, committed, "timeout", '"candidate"'
+        )
         case.controller.wait_ready(initial=False)
     assert "control:open" not in case.actions
 
