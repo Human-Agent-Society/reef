@@ -80,12 +80,12 @@ jobs:
         id: agent-cache
         with:
           path: ${{ runner.temp }}/pi
-          key: agent-${{ runner.os }}-${{ runner.arch }}-node22-@earendil-works/pi-coding-agent@0.84.2
+          key: agent-${{ runner.os }}-${{ runner.arch }}-node22-@earendil-works/pi-coding-agent@0.84.2-sdk1.32.3
       - if: steps.agent-cache.outputs.cache-hit != 'true'
-        run: npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@0.84.2
+        run: npm install --global --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@0.84.2 @modelcontextprotocol/sdk@1.32.3
       - run: python -m pytest tests/smoke/test_real_pi.py tests/smoke/test_reefine_scripted_trial.py
         env:
-          REEF_REAL_PI_BINARY: ${{ runner.temp }}/pi/node_modules/.bin/pi
+          REEF_REAL_PI_BINARY: ${{ runner.temp }}/pi/bin/pi
           REEF_REAL_PI_SESSION_OUT: ${{ runner.temp }}/real-pi-session.jsonl
       # The raw session the run wrote: the refresh source for the
       # hermetic fixture at tests/harness/data/pi_session_real/.
