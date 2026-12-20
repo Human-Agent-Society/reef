@@ -27,7 +27,7 @@ from reef.control.recipe.config import recipe_config_from_file_layout, stage_con
 from reef.control.recipe.loading import build_recipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.activation import ActivationRule
-from reef.core.reports import report_class_for
+from reef.core.plugins import import_plugin_class
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides
 from reef.evaluation.activation import (
@@ -36,6 +36,7 @@ from reef.evaluation.activation import (
     activation_reference,
     build_activation_rule,
 )
+from reef.protocol.reports import Report
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 from reef.execution.executor.arguments import native_arguments
@@ -730,7 +731,7 @@ def test_the_named_classes_and_rule_are_the_ones_the_recipe_builds(recipe_type):
     stages = PipelineSettings.from_setting(named["pipeline"], spec=recipe_type.pipeline_spec(), environ={})
     assert stages == PipelineSettings.from_setting(None, spec=recipe_type.pipeline_spec(), environ={})
     report = named.get("report")
-    assert (None if report is None else report_class_for(report)) is recipe_type.report
+    assert (None if report is None else import_plugin_class(report, Report, setting="report")) is recipe_type.report
     rule = build_activation_rule(activation_reference(named["activation"]))
     evaluation = recipe_type.evaluation if issubclass(recipe_type, WeightTrainingRecipe) else AlwaysActivate
     if issubclass(evaluation, ActivationRule):

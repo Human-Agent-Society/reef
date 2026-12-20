@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from reef.core.reports.base import Report
+from reef.protocol.reports import Report
 
 __all__ = ["TeacherContextReport"]
 

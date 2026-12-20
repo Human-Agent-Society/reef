@@ -23,9 +23,9 @@ from typing import Any, ClassVar, Self
 from reef.core.job_data import Sample, TaskSample, TrajectorySample
 from reef.core.plugins import NoSettings, PluginSettings
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import Report, ReportValidationError, validate_report_payload
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
+from reef.protocol.reports import Report, ReportValidationError, validate_report_payload
 from reef.samples.base import SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit

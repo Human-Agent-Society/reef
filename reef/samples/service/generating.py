@@ -23,7 +23,6 @@ import uuid
 from collections.abc import Mapping
 
 from reef.core.plugins import import_plugin_class
-from reef.core.reports import Report
 from reef.core.work.samples import (
     GENERATE_TASKS_KIND,
     GENERATE_TASKS_KIND_CONTRACT,
@@ -32,6 +31,7 @@ from reef.core.work.samples import (
     TaskWork,
 )
 from reef.execution.jobs import Failed
+from reef.protocol.reports import Report
 from reef.protocol.samples import TaskSample
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (

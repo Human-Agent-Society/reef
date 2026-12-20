@@ -6,7 +6,7 @@ import functools
 from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar
 
-from reef.core.reports.base import JSON_SCHEMA_DIALECT, Report, ReportValidationError
+from reef.protocol.reports import JSON_SCHEMA_DIALECT, Report, ReportValidationError
 
 __all__ = ["AnyComponentReport", "any_component_report", "shared_report_type"]
 

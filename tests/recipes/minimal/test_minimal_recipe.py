@@ -17,8 +17,8 @@ from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 from recipes.minimal import MinimalRecipe, PassedRuns, RunReport
 from reef.cli import main as cli_main
 from reef.core.job_data import TrajectorySample
-from reef.core.reports import ReportValidationError
 from reef.deploy import orchestrator
+from reef.protocol.reports import ReportValidationError
 from reef.train.jobs import DistillJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[3]

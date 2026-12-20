@@ -8,7 +8,7 @@ from reef.control.recipe.channel import stages_from_json, stages_json
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.interface import CallFinished, ProcessTrajectories, StartEvaluation
 from reef.control.recipe.loading import load_recipe
-from reef.control.recipe.procedure import StepRunner
+from reef.control.recipe.runs import StepRunner
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls

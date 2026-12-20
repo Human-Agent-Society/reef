@@ -14,7 +14,7 @@ from reef.core.work.queue import EmptyMessage, QueueContract, WorkItem, WorkKind
 from reef.protocol import base, samples, training
 from reef.protocol.base import JsonValue
 from reef.samples import service
-from reef.storage.coordination import contracts, work_queue
+from reef.storage.coordination import work_queue
 
 
 @dataclass(frozen=True)
@@ -49,9 +49,6 @@ def test_old_imports_share_the_protocol_types_and_readers() -> None:
     assert training_request.request_sets is training.request_sets
     assert messages.EmptyMessage is queue.EmptyMessage
     assert messages.MessageError is base.MessageError
-    assert contracts.QueueContract is queue.QueueContract
-    assert contracts.WorkKind is queue.WorkKind
-    assert contracts.AnyWorkKind is queue.AnyWorkKind
     assert work_queue.NewWork is queue.NewWork
     assert work_queue.WorkItem is queue.WorkItem
     assert work_queue.WorkLogLine is queue.WorkLogLine

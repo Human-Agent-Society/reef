@@ -48,7 +48,7 @@ from reef.control.scenario.live_objects import (
 from reef.control.trainers import builder as trainer_builder
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
-from reef.core.reports import ReportValidationError, ScoredRolloutReport, TeacherContextReport
+from reef.core.reports import ScoredRolloutReport, TeacherContextReport
 from reef.core.snapshot import RootSource
 from reef.deploy.server.startup_recipes import with_harness_components
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
@@ -59,6 +59,7 @@ from reef.harness.sync import HarnessFiles
 from reef.harness.tree import HarnessTree
 from reef.inference.contracts import InferenceHandler
 from reef.inference.http import resolve_proxy_runtime
+from reef.protocol.reports import ReportValidationError
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination

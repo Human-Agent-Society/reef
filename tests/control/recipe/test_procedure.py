@@ -6,6 +6,8 @@ from typing import Any, Self
 import pytest
 from tests.support.procedures import NoRecipe, StateOnly, run_of
 
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.context import Finish, StepRejectedError
 from reef.control.recipe.interface import (
     CallFinished,
     CommandGiven,
@@ -16,9 +18,11 @@ from reef.control.recipe.interface import (
     TimePassed,
     TrainingModeChanged,
 )
-from reef.control.recipe.procedure import Await, Finish, Procedure, RunState, Step, StepRejectedError, StepRunner
+from reef.control.recipe.run_state import RunState
+from reef.control.recipe.runs import StepRunner
 from reef.core.job_data import JobOutcome
 from reef.core.values import JsonValue
+from reef.protocol.recipe import Await, Step
 
 ROLLOUT = Step("evaluate", {"artifact_id": "a0", "task_names": ["add"]})
 PROCESS = Step("process", {"evaluation_id": "e1", "steps": [{"operator": "score"}]})
@@ -26,7 +30,7 @@ TRAIN = Step("train", {"text": "round 1", "sets": [{"name": "round-1"}], "train_
 SCORE = Step("evaluate", {"artifact_id": "a1", "task_names": ["sort"]})
 
 
-class OneRound(Procedure):
+class OneRound(Recipe):
     """Rollouts, processing, training and scoring, once. Its state is the results of the steps that ended."""
 
     @classmethod
@@ -199,7 +203,7 @@ def test_a_step_and_a_run_state_refuse_what_their_definitions_exclude() -> None:
     assert RunState.from_json(run.to_json()) == run and run.call_id == "step-2-1"
 
 
-class Asked(Procedure):
+class Asked(Recipe):
     """Waits for a client at its start and after each step. The command ``go`` takes the step of its arguments, and
     ``end`` finishes. Its state is the number of steps that ended."""
 

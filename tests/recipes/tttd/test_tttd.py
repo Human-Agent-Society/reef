@@ -15,8 +15,8 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import ReportValidationError
 from reef.core.trajectory.atif import trajectory_reward
+from reef.protocol.reports import ReportValidationError
 from reef.samples import NoSamples
 from reef.train import PipelineContext
 from reef.train.jobs import JobsSettings

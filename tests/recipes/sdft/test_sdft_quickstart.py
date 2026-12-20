@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from tests.support.config_helpers import offline_pipeline
 
-from reef.core.reports import ReportValidationError
+from reef.protocol.reports import ReportValidationError
 from reef.testing import OfflinePipeline
 
 REPO_ROOT = Path(__file__).resolve().parents[3]

@@ -8,8 +8,8 @@ the demonstration for the others (``reef.train.jobs.grid``).
 
 from dataclasses import dataclass
 
-from reef.core.reports.base import ReportValidationError
 from reef.core.reports.teacher_context import TeacherContextReport
+from reef.protocol.reports import ReportValidationError
 
 __all__ = ["GridRolloutReport"]
 
