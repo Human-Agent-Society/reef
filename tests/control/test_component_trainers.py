@@ -430,9 +430,9 @@ def test_a_reload_leaves_the_harness_cycle_in_flight_its_instance(
     """A reload rebuilds the scenario at once; the instance a harness cycle evaluates on stays open until the cycle
     ends, and the cycle then looks again on the rebuilt instance instead of failing."""
     dispatcher, _ = dispatchers.open(recipe=held_recipe(HARNESS))
-    scenario = loaded(dispatcher, 1)
     # The test runs each cycle itself; background notifications must not start sibling workers.
     monkeypatch.setattr(dispatcher.local_workers, "start", lambda scenario, component=None: None)
+    scenario = loaded(dispatcher, 1)
     # The training service checked the job, so the cycle that the test holds is the one that submits it.
     wait_for_job_check(scenario, HARNESS)
     held_cycle.blocks = True
@@ -620,10 +620,10 @@ def test_a_sibling_waiting_at_the_cycle_lock_looks_again_after_a_reload_under_it
     away.blocks = away.fails = True
     harness = ComponentJobs(HARNESS, tmp_path / "candidates")
     dispatcher, _ = dispatchers.open(recipe=held_recipe(WEIGHTS), backends={HARNESS: harness})
-    scenario = loaded(dispatcher, 1)
-    # The reload after the failure wakes the workers, and a woken weights worker would fail and reload again under
-    # the rest of the test; the test runs each cycle itself.
+    # Patch before loaded() so background sample notifications cannot start a weights worker early, and so the
+    # reload after failure does not wake another worker; the test runs each cycle itself.
     monkeypatch.setattr(dispatcher.local_workers, "start", lambda scenario, component=None: None)
+    scenario = loaded(dispatcher, 1)
     failures: list[BaseException] = []
 
     def fail() -> None:
