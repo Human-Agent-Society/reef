@@ -463,3 +463,277 @@ def test_a_status_read_leaves_a_finished_step_to_the_worker_which_trains_its_job
         assert read_ready == [False]
     finally:
         dispatcher.close()
+
+
+def test_worker_wait_handles_recipe_host_error_without_dying(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from reef.control.recipe.channel import RecipeHostError
+
+    monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
+    ran = Event()
+    fail_once = [True]
+
+    class _Trainer:
+        trains = True
+
+        def needs_polling(self) -> bool:
+            if fail_once[0]:
+                fail_once[0] = False
+                raise RecipeHostError("recipe process exited")
+            return False
+
+    scenario = SimpleNamespace(name="s", trainer_for=lambda component: _Trainer())
+    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
+
+    def drain_and_signal(sc: str, component: str | None) -> None:
+        ran.set()
+
+    monkeypatch.setattr(workers, "drain", drain_and_signal)
+    try:
+        with caplog.at_level("WARNING", logger="reef.control.workers.training"):
+            workers.start("s", "c")
+            assert ran.wait(timeout=2.0), "worker died when needs_polling raised RecipeHostError"
+        assert "recipe process exited" in caplog.text
+        assert ("s", "c") in workers.workers
+    finally:
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
+
+
+def test_worker_unregisters_itself_on_unexpected_wait_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    first_failed = Event()
+    second_ran = Event()
+    attempts = [0]
+
+    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            first_failed.set()
+            raise RuntimeError("boom in wait")
+        ready.wait(timeout=2.0)
+        ready.clear()
+        with self.lock:
+            worker = self.workers.get((scenario, component))
+            return self.phase != "closed" and worker is not None and worker.ready is ready
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
+    monkeypatch.setattr(workers, "drain", lambda sc, component: second_ran.set())
+    try:
+        workers.start("s", "c")
+        assert first_failed.wait(timeout=2.0)
+        deadline = time.monotonic() + 2.0
+        while ("s", "c") in workers.workers and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ("s", "c") not in workers.workers, "dead worker remained registered"
+        workers.start("s", "c")
+        assert second_ran.wait(timeout=2.0), "start() did not launch a replacement worker"
+    finally:
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
+
+
+def test_exiting_worker_does_not_remove_replacement_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    old_exited = Event()
+    gate = Event()
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
+
+    def wait_once(self: LocalTrainingWorkers, sc: str, component: str | None, ready: Event) -> bool:
+        gate.wait(timeout=2.0)
+        return False
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", wait_once)
+    old_ready = Event()
+    new_ready = Event()
+    replacement = LocalBackendWorker(new_ready, Thread(target=lambda: None))
+    workers.workers[("s", "c")] = replacement
+    gate.set()
+    try:
+        workers.run_worker("s", "c", old_ready)
+        old_exited.set()
+        assert workers.workers.get(("s", "c")) is replacement
+    finally:
+        workers.begin_close()
+
+
+def test_concurrent_start_during_worker_teardown_transfers_wake(monkeypatch: pytest.MonkeyPatch) -> None:
+    recording = Event()
+    release_record = Event()
+    second_ran = Event()
+    attempts = [0]
+
+    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise RuntimeError("boom in wait")
+        ready.wait(timeout=2.0)
+        ready.clear()
+        with self.lock:
+            worker = self.workers.get((scenario, component))
+            return self.phase != "closed" and worker is not None and worker.ready is ready
+
+    errors = TrainingErrors()
+    original_record = errors.record
+
+    def blocking_record(scenario: str, error: str, source: str) -> None:
+        recording.set()
+        assert release_record.wait(timeout=2.0)
+        original_record(scenario, error, source)
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
+    monkeypatch.setattr(errors, "record", blocking_record)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), errors, held=False)
+    monkeypatch.setattr(workers, "drain", lambda sc, component: second_ran.set())
+    try:
+        workers.start("s", "c")
+        assert recording.wait(timeout=2.0)
+        first_worker = workers.workers[("s", "c")]
+        # Concurrent start arrives while the exiting worker records its error.
+        workers.start("s", "c")
+        release_record.set()
+        assert second_ran.wait(timeout=2.0), "concurrent start() wake was lost during teardown"
+        assert workers.workers[("s", "c")] is not first_worker
+        assert workers.pending_wakes == set()
+    finally:
+        release_record.set()
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
+
+
+def test_concurrent_start_during_worker_teardown_does_not_restart_when_stopping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recording = Event()
+    release_record = Event()
+
+    def failing_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        raise RuntimeError("boom in wait")
+
+    errors = TrainingErrors()
+    original_record = errors.record
+
+    def blocking_record(scenario: str, error: str, source: str) -> None:
+        recording.set()
+        assert release_record.wait(timeout=2.0)
+        original_record(scenario, error, source)
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", failing_wait)
+    monkeypatch.setattr(errors, "record", blocking_record)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), errors, held=False)
+    try:
+        workers.start("s", "c")
+        assert recording.wait(timeout=2.0)
+        first_worker = workers.workers[("s", "c")]
+        workers.start("s", "c")
+        workers.stop()
+        release_record.set()
+        first_worker.thread.join(timeout=2.0)
+        assert not first_worker.thread.is_alive()
+        assert ("s", "c") not in workers.workers
+        assert workers.pending_wakes == set()
+    finally:
+        release_record.set()
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
+
+
+def test_concurrent_start_before_error_handler_transfers_wake(monkeypatch: pytest.MonkeyPatch) -> None:
+    in_wait = Event()
+    release_wait = Event()
+    second_ran = Event()
+    attempts = [0]
+
+    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            in_wait.set()
+            assert release_wait.wait(timeout=2.0)
+            raise RuntimeError("boom before except handler")
+        ready.wait(timeout=2.0)
+        ready.clear()
+        with self.lock:
+            worker = self.workers.get((scenario, component))
+            return self.phase != "closed" and worker is not None and worker.ready is ready
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
+    monkeypatch.setattr(workers, "drain", lambda sc, component: second_ran.set())
+    try:
+        workers.start("s", "c")
+        assert in_wait.wait(timeout=2.0)
+        first_worker = workers.workers[("s", "c")]
+        # Wake arrives before wait() raises and before run_worker() enters except.
+        workers.start("s", "c")
+        release_wait.set()
+        assert second_ran.wait(timeout=2.0), "wake arriving before except handler was lost"
+        assert workers.workers[("s", "c")] is not first_worker
+        assert workers.pending_wakes == set()
+    finally:
+        release_wait.set()
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
+
+
+def test_failed_replacement_launch_rolls_back_registration(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    recording = Event()
+    release_record = Event()
+    third_ran = Event()
+    wait_attempts = [0]
+    start_attempts = [0]
+    original_thread_start = Thread.start
+
+    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        wait_attempts[0] += 1
+        if wait_attempts[0] == 1:
+            raise RuntimeError("boom in wait")
+        ready.wait(timeout=2.0)
+        ready.clear()
+        with self.lock:
+            worker = self.workers.get((scenario, component))
+            return self.phase != "closed" and worker is not None and worker.ready is ready
+
+    def flaky_thread_start(self: Thread) -> None:
+        start_attempts[0] += 1
+        if start_attempts[0] == 2:
+            raise RuntimeError("cannot start replacement thread")
+        original_thread_start(self)
+
+    errors = TrainingErrors()
+    original_record = errors.record
+
+    def blocking_record(scenario: str, error: str, source: str) -> None:
+        recording.set()
+        assert release_record.wait(timeout=2.0)
+        original_record(scenario, error, source)
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
+    monkeypatch.setattr(Thread, "start", flaky_thread_start)
+    monkeypatch.setattr(errors, "record", blocking_record)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), errors, held=False)
+    monkeypatch.setattr(workers, "drain", lambda sc, component: third_ran.set())
+    try:
+        with caplog.at_level("ERROR", logger="reef.control.workers.training"):
+            workers.start("s", "c")
+            assert recording.wait(timeout=2.0)
+            first_worker = workers.workers[("s", "c")]
+            workers.start("s", "c")
+            release_record.set()
+            first_worker.thread.join(timeout=2.0)
+        assert ("s", "c") not in workers.workers, "failed replacement remained registered"
+        assert "cannot start replacement thread" in caplog.text
+        assert workers.pending_wakes == set()
+        workers.start("s", "c")
+        assert third_ran.wait(timeout=2.0), "subsequent start() did not retry after failed replacement"
+    finally:
+        release_record.set()
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
