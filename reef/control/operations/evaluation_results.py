@@ -970,14 +970,21 @@ class EvaluationResults:
     ) -> None:
         """Run a queued activation retry after checking that its durable evaluation marker is still pending."""
         scenario = activation_key[0]
+        component_key = (scenario, retry[0].component)
         commit_number = retry[4]
         with self.due_settles_lock:
             tracked = list(self.pending_activation_evaluations.get(activation_key, ()))
-        if commit_number is not None:
-            self.remember_activation_commit(scenario, retry[0], commit_number)
         if not tracked:
+            with self.due_settles_lock:
+                # A retry detached from its durable marker must not override a later activation or operator restore.
+                if retry[3] < self.activated_orders.get(component_key, 0):
+                    return
+            if commit_number is not None:
+                self.remember_activation_commit(scenario, retry[0], commit_number)
             self.activate(scenario, retry[0], tries=retry[1], order=retry[3])
             return
+        if commit_number is not None:
+            self.remember_activation_commit(scenario, retry[0], commit_number)
         validated = False
         try:
             with self.dispatcher.locked_scenario(scenario) as current:
@@ -1008,9 +1015,12 @@ class EvaluationResults:
                 logger.exception("could not validate pending activation %s of %s", retry[0].artifact_id, scenario)
                 component_key = (scenario, retry[0].component)
                 with self.due_settles_lock:
-                    if activation_key not in self.due_activations and retry[3] >= self.activated_orders.get(
+                    # A known-commit retry may legitimately have an older completion order than an older commit that
+                    # activated later; requeue it so the next attempt checks the live active commit.
+                    not_superseded = commit_number is not None or retry[3] >= self.activated_orders.get(
                         component_key, 0
-                    ):
+                    )
+                    if activation_key not in self.due_activations and not_superseded:
                         self.due_activations[activation_key] = (
                             retry[0],
                             retry[1],
@@ -1049,23 +1059,29 @@ class EvaluationResults:
             if not order:
                 self.activation_count += 1
                 order = self.activation_count
-        active_commit = self.current_active_commit(scenario, request.component) if commit_number is not None else None
-        with self.due_settles_lock:
-            if commit_number is not None:
-                # Compare against the current active commit so a rollback lets an intermediate commit activate.
-                superseded_now = active_commit is not None and commit_number < active_commit
-            else:
-                superseded_now = order < self.activated_orders.get(component_key, 0)
-            if superseded_now:
+            if commit_number is None and order < self.activated_orders.get(component_key, 0):
                 self.due_activations.pop(activation_key, None)
-                self.activation_commit_numbers.pop(activation_key, None)
                 superseded_entries = self.pending_activation_evaluations.pop(activation_key, [])
+                superseded_now = True
         if superseded_now:
             for ev_id, fin_at in superseded_entries:
                 self.clear_pending_activation(scenario, ev_id, fin_at)
             return
         try:
-            self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
+            if commit_number is None:
+                self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
+            else:
+                # Check the active commit and activate under the same scenario lock to avoid a concurrent race.
+                with self.dispatcher.locked_scenario(scenario) as current:
+                    active_commit = current.active_commit_number(request.component)
+                    if active_commit is not None and commit_number < active_commit:
+                        with self.due_settles_lock:
+                            self.due_activations.pop(activation_key, None)
+                            self.activation_commit_numbers.pop(activation_key, None)
+                            superseded_entries = self.pending_activation_evaluations.pop(activation_key, [])
+                        superseded_now = True
+                    else:
+                        self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
         except CommitPendingError:
             tries += 1
             if tries < ACTIVATION_ATTEMPTS:
@@ -1106,6 +1122,10 @@ class EvaluationResults:
             for ev_id, fin_at in failed_entries:
                 self.clear_pending_activation(scenario, ev_id, fin_at)
         else:
+            if superseded_now:
+                for ev_id, fin_at in superseded_entries:
+                    self.clear_pending_activation(scenario, ev_id, fin_at)
+                return
             cleared_entries: list[tuple[str, float | None]] = []
             with self.due_settles_lock:
                 # Always advance the fallback order so an older unknown-commit retry cannot replace this activation.

@@ -539,7 +539,20 @@ class Scenario:
         return False
 
     def artifact_commit_number(self, artifact_id: str, component: str | None = None) -> int | None:
-        """Return the earliest commit number that bound ``artifact_id`` for ``component``, or ``None``."""
+        """Return the earliest commit number that bound ``artifact_id`` for ``component``, or ``None``.
+
+        Root artifacts from scenario creation have no commit record and resolve to commit ``0`` so a later
+        ``restore(0)`` record is not mistaken for their creation commit.
+        """
+        creation = self.snapshot_queries.creation_components(self._committer.commit_number)
+        if creation:
+            if component is not None and component in creation:
+                if creation[component] == artifact_id:
+                    return 0
+            elif artifact_id in creation.values():
+                return 0
+        elif self.snapshot_queries.creation_artifact.revision == artifact_id:
+            return 0
         for record in self.store.history():
             ids = record.artifact_ids
             if not ids:

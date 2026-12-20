@@ -366,13 +366,38 @@ def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
         session.append_commit(expected_commit_number=1, commit=c2)
         session.append_commit(expected_commit_number=2, commit=act)
 
-        fake = SimpleNamespace(store=session)
+        fake = SimpleNamespace(
+            store=session,
+            snapshot_queries=SimpleNamespace(
+                creation_components=lambda _c: {"weights": "w0", "harness": "h0"},
+                creation_artifact=SimpleNamespace(revision="w0"),
+            ),
+            _committer=SimpleNamespace(commit_number=4),
+        )
         fake.artifact_commit_number = lambda art, comp=None: Scenario.artifact_commit_number(fake, art, comp)  # type: ignore[arg-type]
+        assert Scenario.artifact_commit_number(fake, "w0", "weights") == 0  # type: ignore[arg-type]
         assert Scenario.artifact_commit_number(fake, "w1", "weights") == 1  # type: ignore[arg-type]
         assert Scenario.artifact_commit_number(fake, "w2", "weights") == 2  # type: ignore[arg-type]
         assert Scenario.artifact_commit_number(fake, "h1", "harness") == 1  # type: ignore[arg-type]
         assert Scenario.active_commit_number(fake, "weights") == 2  # type: ignore[arg-type]
         assert Scenario.active_commit_number(fake, "harness") == 1  # type: ignore[arg-type]
+
+        restore_root = CommitRecord(
+            commit_number=4,
+            snapshot=SnapshotRef("w0", "h0"),
+            checkpoint=False,
+            operation="restore",
+            selection=ArtifactSelection({"weights": "w0", "harness": "h0"}),
+            components={"weights": "w0", "harness": "h0"},
+            high_water_sequence=0,
+            high_water_offset=0,
+            scenario="s",
+            algorithm_state=None,
+        )
+        session.append_commit(expected_commit_number=3, commit=restore_root)
+        # After restore(0), active_commit_number must return 0 (not the restore commit 4).
+        assert Scenario.artifact_commit_number(fake, "w0", "weights") == 0  # type: ignore[arg-type]
+        assert Scenario.active_commit_number(fake, "weights") == 0  # type: ignore[arg-type]
         session.close()
     finally:
         storage.close()
@@ -465,3 +490,113 @@ def test_reconcile_preserves_finish_time_order_for_mixed_known_and_unknown_commi
     assert ("s", "weights", "a2") in results.due_activations
     assert "ev2" in evaluations.pending
     assert "ev0" not in evaluations.pending
+
+
+@pytest.mark.unit
+def test_activate_due_requeues_newer_commit_on_marker_read_failure() -> None:
+    evaluations = FakeEvaluations()
+    scenario = FakeScenario(
+        "s",
+        {("a1", "weights"): 1, ("a2", "weights"): 2},
+        {},
+        evaluations,
+    )
+    dispatcher = FakeDispatcher(scenario)
+    dispatcher.pending_on.add("a2")
+    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+
+    # Commit 2 finishes first (order 1) and waits on CommitPendingError.
+    req2 = _request("a2")
+    evaluations.pending["ev2"] = FakePending("ev2", 100.0, req2)
+    results.remember_pending_activation("s", req2, "ev2", 100.0)
+    results.remember_activation_commit("s", req2, 2)
+    results.activate("s", req2)
+    retry2 = results.due_activations.pop(("s", "weights", "a2"))
+
+    # Commit 1 finishes later (order 2) and activates, advancing activated_orders past order 1.
+    req1 = _request("a1")
+    results.remember_activation_commit("s", req1, 1)
+    results.activate("s", req1)
+    scenario.active_by_component["weights"] = 1
+
+    # Simulate a temporary marker-read failure when validating commit 2's retry.
+    def fail_read() -> list[FakePending]:
+        raise RuntimeError("transient read error")
+
+    evaluations.pending_activations = fail_read  # type: ignore[method-assign]
+    results.activate_due(("s", "weights", "a2"), retry2)
+
+    assert ("s", "weights", "a2") in results.due_activations
+
+
+@pytest.mark.unit
+def test_detached_retry_after_later_promotion_and_restore_is_dropped() -> None:
+    evaluations = FakeEvaluations()
+    scenario = FakeScenario(
+        "s",
+        {("a1", "weights"): 1, ("a2", "weights"): 2},
+        {},
+        evaluations,
+    )
+    dispatcher = FakeDispatcher(scenario)
+    dispatcher.pending_on.add("a2")
+    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+
+    req2 = _request("a2")
+    evaluations.pending["ev2"] = FakePending("ev2", 100.0, req2)
+    results.remember_pending_activation("s", req2, "ev2", 100.0)
+    results.remember_activation_commit("s", req2, 2)
+    results.activate("s", req2)
+    detached_retry = results.due_activations.pop(("s", "weights", "a2"))
+
+    # Later evaluation promotes a2 (advancing activated_orders and clearing tracked markers).
+    evaluations.pending["ev2-later"] = FakePending("ev2-later", 200.0, req2)
+    results.remember_pending_activation("s", req2, "ev2-later", 200.0)
+    results.remember_activation_commit("s", req2, 2)
+    results.activate("s", req2)
+    # Operator restores commit 1 before detached_retry runs.
+    scenario.active_by_component["weights"] = 1
+    before = list(dispatcher.activated)
+
+    results.activate_due(("s", "weights", "a2"), detached_retry)
+
+    assert dispatcher.activated == before
+
+
+@pytest.mark.unit
+def test_activate_checks_active_commit_under_scenario_lock() -> None:
+    evaluations = FakeEvaluations()
+    scenario = FakeScenario(
+        "s",
+        {("a2", "weights"): 2},
+        {"weights": 1},
+        evaluations,
+    )
+    lock_depth = 0
+    observed_depth_on_activate: list[int] = []
+
+    class TrackingDispatcher(FakeDispatcher):
+        """``FakeDispatcher`` subclass recording scenario-lock nesting depth during ``serving.activate``."""
+
+        @contextlib.contextmanager
+        def locked_scenario(self, name: str) -> Iterator[FakeScenario]:
+            nonlocal lock_depth
+            lock_depth += 1
+            try:
+                yield self.scenario
+            finally:
+                lock_depth -= 1
+
+        def _activate(self, scenario: str, artifact_id: str, component: str | None) -> None:
+            observed_depth_on_activate.append(lock_depth)
+            super()._activate(scenario, artifact_id, component)
+
+    dispatcher = TrackingDispatcher(scenario)
+    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+
+    req2 = _request("a2")
+    results.remember_activation_commit("s", req2, 2)
+    results.activate("s", req2)
+
+    assert observed_depth_on_activate == [1]
+    assert lock_depth == 0
