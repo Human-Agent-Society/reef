@@ -6,7 +6,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
-from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, OpenedStream
+from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
+from reef.evaluation.service.artifact_endpoint_server import OpenedStream
 
 
 def _post_json(url: str, payload: dict) -> tuple[int, bytes]:
