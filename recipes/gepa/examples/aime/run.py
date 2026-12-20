@@ -169,7 +169,7 @@ def load_recipe(
     return (
         recipe.name,
         recipe,
-        LiveObjects(runtime=runtime, harness_component=component, harness_facts=component.facts),
+        LiveObjects(runtime=runtime, harness=component),
     )
 
 

@@ -54,13 +54,18 @@ class ComponentJobs(StubTrainingComponent):
     included; a step that raises fails the job. ``reject_next`` ends the next job without a checkpoint, with
     ``selected: False``. ``hold_next`` adds the next checkpoint's snapshot path to ``held_paths``: such a checkpoint
     changes the ``HELD`` part (``changed_parts``), which the test recipe's activation rule does not activate.
-    ``started`` is the text of the last start that ``import_start`` took. A new scenario starts from
+    ``started`` is the text of the last start that ``import_start`` took. Its facts declare ``spec``; by default
+    the ``HARNESS`` component is a tree of text files, and another component declares no part. A new scenario starts from
     ``<component>.txt`` = ``<component> seed``, or from no file when ``seeded`` is False. A subclass blocks or
     fails a step in ``step``.
     """
 
-    def __init__(self, component: str, artifact_dir: Path, *, seeded: bool = True) -> None:
-        super().__init__(artifact_dir, name=component, shares_scenarios=True, artifact_format=None)
+    def __init__(
+        self, component: str, artifact_dir: Path, *, seeded: bool = True, spec: ComponentSpec | None = None
+    ) -> None:
+        if spec is None and component == HARNESS:
+            spec = ComponentSpec(files=TextFileTree())
+        super().__init__(artifact_dir, name=component, shares_scenarios=True, artifact_format=None, spec=spec)
         self.component = component
         self.artifact_dir = artifact_dir
         self.seeded = seeded
@@ -308,25 +313,11 @@ def two_trainer_recipe(
     )
 
 
-def two_trainer_live(
-    backends: Mapping[str, StubTrainingComponent], *, harness_spec: ComponentSpec | None = None
-) -> LiveObjects:
+def two_trainer_live(backends: Mapping[str, StubTrainingComponent]) -> LiveObjects:
     """The live objects of a deployment of the two trainer recipe: ``backends[WEIGHTS]`` as the training component
-    and ``backends[HARNESS]`` as the harness component, each with its facts (``StubFacts``), and a stub runtime
-    that serves the weights. A component that ``backends`` does not name is left out. The harness facts declare
-    ``harness_spec``, by default a tree of text files."""
-    training, harness = backends.get(WEIGHTS), backends.get(HARNESS)
-    return LiveObjects(
-        runtime=StubInferenceRuntime(),
-        training_component=training,
-        training_facts=None if training is None else training.facts,
-        harness_component=harness,
-        harness_facts=(
-            None
-            if harness is None
-            else StubFacts(harness, ComponentSpec(files=TextFileTree()) if harness_spec is None else harness_spec)
-        ),
-    )
+    and ``backends[HARNESS]`` as the harness component, and a stub runtime that serves the weights. A component
+    that ``backends`` does not name is left out."""
+    return LiveObjects(runtime=StubInferenceRuntime(), training=backends.get(WEIGHTS), harness=backends.get(HARNESS))
 
 
 class _RecordingTracker(ExperimentTracker):
@@ -450,18 +441,19 @@ def _dispatcher(
 
     ``backends`` gives the training component of ``WEIGHTS`` and the harness component of ``HARNESS``; each one
     that it leaves out is a ``ComponentJobs``. ``training`` is another way to give the component of ``WEIGHTS``.
-    ``live`` replaces the live objects that ``backends`` and ``harness_spec`` give (``two_trainer_live``). The dispatcher's own training
+    ``harness_spec`` is the component that the facts of the ``HARNESS`` ``ComponentJobs`` declare, by default a tree
+    of text files. ``live`` replaces the live objects that ``backends`` give (``two_trainer_live``). The dispatcher's own training
     worker runs the jobs of both components from the jobs queue. ``components`` are the services that it runs;
     without ``samples``, only the test makes samples (``make_samples``)."""
     repository = _repository(tmp_path) if backend_factory is None else backend_factory
     built = {
         WEIGHTS: ComponentJobs(WEIGHTS, tmp_path / "candidates") if training is None else training,
-        HARNESS: ComponentJobs(HARNESS, tmp_path / "candidates"),
+        HARNESS: ComponentJobs(HARNESS, tmp_path / "candidates", spec=harness_spec),
         **({} if backends is None else backends),
     }
     if recipe is None:
         recipe = two_trainer_recipe(auto_only_components=auto_only_components)
-    live = two_trainer_live(built, harness_spec=harness_spec) if live is None else live
+    live = two_trainer_live(built) if live is None else live
     records = tmp_path / "records" if records_dir is None else records_dir
     storage = data_storage(records)
     dispatcher = Dispatcher(

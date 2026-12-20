@@ -397,7 +397,7 @@ def test_the_default_start_is_a_base_root_that_the_facts_write_without_the_servi
     root = tmp_path / "root"
     root.mkdir()
     default.write(root)
-    TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(root))
+    TrainingArtifactLayout(component).check(DirectoryFiles(root))
     # A trainer's first job starts from the base start, which holds the same file and no manifest.
     start = component.root_start(ScenarioRoot(Artifact.local(root), RootSource("default", inputs=inputs)))
     assert start == component.base_start == str(component.state_dir / "base")
@@ -425,7 +425,7 @@ def test_a_root_of_an_older_reef_that_holds_the_untrained_adapter_starts_from_th
     component, client, objective, tmp_path
 ):
     old_root = empty_artifact(tmp_path)
-    TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(old_root.local_path))
+    TrainingArtifactLayout(component).check(DirectoryFiles(old_root.local_path))
     start = component.root_start(
         ScenarioRoot(old_root, RootSource("default", inputs=component.facts.default_start_inputs))
     )
@@ -478,18 +478,18 @@ def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from
 def test_an_imported_artifact_is_a_manifest_whose_paths_resolve_on_the_service(component, client, tmp_path):
     artifact_dir = tmp_path / "artifact"
     with pytest.raises(ValueError, match=r"holds tinker-checkpoint\.json"):
-        TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(artifact_dir))
+        TrainingArtifactLayout(component).check(DirectoryFiles(artifact_dir))
     UNTRAINED.write(artifact_dir)
-    TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(artifact_dir))
+    TrainingArtifactLayout(component).check(DirectoryFiles(artifact_dir))
     client.missing = {UNTRAINED.state_path}
     with pytest.raises(ValueError, match=f"{UNTRAINED.state_path} does not resolve"):
-        TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(artifact_dir))
+        TrainingArtifactLayout(component).check(DirectoryFiles(artifact_dir))
     TinkerCheckpoint(MODEL, 8, "tinker://r8/state", "tinker://r8/sampler").write(artifact_dir)
     with pytest.raises(ValueError, match=r"no rank 32 LoRA of .*: its rank is 8"):
-        TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(artifact_dir))
+        TrainingArtifactLayout(component).check(DirectoryFiles(artifact_dir))
     (artifact_dir / MANIFEST).write_text(json.dumps({**UNTRAINED.to_dict(), "unknown": 1}))
     with pytest.raises(ValueError, match="is no Tinker checkpoint manifest"):
-        TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(artifact_dir))
+        TrainingArtifactLayout(component).check(DirectoryFiles(artifact_dir))
 
 
 def base_root(directory: Path, inputs: dict[str, str]) -> Artifact:
@@ -504,17 +504,17 @@ def test_a_base_root_of_the_model_rank_and_service_is_admitted_and_samples_the_b
 ):
     base = base_root(tmp_path / "base", {"model": MODEL, "lora_rank": "32"})
     # Admission compares the inputs with the component's default start.
-    TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(base.local_path))
+    TrainingArtifactLayout(component).check(DirectoryFiles(base.local_path))
     for name, inputs, message in (
         ("rank", {"model": MODEL, "lora_rank": "8"}, "lora_rank: '8', not '32'"),
         ("service", {"model": MODEL, "lora_rank": "32", "service": "http://spindle"}, "service: 'http://spindle'"),
     ):
         other = base_root(tmp_path / name, inputs)
         with pytest.raises(ValueError, match=message):
-            TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(other.local_path))
+            TrainingArtifactLayout(component).check(DirectoryFiles(other.local_path))
     UNTRAINED.write(base.local_path)
     with pytest.raises(ValueError, match=r"holds base\.json alone"):
-        TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(base.local_path))
+        TrainingArtifactLayout(component).check(DirectoryFiles(base.local_path))
     (base.local_path / MANIFEST).unlink()
 
     # The runtime samples the base model for it, before and after a trained snapshot.
@@ -540,7 +540,7 @@ def test_a_base_root_of_the_model_rank_and_service_is_admitted_and_samples_the_b
     assert component.start_at(Path(component.base_start)) == FRESH
     # A base root of another model is that model's base start: a new LoRA of that model.
     another = base_root(tmp_path / "another", {"model": "org/other", "lora_rank": "32"})
-    TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(another.local_path))
+    TrainingArtifactLayout(component).check(DirectoryFiles(another.local_path))
     start = component.import_start(another.local_path)
     assert start == component.model_base_start("org/other") != component.base_start
     assert component.start_at(Path(start)) == FreshStart("org/other")
@@ -1024,7 +1024,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
         inference = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL)
         dispatcher = Dispatcher(
             factory,
-            live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),
+            live=LiveObjects(runtime=inference, training=component),
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=memory_coordination(),
@@ -1156,7 +1156,7 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
 
     dispatcher = Dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),
+        live=LiveObjects(runtime=inference, training=component),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),

@@ -29,7 +29,7 @@ def pull_delivery(rules: str | None) -> LiveObjects:
     """The live objects of a pull-delivery deployment that declares a pi harness, which no job trains: a new
     scenario's root holds ``rules.md`` with the text ``rules``, or no file when ``rules`` is ``None``."""
     start = DefaultStart(files={} if rules is None else {"rules.md": rules})
-    return LiveObjects(harness_facts=DeclaredFacts(PI_FACTS.component_spec(), start, name="harness"))
+    return LiveObjects(harness=DeclaredFacts(PI_FACTS.component_spec(), start, name="harness"))
 
 
 def _dispatcher(tmp_path, *, recipe, live: LiveObjects | None = None) -> Dispatcher:

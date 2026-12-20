@@ -603,43 +603,48 @@ class TrainingComponent(ABC):
 
 @dataclass(frozen=True)
 class TrainingArtifactLayout(ArtifactLayout):
-    """The layout of the snapshots of the training backend of ``facts``: an import of the component it trains must
-    meet it.
+    """The layout of the snapshots of a training backend: an import of the component it trains must meet it.
 
-    Values: ``facts`` is the ``TrainingBackendFacts`` of the deployment's training backend. ``remote`` is the
-    component that answers what the facts leave to the backend's service, or None in a process that has none.
+    Values: ``backend`` is the deployment's training backend: the component that answers what its facts leave to
+    the backend's service, or the backend's ``TrainingBackendFacts`` alone in a process that has no such component.
+    ``facts`` are the component's ``facts``, or the facts that ``backend`` is.
 
-    ``check(files)`` runs ``facts.check_artifact(files)``. When that returns names, it gives them to
-    ``remote.check_remote_artifact``; without ``remote`` it raises ``InternalError``, which is no ``ValueError``, so
-    no caller reads it as a refusal of the files. ``resolves_references`` is true exactly when
+    ``check(files)`` runs ``facts.check_artifact(files)``. When that returns names, it gives them to the
+    component's ``check_remote_artifact``; without a component it raises ``InternalError``, which is no
+    ``ValueError``, so no caller reads it as a refusal of the files. ``resolves_references`` is true exactly when
     ``facts.artifact_format`` is not None: the snapshots then hold weight files, which the serving runtimes read
     through ``ArtifactWeightFiles``.
 
     Purpose: ``reef.control.scenario.live_objects.scenario_components`` binds it on the weight component of a weight
-    recipe. In control ``remote`` is the jobs queue's view, which asks the training service. The inference service
-    binds it without ``remote``: it loads artifacts that control admitted and stores no import.
+    recipe. In control the component is the jobs queue's view, which asks the training service. The inference
+    service binds the facts alone: it loads artifacts that control admitted and stores no import.
     """
 
-    facts: TrainingBackendFacts
-    remote: TrainingComponent | None = None
+    backend: TrainingComponent | TrainingBackendFacts
 
     def __post_init__(self) -> None:
-        if not isinstance(self.facts, TrainingBackendFacts):
-            raise TypeError(f"facts must be TrainingBackendFacts, got {type(self.facts).__name__}")
-        self.facts.check_data()
-        if self.remote is not None and not isinstance(self.remote, TrainingComponent):
-            raise TypeError(f"remote must be a TrainingComponent or None, got {type(self.remote).__name__}")
+        if isinstance(self.backend, TrainingBackendFacts):
+            self.backend.check_data()
+        elif not isinstance(self.backend, TrainingComponent):
+            raise TypeError(
+                f"backend must be a TrainingComponent or TrainingBackendFacts, got {type(self.backend).__name__}"
+            )
+
+    @property
+    def facts(self) -> TrainingBackendFacts:
+        """The facts of the training backend."""
+        return self.backend.facts if isinstance(self.backend, TrainingComponent) else self.backend
 
     def check(self, files: ArtifactFiles) -> None:
         names = self.facts.check_artifact(files)
         if names is None:
             return
-        if self.remote is None:
+        if not isinstance(self.backend, TrainingComponent):
             raise InternalError(
                 f"this process has no way to the {self.facts.name} training service, so it checks no imported "
                 "artifact; the control service checks an import"
             )
-        self.remote.check_remote_artifact(names)
+        self.backend.check_remote_artifact(names)
 
     @property
     def resolves_references(self) -> bool:

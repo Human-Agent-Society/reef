@@ -230,7 +230,7 @@ def test_status_reports_the_adapter_residency_that_the_runtime_of_the_weights_re
 
     assert serving_status(resident, tmp_path) == {"adapters": residency}
     # A deployment that also evolves a harness reports the residency of its weights the same way.
-    with_harness = replace(resident, harness_facts=DeclaredFacts(name="harness"))
+    with_harness = replace(resident, harness=DeclaredFacts(name="harness"))
     assert serving_status(with_harness, tmp_path) == {"adapters": residency}
     # A runtime that reports no residency, and a deployment that trains no weights, add nothing.
     assert serving_status(live_objects(), tmp_path) == {}

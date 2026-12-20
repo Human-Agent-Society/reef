@@ -1117,7 +1117,7 @@ def training_live(component: TrainingComponent | None = None) -> LiveObjects:
     """The live objects that ``training_recipe`` runs on: a proxy runtime and ``component``, a stub by default."""
     runtime = InferenceProxyRuntime(model_path="Qwen/Qwen3-8B", base_url="http://127.0.0.1:8000")
     training_component = StubTrainingComponent() if component is None else component
-    return LiveObjects(runtime=runtime, training_component=training_component, training_facts=training_component.facts)
+    return LiveObjects(runtime=runtime, training=training_component)
 
 
 def test_the_recipe_binds_the_objective_and_its_stages() -> None:

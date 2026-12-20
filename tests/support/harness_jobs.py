@@ -236,9 +236,7 @@ def with_harness_component(
             recipe.publication_policy() or POLICY_CLASSES[recipe.evaluation_settings.policy],
         )
     )
-    return replace(
-        live, harness_component=component, harness_facts=component.facts, harness_models=harness_models_of_live
-    )
+    return replace(live, harness=component, harness_models=harness_models_of_live)
 
 
 def rebuilt_recipe(
@@ -274,7 +272,7 @@ def rebuilt_recipe(
             policy_class=changed.publication_policy() or POLICY_CLASSES[changed.evaluation_settings.policy],
         )
     )
-    return changed, replace(live, harness_component=rebuilt, harness_facts=rebuilt.facts, harness_models=models)
+    return changed, replace(live, harness=rebuilt, harness_models=models)
 
 
 def configured_live(

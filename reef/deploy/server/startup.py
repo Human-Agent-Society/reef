@@ -138,7 +138,7 @@ def connect_weight_objects(
         if component is not None:
             component.close()
         raise
-    return LiveObjects(runtime=runtime, training_component=component, training_facts=facts)
+    return LiveObjects(runtime=runtime, training=facts if component is None else component)
 
 
 def _upstream_runtime(settings: ServiceSettings) -> InferenceRuntime | None:
@@ -338,7 +338,7 @@ def with_harness_components(
         else None
     )
     return replace(
-        live, harness_component=built, harness_facts=HarnessFacts.from_settings(harness), harness_models=models
+        live, harness=built if built is not None else HarnessFacts.from_settings(harness), harness_models=models
     )
 
 

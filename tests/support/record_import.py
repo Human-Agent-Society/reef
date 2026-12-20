@@ -81,8 +81,7 @@ def dispatcher_for(tmp_path, recipe, live=None):
         component = RecordingComponent(recipe.batches)
         live = replace(
             LiveObjects(runtime=StubInferenceRuntime()) if live is None else live,
-            training_component=component,
-            training_facts=component.facts,
+            training=component,
         )
     return Dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),

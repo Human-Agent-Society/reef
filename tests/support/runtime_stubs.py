@@ -55,7 +55,8 @@ class StubTrainingComponent(TrainingComponent):
     :meth:`import_start`. Like the Tinker component, it runs task jobs that carry a ``rollout`` object.
 
     Its ``facts`` are a ``StubFacts`` of the component, made in the constructor from these arguments:
-    ``shares_scenarios``, ``artifact_format`` (full weights by default) and ``job_defaults`` are the facts' members.
+    ``shares_scenarios``, ``artifact_format`` (full weights by default) and ``job_defaults`` are the facts' members,
+    and ``spec`` is the component that the facts declare (``StubFacts.component_spec``).
     ``algorithm_backend`` is the key of the algorithm classes that its facts state: ``slime`` by default.
     ``builtin_algorithms`` are the built-in names that its facts state: the names of Slime's ``BUILTIN_ALGORITHMS``
     by default, or None for a backend that checks each job's objective only when it admits the job.
@@ -71,6 +72,7 @@ class StubTrainingComponent(TrainingComponent):
         job_defaults: Mapping[str, Any] | None = None,
         algorithm_backend: str | None = "slime",
         builtin_algorithms: frozenset[str] | None = frozenset(SLIME_ALGORITHMS),
+        spec: ComponentSpec | None = None,
     ) -> None:
         self.checkpoint_root = checkpoint_root
         self.backend_name = name
@@ -85,7 +87,7 @@ class StubTrainingComponent(TrainingComponent):
         self.imported: list[Path] = []
         self.statuses: dict[str, JobStatus] = {}
         self.closed = False
-        super().__init__(StubFacts(self))
+        super().__init__(StubFacts(self, spec))
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         if not isinstance(parameters.get("rollout"), Mapping):
@@ -300,9 +302,8 @@ class StubFacts(TrainingBackendFacts):
     ``component.stub_default_start()``, ``check_root_start`` raises exactly when ``component.root_start`` raises,
     and ``check_import_start`` exactly when ``component.import_start`` raises. ``component_spec()`` is ``spec``.
 
-    The component makes one as its ``facts``. A test gives ``component.facts`` to ``LiveObjects.training_facts``
-    beside the component, as a deployment's assembly gives the facts of the backend's configuration, or makes
-    another value with a ``spec``.
+    The component makes one as its ``facts``. A test gives the component to ``LiveObjects.training``, or another
+    value alone, as the facts of a process that runs no training service.
     """
 
     def __init__(self, component: StubTrainingComponent, spec: ComponentSpec | None = None) -> None:
@@ -345,7 +346,7 @@ class StubFacts(TrainingBackendFacts):
 class DeclaredFacts(TrainingBackendFacts):
     """The facts of a backend that runs no job and declares one component, ``spec``.
 
-    A test gives the value to ``LiveObjects.training_facts`` or ``LiveObjects.harness_facts``, so that the
+    A test gives the value to ``LiveObjects.training`` or ``LiveObjects.harness``, so that the
     deployment declares the component (``reef.control.scenario.live_objects.scenario_components``) and the
     scenario's recipe trains nothing. The default start is ``start``; every root and import passes the checks.
     """
@@ -386,13 +387,13 @@ class DeclaredFacts(TrainingBackendFacts):
 def served_weights_live(runtime: InferenceRuntime, **live: Any) -> LiveObjects:
     """The live objects of a test deployment whose runtime serves a ``weights`` component that no job trains:
     ``runtime`` and ``DeclaredFacts`` as the facts of the training backend, with the other fields ``live``."""
-    return LiveObjects(runtime=runtime, training_facts=DeclaredFacts(), **live)
+    return LiveObjects(runtime=runtime, training=DeclaredFacts(), **live)
 
 
 def served_harness_live(adapter: str = "pi", **live: Any) -> LiveObjects:
     """The live objects of a test deployment that declares a ``harness`` component of ``adapter`` that no job
     trains: the harness facts of the adapter, with the other fields ``live``."""
-    return LiveObjects(harness_facts=HarnessFacts(get_adapter(adapter)), **live)
+    return LiveObjects(harness=HarnessFacts(get_adapter(adapter)), **live)
 
 
 def live_objects(
@@ -401,14 +402,11 @@ def live_objects(
     *,
     data_store: DataStore | None = None,
 ) -> LiveObjects:
-    """The live objects of a test deployment that trains weights: the training component ``component``, its facts
-    when it is a stub (``StubFacts``), and the inference runtime ``runtime``; stubs fill what is missing.
-    ``data_store`` is the deployment's data store."""
-    training_component = StubTrainingComponent() if component is None else component
+    """The live objects of a test deployment that trains weights: the training component ``component`` and the
+    inference runtime ``runtime``; stubs fill what is missing. ``data_store`` is the deployment's data store."""
     return LiveObjects(
         runtime=StubInferenceRuntime() if runtime is None else runtime,
-        training_component=training_component,
-        training_facts=(training_component.facts if isinstance(training_component, StubTrainingComponent) else None),
+        training=StubTrainingComponent() if component is None else component,
         data_store=data_store,
     )
 
@@ -416,7 +414,7 @@ def live_objects(
 def harness_live_objects(component: StubTrainingComponent, *, data_store: DataStore | None = None) -> LiveObjects:
     """The live objects of a test deployment that evolves a harness: ``component`` as the harness training
     component, and its facts (``StubFacts``). The deployment has no runtime."""
-    return LiveObjects(harness_component=component, harness_facts=component.facts, data_store=data_store)
+    return LiveObjects(harness=component, data_store=data_store)
 
 
 def job_sized_stages(

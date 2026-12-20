@@ -74,15 +74,15 @@ class LiveObjects:
     Values:
 
     - ``runtime`` is the serving runtime, or ``None`` for a process with none.
-    - ``training_facts`` are the facts of the deployment's training backend, as its configuration states them
-      (``reef.train.component.training_backend_facts``), or ``None`` when the deployment trains no weights.
-    - ``harness_facts`` are the facts of the deployment's ``harness`` section (``HarnessFacts``), or ``None`` when
-      the deployment evolves no harness.
-    - ``training_component`` and ``harness_component`` are the components of those two backends, or ``None``. In
-      the value that the service assembly builds, a component is the one that runs the jobs, and only a process
-      that runs the training service has it. In the value that the dispatcher gives the scenarios, a component is
-      the jobs queue's view of the backend (``reef.train.service.worker.JobQueueComponent``), which every process that
-      holds the facts has.
+    - ``training`` is the deployment's training backend as this process holds it, or ``None`` when the deployment
+      trains no weights. It is the ``TrainingComponent`` that runs the backend's jobs, or the backend's
+      ``TrainingBackendFacts`` alone, as its configuration states them
+      (``reef.train.component.training_backend_facts``). In the value that the service assembly builds, only a
+      process that runs the training service holds the component. In the value that the dispatcher gives the
+      scenarios, the component is the jobs queue's view of the backend
+      (``reef.train.service.worker.JobQueueComponent``), which every process that holds the facts has.
+    - ``harness`` is the backend of the deployment's ``harness`` section in the same way: its component, its facts
+      alone (``HarnessFacts``), or ``None`` when the deployment evolves no harness.
     - ``data_store`` keeps the data directory of each training job, or is ``None`` for no store.
     - ``served_endpoint`` is where this Reef answers inference itself, or ``None`` when a harness run calls the
       runtime's own endpoint.
@@ -101,10 +101,10 @@ class LiveObjects:
       samples of a class that calls no model themselves, and send only the sets of a class that calls one
       (``reef.samples.Samples.model_call_concurrency``).
 
-    A value with a component has the facts of the same backend: the two have the same name. The facts write the
-    default start of a new scenario and check a root and an import (``default_start``, ``check_root_start``,
-    ``scenario_components``). The two components, when both are set, have different names: a job names its
-    component by that name.
+    The facts of a backend are ``training_facts`` and ``harness_facts``: a component's own ``facts``, or the facts
+    that the field holds. They write the default start of a new scenario and check a root and an import
+    (``default_start``, ``check_root_start``, ``scenario_components``). The two components, when both are set, have
+    different names: a job names its component by that name.
 
     Purpose: the service assembly builds one value for each process (``reef.deploy.server.startup``). The dispatcher
     gets it, runs the jobs of its components when the process is a training service, and gives the scenario factory
@@ -113,10 +113,8 @@ class LiveObjects:
     """
 
     runtime: InferenceRuntime | None = None
-    training_component: TrainingComponent | None = None
-    training_facts: TrainingBackendFacts | None = None
-    harness_component: TrainingComponent | None = None
-    harness_facts: TrainingBackendFacts | None = None
+    training: TrainingComponent | TrainingBackendFacts | None = None
+    harness: TrainingComponent | TrainingBackendFacts | None = None
     data_store: DataStore | None = None
     served_endpoint: ServedEndpoint | None = None
     harness_models: HarnessModels | None = None
@@ -129,24 +127,12 @@ class LiveObjects:
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):
             raise TypeError(f"runtime must be an InferenceRuntime, got {type(self.runtime).__name__}")
-        for name, component, facts in (
-            ("training", self.training_component, self.training_facts),
-            ("harness", self.harness_component, self.harness_facts),
-        ):
-            if component is not None and not isinstance(component, TrainingComponent):
-                raise TypeError(f"{name}_component must be a TrainingComponent, got {type(component).__name__}")
-            if facts is not None and not isinstance(facts, TrainingBackendFacts):
-                raise TypeError(f"{name}_facts must be TrainingBackendFacts, got {type(facts).__name__}")
-            if facts is not None:
-                facts.check_data()
-            if component is None:
-                continue
-            if facts is None:
-                raise ValueError(f"a process that holds the {name} component holds the facts of its backend too")
-            if component.facts.name != facts.name:
-                raise ValueError(
-                    f"the {name} component {component.facts.name!r} and the facts of the backend {facts.name!r} are of "
-                    "two backends"
+        for name, backend in (("training", self.training), ("harness", self.harness)):
+            if isinstance(backend, TrainingBackendFacts):
+                backend.check_data()
+            elif backend is not None and not isinstance(backend, TrainingComponent):
+                raise TypeError(
+                    f"{name} must be a TrainingComponent or TrainingBackendFacts, got {type(backend).__name__}"
                 )
         if self.data_store is not None and not isinstance(self.data_store, DataStore):
             raise TypeError(f"data_store must be a DataStore, got {type(self.data_store).__name__}")
@@ -162,6 +148,26 @@ class LiveObjects:
             and self.training_component.facts.name == self.harness_component.facts.name
         ):
             raise ValueError(f"two job components are named {self.training_component.facts.name!r}")
+
+    @property
+    def training_component(self) -> TrainingComponent | None:
+        """The training component when ``training`` is one, else ``None``."""
+        return self.training if isinstance(self.training, TrainingComponent) else None
+
+    @property
+    def training_facts(self) -> TrainingBackendFacts | None:
+        """The facts of the training backend: the component's ``facts``, the facts of ``training``, or ``None``."""
+        return self.training.facts if isinstance(self.training, TrainingComponent) else self.training
+
+    @property
+    def harness_component(self) -> TrainingComponent | None:
+        """The harness component when ``harness`` is one, else ``None``."""
+        return self.harness if isinstance(self.harness, TrainingComponent) else None
+
+    @property
+    def harness_facts(self) -> TrainingBackendFacts | None:
+        """The facts of the harness backend: the component's ``facts``, the facts of ``harness``, or ``None``."""
+        return self.harness.facts if isinstance(self.harness, TrainingComponent) else self.harness
 
     def job_components(self) -> tuple[TrainingComponent, ...]:
         """The components of the value, each under its own name (``facts.name``): the training component, then the harness
@@ -418,12 +424,12 @@ def scenario_components(live: LiveObjects) -> ScenarioComponents:
     when ``live`` holds the facts of a training backend and no runtime.
     """
     specs: dict[str, ComponentSpec] = {}
-    if live.training_facts is not None:
+    if live.training is not None:
         if live.runtime is None:
             raise RecipeConfigError("weight training requires an independent inference runtime")
-        layout = TrainingArtifactLayout(live.training_facts, live.training_component)
+        layout = TrainingArtifactLayout(live.training)
         specs[WEIGHTS_COMPONENT] = replace(
-            live.training_facts.component_spec(), kind=live.runtime.served_weight_kind, layout=layout
+            layout.facts.component_spec(), kind=live.runtime.served_weight_kind, layout=layout
         )
     if live.harness_facts is not None:
         specs[HARNESS_COMPONENT] = live.harness_facts.component_spec()

@@ -749,7 +749,7 @@ def test_persistence_failure_has_no_receipt_and_releases_the_attempt(
 def test_routing_refuses_a_deployment_that_trains(tmp_path: Path) -> None:
     dispatcher = Dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=LiveObjects(training_facts=DeclaredFacts(name="weights")),
+        live=LiveObjects(training=DeclaredFacts(name="weights")),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),

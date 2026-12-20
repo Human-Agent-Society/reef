@@ -3882,7 +3882,7 @@ def test_a_runtime_that_serves_only_its_current_artifact_or_a_scenario_with_a_ha
             dispatcher_for(
                 tmp_path / "harness",
                 Recipe(),
-                live=served_weights_live(ArtifactRuntime(), harness_facts=HarnessFacts(get_adapter("pi"))),
+                live=served_weights_live(ArtifactRuntime(), harness=HarnessFacts(get_adapter("pi"))),
             ),
             tmp_path / "harness",
             "artifacts hold no harness",

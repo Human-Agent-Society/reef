@@ -861,9 +861,7 @@ def test_the_served_binding_targets_the_scenario_evaluation_route() -> None:
     assert served.served("org/project").base_url == "http://127.0.0.1:8900/reef/scenarios/org%2Fproject/evaluation"
     assert served.served().base_url == "http://upstream.test"
     # The harness service reads the same model for the layer that a client installs.
-    with_models = dataclasses.replace(
-        live, harness_facts=HarnessFacts(get_adapter("pi")), harness_models=models_of(live)
-    )
+    with_models = dataclasses.replace(live, harness=HarnessFacts(get_adapter("pi")), harness_models=models_of(live))
     assert harness_served_model(with_models, "agent", "harness") == models_of(live).served("agent")
     # A component of a composite names itself, so its candidate's calls leave its own served hooks out.
     component = models_of(

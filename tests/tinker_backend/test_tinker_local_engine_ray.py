@@ -300,7 +300,7 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     try:
         dispatcher = Dispatcher(
             repository,
-            live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),
+            live=LiveObjects(runtime=inference, training=component),
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             # A file, as a deployment keeps it: a restarted control plane reads what the engines serve.

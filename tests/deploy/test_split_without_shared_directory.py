@@ -196,7 +196,7 @@ def split(
     }
     control = Dispatcher(
         git_backends(tmp_path / "control"),
-        live=replace(live, training_component=None, harness_component=None, data_store=storage.data),
+        live=replace(live, training=live.training_facts, harness=live.harness_facts, data_store=storage.data),
         local_artifact_dir=tmp_path / "control" / "staged",
         scenario_storage=storage,
         record_storage=storage.inner,
@@ -209,7 +209,9 @@ def split(
         service_storage = data_storage(tmp_path / "records")
         apart[name] = Dispatcher(
             git_backends(tmp_path / name),
-            live=replace(live, training_component=None, harness_component=None, data_store=service_storage.data),
+            live=replace(
+                live, training=live.training_facts, harness=live.harness_facts, data_store=service_storage.data
+            ),
             local_artifact_dir=tmp_path / name / "staged",
             scenario_storage=service_storage,
             record_storage=service_storage.inner,
@@ -287,7 +289,7 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
     tmp_path: Path, real_lfs: None, samples_apart: bool
 ) -> None:
     component = SentinelWeights(tmp_path / "training" / "checkpoints")
-    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=component.facts)
+    live = LiveObjects(runtime=StubInferenceRuntime(), training=component.facts)
     # The inference service of this process is the reader of the weights; control's own steps are checked before
     # anything serves, with the services that load weights left out.
     with split(
@@ -344,9 +346,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
     component = SentinelWeights(tmp_path / "training" / "checkpoints")
     # The facts of the training backend declare the weights that ``check`` admits.
     check = SentinelCheck()
-    live = LiveObjects(
-        runtime=StubInferenceRuntime(), training_facts=StubFacts(component, ComponentSpec(validator=check))
-    )
+    live = LiveObjects(runtime=StubInferenceRuntime(), training=StubFacts(component, ComponentSpec(validator=check)))
     recipe = TestPolicyRecipe(max_artifact_lag=4)
     control_directory = tmp_path / "control"
     done: list[str] = []
@@ -587,7 +587,7 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
     runtime = StubInferenceRuntime()
     # The stub answers each call from the artifact that the call names, so it serves an artifact beside the active.
     runtime.answers_each_artifact = True
-    live = replace(control_live, runtime=runtime, training_facts=weights.facts)
+    live = replace(control_live, runtime=runtime, training=weights.facts)
     control_directory = tmp_path / "control"
     done: list[str] = []
 
