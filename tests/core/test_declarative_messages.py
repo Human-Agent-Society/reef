@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import itertools
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 
-from reef.core.messages import DeclarativeMessage, MessageError, message_field, message_field_specs
+from reef.core.messages import (
+    MESSAGE_FIELD_METADATA,
+    DeclarativeMessage,
+    MessageError,
+    MessageFieldSpec,
+    message_field,
+    message_field_specs,
+)
 from reef.core.work.data import DataSyncRequest, ItemCount
 
 
@@ -108,6 +116,100 @@ def test_declarative_message_validation_and_specs() -> None:
         message_field("x", kind="unknown")
     with pytest.raises(ValueError, match="both default and default_factory"):
         message_field("x", kind="object", default={}, default_factory=dict)
+    with pytest.raises(TypeError, match="default_factory must be callable"):
+        message_field("x", kind="text", default_factory=None)
+
+    with pytest.raises(MessageError) as exc_info:
+        SampleDeclarative(name="ok", config=None)  # type: ignore[arg-type]
+    assert exc_info.value.key == "config"
+
+
+@pytest.mark.unit
+def test_message_field_spec_invariants_checked_at_construction() -> None:
+    with pytest.raises(ValueError, match="non-empty string"):
+        MessageFieldSpec(attr="x", json_key="", kind="text")
+    with pytest.raises(ValueError, match="kind must be one of"):
+        MessageFieldSpec(attr="x", json_key="x", kind="unknown")
+    with pytest.raises(ValueError, match="minimum must be an integer"):
+        MessageFieldSpec(attr="x", json_key="x", kind="int", minimum=True)
+    with pytest.raises(ValueError, match="minimum applies only"):
+        MessageFieldSpec(attr="x", json_key="x", kind="text", minimum=1)
+    with pytest.raises(ValueError, match="default_mode must be one of"):
+        MessageFieldSpec(attr="x", json_key="x", kind="text", default_mode="other")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="omit_none applies only"):
+        MessageFieldSpec(attr="x", json_key="x", kind="text", omit_none=True)
+    with pytest.raises(ValueError, match="omit_default requires a default or default_factory"):
+        MessageFieldSpec(attr="x", json_key="x", kind="text", omit_default=True)
+    with pytest.raises(ValueError, match="default must be None unless default_mode is 'value'"):
+        MessageFieldSpec(attr="x", json_key="x", kind="text", default_mode="none", default="a")
+    with pytest.raises(ValueError, match="default must be None unless default_mode is 'value'"):
+        MessageFieldSpec(attr="x", json_key="x", kind="object", default_mode="factory", default={})
+    with pytest.raises(ValueError, match="invalid default"):
+        MessageFieldSpec(attr="x", json_key="x", kind="text", default_mode="value", default="")
+    with pytest.raises(ValueError, match="invalid default"):
+        MessageFieldSpec(attr="x", json_key="x", kind="int", minimum=2, default_mode="value", default=1)
+    with pytest.raises(ValueError, match="has no static default value"):
+        MessageFieldSpec(attr="x", json_key="x", kind="text").default_value()
+    with pytest.raises(ValueError, match="has no static default value"):
+        MessageFieldSpec(attr="x", json_key="x", kind="object", default_mode="factory").default_value()
+
+    @dataclass(frozen=True)
+    class MismatchedFactory(DeclarativeMessage):
+        config: dict[str, Any] = field(
+            metadata={
+                MESSAGE_FIELD_METADATA: MessageFieldSpec(
+                    attr="", json_key="config", kind="object", default_mode="factory"
+                )
+            }
+        )
+
+    with pytest.raises(ValueError, match="without a dataclass factory"):
+        message_field_specs(MismatchedFactory)
+
+
+@pytest.mark.unit
+def test_declared_defaults_apply_only_for_missing_keys() -> None:
+    def default_labels() -> dict[str, str]:
+        return {"env": "test"}
+
+    @dataclass(frozen=True)
+    class DefaultsMessage(DeclarativeMessage):
+        role: str = message_field("role", kind="text", default="team", omit_default=True)
+        limit: int | None = message_field("limit", kind="optional_int", minimum=0, default=10)
+        labels: dict[str, str] = message_field(  # noqa: RUF009
+            "labels", kind="text_map", default_factory=default_labels
+        )
+        config: dict[str, Any] = message_field("config", kind="object", default_factory=dict)  # noqa: RUF009
+
+    defaulted = DefaultsMessage.from_json({})
+    assert defaulted.role == "team"
+    assert defaulted.limit == 10
+    assert defaulted.labels == {"env": "test"}
+    assert defaulted.config == {}
+    assert DefaultsMessage.from_json(defaulted.to_json()) == defaulted
+
+    explicit_null_optional = DefaultsMessage.from_json({"limit": None})
+    assert explicit_null_optional.limit is None
+
+    for key in ("role", "labels", "config"):
+        with pytest.raises(MessageError) as exc_info:
+            DefaultsMessage.from_json({key: None})
+        assert exc_info.value.key == key
+
+
+@pytest.mark.unit
+def test_default_factory_runs_per_decoded_instance() -> None:
+    counter = itertools.count(1)
+
+    @dataclass(frozen=True)
+    class SequenceMessage(DeclarativeMessage):
+        seq: int = message_field("seq", kind="int", minimum=1, default_factory=lambda: next(counter))
+
+    assert SequenceMessage().seq == 1
+    assert SequenceMessage.from_json({}).seq == 2
+    assert SequenceMessage.from_json({}).seq == 3
+    assert SequenceMessage.from_json({"seq": 99}).seq == 99
+    assert SequenceMessage.from_json({}).seq == 4
 
 
 @pytest.mark.unit
