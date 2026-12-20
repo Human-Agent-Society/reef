@@ -64,7 +64,7 @@ from reef.samples.generated_tasks.generation import (
 )
 from reef.samples.generated_tasks.generator import TaskGenerator
 from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
-from reef.samples.generated_tasks.stage_rounds import GeneratedTaskStageRoundsMixin
+from reef.samples.generated_tasks.stage_rounds import GeneratedTaskStageRounds, GeneratedTaskStageRoundsHost
 from reef.samples.generated_tasks.training import (
     TASK_STORE_NAME,
     TaskItem,
@@ -214,7 +214,7 @@ class GeneratedTaskSamples(ReportSamples):
         )
 
 
-class GeneratedTaskStage(GeneratedTaskStageRoundsMixin, ReportStage):
+class GeneratedTaskStage(ReportStage, GeneratedTaskStageRoundsHost):
     """The stage of ``GeneratedTaskSamples``: the source sessions, the pace of the rounds, and the source of their tasks.
 
     ``GenerationRunner`` owns generation execution, publication and result delivery. The stage runs no job: it keeps
@@ -382,6 +382,32 @@ class GeneratedTaskStage(GeneratedTaskStageRoundsMixin, ReportStage):
         #: The job ends that came while the stage could not read its store, in order; ``advance`` ends them once it
         #: reads again.
         self.waiting_job_ends: list[JobOutcome] = []
+        self.round_runner = GeneratedTaskStageRounds(self)
+
+    def releasable_record_ids(self) -> frozenset[str]:
+        return self.round_runner.releasable_record_ids(super().releasable_record_ids())
+
+    def background_jobs_running(self) -> bool:
+        """Return True while a round runs: its end can start the next round without a new record."""
+        return self.round_runner.background_jobs_running(super().background_jobs_running())
+
+    def next_due(self) -> float | None:
+        return self.round_runner.next_due()
+
+    def made_samples(self) -> tuple[tuple[str, TaskSample], ...]:
+        return self.round_runner.made_samples()
+
+    def close(self) -> None:
+        self.round_runner.close()
+
+    def operational_metrics(self) -> Mapping[str, float | int]:
+        return self.round_runner.operational_metrics(super().operational_metrics())
+
+    def status(self) -> Mapping[str, Any]:
+        return self.round_runner.status(super().status())
+
+    def job_ended(self, outcome: JobOutcome) -> None:
+        self.round_runner.job_ended(outcome)
 
     def start(self) -> bool:
         """Read what the stage needs from its task store, as at a process start: the next generation, the complete
@@ -560,13 +586,13 @@ class GeneratedTaskStage(GeneratedTaskStageRoundsMixin, ReportStage):
         """The step of ``advance`` once the stage started."""
         waiting, self.waiting_job_ends = self.waiting_job_ends, []
         for outcome in waiting:
-            self.end_job(outcome)
+            self.round_runner.end_job(outcome)
         if self.deliver_at_first_advance:
             self.deliver_at_first_advance = False
-            self.deliver_later()
+            self.round_runner.deliver_later()
         if self.last_round_ended_at is None:
             self.last_round_ended_at = now
-        for result in self.finished_rounds():
+        for result in self.round_runner.finished_rounds():
             finished = self.running_round
             self.running_round = None
             self.last_round_ended_at = now
@@ -584,7 +610,7 @@ class GeneratedTaskStage(GeneratedTaskStageRoundsMixin, ReportStage):
         if not self.round_due(now):
             return
         if self.completed_rounds >= self.rounds:
-            self.stop_rounds()
+            self.round_runner.stop_rounds()
             return
         incomplete = (
             newest_incomplete_generation(self.task_store)
@@ -597,8 +623,8 @@ class GeneratedTaskStage(GeneratedTaskStageRoundsMixin, ReportStage):
             record_ids = frozenset(incomplete.source_record_ids)
             sources = tuple(source for source in self.waiting_sources if source.report.agent_record_id in record_ids)
         generation_round = TaskGenerationRound(sources=sources, incomplete_generation=incomplete)
-        if not self.start_round(generation_round):
-            self.stop_rounds()
+        if not self.round_runner.start_round(generation_round):
+            self.round_runner.stop_rounds()
             return
         self.waiting_sources = [source for source in self.waiting_sources if source not in sources]
         self.running_round = generation_round

@@ -269,7 +269,7 @@ def unfinished(p: TrainingPipeline) -> int:
     """The train tasks without a result."""
     stage = p.stage
     assert isinstance(stage, GeneratedTaskStage)
-    return stage.unfinished_task_count()
+    return stage.round_runner.unfinished_task_count()
 
 
 def generation_numbers(worker: InlineGenerations | DeferredGenerations) -> list[int]:
