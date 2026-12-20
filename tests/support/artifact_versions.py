@@ -10,8 +10,8 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
-from reef.core import AgentRecord
 from reef.observability import ExperimentTracker, NullExperimentLogger
+from reef.protocol.records import AgentRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

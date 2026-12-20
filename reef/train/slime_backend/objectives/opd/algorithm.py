@@ -28,7 +28,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.job_data import JobData, trajectories
+from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings
 

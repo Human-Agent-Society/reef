@@ -13,10 +13,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Self
 
-from reef.core import RequestType
 from reef.core.config import config_option
-from reef.core.job_data import JobData
 from reef.core.training_request import request_parameter
+from reef.protocol.records import RequestType
+from reef.protocol.training.job_data import JobData
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.train.jobs.base import JobsSettings

@@ -42,14 +42,14 @@ from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, RequestType
-from reef.core.job_data import JobOutcome, TaskSample
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.core.values import deep_merge
 from reef.inference.http import InferenceProxyRuntime
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobOutcome, TaskSample
 from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks import GeneratedTaskStage

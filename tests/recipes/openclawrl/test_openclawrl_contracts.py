@@ -150,7 +150,7 @@ class TestHybridDispatch:
 def test_processor_attaches_teacher_candidates_that_the_component_renders() -> None:
     from recipes.openclawrl import OpenClawRLJobData
     from recipes.openclawrl.turns import TurnJudgment
-    from reef.core.records_types import AgentRecord, RequestType
+    from reef.protocol.records import AgentRecord, RequestType
     from reef.samples.context import PipelineContext
 
     tools = [{"type": "function", "function": {"name": "noop"}}]

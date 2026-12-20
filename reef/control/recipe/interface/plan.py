@@ -10,8 +10,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from reef.core.job_data import JobData, Sample, TrajectorySample
 from reef.core.training_request import TrainingRequest
+from reef.protocol.training.job_data import JobData, Sample, TrajectorySample
 
 
 @dataclass(frozen=True)

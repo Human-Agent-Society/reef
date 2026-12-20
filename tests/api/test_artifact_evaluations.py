@@ -63,7 +63,7 @@ from reef.core.evaluation import (
     PolicyModel,
     RolloutScore,
 )
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import write_harbor_task
 from reef.core.work.evaluation import (

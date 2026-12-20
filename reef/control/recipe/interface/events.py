@@ -14,11 +14,11 @@ from typing import Any, ClassVar
 
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation import PolicyEvaluation
-from reef.core.job_data import JobOutcome
-from reef.core.records_types import AgentRecord
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.samples import MadeSet, SetToMake
+from reef.protocol.records import AgentRecord
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.staleness import ServedArtifacts
 
 

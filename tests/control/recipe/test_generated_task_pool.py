@@ -20,8 +20,8 @@ from tests.control.recipe.support import (
 
 from reef.control.recipe.interface import SaveTaskResults, WriteTaskDocuments
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.generated_tasks.generator import RolledOutTask
 from reef.samples.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
 from reef.samples.generated_tasks.results import rollout_results

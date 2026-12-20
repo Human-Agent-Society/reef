@@ -8,7 +8,6 @@ from dataclasses import replace
 import pytest
 from tests.support.conversations import conversation, turn
 
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import (
     CallKey,
@@ -19,6 +18,7 @@ from reef.core.trajectory.index import (
     sha256_text,
     trajectory_calls,
 )
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
 from reef.storage.sql.data.store import SQLiteDataStore

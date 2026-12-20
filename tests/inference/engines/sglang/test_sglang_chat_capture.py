@@ -15,7 +15,8 @@ from tests.support import tokenizers
 from recipes.openclawrl.turns import main_turn_message, turn_request_messages
 from reef.artifact import Artifact
 from reef.core.errors import UpstreamStatusError, inference_aborted
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.harness.capture import call_answered
 from reef.inference.api.app import build_inference_app
 from reef.inference.api.streaming import stream_record

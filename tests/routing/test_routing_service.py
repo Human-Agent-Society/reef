@@ -35,14 +35,14 @@ from reef.control.api.app import REQUEST_HANDLING_KEY, InferenceRetryPolicy, cre
 from reef.control.api.request_handling import RequestHandling
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core import RequestType
-from reef.core.records_types import AgentRecord
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.routed_inference import RoutedAttempt
 from reef.inference.api.streaming import stream_record
 from reef.inference.contracts import InferenceStream
 from reef.inference.http import HttpInferenceHandler
 from reef.observability.operations import OperationMetrics
+from reef.protocol.records import AgentRecord, RequestType
 from reef.routing.adapter import RoutingDecision
 from reef.routing.preview import PreviewSettings
 from reef.storage.scenario.record_items import ItemRecordStore

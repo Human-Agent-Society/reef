@@ -21,7 +21,7 @@ from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 from reef.artifact import Artifact, ArtifactConflictError, InMemoryRepositoryBackend, Repository, SnapshotRef
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.factory import FixedRecipe
-from reef.core import AgentRecord
+from reef.protocol.records import AgentRecord
 from reef.samples.service import SamplesWorker
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

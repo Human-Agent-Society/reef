@@ -19,8 +19,8 @@ from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
 from reef.core.reports import ScoredRolloutReport
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import FinishedRunSamples

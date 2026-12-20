@@ -25,11 +25,11 @@ from reef.artifact import (
 from reef.config.loading import DeployConfigError
 from reef.config.training import training_deployment_for
 from reef.core.evaluation import PolicyModel
-from reef.core.job_data import JobData, TrajectorySample
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.tinker import TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
+from reef.protocol.training.job_data import JobData, TrajectorySample
 from reef.train.component import TrainingArtifactLayout, TrainingJob, job_id_for
 from reef.train.objectives import TrainingSignal
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent

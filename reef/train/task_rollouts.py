@@ -28,11 +28,11 @@ from typing import Any
 
 from reef_client.sse import synthesize_sse_events
 
-from reef.core import AgentRecord, RequestType
 from reef.core.evaluation import LEGACY_SANDBOX_KEY, RolloutRequest, RolloutScores
-from reef.core.job_data import TaskSample, TrajectorySample
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import TaskSample, TrajectorySample
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings, recorded_training
 from reef.train.component import JobFailedWithMetricsError
 

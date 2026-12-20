@@ -21,8 +21,8 @@ from urllib.parse import quote
 
 import httpx
 
-from reef.core.job_data import SampleKind
 from reef.core.plugins import Plugin
+from reef.protocol.training.job_data import SampleKind
 from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskReads, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.samples import ListedSample, SampleListing
 

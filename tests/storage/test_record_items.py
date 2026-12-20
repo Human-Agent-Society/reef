@@ -10,8 +10,8 @@ from tests.support.conversations import conversation
 
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary
 from reef.core.model_calls import CallSummary
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.atif import make_trajectory
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.item_kinds import copied_record
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.local_tasks import LocalTaskFileStore

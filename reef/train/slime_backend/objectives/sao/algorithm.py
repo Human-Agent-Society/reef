@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from numbers import Integral, Real
 from typing import Any
 
-from reef.core.job_data import JobData, TrajectorySample, trajectories
+from reef.protocol.training.job_data import JobData, TrajectorySample, trajectories
 from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight, SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.sao.rows import build_sao_rollout_data, sao_sample_row

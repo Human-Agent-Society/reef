@@ -13,8 +13,7 @@ from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import ReefError
 from reef.core.evaluation import PolicyModel
-from reef.core.job_data import Sample
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
@@ -22,6 +21,7 @@ from reef.harness.adapters import get_adapter
 from reef.inference.contracts import InferenceBackend, InferenceHandler, InferenceRuntime
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.serving import OpenedEngines, ServingEngines
+from reef.protocol.training.job_data import Sample
 from reef.storage.data.job_data import JobDataKind
 from reef.storage.data.store import DataStore
 from reef.train.component import (

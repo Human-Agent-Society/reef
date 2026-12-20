@@ -15,7 +15,7 @@ from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe, ModelStart
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import DeployConfigError, RuntimeConfigError
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.startup_recipes import deployment_objects
 from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceRuntime

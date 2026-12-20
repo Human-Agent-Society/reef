@@ -32,7 +32,6 @@ from tests.support.trajectories import recorded_trajectory
 
 import reef.evaluation.harness.runner as harness_runner
 from reef.core.evaluation import RolloutScore
-from reef.core.job_data import TaskSample
 from reef.core.tasks import HarborTask, write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness import FloorPolicy, RunRecord
@@ -40,6 +39,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.harness.tree.checks import RECORD_TEXT_CAP
+from reef.protocol.training.job_data import TaskSample
 from reef.train.harness_backend import Workspace
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput

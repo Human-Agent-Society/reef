@@ -23,12 +23,13 @@ from tests.support.trajectories import policy_trajectory
 from reef.config.settings import ServiceSettings
 from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory
-from reef.core.job_data import JobData
 from reef.core.model_calls import CallSummary
-from reef.core.records_types import AgentRecord, RecordLoss, RequestType
+from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import TrajectoryIndex, call_key, trajectory_calls
 from reef.core.trajectory.payloads import canonical_json
 from reef.deploy.server.startup import build_dispatcher
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
 from reef.storage.data import store as data_module
 from reef.storage.data.item_kinds import TaskFilesReference, json_digest, run_call_id, task_partition
 from reef.storage.data.items import (

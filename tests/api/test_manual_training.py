@@ -65,10 +65,10 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.trainers.trainer import Trainer
 from reef.control.training_requests import ScenarioTrainingRequests
-from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest, TrainingSource
 from reef.core.trajectory.atif import source_record_id
 from reef.harness.tree import TreePatch
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.samples.traces import InferenceSamples
 from reef.storage.data.local_tasks import LocalTaskFileStore

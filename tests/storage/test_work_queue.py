@@ -15,7 +15,7 @@ from tests.support.serving import serve_payload
 
 from reef.core.errors import ReefError, RuntimeConfigError
 from reef.core.plugins import PluginConfigError
-from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.core.work.inference import (
     AUTOMATIC_RETRIES,
     INFERENCE_OWNER_QUEUE,
@@ -23,6 +23,8 @@ from reef.core.work.inference import (
     SERVING_QUEUE,
     STOP_SERVING_KIND,
     WITHDRAWAL,
+    ScenarioModel,
+    ScheduledStop,
 )
 from reef.execution import workers
 from reef.execution.workers import (

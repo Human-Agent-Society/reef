@@ -22,7 +22,7 @@ from reef.artifact import (
 )
 from reef.artifact.artifact import Artifact, SnapshotRef
 from reef.core.errors import ReefError
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR
 from reef.inference.contracts import InferenceHandler, RuntimeContractError, full_weight_name
 from reef.inference.deployment import InferenceService

@@ -20,9 +20,9 @@ from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
-from reef.core import AgentRecord, RequestType
 from reef.core.tasks import write_harbor_task
 from reef.deploy.server.startup import data_credentials
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords
 from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.data_service import (

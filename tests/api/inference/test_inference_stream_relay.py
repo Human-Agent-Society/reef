@@ -23,14 +23,15 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from reef.artifact.artifact import Artifact
-from reef.core import RequestType
 from reef.core.http.wire import parse_request_headers
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.app import add_inference_routes
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
 from reef.inference.api.streaming import frame_for_codex
 from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
+from reef.protocol.records import RequestType
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

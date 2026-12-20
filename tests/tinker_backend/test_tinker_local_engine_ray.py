@@ -40,7 +40,8 @@ from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import UpstreamStatusError
-from reef.core.served_models import ScenarioModel, ServedArtifact
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import ScenarioModel
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.contracts import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 from reef.inference.engine_groups import AdapterGroupsRuntime
@@ -173,7 +174,7 @@ def write_fake_sdk(root: Path, model: str) -> Path:
 def served_call(version: str, index: int):
     """Rollout ``index``: a served call without tokens, as the inference service records it with the artifact
     ``version`` that answered."""
-    from reef.core import AgentRecord, RequestType
+    from reef.protocol.records import AgentRecord, RequestType
 
     return AgentRecord.create(
         scenario=SCENARIO,
@@ -330,7 +331,7 @@ def loop_state(scenario) -> JobLoopState:
 
 def train_one_step(dispatcher, inference) -> None:
     """Feed one TTTD group through the Dispatcher and wait until the scenario commits the job's end."""
-    from reef.core import AgentRecord, RequestType
+    from reef.protocol.records import AgentRecord, RequestType
 
     scenario = dispatcher.get_or_create_scenario(SCENARIO)
     # The staleness check keeps only data of the artifact that the scenario serves.

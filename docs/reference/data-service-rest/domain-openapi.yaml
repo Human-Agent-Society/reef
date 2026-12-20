@@ -3429,7 +3429,7 @@ components:
         - resource_id
         - metadata
         - source_agent_record_ids
-      description: Wire adaptation of reef/core/job_data.py TrajectorySample/TaskSample. Validate ATIF schema_version
+      description: Wire adaptation of reef/protocol/training/job_data.py TrajectorySample/TaskSample. Validate ATIF schema_version
         beginning ATIF-v, agent object and nonempty steps. Task resource_id replaces local task_path/files; Data
         resolves a finalized task directory in this owner partition.
     SampleStoreAction:

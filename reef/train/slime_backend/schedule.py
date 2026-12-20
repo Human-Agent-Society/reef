@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 
-from reef.core.job_data import JobData, trajectories
+from reef.protocol.training.job_data import JobData, trajectories
 from reef.train import objectives
 from reef.train.step_scheduling import RolloutUnit, StepScheduling, job_data_schedule_seed, pack_rollouts, rollout_ids
 

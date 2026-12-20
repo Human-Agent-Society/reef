@@ -15,10 +15,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from reef.core.job_data import TrajectorySample
 from reef.core.plugins import ConfiguredPlugin
 from reef.core.trajectory.atif import prompt_of, recorded_payload
 from reef.harness.tree.checks import directive_shaped, secret_shaped
+from reef.protocol.training.job_data import TrajectorySample
 
 
 class TaskCollector(ConfiguredPlugin, ABC):

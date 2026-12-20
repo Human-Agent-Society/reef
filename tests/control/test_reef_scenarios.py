@@ -18,10 +18,10 @@ from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.factory import FixedRecipe, ItemStart
 from reef.control.scenario.registry import InstanceState
 from reef.control.trainers.job_loop import JobLoopState
-from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
 from reef.core.snapshot import ItemIdentity, RootSource
 from reef.harness.adapters import get_adapter
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import NoSamples
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY
 from reef.storage.sql.coordination.store import memory_coordination

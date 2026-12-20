@@ -55,11 +55,11 @@ from reef.control.recipe.run_state import (
     training_end,
 )
 from reef.control.recipe.stages import PipelineSettings
-from reef.core.job_data import TrajectorySample
 from reef.core.values import JsonValue, canonical_json, require_text
 from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR
 from reef.protocol.base import json_copy, object_copy
 from reef.protocol.recipe import Await, RunRecipe, Step
+from reef.protocol.training.job_data import TrajectorySample
 
 
 class StepRunner(RecipeAlgorithm):

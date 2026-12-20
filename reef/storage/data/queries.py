@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import re
 
-from reef.core.records_types import RequestType
 from reef.core.work import data
+from reef.protocol.records import RequestType
 from reef.storage.data.metadata import check_owner
 from reef.storage.data.sets import HOLD_ITEM_KINDS
 

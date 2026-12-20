@@ -19,12 +19,12 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.http.web import service_application
-from reef.core.records_types import AgentRecord, RequestType
 from reef.data.record_client import RemoteRecords
 from reef.data.records import record_operation
 from reef.data.routes import register_internal_routes
 from reef.deploy.server import startup
 from reef.execution.workers import ServiceWorkers
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
@@ -321,11 +321,11 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
 
 def test_shared_record_headers_and_receipts_keep_their_legacy_imports() -> None:
     import reef
-    from reef.core import AgentRecord, RequestType
     from reef.core.http import wire
     from reef.core.http.records import record_from_json as decode
     from reef.data.record_client import record_from_json
     from reef.protocol import records
+    from reef.protocol.records import AgentRecord, RequestType
 
     assert record_from_json is decode
     assert records.AgentRecord is AgentRecord

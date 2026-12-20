@@ -35,7 +35,6 @@ from tests.support.trajectories import recorded_trajectory
 from reef.control.recipe import RecipeConfigError, load_recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.evaluation import Evaluation, RolloutScore, VersionScores
-from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.harness import (
@@ -50,6 +49,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
+from reef.protocol.training.job_data import TrajectorySample
 from reef.samples.reports import ReportSamples
 from reef.testing.pipeline import OfflinePipeline
 from reef.train.harness_backend.backend import HarnessBackend

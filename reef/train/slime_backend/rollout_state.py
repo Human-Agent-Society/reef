@@ -14,8 +14,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
-from reef.core.job_data import TrajectorySample
 from reef.harness.harbor.rollouts import TaskRollout
+from reef.protocol.training.job_data import TrajectorySample
 from reef.train.task_rollouts import HarborSettings, harbor_values
 
 #: The result of each rollout of a task job, one JSON object per line, in the job's directory.

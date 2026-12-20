@@ -39,13 +39,13 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.deploy.scenario_cli import recipe_object
 from reef.deploy.server.startup_recipes import DeploymentRecipes
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination

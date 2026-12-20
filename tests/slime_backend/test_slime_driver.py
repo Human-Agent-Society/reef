@@ -18,7 +18,7 @@ from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
 from tests.support.slime_stack import batch_for, parameters, worker_args
 
-from reef.core.job_data import JobData, TaskSample
+from reef.protocol.training.job_data import JobData, TaskSample
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import TrainingJob
 from reef.train.local_jobs import JOB_FILE

@@ -28,12 +28,13 @@ from reef.control.recipe import Recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core import ReefError, RequestType
-from reef.core.records_types import ROLLOUT_HEADER
+from reef.core import ReefError
+from reef.core.http.wire import ROLLOUT_HEADER
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
 from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceStream, RuntimeLoadMismatchError
 from reef.inference.http import HttpInferenceHandler
+from reef.protocol.records import RequestType
 from reef.samples import NoSamples
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.sql.coordination.store import memory_coordination
@@ -1343,7 +1344,7 @@ def test_http_app_closes_dispatcher_only_when_requested(monkeypatch, close_dispa
 def test_a_report_references_only_the_last_call_of_each_trajectory() -> None:
     from tests.support.conversations import conversation
 
-    from reef.core import AgentRecord
+    from reef.protocol.records import AgentRecord
     from reef.protocol.reports import ReportValidationError
 
     with closing(
@@ -1374,7 +1375,7 @@ def test_ingest_metrics_distinguish_new_records_retries_rejections_and_write_fai
 ) -> None:
     from dataclasses import replace
 
-    from reef.core import AgentRecord
+    from reef.protocol.records import AgentRecord
     from reef.protocol.reports import ReportValidationError
     from reef.storage.scenario.records import RecordConflictError
 

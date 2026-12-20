@@ -8,9 +8,9 @@ from tests.support.chat_templates import CharTemplate
 from tests.support.recipe_files import OPD_MOUNT, mounted_recipe
 
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamplesSettings, StudentSequenceSamples
 from reef.train.jobs import DistillJobData

@@ -33,12 +33,12 @@ from tests.support.trajectories import recorded_trajectory
 from reef.control.recipe import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
-from reef.core.job_data import TrajectorySample
 from reef.core.reports import ScoredRolloutReport
 from reef.evaluation.harness import EvaluationSettings, NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, validate_tree
+from reef.protocol.training.job_data import TrajectorySample
 from reef.samples.reports import ReportSamples
 from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.methods.ace import ACE, ACESettings

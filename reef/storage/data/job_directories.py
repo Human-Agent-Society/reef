@@ -17,8 +17,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from reef.core.job_data import JobData
 from reef.core.work.jobs import JobLoader, JobPayload
+from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import (
     JOB_DATA_PREFIX,
     JobDataReader,

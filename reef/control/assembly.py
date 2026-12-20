@@ -26,7 +26,7 @@ from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.control.workers.training_manager import ManagedTraining, TrainingManagerWorker
 from reef.control.workers.work_retention import EndedWorkSweeper
-from reef.core.served_models import CACHE_SECONDS
+from reef.core.work.inference import CACHE_SECONDS
 from reef.execution.workers import ServiceSet, ServiceWorkers
 from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration
 from reef.storage.coordination.control_lease import ControlLeaseState

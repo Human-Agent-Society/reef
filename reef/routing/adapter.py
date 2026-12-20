@@ -9,7 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
 
-from reef.core.records_types import SCENARIO_HEADER
+from reef.core.http.wire import SCENARIO_HEADER
 from reef.inference.http import HttpInferenceHandler, provider_request_headers
 from reef.routing.manifest import (
     DEFAULT_RULE,

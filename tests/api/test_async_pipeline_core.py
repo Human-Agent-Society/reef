@@ -18,10 +18,11 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, ReefError, RequestType
+from reef.core import ReefError
 from reef.core.trajectory.atif import source_record_id
 from reef.inference.contracts import InferenceHandler
 from reef.observability import ExperimentLogger, ExperimentTracker
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.commits import CommitRecord

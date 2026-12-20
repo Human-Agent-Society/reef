@@ -24,10 +24,10 @@ from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import GridRolloutReport
 from reef.core.trajectory.rendering import rendered_job_data
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.grid import GridGrouping, GridSamples, GridSettings
 from reef.train import PipelineContext
 from reef.train.jobs.grid import SiblingDemonstrationJobData, SiblingDemonstrationSettings

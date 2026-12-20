@@ -10,9 +10,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Self
 
-from reef.core.job_data import JobData, Sample
 from reef.core.plugins import NoSettings
 from reef.core.values import deep_merge
+from reef.protocol.training.job_data import JobData, Sample
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.train.jobs.base import Jobs

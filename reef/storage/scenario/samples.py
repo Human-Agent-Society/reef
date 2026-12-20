@@ -25,7 +25,7 @@ from itertools import batched
 from pathlib import Path
 from typing import Any, cast
 
-from reef.core.job_data import SAMPLE_KINDS, Sample, SampleKind, TaskSample, TrajectorySample
+from reef.protocol.training.job_data import SAMPLE_KINDS, Sample, SampleKind, TaskSample, TrajectorySample
 from reef.storage.data.items import ItemConflictError, ItemUse, NewItem, StoredItem
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.store import DataStore

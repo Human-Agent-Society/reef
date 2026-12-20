@@ -512,9 +512,9 @@ class PythonSessionReader(TrajectoryReader):
 
     def to_atif(self, path: Path) -> tuple[dict[str, Any], ...]:
         """One document for each conversation of the program's calls, in the order of its first call."""
-        from reef.core.records_types import AgentRecord, RequestType
         from reef.core.trajectory.atif import make_trajectory
         from reef.core.trajectory.index import conversations
+        from reef.protocol.records import AgentRecord, RequestType
 
         calls = [
             AgentRecord(f"python-call-{index}", "python", RequestType.INFERENCE, event, float(index))

@@ -16,9 +16,9 @@ from pathlib import Path
 from statistics import fmean
 from typing import Any
 
-from reef.core.job_data import TaskSample
 from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, rendered_job_data
 from reef.execution.executor import resolve
+from reef.protocol.training.job_data import TaskSample
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.learning_rate import (

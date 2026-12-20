@@ -12,9 +12,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from reef.core.errors import ResourceConflictError
-from reef.core.records_types import AgentRecord, RecordLoss, RequestType
+from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
 from reef.core.values import JsonValue
+from reef.protocol.records import AgentRecord, RequestType
 
 
 class RecordConflictError(ResourceConflictError):

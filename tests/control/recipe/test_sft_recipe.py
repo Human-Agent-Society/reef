@@ -16,12 +16,12 @@ from tests.support.recipe_files import sft_recipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
-from reef.core.job_data import JobData, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TokenizerChatTemplate, render_trajectory, rendered_job_data
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData, TrajectorySample
 from reef.samples.sft import SFTSamples, SFTSettings
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.items import NewItem

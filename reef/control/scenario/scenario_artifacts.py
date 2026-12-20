@@ -16,9 +16,9 @@ from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer import ComponentTrainer
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.records_types import AgentRecord
-from reef.core.served_models import ServedBesideArtifact
 from reef.core.snapshot import ItemIdentity
+from reef.core.work.inference import ServedBesideArtifact
+from reef.protocol.records import AgentRecord
 from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore
 from reef.train.types import TrainingCommit
