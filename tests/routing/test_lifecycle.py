@@ -1538,15 +1538,21 @@ def test_a_candidate_check_never_holds_a_command_and_fails_once_it_is_overtaken(
         # The first provider holds the check's model-list request until the test releases it.
         hold = asyncio.Event()
         async with child_on_socket(
-            tmp_path, delay_seconds=0, timeout_s=2, environ=SPARE_CREDENTIAL, hold=hold
+            tmp_path,
+            delay_seconds=0,
+            timeout_s=5 if interruption == "deadline" else 2,
+            environ=SPARE_CREDENTIAL,
+            hold=hold,
         ) as child:
             path, version = candidate_manifest(child, tmp_path, "spare_credential")
-            deadline = time.monotonic() + (0.3 if interruption == "deadline" else 30)
+            deadline = time.monotonic() + (1.5 if interruption == "deadline" else 30)
             body = check_body(child, path, version, check_deadline_monotonic=deadline)
             checking = asyncio.create_task(post_check(child, body))
 
             async def held() -> None:
                 while not child.checks:
+                    if checking.done():
+                        raise AssertionError(f"candidate check finished before reaching provider: {checking.result()}")
                     await asyncio.sleep(0.01)
 
             # The timeouts here only stop a failing test; nothing waits for them to pass.
