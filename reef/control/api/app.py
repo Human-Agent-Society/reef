@@ -28,8 +28,8 @@ from reef.control.scenario.live_objects import harness_adapter
 from reef.core.http.auth import normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.web import service_application
+from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
-from reef.inference.api.service import deployment_replica
 from reef.inference.contracts import InferenceHandler
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import (

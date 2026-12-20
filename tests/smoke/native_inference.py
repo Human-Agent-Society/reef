@@ -79,8 +79,9 @@ from reef.core.records_types import ROLLOUT_HEADER, SCENARIO_HEADER, AgentRecord
 from reef.core.served_models import ACTIVE, CACHE_SECONDS, ScenarioModel, ScheduledStop, ServedArtifact
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
+from reef.inference.api.app import build_inference_app
 from reef.inference.api.served_models import conversation_bucket
-from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, SESSION_KEY_HEADER, build_inference_app
+from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, SESSION_KEY_HEADER
 from reef.inference.contracts import (
     InferenceHandler,
     InferenceRuntime,

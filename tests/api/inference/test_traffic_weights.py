@@ -18,8 +18,9 @@ from reef.control.dispatcher import Dispatcher
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.records_types import AgentRecord
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.inference.api.app import build_inference_app
 from reef.inference.api.served_models import conversation_bucket
-from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
+from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER
 from reef.inference.contracts import FixedEngineClients, full_weight_name
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.storage.sql.coordination.store import memory_coordination
