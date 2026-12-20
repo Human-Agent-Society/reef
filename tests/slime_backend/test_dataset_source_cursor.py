@@ -21,6 +21,16 @@ from reef.train.task_rollouts import HarborSettings
 
 
 class StubSample:
+    """Minimal stand-in for Slime's ``Sample`` used by cursor unit tests.
+
+    Values: ``prompt`` is the task prompt value (a non-empty string in these tests).
+    ``generate_function_path`` is an optional import path string or None.
+    ``metadata`` is a string-keyed dictionary initialized to ``{}`` when omitted.
+    ``index`` and ``group_index`` start as None and become non-negative ints when
+    ``get_samples()`` assigns Slime indices. Purpose: ``ReefDatasetSource`` builds
+    prompt samples with it when Slime is stubbed out.
+    """
+
     def __init__(self, prompt: Any, generate_function_path: str | None = None, metadata: dict[str, Any] | None = None):
         self.prompt = prompt
         self.generate_function_path = generate_function_path
@@ -30,6 +40,17 @@ class StubSample:
 
 
 class StubDataSourceWithBuffer:
+    """Minimal stand-in for Slime's ``RolloutDataSourceWithBuffer`` used by cursor unit tests.
+
+    Values: ``args`` is a namespace providing ``rollout_shuffle`` (bool) and positive integer
+    ``n_samples_per_prompt``. ``dataset`` is None until ``ReefDatasetSource.refresh()`` sets a
+    non-empty ``TaskPrompts`` instance. ``buffer`` starts empty. ``epoch_id``,
+    ``sample_group_index``, ``sample_index``, and ``sample_offset`` are non-negative integer
+    counters starting at 0; ``sample_group_index`` counts emitted prompt groups and
+    ``sample_index`` counts emitted samples across calls. Purpose: base class for the stub-backed
+    ``ReefDatasetSource`` in this module.
+    """
+
     def __init__(self, args: Any) -> None:
         self.args = args
         self.dataset: Any = None
@@ -40,6 +61,16 @@ class StubDataSourceWithBuffer:
         self.sample_offset = 0
 
     def get_samples(self, num_samples: int) -> list[list[Any]]:
+        """Return ``num_samples`` deep-copied prompt groups starting at ``sample_offset``.
+
+        Input ``num_samples`` is a non-negative integer. On epoch rollover (when
+        ``sample_offset >= len(self.dataset)``), increment ``epoch_id``, reset ``sample_offset``
+        to 0, and call ``dataset.shuffle(self.epoch_id)`` when ``args.rollout_shuffle`` is true.
+        Each returned group contains ``args.n_samples_per_prompt`` copies sharing one
+        ``group_index``, with distinct consecutive ``index`` values starting at ``sample_index``.
+        Advances ``sample_offset``, ``sample_group_index``, and ``sample_index`` by the emitted
+        counts.
+        """
         groups: list[list[Any]] = []
         for _ in range(num_samples):
             if self.sample_offset >= len(self.dataset):

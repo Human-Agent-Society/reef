@@ -148,7 +148,8 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         For tasks, return exactly that many groups in Slime's source order. Each group has
         ``n_samples_per_prompt`` samples sharing one ``group_index``, and each sample receives a distinct ``index``.
         When ``cursor_state`` is active, pending incomplete prompts are emitted before advancing the cursor and each
-        sample carries ``metadata["prompt_id"]``.
+        sample carries ``metadata["prompt_id"]``; callers must call ``finish_prompt()`` once a prompt group reaches a
+        terminal outcome so it leaves ``pending``.
         For dataset jobs, return the groups from one call to Slime's data source.
         """
         self.refresh()
