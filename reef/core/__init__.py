@@ -16,6 +16,7 @@ and ``serving`` defines model routes and startup phases. ``requirements`` reads 
 ``training_request`` adds resolved sample IDs and client context to a learning request.
 ``messages`` defines the service message base and field readers.
 ``task_document`` encodes task files for Harbor digests and the generator API.
+``recipe_rounds/`` reads a recipe directory, writes the Harbor task of one round and reads its tests' result.
 ``reasoning`` splits a sampled reply into its
 reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tinker.sampling``;
 ``reef.inference`` imports ``reef.integration.tinker``, but the split is here because training

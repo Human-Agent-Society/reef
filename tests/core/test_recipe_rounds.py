@@ -1,0 +1,256 @@
+"""A recipe directory (RFC #2370): its manifest, the Harbor task of one round, and the result of the round's tests."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+
+import pytest
+from harbor.models.task.config import NetworkMode, VerifierEnvironmentMode
+from harbor.models.task.id import LocalTaskId
+from harbor.models.task.task import Task
+from harbor.models.trial.config import TaskConfig as TrialTaskConfig
+from harbor.models.trial.config import TrialConfig
+from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
+from harbor.models.verifier.result import VerifierResult
+
+from reef.core.recipe_rounds.manifest import RecipeBudget, RecipeManifestError, read_recipe_manifest
+from reef.core.recipe_rounds.round_result import read_round_check
+from reef.core.recipe_rounds.round_task import (
+    RoundContext,
+    RoundNetwork,
+    RoundSummary,
+    RoundTaskError,
+    write_round_task,
+)
+
+MANIFEST = """\
+schema: reef.recipe/1
+name: acme/researcher
+version: "0.4.0"
+target: weights
+environment: {cpus: 2, memory_mb: 4096}
+src:
+  entry: src/run.sh
+  timeout_sec: 3600
+  egress: [prm.internal]
+  secrets: [E2B_API_KEY]
+tests: {entry: tests/test.sh, timeout_sec: 600}
+carry: [/workspace/notes]
+config: {agent: {harness: opencode, model: glm5.3}}
+permissions: {actions: [train, evaluate], objectives: [sft], models: [glm5.3]}
+budget: {gpu_hours: 200, deadline: 2026-12-31T00:00:00Z}
+report: report.schema.json
+"""
+BUDGET = RecipeBudget(gpu_hours=200.0, deadline=datetime(2026, 12, 31, tzinfo=UTC))
+NETWORK = RoundNetwork("https://recipe-api.reef.internal/v1", "https://llm-gateway.reef.internal")
+
+
+def recipe_directory(root: Path, manifest: str = MANIFEST, *, tests: bool = True) -> Path:
+    """Write a recipe directory with ``manifest`` under ``root`` and return it."""
+    directory = root / "recipe"
+    (directory / "environment").mkdir(parents=True)
+    (directory / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    (directory / "src").mkdir()
+    (directory / "src" / "run.sh").write_text("#!/bin/bash\necho src\n")
+    (directory / "instructions").mkdir()
+    (directory / "instructions" / "explore.md").write_text("Explore.\n")
+    (directory / "report.schema.json").write_text('{"type": "object"}')
+    if tests:
+        (directory / "tests").mkdir()
+        (directory / "tests" / "test.sh").write_text("#!/bin/bash\necho tests\n")
+    (directory / "recipe.yml").write_text(manifest)
+    return directory
+
+
+def context(manifest_name: str = "acme/researcher", version: str = "0.4.0") -> RoundContext:
+    """The context of attempt 1 of round 2, after a served round 0 and a kept round 1."""
+    return RoundContext(
+        recipe_name=manifest_name,
+        recipe_version=version,
+        round=2,
+        attempt=1,
+        start_artifact="art-1",
+        serving_artifact="art-1",
+        config={"agent": {"harness": "opencode", "model": "glm5.3"}},
+        budget=BUDGET,
+        gpu_hours_used=12.5,
+        history=(
+            RoundSummary(0, "served", ("art-1",), "art-1", {"improved": True}, {"heldout": 0.6}, "first version"),
+            RoundSummary(1, "kept", ("art-2",), None, {"improved": False}, {"heldout": 0.55}, "worse on heldout"),
+        ),
+    )
+
+
+@pytest.mark.unit
+def test_a_manifest_reads_every_section(tmp_path):
+    manifest = read_recipe_manifest(recipe_directory(tmp_path))
+
+    assert (manifest.name, manifest.version, manifest.target) == ("acme/researcher", "0.4.0", "weights")
+    assert (manifest.environment.cpus, manifest.environment.memory_mb) == (2, 4096)
+    assert manifest.src.entry == PurePosixPath("src/run.sh") and manifest.src.egress == ("prm.internal",)
+    assert manifest.tests is not None and manifest.tests.timeout_seconds == 600
+    assert manifest.carry == (PurePosixPath("/workspace/notes"),)
+    assert manifest.permissions.actions == frozenset({"train", "evaluate"})
+    assert manifest.budget.deadline == datetime(2026, 12, 31, tzinfo=UTC)
+    assert manifest.report_schema == PurePosixPath("report.schema.json")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (("schema: reef.recipe/1", "schema: reef.recipe/2"), "schema is 'reef.recipe/1'"),
+        (("target: weights", "target: weights\nplan: []"), "unknown keys ['plan']"),
+        (('version: "0.4.0"', "version: 1"), "version"),
+        (("entry: src/run.sh", "entry: tests/test.sh"), "src.entry is a file below src/"),
+        (("egress: [prm.internal]", "egress: [prm.internal:30000]"), "src.egress"),
+        (("actions: [train, evaluate]", "actions: [train, deploy]"), "unknown actions ['deploy']"),
+        (("deadline: 2026-12-31T00:00:00Z", "deadline: 2026-12-31T00:00:00"), "time zone"),
+        (("carry: [/workspace/notes]", "carry: [workspace/notes]"), "absolute container path"),
+        (("  timeout_sec: 3600\n", ""), "src.timeout_sec is a number"),
+    ],
+)
+def test_a_manifest_refuses_a_value_out_of_format(tmp_path, change, message):
+    old, new = change
+    with pytest.raises(RecipeManifestError, match=re.escape(message)):
+        read_recipe_manifest(recipe_directory(tmp_path, MANIFEST.replace(old, new, 1)))
+
+
+@pytest.mark.unit
+def test_tests_need_a_section_and_the_section_needs_tests(tmp_path):
+    without_section = MANIFEST.replace("tests: {entry: tests/test.sh, timeout_sec: 600}\n", "")
+    with pytest.raises(RecipeManifestError, match="no tests section"):
+        read_recipe_manifest(recipe_directory(tmp_path / "a", without_section))
+    with pytest.raises(RecipeManifestError, match=re.escape("tests.entry names tests/test.sh")):
+        read_recipe_manifest(recipe_directory(tmp_path / "b", tests=False))
+
+
+@pytest.mark.unit
+def test_a_round_task_is_a_harbor_task_with_a_separate_verifier(tmp_path):
+    directory = recipe_directory(tmp_path)
+    manifest = read_recipe_manifest(directory)
+    notes = tmp_path / "previous" / "notes"
+    notes.mkdir(parents=True)
+    (notes / "idea.md").write_text("try a lower lr\n")
+
+    round_task = write_round_task(
+        directory, manifest, context(), NETWORK, tmp_path / "round", {PurePosixPath("/workspace/notes"): notes}
+    )
+
+    task = Task(round_task.directory)
+    assert round_task.runs_tests
+    assert task.config.agent.timeout_sec == 3600
+    assert task.config.agent.network_mode == NetworkMode.ALLOWLIST
+    assert task.config.agent.allowed_hosts == ["recipe-api.reef.internal", "llm-gateway.reef.internal", "prm.internal"]
+    assert task.config.verifier.environment_mode == VerifierEnvironmentMode.SEPARATE
+    assert task.config.verifier.allowed_hosts == ["recipe-api.reef.internal", "llm-gateway.reef.internal"]
+    assert task.config.artifacts == ["/workspace/notes"]
+    # The tokens and secrets are names of the trial process's variables, never their values.
+    assert task.config.solution.env["REEF_RECIPE_TOKEN"] == "${REEF_RECIPE_SRC_TOKEN}"
+    assert task.config.solution.env["E2B_API_KEY"] == "${E2B_API_KEY}"
+    assert task.config.verifier.env["REEF_RECIPE_TOKEN"] == "${REEF_RECIPE_TESTS_TOKEN}"
+
+    solution, tests = round_task.directory / "solution", round_task.directory / "tests"
+    # src sees the recipe without tests/, the carried notes, and a history without the tests' metrics.
+    assert (solution / "recipe" / "instructions" / "explore.md").is_file()
+    assert not (solution / "recipe" / "tests").exists()
+    assert (solution / "carry" / "workspace" / "notes" / "idea.md").read_text() == "try a lower lr\n"
+    src_round = json.loads((solution / "round.json").read_text())
+    assert src_round["round"] == 2 and src_round["budget"]["used"]["gpu_hours"] == 12.5
+    assert src_round["history"][1] == {
+        "round": 1,
+        "outcome": "kept",
+        "candidates": ["art-2"],
+        "served_artifact": None,
+        "feedback": {"improved": False},
+    }
+    tests_round = json.loads((tests / "round.json").read_text())
+    assert tests_round["history"][1]["metrics"] == {"heldout": 0.55}
+    assert (tests / "recipe" / "tests" / "test.sh").is_file()
+    solve = (solution / "solve.sh").read_text()
+    assert "cp -a /solution/carry/workspace/notes /workspace/notes" in solve
+    assert solve.rstrip().endswith("exec ./src/run.sh")
+
+
+@pytest.mark.unit
+def test_a_round_task_of_a_recipe_without_tests_runs_no_verifier(tmp_path):
+    manifest_text = MANIFEST.replace("tests: {entry: tests/test.sh, timeout_sec: 600}\n", "")
+    directory = recipe_directory(tmp_path, manifest_text, tests=False)
+
+    round_task = write_round_task(directory, read_recipe_manifest(directory), context(), NETWORK, tmp_path / "round")
+
+    assert not round_task.runs_tests
+    assert Task(round_task.directory).config.verifier.environment_mode is None
+
+
+@pytest.mark.unit
+def test_a_round_task_refuses_another_recipe_and_unknown_carried_paths(tmp_path):
+    directory = recipe_directory(tmp_path)
+    manifest = read_recipe_manifest(directory)
+    with pytest.raises(RoundTaskError, match="another recipe version"):
+        write_round_task(directory, manifest, context(version="0.3.0"), NETWORK, tmp_path / "a")
+    with pytest.raises(RoundTaskError, match="not carry paths"):
+        write_round_task(directory, manifest, context(), NETWORK, tmp_path / "b", {PurePosixPath("/etc"): tmp_path})
+
+
+def trial_directory(root: Path, *, rewards=None, decision=None, error=None) -> Path:
+    """Write the directory of one Harbor trial with ``rewards``, ``decision.json`` and an exception."""
+    directory = root / "trial"
+    (directory / "verifier").mkdir(parents=True)
+    result = TrialResult(
+        task_name="round",
+        trial_name="round__1",
+        trial_uri=directory.as_uri(),
+        task_id=LocalTaskId(path=root / "round"),
+        task_checksum="0",
+        config=TrialConfig(task=TrialTaskConfig(path=root / "round")),
+        agent_info=AgentInfo(name="oracle", version="1"),
+        verifier_result=None if rewards is None else VerifierResult(rewards=rewards),
+        exception_info=(
+            None
+            if error is None
+            else ExceptionInfo(
+                exception_type="AgentTimeoutError",
+                exception_message=error,
+                exception_traceback="",
+                occurred_at=datetime(2026, 12, 20, tzinfo=UTC),
+            )
+        ),
+    )
+    (directory / "result.json").write_text(result.model_dump_json())
+    if decision is not None:
+        (directory / "verifier" / "decision.json").write_text(json.dumps(decision))
+    return directory
+
+
+@pytest.mark.unit
+def test_the_round_check_reads_the_decision_and_the_rewards(tmp_path):
+    decision = {"activate": "art-3", "reason": "heldout +0.02", "feedback": {"improved": True}}
+
+    result = read_round_check(trial_directory(tmp_path, rewards={"reward": 0.71, "serving": 0.69}, decision=decision))
+
+    assert (result.activate, result.reason, result.error) == ("art-3", "heldout +0.02", None)
+    assert result.reward == 0.71 and result.metrics == {"reward": 0.71, "serving": 0.69}
+    assert result.feedback == {"improved": True}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("rewards", "decision", "error", "reason"),
+    [
+        ({"reward": 1.0}, {"activate": "art-3", "reason": "ok"}, "src ran out of time", "the round's trial failed"),
+        (None, {"activate": "art-3", "reason": "ok"}, None, "no reward.json"),
+        ({"reward": 1.0}, None, None, "no decision.json"),
+        ({"reward": 1.0}, {"activate": "art-3"}, None, "an object with activate, reason"),
+        ({"reward": 1.0}, {"activate": 3, "reason": "ok"}, None, "an artifact ID or null"),
+        ({"reward": 1.0}, {"activate": "art-3", "reason": "ok", "feedback": []}, None, "feedback of decision.json"),
+    ],
+)
+def test_the_round_check_serves_nothing_when_the_tests_did_not_decide(tmp_path, rewards, decision, error, reason):
+    result = read_round_check(trial_directory(tmp_path, rewards=rewards, decision=decision, error=error))
+
+    assert result.activate is None
+    assert reason in result.reason
