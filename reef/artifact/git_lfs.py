@@ -170,26 +170,29 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             files[path.removeprefix(prefix)] = descriptor
         return files, content_metadata(snapshot, component)
 
-    def bind_artifact_id(self, artifact_id: str, ref: SnapshotRef, *, uploads_lfs: bool = True) -> None:
-        """Push the immutable binding ref of ``artifact_id`` unless it exists; fetch an existing one to compare its
-        content. ``uploads_lfs`` is as for ``GitWorkspace.push``."""
-        ref_name = self.artifact_ref_name(artifact_id)
-        existing = self._workspace.ls_remote(ref_name)
-        if existing is None:
-            try:
-                self._workspace.force_push_with_lease(
-                    f"--force-with-lease={ref_name}:", f"{ref.revision}:{ref_name}", uploads_lfs=uploads_lfs
-                )
-                return
-            except ArtifactPublicationError:
-                existing = self._workspace.ls_remote(ref_name)
-                if existing is None:
-                    raise
-        if existing != ref.revision:
-            self._workspace.fetch_version(existing)
-        bound = self._manifest.snapshot(existing, local=True)
-        if bound != ref and self.artifact_content(bound, artifact_id) != self.artifact_content(ref, artifact_id):
-            raise ArtifactConflictError(f"artifact {artifact_id!r} already names different files or metadata")
+    def bind_artifact_ids(self, snapshot: Artifact, *, uploads_lfs: bool = True) -> None:
+        """Bind each artifact ID of the stored ``snapshot`` to it, as ``artifact_snapshot`` states: push the
+        immutable binding ref of the ID unless it exists, and fetch an existing one to compare its content.
+        ``uploads_lfs`` is as for ``GitWorkspace.push``."""
+        ref = snapshot.ref
+        for artifact_id in artifact_components(snapshot):
+            ref_name = self.artifact_ref_name(artifact_id)
+            existing = self._workspace.ls_remote(ref_name)
+            if existing is None:
+                try:
+                    self._workspace.force_push_with_lease(
+                        f"--force-with-lease={ref_name}:", f"{ref.revision}:{ref_name}", uploads_lfs=uploads_lfs
+                    )
+                    continue
+                except ArtifactPublicationError:
+                    existing = self._workspace.ls_remote(ref_name)
+                    if existing is None:
+                        raise
+            if existing != ref.revision:
+                self._workspace.fetch_version(existing)
+            bound = self._manifest.snapshot(existing, local=True)
+            if bound != ref and self.artifact_content(bound, artifact_id) != self.artifact_content(ref, artifact_id):
+                raise ArtifactConflictError(f"artifact {artifact_id!r} already names different files or metadata")
 
     def artifact_snapshot(self, artifact_id: str) -> SnapshotRef:
         with self._workspace.lock:
@@ -450,9 +453,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         """Bind the artifact IDs of the local snapshot ``commit`` and push it: to the scenario's ref when
         ``advance_head``, else under the snapshots namespace. The caller holds the workspace lock, and
         ``uploads_lfs`` is as for ``GitWorkspace.push``."""
-        snapshot = self.stored_snapshot(commit)
-        for artifact_id in artifact_components(snapshot):
-            self.bind_artifact_id(artifact_id, snapshot.ref, uploads_lfs=uploads_lfs)
+        self.bind_artifact_ids(self.stored_snapshot(commit), uploads_lfs=uploads_lfs)
         if not advance_head:
             # A pending snapshot lives under the snapshots namespace; the scenario's ref and the head stay put.
             self._workspace.push(f"+{commit}:{self.refs.snapshot(commit)}", uploads_lfs=uploads_lfs)

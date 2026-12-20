@@ -1273,10 +1273,12 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - Yes
      - The training service stores a checkpoint's files, and control commits them as a version by name
      - See the docstring of each in ``contents.py`` and ``repository.py``
-   * - ``RepositoryBackend.artifact_snapshot``, ``bind_artifact_id``
+   * - ``RepositoryBackend.artifact_snapshot``
      - Yes
-     - Reef reads or binds the ID of an artifact
-     - The stored version that the ID names; a binding to other files or metadata raises ``ArtifactConflictError``
+     - Reef reads the ID of an artifact. ``register``, ``publish`` and ``publish_parts`` bind the IDs of the version
+       that they store
+     - The stored version that the ID names; a publication that binds an ID to other files or metadata raises
+       ``ArtifactConflictError``
    * - ``RepositoryBackend.commit_snapshot``
      - Yes
      - After the scenario commits a version that was published without moving the head
