@@ -3,9 +3,10 @@
 from collections.abc import Mapping
 from typing import Any
 
-from reef.core.http.data import closed_fields, number_value, object_value, text_value
+from reef.core.http.data import closed_fields, number_value, object_value
 from reef.core.http.wire import ReportPayload, parse_request_headers, with_request_tags
 from reef.core.messages import read_optional_text, read_text, read_texts
+from reef.protocol.base import require_text
 from reef.protocol.records import AgentRecord, RequestType
 
 
@@ -18,8 +19,8 @@ def record_from_json(value: object) -> AgentRecord:
     )
     return AgentRecord(
         agent_record_id=read_text(fields, "agent_record_id"),
-        scenario=text_value(fields["scenario"], "scenario"),
-        request_type=RequestType(text_value(fields["request_type"], "request_type")),
+        scenario=require_text(fields["scenario"], "scenario"),
+        request_type=RequestType(require_text(fields["request_type"], "request_type")),
         payload=object_value(fields["payload"], "payload"),
         created_at=number_value(fields["created_at"], "created_at"),
         references=read_texts(fields, "references"),

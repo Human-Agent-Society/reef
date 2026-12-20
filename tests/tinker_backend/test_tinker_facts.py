@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from tests.support.hugging_face_hub import COMMIT
+from tests.support.scenario_roots import refusal
 from tests.support.spindle import BASE
 from tests.support.spindle import MODEL as SPINDLE_MODEL
 from tests.support.spindle import SPINDLE, Exporter, SpindleClient
@@ -61,15 +62,6 @@ def default_root(directory: Path, facts: TrainingBackendFacts) -> ScenarioRoot:
     directory.mkdir()
     default.write(directory)
     return ScenarioRoot(Artifact.local(directory), RootSource("default", inputs=default.inputs))
-
-
-def refusal(check, root: ScenarioRoot) -> str | None:
-    """The message with which ``check`` refuses ``root``, or None when it accepts it."""
-    try:
-        check(root)
-    except ValueError as exc:
-        return str(exc)
-    return None
 
 
 def assert_same_answers(

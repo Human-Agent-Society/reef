@@ -63,22 +63,11 @@ def load_recipe(
     ``config`` is the internal layout that ``reef.control.recipe.config`` produces: the class's fields under ``data``, and
     its sections at the top. ``field_values`` are the ``config_field`` values when the caller resolved them before,
     for example to connect the training component first; else the loader resolves them from ``data`` and
-    ``environ``.
+    ``environ``. ``Recipe.from_config`` calls this function.
 
     The class's own ``__post_init__`` checks the relations between the values. Raise ``RecipeConfigError`` for an
     invalid config.
     """
-    return load_declared_recipe(recipe_class, config, environ, field_values=field_values)
-
-
-def load_declared_recipe(
-    recipe_class: type[Recipe],
-    config: Mapping[str, Any],
-    environ: Mapping[str, str],
-    *,
-    field_values: Mapping[str, Any] | None = None,
-) -> Recipe:
-    """Build a recipe from declared fields and sections. This is the default parser of ``Recipe.from_config``."""
     if field_values is None:
         field_values = resolve_config_field_values(recipe_class, config.get("data", {}), environ)
     if issubclass(recipe_class, CompositeRecipe):

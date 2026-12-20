@@ -1,8 +1,8 @@
 """Readers of recorded inferences, and the policy sample builders that samples classes use.
 
 The report reader ``report_score`` lives in ``reef.samples.reports``.
-``recorded_request`` and ``recorded_response`` read the messages, tools and
-answer text of a recorded inference; the sample builders turn one inference
+``recorded_response_message`` reads the final assistant message of a
+recorded inference; the sample builders turn one inference
 record — or an ordered multi-call rollout — into a ``TrajectorySample`` with the
 tensors the training component requires. ``SampleAssembly`` uses these builders: the report samples classes call
 it in ``make_sample``, and a training component's task rollouts (``reef.train.task_rollouts``) call it for the
@@ -38,22 +38,6 @@ def recorded_training(payload: Mapping[str, Any]) -> Mapping[str, Any]:
     response = payload.get("response")
     training = response.get("training") if isinstance(response, Mapping) else None
     return training if isinstance(training, Mapping) else {}
-
-
-def recorded_request(payload: Mapping[str, Any]) -> tuple[list[Any], list[Any] | None]:
-    """The messages and tools of a recorded inference request.
-
-    A training component's rollout engine retains its provider-neutral copy under ``response.training``; a record
-    without it, such as every record that serving made, carries the request body.
-    """
-    training = recorded_training(payload)
-    if isinstance(training.get("request_messages"), list):
-        messages = list(training["request_messages"])
-        tools = training.get("request_tools", payload.get("tools"))
-    else:
-        messages = list(payload.get("messages") or [])
-        tools = payload.get("tools")
-    return messages, list(tools) if isinstance(tools, list) and tools else None
 
 
 def recorded_response_message(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:

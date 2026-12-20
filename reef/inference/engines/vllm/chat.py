@@ -24,8 +24,6 @@ from reef.inference.chat import (
 from reef.inference.http import UpstreamRequestHeaders
 
 VLLM_GENERATE_PATH = "/inference/v1/generate"
-#: vLLM renders logprob tokens as ``token_id:N`` on this route.
-TOKEN_ID_PREFIX = "token_id:"
 
 
 def require_full_distribution_sampling(sampling: Mapping[str, Any]) -> None:

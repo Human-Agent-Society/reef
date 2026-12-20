@@ -46,7 +46,7 @@ class StoredCalls(Sequence[EvaluationCall]):
     ``items[i]`` with its bodies, read from ``data`` when it is asked for; a call that the store no longer keeps
     raises ``LookupError``.
 
-    Purpose: ``EvaluationReads.rollout_calls`` gives it, so that ``attempt_trajectories`` holds the bodies of one
+    Purpose: ``EvaluationCallReads.rollout_calls`` gives it, so that ``attempt_trajectories`` holds the bodies of one
     call at a time: each body holds the whole conversation, and a rollout can have thousands of calls.
     """
 

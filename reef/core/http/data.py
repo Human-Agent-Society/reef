@@ -63,11 +63,6 @@ def object_value(value: object, name: str) -> dict[str, JsonValue]:
     return copied
 
 
-def text_value(value: object, name: str) -> str:
-    """Return a nonempty string without surrounding spaces."""
-    return require_text(value, name)
-
-
 def integer_value(value: object, name: str, *, minimum: int = 0) -> int:
     """Return an integer at least ``minimum``; booleans are not integers."""
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
@@ -224,10 +219,10 @@ def work_item(value: object) -> WorkItem:
     integer_value(budget["charged_attempts"], "charged_attempts")
     for field in ("revision", "attempt", "progress_count", "release_count", "deferral_count"):
         integer_value(response[field], field, minimum=1 if field == "revision" else 0)
-    status = text_value(response["status"], "status")
+    status = require_text(response["status"], "status")
     if status not in WORK_STATES:
         raise ValueError("unknown resource status")
-    mode = text_value(response["submission_mode"], "submission_mode")
+    mode = require_text(response["submission_mode"], "submission_mode")
     if mode not in ("append", "coalesce"):
         raise ValueError("unknown submission_mode")
     raw_progress = response["progress"]
@@ -241,19 +236,19 @@ def work_item(value: object) -> WorkItem:
     worker_id = response["worker_id"]
     item = WorkItem(
         queue=name,
-        id=text_value(response[resource.id_field], resource.id_field),
-        scenario=text_value(response["scenario"], "scenario"),
-        kind=resource.kind(text_value(response["operation"], "operation")),
+        id=require_text(response[resource.id_field], resource.id_field),
+        scenario=require_text(response["scenario"], "scenario"),
+        kind=resource.kind(require_text(response["operation"], "operation")),
         payload=object_value(response[resource.input_field], resource.input_field),
         state=cast(WorkState, status),
-        serial_key=None if serial_key is None else text_value(serial_key, "ordering_key"),
+        serial_key=None if serial_key is None else require_text(serial_key, "ordering_key"),
         available_at=number_value(response["available_at"], "available_at"),
         created_at=number_value(response["created_at"], "created_at"),
         started_at=None if response["started_at"] is None else number_value(response["started_at"], "started_at"),
         ended_at=None if response["ended_at"] is None else number_value(response["ended_at"], "ended_at"),
         attempt_count=integer_value(response["attempt"], "attempt"),
         stopped_attempt_count=integer_value(response["release_count"], "release_count"),
-        worker_id=None if worker_id is None else text_value(worker_id, "worker_id"),
+        worker_id=None if worker_id is None else require_text(worker_id, "worker_id"),
         lease_expires_at=(
             None
             if response["lease_expires_at"] is None
@@ -304,7 +299,7 @@ def parse_log_line(value: object) -> WorkLogLine:
     return WorkLogLine(
         number=integer_value(entry["number"], "log number"),
         at=parse_time(entry["at"], "log time"),
-        level=text_value(entry["level"], "log level"),
+        level=require_text(entry["level"], "log level"),
         logger=logger,
         message=message,
     )

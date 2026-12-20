@@ -181,15 +181,6 @@ class SlimeTrainGroup:
         """Load the actor's current weights into the rollout manager's engines, with Slime's own weight transfer."""
         self.executor.collective_rpc("update_weights", timeout=self.train_timeout_s)
 
-    def onload(self):
-        return self.executor.collective_rpc("wake_up", timeout=self.train_timeout_s)
-
-    def offload(self):
-        return self.executor.collective_rpc("sleep", timeout=self.train_timeout_s)
-
-    def clear_memory(self):
-        return self.executor.collective_rpc("clear_memory", timeout=self.train_timeout_s)
-
     def async_pop_metrics(self):
         """Drain every rank's metrics, in rank order.
 

@@ -72,10 +72,6 @@ class SourceSessionGrouping(ReportGrouping):
         name, value = self.source_tag
         return inference_tags(inference).get(name) == value
 
-    def is_source_report(self, context: ReportContext) -> bool:
-        """Whether a report that does not train is a recorded session to generate tasks from."""
-        return bool(context.inferences) and all(self.is_source_call(inference) for inference in context.inferences)
-
 
 @dataclass(frozen=True)
 class GeneratedTaskSettings(PluginSettings):

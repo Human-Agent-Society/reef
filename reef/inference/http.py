@@ -200,11 +200,6 @@ class ProviderRequestHeaders(UpstreamRequestHeaders):
         return provider_headers(path, self._api_key)
 
 
-def provider_request_headers(api_key: str) -> UpstreamRequestHeaders:
-    """Build provider-native authentication with Reef artifact identity."""
-    return ProviderRequestHeaders(api_key)
-
-
 # -- HTTP handler -------------------------------------------------------------
 
 
@@ -568,7 +563,6 @@ __all__ = [
     "ProviderRequestHeaders",
     "UpstreamRequestHeaders",
     "artifact_identity_headers",
-    "provider_request_headers",
     "resolve_proxy_runtime",
     "retry_after_seconds",
     "upstream_limit",

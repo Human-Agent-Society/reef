@@ -476,7 +476,6 @@ def test_the_recipes_algorithm_options_reach_the_recipe_that_trains_weights() ->
 
 @pytest.mark.unit
 def test_deployment_trains_by_its_backend_and_a_composite_names_its_weight_component(tmp_path: Path) -> None:
-    from reef.config.layout import selected_weight_training
     from reef.deploy.execution import validate_processes
     from reef.deploy.orchestrator import resolve_deployment_config
 
@@ -488,7 +487,8 @@ def test_deployment_trains_by_its_backend_and_a_composite_names_its_weight_compo
 
     # The service trains the weight component's class and loss family.
     mounted = {"reef": {"recipe": COMPOSITE, "components": _WEIGHTS_AND_HARNESS}}
-    assert selected_weight_training(CompositeRecipe, mounted) is OpenClawRLRecipe
+    selected = weight_training_selection(CompositeRecipe, mounted["reef"])
+    assert selected is not None and selected[0] is OpenClawRLRecipe
 
     # An unimportable component is refused the way an unimportable recipe is.
     broken = {
@@ -498,7 +498,7 @@ def test_deployment_trains_by_its_backend_and_a_composite_names_its_weight_compo
         }
     }
     with pytest.raises(RecipeConfigError, match=r"cannot import recipe reference 'no\.such\.module:Recipe'"):
-        selected_weight_training(CompositeRecipe, broken)
+        weight_training_selection(CompositeRecipe, broken["reef"])
 
 
 @pytest.mark.unit
