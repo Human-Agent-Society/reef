@@ -700,8 +700,9 @@ class Trainer:
         with self._lock:
             if not self.trains:
                 return ProducedSamples(changed=False, background=False)
-            # Capture before read_job_end so a later StaleProcedureError counts samples stored during it too.
-            stale_before_samples = self._pipeline.stored_sample_count
+            # Capture before read_job_end so normal returns, progress reports, and StaleProcedureError count samples
+            # stored during read_job_end consistently.
+            before_samples = self._pipeline.stored_sample_count
             judged = False
             try:
                 self.read_job_end(JobLoopState.from_dict(self._state))
@@ -712,7 +713,6 @@ class Trainer:
                 )
                 self.consumed_record_ids.update(newly_consumed)
                 before_records = self._data_offset + self._used_read
-                before_samples = self._pipeline.stored_sample_count
 
                 def report() -> None:
                     if selection is not None:
@@ -746,7 +746,7 @@ class Trainer:
             except StaleProcedureError as exc:
                 raise StaleProcedureError(
                     str(exc),
-                    samples_created=self._pipeline.stored_sample_count - stale_before_samples,
+                    samples_created=self._pipeline.stored_sample_count - before_samples,
                     judged=judged,
                 ) from exc
             due = self._pipeline.next_due()

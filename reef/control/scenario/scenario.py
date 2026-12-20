@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.committer import ScenarioCommitter
 from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.live_objects import root_model
+from reef.control.trainers.procedure import StaleProcedureError
 from reef.control.trainers.trainer import ComponentTrainer, Trainer, committed_jobs
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
@@ -325,10 +327,31 @@ class Scenario:
         )
         own = [record for record in records if self._committer.own_record(record, name)]
         new = [record for record in own if record.commit_number > read_commit_number]
-        trainer.read_commits(new, committed_jobs(own))
+        before_replay_samples = trainer.pipeline.stored_sample_count
+        try:
+            trainer.read_commits(new, committed_jobs(own))
+        except StaleProcedureError as exc:
+            raise StaleProcedureError(
+                str(exc),
+                samples_created=trainer.pipeline.stored_sample_count - before_replay_samples,
+                judged=False,
+            ) from exc
+        replay_samples = trainer.pipeline.stored_sample_count - before_replay_samples
         if new:
             self.job_ends_read_commit_number[component_trainer.component] = new[-1].commit_number
-        return trainer.produce_samples(selection, self.served_artifacts(), history=own)
+        try:
+            produced = trainer.produce_samples(selection, self.served_artifacts(), history=own)
+        except StaleProcedureError as exc:
+            if replay_samples > 0:
+                raise StaleProcedureError(
+                    str(exc),
+                    samples_created=(exc.samples_created or 0) + replay_samples,
+                    judged=exc.judged,
+                ) from exc
+            raise
+        if replay_samples > 0:
+            return replace(produced, changed=True, samples_created=produced.samples_created + replay_samples)
+        return produced
 
     def selection_serves(self) -> bool:
         """Whether the artifact that the scenario selected answers its requests now. True for a scenario that loads

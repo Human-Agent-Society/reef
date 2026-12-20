@@ -1568,3 +1568,63 @@ def test_a_stale_selection_counts_samples_stored_in_read_job_end_and_mark_stale(
             current.trainer.produce_samples()
         assert caught.value.samples_created == 2
         assert caught.value.judged is False
+
+
+@pytest.mark.integration
+def test_read_job_end_and_commit_replay_samples_are_counted_on_normal_and_stale_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.control.trainers.procedure import StaleProcedureError
+    from reef.samples.service import SamplesWorker
+
+    monkeypatch.setattr(SamplesWorker, "start", lambda self: None)
+    recipe = {
+        **MOUNTED,
+        "recipes": {
+            "研究": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.directed:Directed.run",
+                "config": {"max_steps": 2},
+            }
+        },
+    }
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
+    with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
+        current, _ = control.create_scenario("math", recipe=recipe)
+        pipeline = current.trainer.pipeline
+
+        # Normal path counts samples stored during read_job_end and read_commits.
+        def store_in_replay(_new: Any, _jobs: Any) -> None:
+            pipeline.stored_sample_count += 1
+
+        def store_in_job_end(_state: Any) -> None:
+            pipeline.stored_sample_count += 1
+
+        monkeypatch.setattr(current.trainer, "read_commits", store_in_replay)
+        monkeypatch.setattr(current.trainer, "read_job_end", store_in_job_end)
+        produced = current.produce_samples()
+        assert produced.changed is True
+        assert produced.samples_created == 2
+
+        # A StaleProcedureError during replay preserves samples stored before the error.
+        def store_in_replay_then_stale(_new: Any, _jobs: Any) -> None:
+            pipeline.stored_sample_count += 1
+            raise StaleProcedureError("stale during replay")
+
+        monkeypatch.setattr(current.trainer, "read_commits", store_in_replay_then_stale)
+        with pytest.raises(StaleProcedureError) as replay_caught:
+            current.produce_samples()
+        assert replay_caught.value.samples_created == 1
+        assert replay_caught.value.judged is False
+
+        # A StaleProcedureError during produce_samples preserves replay samples too.
+        def store_then_stale(_served: Any) -> bool:
+            pipeline.stored_sample_count += 1
+            raise StaleProcedureError("stale after replay")
+
+        monkeypatch.setattr(current.trainer, "read_commits", store_in_replay)
+        monkeypatch.setattr(pipeline, "mark_stale", store_then_stale)
+        with pytest.raises(StaleProcedureError) as after_caught:
+            current.produce_samples()
+        assert after_caught.value.samples_created == 3
+        assert after_caught.value.judged is False
