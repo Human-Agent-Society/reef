@@ -181,51 +181,7 @@ def worker_operation(
     if action == "claims":
         if item_id is not None:
             raise ValueError("claims does not identify one task")
-        resource = RESOURCES[name]
-        closed_fields(
-            body,
-            {"worker_id", resource.filter_field},
-            {"limit", "wait_seconds", "lease_seconds", "run_scope", "fair_group"},
-        )
-        worker = read_text(body, "worker_id")
-        kinds = [resource.kind(operation) for operation in read_texts(body, resource.filter_field)]
-        if not kinds or len(set(kinds)) != len(kinds):
-            raise ValueError(f"{resource.filter_field} must contain distinct supported operations")
-        for kind in kinds:
-            contract.work_kind(kind)
-        limit = read_int(body, "limit", minimum=1, default=1)
-        if limit > 16:
-            raise ValueError("claim limit is at most 16")
-        if read_int(body, "wait_seconds", default=0) > 25:
-            raise ValueError("wait_seconds is at most 25")
-        if "lease_seconds" in body and read_number(body, "lease_seconds") != queue.lease_seconds:
-            raise ValueError("lease_seconds must match this queue's configured lease")
-        run_scope = read_optional_text(body, "run_scope")
-        fair_group_text = read_optional_text(body, "fair_group")
-        if fair_group_text is not None and fair_group_text not in ("scenario", "id_prefix"):
-            raise ValueError(f"unknown fair_group {fair_group_text!r}")
-        fair_group = cast(FairGroup | None, fair_group_text)
-        assignments: list[dict[str, JsonValue]] = []
-        excluded = set(exclude_item_ids)
-        while len(assignments) < limit:
-            taken = queue.take(
-                name,
-                worker,
-                kinds,
-                run_scope=run_scope,
-                exclude_item_ids=excluded,
-                fair_group=fair_group,
-            )
-            if taken is None:
-                break
-            contract.work_kind(taken.kind).payload_of(taken)
-            assignments.append(task_response(taken, max_attempts=queue.attempts_allowed(name)))
-            excluded.add(taken.id)
-        return {
-            "assignments": assignments,
-            "server_time": utc_time(time.time()),
-            "poll_after_seconds": 0 if assignments else 0.2,
-        }
+        return claim_work(queue, contract, body, exclude_item_ids)
 
     if item_id is None:
         raise ValueError(f"{action} requires a task ID")
@@ -235,72 +191,28 @@ def worker_operation(
     if action == "logs":
         return append_worker_logs(queue, item, body, secret)
 
-    common = {"expected_revision", "attempt"}
-    fields = {
-        "start": set(),
-        "heartbeat": {"lease_seconds"},
-        "progress": {"number", "entry_id", "progress"},
-        "complete": {"result"},
-        "fail": {"error", "metadata", "available_at", "requeue_at_back"},
-        "release": {"reason", "available_at", "error", "deferred", "final", "metadata"},
-        "metadata": {"incarnation", "updates"},
-    }
-    if action not in fields:
-        raise ValueError(f"unknown worker operation {action!r}")
-    closed_fields(body, {"claim"}, common | fields[action])
-    verify_claim(item, body.get("claim"), secret)
-    if item.lease_expires_at is None or item.lease_expires_at <= time.time():
-        raise WorkLeaseLostError("task lease expired")
-    worker = read_text(object_value(body["claim"], "claim"), "worker_id")
-    if "attempt" in body and read_int(body, "attempt", minimum=1) != item.attempt_count:
-        raise WorkLeaseLostError("attempt no longer matches the task")
-    if "expected_revision" in body:
-        expected_revision = read_int(body, "expected_revision", minimum=1)
-        if expected_revision != item.changed_sequence:
-            raise WorkConflictError("task revision changed")
+    worker = held_claim_worker(item, action, body, secret)
     if action == "complete" and name == SERVING_QUEUE and item.kind in {SERVING_KIND, STOP_SERVING_KIND}:
         raise PermissionError("serving routes and stops require their atomic publication operation")
-
     if action == "start":
         updated = queue.start(name, item_id, worker, claim=item)
     elif action == "heartbeat":
         if "lease_seconds" in body and read_number(body, "lease_seconds") != queue.lease_seconds:
             raise ValueError("lease_seconds must match this queue's configured lease")
         updated = queue.extend_lease(name, item_id, worker, claim=item)
-    elif action in {"progress", "complete"}:
-        field = "progress" if action == "progress" else "result"
+    elif action == "progress":
         work_kind = contract.work_kind(item.kind)
-        value = object_value(body.get(field), field)
-        if action == "progress":
-            if work_kind.progress.from_json(value).to_json() != value:
-                raise ValueError("progress must use this operation's canonical format")
-            number = read_int(body, "number")
-            if "entry_id" in body:
-                read_text(body, "entry_id")
-            if number < len(item.progress) and item.progress[number] != value:
-                raise WorkConflictError("progress number already has different content")
-            updated = queue.append_progress(name, item_id, worker, value, number=number, claim=item)
-        else:
-            result = work_kind.result.from_json(value)
-            if result.to_json() != value:
-                raise ValueError("result must use this operation's canonical format")
-            if isinstance(result, RecipeCommandResult) and not result.matches_scenario(item.scenario):
-                raise ValueError("recipe command result does not match its scenario")
-            if isinstance(result, GeneratedTasks):
-                payload = work_kind.payload_of(item)
-                if not isinstance(payload, TaskWork) or result.generation != payload.generation:
-                    raise ValueError("generation result does not match its task")
-            updated = queue.finish(name, item_id, worker, result.to_json(), claim=item)
-            if isinstance(result, RecipeCommandResult):
-                # finish holds the same item lock as a recipe commit. A conflict rolls back this entire request.
-                if dispatcher is None:
-                    raise PermissionError("recipe commands require access to the trainer's journal")
-                component = RECIPE_COMMAND.payload_of(item).component
-                receipt = read_command_receipt(dispatcher, item.scenario, item.id, component)
-                if receipt is None and result.result is not None:
-                    raise WorkConflictError("the trainer has not committed this recipe command")
-                if receipt is not None and canonical_json(receipt.to_json()) != canonical_json(value):
-                    raise WorkConflictError("the result conflicts with the committed recipe command")
+        value = object_value(body.get("progress"), "progress")
+        if work_kind.progress.from_json(value).to_json() != value:
+            raise ValueError("progress must use this operation's canonical format")
+        number = read_int(body, "number")
+        if "entry_id" in body:
+            read_text(body, "entry_id")
+        if number < len(item.progress) and item.progress[number] != value:
+            raise WorkConflictError("progress number already has different content")
+        updated = queue.append_progress(name, item_id, worker, value, number=number, claim=item)
+    elif action == "complete":
+        updated = complete_work(queue, contract, item, worker, body, dispatcher)
     elif action == "fail":
         problem = object_value(body.get("error"), "error")
         closed_fields(problem, {"code", "message", "retryable"}, {"details"})
@@ -345,6 +257,133 @@ def worker_operation(
                 raise WorkLeaseLostError("task disappeared during metadata write")
             updated = written
     return task_response(updated, max_attempts=queue.attempts_allowed(name))
+
+
+def claim_work(
+    queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any], exclude_item_ids: Collection[str]
+) -> dict[str, Any]:
+    """Take up to ``limit`` (1 to 16) tasks of ``contract``'s queue for the worker of the claims request ``body``.
+
+    The tasks are of the distinct supported operations that the body's filter field names, and none of
+    ``exclude_item_ids``. Each taken task's payload is validated by its kind. The response holds the task
+    responses, the server time, and a poll delay of 0.2 s when no task was taken. Raise ``ValueError`` for an
+    unsupported field, an unknown operation or fair group, a ``wait_seconds`` above 25, or a ``lease_seconds``
+    other than the queue's lease."""
+    name = contract.name
+    resource = RESOURCES[name]
+    closed_fields(
+        body,
+        {"worker_id", resource.filter_field},
+        {"limit", "wait_seconds", "lease_seconds", "run_scope", "fair_group"},
+    )
+    worker = read_text(body, "worker_id")
+    kinds = [resource.kind(operation) for operation in read_texts(body, resource.filter_field)]
+    if not kinds or len(set(kinds)) != len(kinds):
+        raise ValueError(f"{resource.filter_field} must contain distinct supported operations")
+    for kind in kinds:
+        contract.work_kind(kind)
+    limit = read_int(body, "limit", minimum=1, default=1)
+    if limit > 16:
+        raise ValueError("claim limit is at most 16")
+    if read_int(body, "wait_seconds", default=0) > 25:
+        raise ValueError("wait_seconds is at most 25")
+    if "lease_seconds" in body and read_number(body, "lease_seconds") != queue.lease_seconds:
+        raise ValueError("lease_seconds must match this queue's configured lease")
+    run_scope = read_optional_text(body, "run_scope")
+    fair_group_text = read_optional_text(body, "fair_group")
+    if fair_group_text is not None and fair_group_text not in ("scenario", "id_prefix"):
+        raise ValueError(f"unknown fair_group {fair_group_text!r}")
+    fair_group = cast(FairGroup | None, fair_group_text)
+    assignments: list[dict[str, JsonValue]] = []
+    excluded = set(exclude_item_ids)
+    while len(assignments) < limit:
+        taken = queue.take(
+            name,
+            worker,
+            kinds,
+            run_scope=run_scope,
+            exclude_item_ids=excluded,
+            fair_group=fair_group,
+        )
+        if taken is None:
+            break
+        contract.work_kind(taken.kind).payload_of(taken)
+        assignments.append(task_response(taken, max_attempts=queue.attempts_allowed(name)))
+        excluded.add(taken.id)
+    return {
+        "assignments": assignments,
+        "server_time": utc_time(time.time()),
+        "poll_after_seconds": 0 if assignments else 0.2,
+    }
+
+
+def held_claim_worker(item: WorkItem, action: str, body: dict[str, Any], secret: str) -> str:
+    """The worker ID of the signed claim in ``body``, a request of ``action`` on ``item``, after checking that the
+    claim still holds the task's current lease. Raise ``ValueError`` for an unknown action or an unsupported field,
+    ``WorkLeaseLostError`` for a claim that is not valid, a lease that expired, or another attempt,
+    and ``WorkConflictError`` for another ``expected_revision``."""
+    fields = {
+        "start": set(),
+        "heartbeat": {"lease_seconds"},
+        "progress": {"number", "entry_id", "progress"},
+        "complete": {"result"},
+        "fail": {"error", "metadata", "available_at", "requeue_at_back"},
+        "release": {"reason", "available_at", "error", "deferred", "final", "metadata"},
+        "metadata": {"incarnation", "updates"},
+    }
+    if action not in fields:
+        raise ValueError(f"unknown worker operation {action!r}")
+    closed_fields(body, {"claim"}, {"expected_revision", "attempt"} | fields[action])
+    verify_claim(item, body.get("claim"), secret)
+    if item.lease_expires_at is None or item.lease_expires_at <= time.time():
+        raise WorkLeaseLostError("task lease expired")
+    worker = read_text(object_value(body["claim"], "claim"), "worker_id")
+    if "attempt" in body and read_int(body, "attempt", minimum=1) != item.attempt_count:
+        raise WorkLeaseLostError("attempt no longer matches the task")
+    if "expected_revision" in body:
+        expected_revision = read_int(body, "expected_revision", minimum=1)
+        if expected_revision != item.changed_sequence:
+            raise WorkConflictError("task revision changed")
+    return worker
+
+
+def complete_work(
+    queue: SQLWorkQueue,
+    contract: QueueContract,
+    item: WorkItem,
+    worker: str,
+    body: dict[str, Any],
+    dispatcher: Dispatcher | None,
+) -> WorkItem:
+    """Finish ``item`` for ``worker`` with the result of the complete request ``body``, and return the finished item.
+
+    Raise ``ValueError`` for a result that is not in its kind's canonical format, a recipe command result of another
+    scenario, or a generation result of another generation. A recipe command result must match the receipt that the
+    trainer committed: raise ``PermissionError`` without ``dispatcher``, and ``WorkConflictError`` for a missing or
+    different receipt. The enclosing transaction then rolls back the finish."""
+    work_kind = contract.work_kind(item.kind)
+    value = object_value(body.get("result"), "result")
+    result = work_kind.result.from_json(value)
+    if result.to_json() != value:
+        raise ValueError("result must use this operation's canonical format")
+    if isinstance(result, RecipeCommandResult) and not result.matches_scenario(item.scenario):
+        raise ValueError("recipe command result does not match its scenario")
+    if isinstance(result, GeneratedTasks):
+        payload = work_kind.payload_of(item)
+        if not isinstance(payload, TaskWork) or result.generation != payload.generation:
+            raise ValueError("generation result does not match its task")
+    updated = queue.finish(contract.name, item.id, worker, result.to_json(), claim=item)
+    if isinstance(result, RecipeCommandResult):
+        # finish holds the same item lock as a recipe commit. A conflict rolls back this entire request.
+        if dispatcher is None:
+            raise PermissionError("recipe commands require access to the trainer's journal")
+        component = RECIPE_COMMAND.payload_of(item).component
+        receipt = read_command_receipt(dispatcher, item.scenario, item.id, component)
+        if receipt is None and result.result is not None:
+            raise WorkConflictError("the trainer has not committed this recipe command")
+        if receipt is not None and canonical_json(receipt.to_json()) != canonical_json(value):
+            raise WorkConflictError("the result conflicts with the committed recipe command")
+    return updated
 
 
 __all__ = ["worker_operation"]

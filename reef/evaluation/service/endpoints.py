@@ -3,7 +3,7 @@
 An ``EvaluationRolloutWorker`` opens a ``CandidateEndpoints`` around each rollout. It gives the rollout's task
 directory, the endpoint of the candidate's model (``CandidateEndpoint``), and keeps each call and verifier trajectory
 of the rollout in the data store. ``LocalCandidateEndpoints`` answers the calls on loopback in the worker's process
-(``reef.evaluation.service.artifact_endpoint``).
+(``reef.evaluation.service.artifact_endpoint``), with the candidates and the stores that ``CandidateArtifacts`` gives.
 """
 
 from __future__ import annotations
@@ -11,15 +11,18 @@ from __future__ import annotations
 import errno
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
+from reef.artifact.artifact import Artifact
+from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout
-from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, CandidateArtifacts, ProviderCooldowns
+from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns
 from reef.execution.workers import ItemDeferredError
+from reef.inference.contracts import InferenceRuntime
 
 
 @dataclass(frozen=True)
@@ -94,6 +97,66 @@ class CandidateEndpoints(ABC):
         (``reef.storage.scenario.record_items.evaluation_trajectory_item``)."""
 
 
+class CandidateArtifacts(ABC):
+    """Finds the candidate of an evaluation rollout, and keeps the rollout's calls.
+
+    ``candidate(scenario, artifact_id, component)`` returns the runtime of ``scenario`` and the materialized
+    artifact that ``artifact_id`` names for ``component``. It raises ``ReefError`` for a scenario without a
+    runtime, and as ``Scenario.resolve_artifact`` does for an unknown artifact or component.
+    ``candidate_task(scenario, task_name)`` returns the directory of one of its tasks here.
+    ``task_owner(scenario)`` returns the owner that the record of ``scenario`` stores, whose data holds its tasks.
+    ``add_evaluation_call(scenario, evaluation_id, artifact_id, call)`` keeps one call of a rollout to the candidate
+    ``artifact_id`` as a record item of the scenario's owner (``reef.storage.scenario.record_items.evaluation_call_item``).
+    ``add_evaluation_trajectory(scenario, evaluation_id, trajectory)`` keeps one trajectory that a rollout's verifier
+    wrote as a trajectory item of that owner (``reef.storage.scenario.record_items.evaluation_trajectory_item``).
+
+    Purpose: the dispatcher implements it; ``LocalCandidateEndpoints`` calls it for each rollout.
+    """
+
+    @abstractmethod
+    def candidate_task(self, scenario: str, task_name: str) -> Path:
+        """The directory of the Harbor task ``task_name`` of ``scenario`` on this process's file system, which the task
+        file store fetches when another process stored it. ``ReefError`` for a task that the scenario does not use."""
+
+    def candidate_task_for_digest(self, scenario: str, task_name: str, digest: str, *, stored: bool = False) -> Path:
+        """The directory of the pinned version of ``task_name`` in the scenario's owner's task file store. With
+        ``stored``, it is the directory of the stored files (``TaskFileStore.stored_path``), for a template build."""
+        raise ReefError("this candidate provider cannot read a task by files digest")
+
+    def candidate_task_version(
+        self, scenario: str, task_name: str, *, stored: bool = False
+    ) -> tuple[Path, str | None]:
+        """The current task directory and its stored files digest, or None when the digest is unavailable. With
+        ``stored``, the directory is that of the stored files (``TaskFileStore.stored_path``); the default provider
+        has one directory for both."""
+        return self.candidate_task(scenario, task_name), None
+
+    def task_owner(self, scenario: str) -> str | None:
+        """The owner that the record of ``scenario`` stores (``ScenarioSettings.owner``); None when the scenario does
+        not exist or its record stores no owner. It never puts the scenario's name in place of a missing owner."""
+        return None
+
+    def hold_task(self, task_directory: Path) -> AbstractContextManager[None]:
+        """Keep ``task_directory``, which ``candidate_task_version`` or ``candidate_task_for_digest`` returned, on
+        disk until the block ends (``TaskFileStore.hold``). The default holds nothing."""
+        return nullcontext()
+
+    @abstractmethod
+    def candidate(
+        self, scenario: str, artifact_id: str, component: str | None
+    ) -> tuple[InferenceRuntime, Artifact]: ...
+
+    @abstractmethod
+    def add_evaluation_call(
+        self, scenario: str, evaluation_id: str, artifact_id: str, call: EvaluationCall
+    ) -> None: ...
+
+    @abstractmethod
+    def add_evaluation_trajectory(
+        self, scenario: str, evaluation_id: str, trajectory: EvaluationTrajectory
+    ) -> None: ...
+
+
 class LocalCandidateEndpoints(CandidateEndpoints):
     """The candidate's model, on loopback in the process of the evaluation worker: an ``ArtifactEndpoint`` that
     sends each call to the engine that inference started, or to its scenario's runtime for an engine with no address.
@@ -156,4 +219,4 @@ class LocalCandidateEndpoints(CandidateEndpoints):
         self.artifacts.add_evaluation_trajectory(rollout.scenario, rollout.evaluation_id, trajectory)
 
 
-__all__ = ["CandidateEndpoint", "CandidateEndpoints", "LocalCandidateEndpoints"]
+__all__ = ["CandidateArtifacts", "CandidateEndpoint", "CandidateEndpoints", "LocalCandidateEndpoints"]
