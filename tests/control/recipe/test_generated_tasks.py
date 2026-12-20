@@ -39,7 +39,8 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.job_loop import JobLoop
-from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobOutcome, TaskSample

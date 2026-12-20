@@ -69,7 +69,8 @@ from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
-from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError

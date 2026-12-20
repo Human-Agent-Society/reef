@@ -15,7 +15,7 @@ from tests.control.recipe.support import CommittingPipeline, handed_out_names, j
 from tests.support.samples import data_storage, sample_store
 from tests.support.task_service_stubs import task_for
 
-from reef.control.trainers.pipeline import PipelineStores
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import TaskSample
 from reef.core.messages import MessageError

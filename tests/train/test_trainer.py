@@ -35,7 +35,8 @@ from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.builder import TrainerSpec, build_trainers
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import ComponentTrainer, PendingTrainingResult, Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import TrainingStartRefusedError

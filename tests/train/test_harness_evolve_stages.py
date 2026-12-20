@@ -18,7 +18,8 @@ from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import task_for
 
 from reef.artifact import SnapshotRef
-from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import TaskSample
 from reef.core.reports import ReportValidationError

@@ -20,7 +20,9 @@ from tests.support.threshold_pipeline import ThresholdSamples, threshold_pipelin
 from tests.support.trajectories import policy_trajectory
 
 from reef.artifact import SnapshotRef
-from reef.control.trainers.pipeline import REQUEST_BATCH_SAMPLES, PipelineStores, TrainingPipeline
+from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import JobOutcome
