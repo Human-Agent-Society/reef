@@ -19,6 +19,7 @@ from reef.storage.coordination.work_queue import (
     check_states,
 )
 from reef.storage.sql.coordination.work_queue_rows import (
+    SQLWorkPart,
     SQLWorkQueueBase,
     item_columns,
     item_from_row,
@@ -28,18 +29,29 @@ from reef.storage.sql.setup import prefix_range
 from reef.storage.sql.tables import batches
 
 
-class SQLWorkQueueReadsMixin(SQLWorkQueueBase):
-    """Read-only item lookup, change feed, pagination, and count queries for ``SQLWorkQueue``."""
+class SQLWorkQueueReads(SQLWorkPart):
+    """Read-only item lookup, change feed, pagination, and count queries for one ``SQLWorkQueue``.
+
+    Values: ``work_queue`` is the queue that holds this part; ``database`` and ``table`` are its database and its item
+    table.
+
+    Purpose: ``SQLWorkQueue.reads``.
+    """
+
+    def __init__(self, work_queue: SQLWorkQueueBase) -> None:
+        self.work_queue = work_queue
+        self.database = work_queue.database
+        self.table = work_queue.table
 
     @queue_operation
     def read(self, queue: str, item_id: str) -> WorkItem | None:
         with self.database.read() as connection:
-            return self.row(connection, queue, item_id)
+            return self.work_queue.row(connection, queue, item_id)
 
     @contextmanager
     def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
         with self.database.connection(write=True) as connection:
-            yield self.row(connection, queue, item_id, lock=True)
+            yield self.work_queue.row(connection, queue, item_id, lock=True)
 
     @queue_operation
     def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
@@ -164,3 +176,6 @@ class SQLWorkQueueReadsMixin(SQLWorkQueueBase):
         with self.database.read() as connection:
             counts.update(connection.execute(query).tuples().all())
         return counts
+
+
+__all__ = ["SQLWorkQueueReads"]

@@ -55,8 +55,8 @@ from reef.storage.coordination.work_queue import (
 from reef.storage.sql.coordination.database import WORK_SEQUENCE, CoordinationDatabase, TransactionCoordinationDatabase
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
-from reef.storage.sql.coordination.work_queue_reads import SQLWorkQueueReadsMixin
-from reef.storage.sql.coordination.work_queue_rows import item_from_row, queue_operation
+from reef.storage.sql.coordination.work_queue_reads import SQLWorkQueueReads
+from reef.storage.sql.coordination.work_queue_rows import SQLWorkQueueBase, item_from_row, queue_operation
 from reef.storage.sql.tables import batches
 
 
@@ -64,7 +64,7 @@ class WorkRequestConflictError(WorkConflictError):
     """An idempotency key in one principal/method/path scope names another request fingerprint."""
 
 
-class SQLWorkQueue(SQLWorkQueueReadsMixin):
+class SQLWorkQueue(SQLWorkQueueBase):
     """Work queues in a coordination database.
 
     Every numbered change holds the ``WORK_SEQUENCE`` counter row, so those changes across all queues are serialized:
@@ -90,8 +90,68 @@ class SQLWorkQueue(SQLWorkQueueReadsMixin):
         super().__init__(lease_seconds=lease_seconds, max_attempts=max_attempts, default_attempts=default_attempts)
         self.database = database
         self.table = database.tables.work_item
+        self.reads: SQLWorkQueueReads = SQLWorkQueueReads(self)
         self.logs: SQLWorkLogs = SQLWorkLogs(database)
         self.maintenance: SQLWorkMaintenance = SQLWorkMaintenance(self)
+
+    def read(self, queue: str, item_id: str) -> WorkItem | None:
+        return self.reads.read(queue, item_id)
+
+    @contextmanager
+    def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
+        with self.reads.locked_item(queue, item_id) as item:
+            yield item
+
+    def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
+        return self.reads.read_items(queue, item_ids, payload=payload)
+
+    def read_changes(self, queue: str, after_sequence: int, *, limit: int = 1000) -> tuple[WorkItem, ...]:
+        return self.reads.read_changes(queue, after_sequence, limit=limit)
+
+    def items(
+        self,
+        queue: str,
+        *,
+        scenario: str | None = None,
+        kind: str | None = None,
+        id_prefix: str | None = None,
+        states: Collection[str] | None = None,
+        payload: bool = True,
+        after_sequence: int = 0,
+        limit: int | None = None,
+    ) -> tuple[WorkItem, ...]:
+        return self.reads.items(
+            queue,
+            scenario=scenario,
+            kind=kind,
+            id_prefix=id_prefix,
+            states=states,
+            payload=payload,
+            after_sequence=after_sequence,
+            limit=limit,
+        )
+
+    def prefix_state_counts(
+        self, queue: str, *, scenario: str, kind: str, id_prefix: str, marker: str
+    ) -> dict[str, tuple[int, str, bool]]:
+        return self.reads.prefix_state_counts(queue, scenario=scenario, kind=kind, id_prefix=id_prefix, marker=marker)
+
+    def page(
+        self,
+        queue: str,
+        *,
+        scenario: str,
+        state: str | None = None,
+        before_sequence: int | None = None,
+        limit: int = 50,
+        kind: str | None = None,
+    ) -> tuple[WorkItem, ...]:
+        return self.reads.page(
+            queue, scenario=scenario, state=state, before_sequence=before_sequence, limit=limit, kind=kind
+        )
+
+    def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:
+        return self.reads.counts(queue, scenario=scenario, kind=kind)
 
     @contextmanager
     def transaction(self) -> Iterator[SQLWorkQueue]:

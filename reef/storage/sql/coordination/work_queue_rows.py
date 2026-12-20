@@ -79,7 +79,7 @@ def queue_operation[
 
 
 class SQLWorkPart:
-    """A part of one ``SQLWorkQueue``: the queue itself, its log store or its maintenance sweeps.
+    """A part of one ``SQLWorkQueue``: the queue itself, its reads, its log store or its maintenance sweeps.
 
     Values: ``database`` is the coordination database of the queue. Purpose: ``queue_operation`` reads it to mark the
     enclosing transaction failed.
@@ -89,10 +89,11 @@ class SQLWorkPart:
 
 
 class SQLWorkQueueBase(WorkQueue, SQLWorkPart):
-    """The row lookup and update helpers that ``SQLWorkQueue`` and ``SQLWorkMaintenance`` share.
+    """The row lookup and update helpers that ``SQLWorkQueue``, ``SQLWorkQueueReads`` and ``SQLWorkMaintenance``
+    share.
 
     Values: ``table`` is the ``work_item`` table of ``database``. Purpose: the base of ``SQLWorkQueue``; its
-    ``SQLWorkMaintenance`` writes items through it.
+    ``SQLWorkQueueReads`` reads items and its ``SQLWorkMaintenance`` writes items through it.
     """
 
     table: Table
