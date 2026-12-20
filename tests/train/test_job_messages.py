@@ -21,12 +21,7 @@ from reef.core.work.jobs import (
     JobResult,
     StoredCheckpoint,
 )
-from reef.observability.base import ExperimentRun
-from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data.tasks import LocalTaskFileStore
-from reef.storage.sql.data.store import SQLiteDataStore
-from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob, job_id_for
-from reef.train.service.worker import (
+from reef.core.work.training import (
     CHECK_KIND_CONTRACT,
     CHECKS_CONTRACT,
     CHECKS_QUEUE,
@@ -37,8 +32,13 @@ from reef.train.service.worker import (
     JobMetadata,
     check_kind,
     job_kind,
-    listed_checkpoints,
 )
+from reef.observability.base import ExperimentRun
+from reef.storage.coordination.work_queue import WorkItem
+from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob, job_id_for
+from reef.train.service.job_queue import listed_checkpoints
 
 
 def training_job(**fields) -> TrainingJob:

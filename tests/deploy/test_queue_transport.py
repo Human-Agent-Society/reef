@@ -23,6 +23,7 @@ from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ReefError
 from reef.core.job_data import JobData
+from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.data.client import RemoteWorkQueue
 from reef.data.serving_client import RemoteServedModels
 from reef.data.transport import QueueTransportResources, configure_queue_transport, data_queue_settings
@@ -33,13 +34,8 @@ from reef.samples.service import SAMPLES_QUEUE, request_selection
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import JobCheckPendingError, TrainingJob
-from reef.train.service.worker import (
-    CHECKS_QUEUE,
-    JOBS_QUEUE,
-    JobQueueComponent,
-    TrainingCheckWorker,
-    TrainingJobWorker,
-)
+from reef.train.service.job_queue import JobQueueComponent
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 
 CLIENT_ENV = {
     "REEF_QUEUE_URL": "https://data.example.test/reef",

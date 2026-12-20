@@ -38,10 +38,11 @@ from reef.core.job_data import JobData
 from reef.core.tasks import write_harbor_task
 from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, ItemCount
 from reef.core.work.jobs import JobPayload
+from reef.core.work.training import JOBS_QUEUE, job_kind
 from reef.data.worker import DataImport
 from reef.storage.coordination.work_queue import NewWork
 from reef.train.component import TrainingJob
-from reef.train.service.worker import JOB_CANCELLED_ERROR, JOBS_QUEUE, job_kind
+from reef.train.service.job_queue import JOB_CANCELLED_ERROR
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 DATA = "/reef/namespaces/acme/data"

@@ -33,6 +33,7 @@ from reef.core.snapshot import RootSource, SnapshotRef
 from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
+from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, job_kind
 from reef.observability.base import (
     ExperimentRun,
     ExperimentTracker,
@@ -53,27 +54,21 @@ from reef.train.component import (
     TrainingJob,
 )
 from reef.train.local_jobs import LocalJobComponent
-from reef.train.service.worker import (
-    CHECKS_QUEUE,
+from reef.train.service.job_queue import (
     JOB_CANCELLED_ERROR,
-    JOBS_QUEUE,
     SCENARIO_DELETED_ERROR,
-    STORED_CONTENT_KEY,
     UNASKED_CHECK_ERROR,
     UNASKED_CHECK_SECONDS,
     JobExperimentRecorder,
     JobQueueComponent,
-    TrainingCheckWorker,
-    TrainingJobWorker,
     cancel_request_jobs,
     checkpoint_content,
-    discard_ended_content,
     job_json,
-    job_kind,
     job_records_content,
     resolved_job,
     scenario_jobs,
 )
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
 from reef.train.training_requests import REQUEST_CANCELLED_ERROR, ScenarioTrainingRequests
 
 WAIT_SECONDS = 10.0

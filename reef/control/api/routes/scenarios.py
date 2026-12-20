@@ -26,7 +26,7 @@ from reef.core.http.scenarios import (
 from reef.core.http.web import add_public_route
 from reef.core.recipe_commands import DirectCommand
 from reef.protocol.records import RequestType
-from reef.train.service.worker import cancel_scenario_job
+from reef.train.service.job_queue import cancel_scenario_job
 
 
 def register_scenario_reads(app: web.Application, *, request_handling: RequestHandling) -> None:

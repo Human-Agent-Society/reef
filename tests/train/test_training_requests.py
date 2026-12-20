@@ -16,13 +16,13 @@ from reef.core.messages import MessageError
 from reef.core.requirements import parse_requires
 from reef.core.training_request import TrainingRequest
 from reef.core.work import requests as work_requests
+from reef.core.work.requests import request_json
 from reef.protocol.training import requirements
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs import Jobs
-from reef.train.service.worker import request_json
 from reef.train.training_requests import (
     REQUEST_CANCELLED_ERROR,
     TRAINING_REQUEST_KIND_CONTRACT,

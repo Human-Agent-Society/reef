@@ -40,7 +40,7 @@ from reef.execution.workers import ServiceWorker
 from reef.samples.service import request_selection
 from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
-from reef.train.service.worker import SCENARIO_DELETED_ERROR, archive_item_id, cancel_scenario_jobs
+from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, archive_item_id, cancel_scenario_jobs
 
 logger = logging.getLogger(__name__)
 
