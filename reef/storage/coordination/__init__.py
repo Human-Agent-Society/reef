@@ -4,7 +4,6 @@ Services share a SQL store. The service clients and REST protocol live in ``reef
 
 - ``store`` holds the coordination store as one process opens it (``Coordination``).
 - ``work_queue`` holds the work queues that the services share.
-- ``recipe_commands`` re-exports the queue contract from ``reef.core.work.commands``.
 - ``served_models`` stores routes and re-exports the serving and owner contracts from ``reef.core.work.inference``.
 - ``control_lease`` holds the control lease: which control instance is active.
 

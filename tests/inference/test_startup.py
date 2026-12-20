@@ -36,12 +36,7 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ScenarioDeletedError
 from reef.core.messages import MessageError
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
-from reef.evaluation.service.messages import (
-    EVALUATION_ROLLOUT_KIND,
-    EVALUATIONS_QUEUE,
-    candidate_item_id,
-    rollout_item_id,
-)
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, candidate_item_id, rollout_item_id
 from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.inference.contracts import (
     FixedEngineClients,

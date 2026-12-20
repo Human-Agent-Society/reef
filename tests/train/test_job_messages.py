@@ -10,12 +10,7 @@ from reef.core.job_data import JobData
 from reef.core.messages import Message, MessageError
 from reef.core.work import jobs
 from reef.core.work import training as queues
-from reef.observability.base import ExperimentRun
-from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data.tasks import LocalTaskFileStore
-from reef.storage.sql.data.store import SQLiteDataStore
-from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob, job_id_for
-from reef.train.service.messages import (
+from reef.core.work.jobs import (
     ArchiveCheckPayload,
     ArtifactCheckPayload,
     CheckPayload,
@@ -26,6 +21,11 @@ from reef.train.service.messages import (
     JobResult,
     StoredCheckpoint,
 )
+from reef.observability.base import ExperimentRun
+from reef.storage.coordination.work_queue import WorkItem
+from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob, job_id_for
 from reef.train.service.worker import (
     CHECK_KIND_CONTRACT,
     CHECKS_CONTRACT,

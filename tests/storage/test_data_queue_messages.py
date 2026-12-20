@@ -9,11 +9,7 @@ import pytest
 
 from reef.core.messages import MessageError
 from reef.core.work import data
-from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data import items, queue
-from reef.storage.data.items import ITEM_KINDS
-from reef.storage.data.queries import MAX_QUERY_LIMIT
-from reef.storage.data.queue import (
+from reef.core.work.data import (
     ARTIFACT_COPY_KIND,
     DATA_CONTRACT,
     DATA_EXPORT_KIND,
@@ -26,6 +22,10 @@ from reef.storage.data.queue import (
     ExportResult,
     ItemCount,
 )
+from reef.storage.coordination.work_queue import WorkItem
+from reef.storage.data import items
+from reef.storage.data.items import ITEM_KINDS
+from reef.storage.data.queries import MAX_QUERY_LIMIT
 
 URI = "s3://bucket/prefix"
 
@@ -182,8 +182,6 @@ def test_storage_reexports_the_data_protocol() -> None:
     assert items.ItemKind is data.ItemKind
     assert ITEM_KINDS is data.ITEM_KINDS
     assert MAX_QUERY_LIMIT == data.MAX_QUERY_LIMIT
-    for name in queue.__all__:
-        assert getattr(queue, name) is getattr(data, name)
 
 
 @pytest.mark.unit

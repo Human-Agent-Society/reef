@@ -262,7 +262,6 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
                 "reef.storage.data.metadata",
                 "reef.storage.data.queries",
                 "reef.storage.data.sets",
-                "reef.storage.data.queue",
                 "reef.storage.data.sync",
                 "reef.storage.data.job_data",
                 "reef.storage.scenario.record_items",

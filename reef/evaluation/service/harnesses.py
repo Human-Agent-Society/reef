@@ -1,7 +1,7 @@
 """The harness of an evaluation rollout: a Harbor agent configuration, or a harness tree (``TreeHarness``).
 
 Control reads the harness of an evaluation once, when it accepts the evaluation (``harbor_agent``, ``TreeHarness``),
-and puts it in the payload of each rollout (``reef.evaluation.service.messages.EvaluationRollout``). The rollout
+and puts it in the payload of each rollout (``reef.core.work.evaluation.EvaluationRollout``). The rollout
 worker turns a tree into the Harbor agent that runs it (``TreeHarness.agent``), with the agent's time limit from the
 tree's ``env`` and the task's ``task.toml``.
 """

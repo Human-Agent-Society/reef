@@ -31,6 +31,7 @@ from reef.core.job_data import JobData, TaskSample
 from reef.core.snapshot import RootSource, SnapshotRef
 from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
+from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
 from reef.observability.base import (
     ExperimentRun,
     ExperimentTracker,
@@ -51,7 +52,6 @@ from reef.train.component import (
     TrainingJob,
 )
 from reef.train.local_jobs import LocalJobComponent
-from reef.train.service.messages import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
 from reef.train.service.worker import (
     CHECKS_QUEUE,
     JOB_CANCELLED_ERROR,

@@ -16,6 +16,7 @@ from aiohttp import ClientSession
 from tests.support.queue_transport import headers, queue_server
 
 from reef.core.values import JsonValue
+from reef.core.work.data import DataExportRequest, DataImportRequest
 from reef.data.contracts import QUEUES
 from reef.data.resources import RESOURCES
 from reef.data.wire import (
@@ -30,7 +31,6 @@ from reef.data.wire import (
     work_item,
 )
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkLogLine
-from reef.storage.data.queue import DataExportRequest, DataImportRequest
 
 MESSAGES: list[dict[str, JsonValue]] = [
     {

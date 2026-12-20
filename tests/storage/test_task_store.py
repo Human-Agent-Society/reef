@@ -16,9 +16,10 @@ from reef.config.settings import ServiceSettings
 from reef.core.config import config_option
 from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginSettings
+from reef.core.recipe_commands import RecipeCommand
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
+from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
 from reef.deploy.server.startup import build_dispatcher
-from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RECIPE_COMMANDS, RecipeCommand
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.tasks import (
     MAX_TASK_DIRECTORY_ENTRIES,
