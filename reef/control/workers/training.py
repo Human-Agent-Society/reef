@@ -312,10 +312,14 @@ class LocalTrainingWorkers:
                     )
                     return False
                 if state is not InstanceState.CURRENT:
-                    # A reload replaced the scenario, or a delete removed it.
+                    # A reload replaced the scenario, an unload detached it, or a delete removed it.
                     # The result belongs to the old instance, so the step ends without a commit. A rebuilt
                     # instance has not read these rows: look again on it.
-                    if state is InstanceState.REMOVED and result.training_job_id is not None:
+                    if (
+                        state is InstanceState.REMOVED
+                        and result.training_job_id is not None
+                        and self.registry.was_deleted(scenario)
+                    ):
                         # The delete ended before this cycle added its job to the queue, so it cancelled none:
                         # the job of the deleted scenario must not run.
                         current.trainer_for(component).job_loop_required().component.cancel(result.training_job_id)

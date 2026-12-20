@@ -288,3 +288,68 @@ def test_set_samples_config_keeps_previous_instance_when_reload_fails_before_pub
         dispatcher.set_samples_config("s", {"records": {"window": 2}})
     assert dispatcher.stored_settings("s").samples_config == {}
     assert dispatcher.registry.get_optional("s") is before
+
+
+def test_set_samples_config_rollback_defers_close_while_local_cycle_runs(dispatcher, monkeypatch):
+    closed = []
+
+    def fail_on_reloaded(instance):
+        real_close = instance.close
+
+        def record_close():
+            closed.append(instance)
+            real_close()
+
+        monkeypatch.setattr(instance, "close", record_close)
+        raise RuntimeError("reload hook failed")
+
+    monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_reloaded", fail_on_reloaded)
+    cycle_lock = dispatcher.local_workers.cycle_lock("s")
+    cycle_lock.acquire()
+    try:
+        with pytest.raises(RuntimeError, match="reload hook failed"):
+            dispatcher.set_samples_config("s", {"records": {"window": 2}})
+        assert dispatcher.registry.get_optional("s") is None
+        assert closed == []
+        assert dispatcher.local_workers.instance_change_pending("s")
+    finally:
+        cycle_lock.release()
+    dispatcher.local_workers.close_replaced_instances("s")
+    assert len(closed) == 1
+    assert not dispatcher.local_workers.instance_change_pending("s")
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_process_step_cancels_job_only_when_removed_scenario_was_deleted(dispatcher, monkeypatch, deleted):
+    current = dispatcher.registry.require("s")
+    cancelled = []
+
+    class FakeJobComponent:
+        def cancel(self, job_id):
+            cancelled.append(job_id)
+
+    class FakeJobLoop:
+        component = FakeJobComponent()
+
+    class FakeResult:
+        training_job_id = "job-1"
+
+    class FakeTrainer:
+        trains = True
+
+        def job_loop_required(self):
+            return FakeJobLoop()
+
+    def next_commit(component, *, automatic_jobs):
+        if deleted:
+            dispatcher.registry.archive_registration("s")
+        with dispatcher.registry.lock_for("s"):
+            dispatcher.registry.unload("s")
+        return FakeResult()
+
+    monkeypatch.setattr(current, "trainer_for", lambda component: FakeTrainer())
+    monkeypatch.setattr(current, "next_commit", next_commit)
+
+    assert dispatcher.local_workers.process_step("s") is False
+    current.close()
+    assert cancelled == (["job-1"] if deleted else [])

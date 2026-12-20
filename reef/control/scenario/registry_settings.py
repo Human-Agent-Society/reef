@@ -64,6 +64,10 @@ class ScenarioRegistrySettingsHost(ABC):
         """Unload ``scenario`` while keeping its training reservation."""
 
     @abstractmethod
+    def close_replaced(self, instance: Scenario) -> None:
+        """Close a replaced or rolled-back scenario instance once no local cycle uses it."""
+
+    @abstractmethod
     def _resolve(
         self,
         scenario: str,
@@ -151,7 +155,8 @@ class ScenarioRegistrySettings:
                 dropped = self._host.unload(scenario)
                 if dropped is not None:
                     try:
-                        dropped.close()
+                        # Defer close until any local cycle that saw the published instance finishes.
+                        self._host.close_replaced(dropped)
                     except Exception:
                         logger.exception("failed to close rolled-back scenario %r", scenario)
 
