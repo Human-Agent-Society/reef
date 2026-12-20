@@ -9,6 +9,7 @@ from dataclasses import replace
 from reef.core.http.data import closed_fields, optional_time, parse_time, task_incarnation, task_response
 from reef.core.http.resources import RESOURCES
 from reef.core.messages import (
+    Message,
     read_bool,
     read_int,
     read_object,
@@ -47,7 +48,7 @@ from reef.core.work.inference import (
     ServeArtifactRequest,
 )
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload
-from reef.core.work.queue import DEFERRED_ATTEMPTS, WorkItem
+from reef.core.work.queue import DEFERRED_ATTEMPTS, AnyWorkKind, WorkItem
 from reef.core.work.samples import (
     RECORD_SELECTION_KIND,
     SAMPLES_QUEUE,
@@ -81,35 +82,21 @@ def check_fields(body: Mapping[str, JsonValue], *names: str) -> None:
     closed_fields(body, set(), set(names))
 
 
-def submit_task(
-    queue: WorkQueue, name: str, role: str, body: dict[str, JsonValue]
-) -> tuple[int, dict[str, JsonValue]]:
-    """Resolve one business request to its registered typed message and durable identity.
+def submitted_payload(
+    name: str, kind: str, scenario: str, contract: AnyWorkKind, body: dict[str, JsonValue]
+) -> tuple[Message, dict[str, JsonValue]]:
+    """The typed payload of a submitted request, and its canonical JSON.
 
-    The collection selects the message family. Selectors shared with the input (a job's
-    backend or a rollout's scenario) have a single value on the wire. The caller cannot
-    supply a second envelope to override these values.
+    Input: the queue ``name``, the item ``kind``, the request's ``scenario`` (or data owner), the ``WorkKind`` of the
+    kind and the request body. The payload is the body without its control fields: the ID field, ``scenario`` (for
+    a queue whose payload does not name it), ``available_at``, ``max_attempts``, ``ordering_key``, ``backend`` on the
+    checks queue and ``operation`` on a queue with several operations. Output: the parsed message and its JSON.
+
+    Failures: ``ValueError`` when the payload is not the canonical JSON of its message, when a training check names
+    another backend than its kind, or when a data transfer names another owner than ``scenario``; the message's own
+    errors for a payload it cannot parse.
     """
     resource = RESOURCES[name]
-    operation = (
-        read_text(body, resource.selector)
-        if resource.prefix or len(resource.operations) > 1
-        else next(iter(resource.operations))
-    )
-    kind = resource.kind(operation)
-    scope = "owner" if kind in OWNER_SCOPED_KINDS else "scenario"
-    scenario = require_text(body.get(scope), scope)
-    if max(len(kind), len(scenario)) > 1024:
-        raise ValueError("scenario and kind must fit the identifier limit")
-    if name == SERVING_QUEUE and (role, kind) not in {
-        ("inference", STOP_SERVING_KIND),
-        ("evaluation", SERVE_ARTIFACT_KIND),
-        ("control", SERVE_ARTIFACT_KIND),
-    }:
-        raise PermissionError("serving requests require their publication operation")
-    if name == SAMPLES_QUEUE and role == "samples" and kind != RECORD_SELECTION_KIND:
-        raise PermissionError("the samples service may only request a record selection")
-    contract = CONTRACTS[name].work_kind(kind)
     control_fields = {resource.id_field, "scenario", "available_at", "max_attempts", "ordering_key"}
     if name == CHECKS_QUEUE:
         control_fields.add("backend")
@@ -134,50 +121,66 @@ def submit_task(
         raise ValueError("training backend does not match the check kind")
     if isinstance(parsed, DataImportRequest | DataExportRequest) and parsed.owner != scenario:
         raise ValueError("transfer names a different data owner")
-    attempts = queue.attempts_allowed(name)
-    if read_int(body, "max_attempts", minimum=1, default=attempts) != attempts:
-        raise ValueError("max_attempts must match the deployment's queue policy")
-    available = optional_time(body.get("available_at"), "available_at")
-    serial = read_optional_text(body, "ordering_key")
-    if serial is not None:
-        check_path_identifier(serial, "ordering_key")
-        if len(serial) > 1024:
-            raise ValueError("ordering_key exceeds the identifier limit")
-    item_id = read_text(body, resource.id_field) if resource.id_field in body else None
-    if name == INFERENCE_OWNER_QUEUE and (scenario != "inference" or item_id is not None):
-        raise ValueError("inference ownership is a single deployment-wide resource")
-    if isinstance(parsed, ServeArtifactRequest):
-        if role == "control":
-            if parsed.rollout_seed is None:
-                raise PermissionError("control can only prepare a dedicated evaluation")
-            expected = candidate_work(EvaluationRollout.from_json(parsed.rollout_seed))
-            if (item_id, scenario, serial, canonical) != (
-                expected.id,
-                expected.scenario,
-                expected.serial_key,
-                expected.payload,
-            ):
-                raise ValueError("the serving request does not match the evaluation")
-        elif parsed.rollout_seed is not None or (item_id and item_id.startswith(PREPARATION_PREFIX)):
+    return parsed, canonical
+
+
+def check_serving_preparation(
+    parsed: ServeArtifactRequest,
+    role: str,
+    item_id: str | None,
+    scenario: str,
+    serial: str | None,
+    canonical: dict[str, JsonValue],
+) -> None:
+    """Check that only control prepares a dedicated evaluation, and only the one its rollout seed names.
+
+    Input: the parsed serving request, the caller's ``role``, the requested ``item_id``, ``scenario``, ordering key
+    ``serial`` and the canonical payload. Control must send a ``rollout_seed``, and the request must equal the
+    ``candidate_work`` of that rollout. Another role may send no ``rollout_seed`` and no ID with
+    ``PREPARATION_PREFIX``. Failures: ``PermissionError`` for a role that may not make the request; ``ValueError``
+    when control's request differs from its evaluation's candidate work.
+    """
+    if role != "control":
+        if parsed.rollout_seed is not None or (item_id and item_id.startswith(PREPARATION_PREFIX)):
             raise PermissionError("only control can prepare a dedicated evaluation")
-    if item_id is None:
-        # A repeat of one of these requests wakes existing pending work, even with a new HTTP key.
-        shared_key = {
-            DELETE_KIND: cleanup_key(scenario),
-            INFERENCE_OWNER_QUEUE: INFERENCE_OWNER_QUEUE,
-        }.get(kind)
-        if isinstance(parsed, ArtifactCopyRequest):
-            shared_key = artifact_copy_key(scenario, parsed.artifact_ids)
-        elif isinstance(parsed, RecordSelection):
-            shared_key = selection_key(scenario, parsed.component)
-        elif isinstance(parsed, DataSyncRequest):
-            shared_key = data_sync_key(scenario, parsed.owner)
-        if shared_key is not None:
-            if serial is not None and serial != shared_key:
-                raise ValueError("the ordering key does not identify this resource")
-            check_path_identifier(shared_key, "ordering_key")
-            item = queue.request(name, scenario, kind, shared_key, canonical, available_at=available)
-            return 200, task_response(item, max_attempts=attempts)
+        return
+    if parsed.rollout_seed is None:
+        raise PermissionError("control can only prepare a dedicated evaluation")
+    expected = candidate_work(EvaluationRollout.from_json(parsed.rollout_seed))
+    if (item_id, scenario, serial, canonical) != (
+        expected.id,
+        expected.scenario,
+        expected.serial_key,
+        expected.payload,
+    ):
+        raise ValueError("the serving request does not match the evaluation")
+
+
+def shared_request_key(kind: str, scenario: str, parsed: Message) -> str | None:
+    """The ordering key that a repeat of the same request shares, or None for a request without one.
+
+    Input: the item ``kind``, the ``scenario`` and the parsed payload. Output: the key of a scenario delete, of the
+    inference ownership, of an artifact copy, of a record selection or of a data sync. A repeat of such a request
+    wakes the existing pending work, even with a new HTTP key. It raises nothing.
+    """
+    if isinstance(parsed, ArtifactCopyRequest):
+        return artifact_copy_key(scenario, parsed.artifact_ids)
+    if isinstance(parsed, RecordSelection):
+        return selection_key(scenario, parsed.component)
+    if isinstance(parsed, DataSyncRequest):
+        return data_sync_key(scenario, parsed.owner)
+    return {DELETE_KIND: cleanup_key(scenario), INFERENCE_OWNER_QUEUE: INFERENCE_OWNER_QUEUE}.get(kind)
+
+
+def appended_item_id(kind: str, parsed: Message, item_id: str | None, id_field: str) -> str:
+    """The ID of an item that a submission appends.
+
+    Input: the item ``kind``, the parsed payload, the requested ``item_id`` or None, and the queue's ID field.
+    Output: for an evaluation rollout or a task template, the ID that its evaluation, task and repeat give; else
+    ``item_id``, or a new random hex ID when it is None. Failures: ``ValueError`` when a template is not the first
+    rollout of its task, when ``item_id`` differs from the rollout's ID, or when the ID is not a path identifier of
+    at most 1024 characters.
+    """
     if isinstance(parsed, EvaluationRollout):
         if kind == TASK_TEMPLATE_KIND and parsed.repeat != 0:
             raise ValueError("a template uses the first rollout of its task")
@@ -191,9 +194,72 @@ def submit_task(
         item_id = expected_id
     if item_id is None:
         item_id = uuid.uuid4().hex
-    check_path_identifier(item_id, resource.id_field)
+    check_path_identifier(item_id, id_field)
     if len(item_id) > 1024:
-        raise ValueError(f"{resource.id_field} exceeds the identifier limit")
+        raise ValueError(f"{id_field} exceeds the identifier limit")
+    return item_id
+
+
+def submit_task(
+    queue: WorkQueue, name: str, role: str, body: dict[str, JsonValue]
+) -> tuple[int, dict[str, JsonValue]]:
+    """Resolve one business request to its registered typed message and durable identity.
+
+    The collection selects the message family. Selectors shared with the input (a job's
+    backend or a rollout's scenario) have a single value on the wire. The caller cannot
+    supply a second envelope to override these values.
+
+    Input: the queue, the queue ``name``, the caller's ``role`` and the request body. The steps are: resolve the
+    kind and scenario, check the role, parse the payload (``submitted_payload``), check the queue policy and the
+    ordering key, then request shared work (``shared_request_key``) or append a new item (``appended_item_id``).
+    Output: 200 and the task for shared work or an existing item, 202 and the task for a new item.
+
+    Failures: ``PermissionError`` for a role that may not submit the kind; ``ValueError`` for an invalid body;
+    ``WorkConflictError`` when the ID already names a different request.
+    """
+    resource = RESOURCES[name]
+    operation = (
+        read_text(body, resource.selector)
+        if resource.prefix or len(resource.operations) > 1
+        else next(iter(resource.operations))
+    )
+    kind = resource.kind(operation)
+    scope = "owner" if kind in OWNER_SCOPED_KINDS else "scenario"
+    scenario = require_text(body.get(scope), scope)
+    if max(len(kind), len(scenario)) > 1024:
+        raise ValueError("scenario and kind must fit the identifier limit")
+    if name == SERVING_QUEUE and (role, kind) not in {
+        ("inference", STOP_SERVING_KIND),
+        ("evaluation", SERVE_ARTIFACT_KIND),
+        ("control", SERVE_ARTIFACT_KIND),
+    }:
+        raise PermissionError("serving requests require their publication operation")
+    if name == SAMPLES_QUEUE and role == "samples" and kind != RECORD_SELECTION_KIND:
+        raise PermissionError("the samples service may only request a record selection")
+    contract = CONTRACTS[name].work_kind(kind)
+    parsed, canonical = submitted_payload(name, kind, scenario, contract, body)
+    attempts = queue.attempts_allowed(name)
+    if read_int(body, "max_attempts", minimum=1, default=attempts) != attempts:
+        raise ValueError("max_attempts must match the deployment's queue policy")
+    available = optional_time(body.get("available_at"), "available_at")
+    serial = read_optional_text(body, "ordering_key")
+    if serial is not None:
+        check_path_identifier(serial, "ordering_key")
+        if len(serial) > 1024:
+            raise ValueError("ordering_key exceeds the identifier limit")
+    item_id = read_text(body, resource.id_field) if resource.id_field in body else None
+    if name == INFERENCE_OWNER_QUEUE and (scenario != "inference" or item_id is not None):
+        raise ValueError("inference ownership is a single deployment-wide resource")
+    if isinstance(parsed, ServeArtifactRequest):
+        check_serving_preparation(parsed, role, item_id, scenario, serial, canonical)
+    shared_key = shared_request_key(kind, scenario, parsed) if item_id is None else None
+    if shared_key is not None:
+        if serial is not None and serial != shared_key:
+            raise ValueError("the ordering key does not identify this resource")
+        check_path_identifier(shared_key, "ordering_key")
+        item = queue.request(name, scenario, kind, shared_key, canonical, available_at=available)
+        return 200, task_response(item, max_attempts=attempts)
+    item_id = appended_item_id(kind, parsed, item_id, resource.id_field)
     existing = queue.read(name, item_id)
     if existing is not None and (existing.scenario, existing.serial_key, existing.kind, existing.submission_mode) != (
         scenario,

@@ -56,8 +56,21 @@ def relative_paths(value: Any, where: str) -> tuple[str, ...]:
     return paths
 
 
+def require_bool(data: Mapping[str, Any], key: str, where: str) -> bool:
+    """The boolean ``data[key]``, False when ``data`` has no ``key``; DescriptorError for any other value."""
+    value = data.get(key, False)
+    if not isinstance(value, bool):
+        raise DescriptorError(f"{where} {key!r} must be a boolean")
+    return value
+
+
 def load_descriptor(path: Path) -> AdapterDescriptor:
-    """Load and validate one ``adapter.yaml``, importing the classes it names."""
+    """Load and validate one ``adapter.yaml``, importing the classes it names.
+
+    Input: the path of the YAML file. Output: the descriptor. DescriptorError names the first problem: the file does
+    not load or is not a YAML object, a key is unknown, or a field is malformed. The fields are checked in a fixed
+    order, so the same file always gives the same error.
+    """
     try:
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
@@ -95,46 +108,12 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
     task_skills_path = None
     if task_run.get("skills") is not None:
         (task_skills_path,) = relative_paths([task_run["skills"]], f"{where} run task 'skills'")
-    flags = task_run.get("env", {})
-    if not isinstance(flags, Mapping) or not all(
-        isinstance(key, str) and isinstance(value, str) for key, value in flags.items()
-    ):
-        raise DescriptorError(f"{where} run task 'env' must map strings to strings")
-    env = {str(variable): f"{{root}}/{directory}" for directory, variable in dirs.items() if variable}
-    moved = sorted(set(env) & set(flags))
-    if moved:
-        raise DescriptorError(f"{where} run task 'env' sets variables that 'dirs' sets: {', '.join(moved)}")
-    env.update(flags)
-    host_env = data.get("host_env", {})
-    if not isinstance(host_env, Mapping) or not all(
-        isinstance(key, str) and key.isidentifier() and isinstance(value, str) for key, value in host_env.items()
-    ):
-        raise DescriptorError(f"{where} 'host_env' must map variable names to default strings")
-    overlap = sorted(set(host_env) & set(env))
-    if overlap:
-        raise DescriptorError(f"{where} 'host_env' names variables the run 'env' already sets: {', '.join(overlap)}")
-    self_isolating = data.get("self_isolating", False)
-    if not isinstance(self_isolating, bool):
-        raise DescriptorError(f"{where} 'self_isolating' must be a boolean")
-    takes_task_directory = data.get("takes_task_directory", False)
-    if not isinstance(takes_task_directory, bool):
-        raise DescriptorError(f"{where} 'takes_task_directory' must be a boolean")
-    is_root_bind_mounted = data.get("is_root_bind_mounted", False)
-    if not isinstance(is_root_bind_mounted, bool):
-        raise DescriptorError(f"{where} 'is_root_bind_mounted' must be a boolean")
-    argv = str_list(task_run.get("argv"), f"{where} run task 'argv'")
-    task_on_stdin = task_run.get("stdin", False)
-    if not isinstance(task_on_stdin, bool):
-        raise DescriptorError(f"{where} run task 'stdin' must be a boolean")
-    if task_on_stdin and (takes_task_directory or any("{task}" in token and token != "{task}" for token in argv)):
-        raise DescriptorError(
-            f"{where} run task 'stdin' needs an instruction in argv tokens that are '{{task}}' alone"
-        )
-    resume_argv = str_list(task_run.get("resume_argv", []), f"{where} run task 'resume_argv'")
-    if task_on_stdin and any("{task}" in token and token != "{task}" for token in resume_argv):
-        raise DescriptorError(
-            f"{where} run task 'stdin' needs an instruction in resume_argv tokens that are '{{task}}' alone"
-        )
+    env = parse_task_env(task_run.get("env", {}), dirs, where)
+    host_env = parse_host_env(data.get("host_env", {}), env, where)
+    self_isolating = require_bool(data, "self_isolating", where)
+    takes_task_directory = require_bool(data, "takes_task_directory", where)
+    is_root_bind_mounted = require_bool(data, "is_root_bind_mounted", where)
+    argv, resume_argv, task_on_stdin = parse_task_argv(task_run, takes_task_directory, where)
     renderer = AdapterRenderer
     if data.get("renderer") is not None:
         renderer = AdapterRenderer.referenced_class(
@@ -168,12 +147,70 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         task_on_stdin=task_on_stdin,
         task_skills_path=task_skills_path,
         task_mcp=parse_task_mcp(task_run.get("mcp"), config_targets, where),
-        host_env=dict(host_env),
+        host_env=host_env,
         is_root_bind_mounted=is_root_bind_mounted,
         model_binding=model_binding,
         execution_validator=execution_validator,
         layer=layer,
     )
+
+
+def parse_task_env(flags: Any, dirs: Mapping[Any, str | None], where: str) -> dict[str, str]:
+    """The environment of the task command: ``{root}/<directory>`` for each variable of ``dirs``, then ``flags``.
+
+    Input: ``flags``, the ``run.task.env`` value, and ``dirs``, the checked ``dirs`` value (directory to variable or
+    None). DescriptorError when ``flags`` does not map strings to strings, or sets a variable that ``dirs`` sets.
+    """
+    if not isinstance(flags, Mapping) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in flags.items()
+    ):
+        raise DescriptorError(f"{where} run task 'env' must map strings to strings")
+    env = {str(variable): f"{{root}}/{directory}" for directory, variable in dirs.items() if variable}
+    moved = sorted(set(env) & set(flags))
+    if moved:
+        raise DescriptorError(f"{where} run task 'env' sets variables that 'dirs' sets: {', '.join(moved)}")
+    env.update(flags)
+    return env
+
+
+def parse_host_env(raw: Any, env: Mapping[str, str], where: str) -> dict[str, str]:
+    """``host_env``: the service environment variables that a local run keeps, each with its default string.
+
+    Input: ``raw``, the ``host_env`` value, and ``env``, the task command's environment (``parse_task_env``).
+    DescriptorError when ``raw`` does not map variable names to strings, or names a variable that ``env`` sets.
+    """
+    if not isinstance(raw, Mapping) or not all(
+        isinstance(key, str) and key.isidentifier() and isinstance(value, str) for key, value in raw.items()
+    ):
+        raise DescriptorError(f"{where} 'host_env' must map variable names to default strings")
+    overlap = sorted(set(raw) & set(env))
+    if overlap:
+        raise DescriptorError(f"{where} 'host_env' names variables the run 'env' already sets: {', '.join(overlap)}")
+    return dict(raw)
+
+
+def parse_task_argv(
+    task_run: Mapping[str, Any], takes_task_directory: bool, where: str
+) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+    """The ``argv``, ``resume_argv`` and ``stdin`` of the ``run.task`` object ``task_run``.
+
+    Output: the two argument lists (``resume_argv`` empty without one) and whether the task's instruction goes on
+    stdin. DescriptorError when an argument list is not a list of non-empty strings, when ``stdin`` is not a boolean,
+    or when ``stdin`` is true and the instruction would also go in the arguments: in the task directory
+    (``takes_task_directory``), or in a token that holds ``{task}`` with other text.
+    """
+    argv = str_list(task_run.get("argv"), f"{where} run task 'argv'")
+    task_on_stdin = require_bool(task_run, "stdin", f"{where} run task")
+    if task_on_stdin and (takes_task_directory or any("{task}" in token and token != "{task}" for token in argv)):
+        raise DescriptorError(
+            f"{where} run task 'stdin' needs an instruction in argv tokens that are '{{task}}' alone"
+        )
+    resume_argv = str_list(task_run.get("resume_argv", []), f"{where} run task 'resume_argv'")
+    if task_on_stdin and any("{task}" in token and token != "{task}" for token in resume_argv):
+        raise DescriptorError(
+            f"{where} run task 'stdin' needs an instruction in resume_argv tokens that are '{{task}}' alone"
+        )
+    return argv, resume_argv, task_on_stdin
 
 
 def parse_task_mcp(raw: Any, config_targets: Mapping[str, ConfigTarget], where: str) -> TaskMcpServers | None:
