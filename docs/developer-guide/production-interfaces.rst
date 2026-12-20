@@ -312,6 +312,12 @@ of the serving itself.
      - No
      - The inference service starts its serving worker
      - How many serving works run at once. The default is 1; with more, the runtime locks what they share.
+   * - ``serves_any_artifact``, ``served_weight_kind``, ``per_scenario_adapters`` and the other capability
+       properties
+     - No
+     - Reef plans what the runtime serves, before it activates a version
+     - What the runtime can serve. The defaults describe a runtime that serves the full weights of one model to one
+       scenario. The docstring of ``InferenceRuntime`` lists each capability.
    * - ``open``, ``adopt``, ``handler_for``, ``stop_serving``, ``release_unreferenced_artifacts``, ``shutdown``
      - No
      - The engine owner starts, takes over after a restart, releases what no route uses, and stops

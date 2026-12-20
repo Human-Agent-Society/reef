@@ -329,13 +329,14 @@ def test_inference_proxy_runtime_inherits_runtime_base() -> None:
             base_url="",
             api_key="secret",
         )
-    with pytest.raises(ValueError, match="inference_timeout_s must be positive"):
-        InferenceProxyRuntime(
-            model_path="Qwen/Qwen3.5-27B",
-            base_url="http://provider",
-            api_key="secret",
-            inference_timeout_s=0,
-        )
+    for timeout in (0, float("nan")):
+        with pytest.raises(ValueError, match="inference_timeout_s must be positive"):
+            InferenceProxyRuntime(
+                model_path="Qwen/Qwen3.5-27B",
+                base_url="http://provider",
+                api_key="secret",
+                inference_timeout_s=timeout,
+            )
 
 
 @pytest.mark.unit
