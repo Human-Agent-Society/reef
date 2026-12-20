@@ -4165,7 +4165,8 @@ def test_a_scenario_activation_overrides_the_deployment_rule_and_applies_again_a
             active = await created(client, tmp_path, "add")
             assert await settings_of(client) == {
                 "scenario": "s",
-                "training_mode": "auto",
+                # A scenario that runs no recipe of its own trains on training requests alone.
+                "training_mode": "manual",
                 "artifact_evaluation": None,
                 "activation": None,
                 "effective_activation": {"module": "never", "config": {}},

@@ -27,7 +27,7 @@ from typing import Any
 
 from reef.artifact.backend import ArtifactBackend
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
-from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory
+from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory, trains_requests_only
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.control.scenario.registry_settings import ScenarioRegistrySettingsMixin
 from reef.control.scenario.scenario import Scenario
@@ -223,6 +223,32 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         """
         with self.lock_for(instance.name):
             yield self.instance_state(instance)
+
+    def claim_training(self, current: Scenario) -> None:
+        """Bind the deployment's training to ``current`` when it trains, unless another scenario holds it.
+
+        Scenarios share a deployment only when its training component trains each job from the job's own start and
+        its runtime serves each scenario its own weights, such as its own adapter. Otherwise the first scenario that
+        trains holds the training for the process's lifetime, and ``ReefError`` refuses any other. A scenario that
+        trains nothing claims nothing. The call is safe from any thread.
+        """
+        if current.training_component is None:
+            return
+        shared = (
+            current.training_component.facts.shares_scenarios
+            and current.runtime is not None
+            and current.runtime.shared_by_training_scenarios
+        )
+        with self._lock:
+            bound_scenario = self._training_scenarios[0] if self._training_scenarios else None
+            if not shared and bound_scenario not in (None, current.name):
+                raise ReefError(
+                    f"training is already bound to scenario {bound_scenario!r}: a reef process "
+                    f"trains one scenario for its lifetime, so {current.name!r} needs its own stack "
+                    f"(restart this one, or run a second stack on other ports)"
+                )
+            if current.name not in self._training_scenarios:
+                self._training_scenarios.append(current.name)
 
     def get_or_create(
         self,
@@ -515,26 +541,17 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         finally:
             with self._lock:
                 self.loading.discard(scenario)
-        trains = current.training_component is not None
-        with self._lock:
-            # Scenarios share a deployment only when its training component trains each job from the job's own
-            # start and its runtime serves each scenario its own weights, such as its own adapter.
-            shared = (
-                current.training_component is not None
-                and current.training_component.facts.shares_scenarios
-                and current.runtime is not None
-                and current.runtime.shared_by_training_scenarios
-            )
-            bound_scenario = self._training_scenarios[0] if self._training_scenarios else None
-            if trains and not shared and bound_scenario not in (None, scenario):
+        # A scenario that trains on training requests alone binds the deployment's training at its first request
+        # (``claim_training``), so a process can hold any number of scenarios that train none. One whose recipe
+        # trains by itself binds it now.
+        loaded_recipe = self._scenario_factory.scenario_recipe(scenario, self._storage.read_settings(scenario))
+        if not trains_requests_only(loaded_recipe, self._scenario_factory.live):
+            try:
+                self.claim_training(current)
+            except ReefError:
                 current.close()
-                raise ReefError(
-                    f"training is already bound to scenario {bound_scenario!r}: a reef process "
-                    f"trains one scenario for its lifetime, so {scenario!r} needs its own stack "
-                    f"(restart this one, or run a second stack on other ports)"
-                )
-            if trains and scenario not in self._training_scenarios:
-                self._training_scenarios.append(scenario)
+                raise
+        with self._lock:
             self._scenarios[scenario] = current
             self.last_used_at[scenario] = time.monotonic()
         self.lifecycle.scenario_loaded(current)

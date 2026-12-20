@@ -171,7 +171,8 @@ class Trainer(TrainerJobsMixin):
             try:
                 if pipeline.training_mode != training_mode:
                     raise ValueError("pipeline_factory must preserve the requested training_mode")
-                if trains and pipeline.facts.job_samples is None:
+                # Only an automatic job needs a size: in manual, each job holds what its request names.
+                if trains and training_mode == "auto" and pipeline.facts.job_samples is None:
                     raise PluginConfigError(
                         "the recipe's jobs class has no job_samples: set recipe.jobs.job-samples, "
                         "the fewest samples one training job trains"

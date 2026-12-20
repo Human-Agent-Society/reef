@@ -122,6 +122,8 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
             current = self.get_or_create_scenario(scenario, allow_implicit_creation=False)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            # The first training request of a scenario that trains on requests alone binds the deployment's training.
+            self.registry.claim_training(current)
             samples = self.storage.sample_store(scenario, current.store)
             item = ingest.file_request(current, request_id or uuid.uuid4().hex, payload, samples)
             self.local_workers.wake(current)
