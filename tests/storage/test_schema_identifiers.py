@@ -25,23 +25,23 @@ from reef.storage.sql.scenario.tasks import task_tables
 
 
 PG_MAX_IDENTIFIER_LENGTH = 63
-_COLLIDING_TEST_SCHEMA = "reef_test_498e8fd85af74bffbc6c6a76b9918872"
-_CREATE_INDEX_RE = re.compile(r"CREATE (?:UNIQUE )?INDEX (\S+)")
+COLLIDING_TEST_SCHEMA = "reef_test_498e8fd85af74bffbc6c6a76b9918872"
+CREATE_INDEX_RE = re.compile(r"CREATE (?:UNIQUE )?INDEX (\S+)")
 
 
-def _compiled_index_names(metadata: MetaData) -> list[str]:
+def compiled_index_names(metadata: MetaData) -> list[str]:
     dialect = postgresql.dialect()
     names: list[str] = []
     for table in metadata.sorted_tables:
         for index in table.indexes:
             ddl = str(CreateIndex(index).compile(dialect=dialect))
-            match = _CREATE_INDEX_RE.search(ddl)
+            match = CREATE_INDEX_RE.search(ddl)
             assert match is not None, f"Could not parse index name from DDL: {ddl}"
             names.append(match.group(1).strip('"'))
     return names
 
 
-def _build_all_metadata(schema: str) -> list[tuple[str, MetaData]]:
+def build_all_metadata(schema: str) -> list[tuple[str, MetaData]]:
     coordination_md = MetaData(schema=schema)
     coordination_tables(coordination_md, sqlite=False)
 
@@ -72,9 +72,9 @@ def _build_all_metadata(schema: str) -> list[tuple[str, MetaData]]:
 
 def test_postgres_index_names_fit_and_do_not_collide() -> None:
     """Every compiled PostgreSQL index name must be <= 63 chars and unique per schema."""
-    for schema in (_COLLIDING_TEST_SCHEMA, "s" * PG_MAX_IDENTIFIER_LENGTH):
-        for group, metadata in _build_all_metadata(schema):
-            names = _compiled_index_names(metadata)
+    for schema in (COLLIDING_TEST_SCHEMA, "s" * PG_MAX_IDENTIFIER_LENGTH):
+        for group, metadata in build_all_metadata(schema):
+            names = compiled_index_names(metadata)
             assert names, f"Expected indexes for {group}"
             for name in names:
                 assert (
