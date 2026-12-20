@@ -3135,9 +3135,7 @@ def harness_tree(root: Path) -> str:
     return f"file://{root}/"
 
 
-def tree_item(
-    dispatcher: Dispatcher, uri: str | None, *, kind: str = "harness_plugin", adapter: str | None = "pi"
-) -> str:
+def tree_item(dispatcher: Dispatcher, uri: str | None, *, kind: str = "harness", adapter: str | None = "pi") -> str:
     """Store an artifact item of a harness in another scenario of the owner of ``s``, and return its ID."""
     item_id = f"other/artifact:{uuid.uuid4().hex}"
     metadata = {
@@ -3254,7 +3252,7 @@ def test_a_tree_in_a_remote_environment_bridges_its_container_to_the_proxy(tmp_p
 @pytest.mark.parametrize(
     ("options", "reason"),
     [
-        ({"kind": "model"}, "not an artifact of the kind harness_plugin"),
+        ({"kind": "model"}, "not an artifact of the kind harness"),
         ({"uri": None}, "only a published artifact"),
         ({"adapter": None}, "names no adapter"),
         ({"adapter": "missing"}, "unknown harness adapter"),

@@ -16,11 +16,9 @@ from typing import Any, Literal, get_args
 
 from reef.core.evaluation.scores import RolloutScore, RolloutScores, mean_score
 
-#: The kind of an artifact. A ``harness`` is a whole agent harness that Reef runs as it is, such as a Harbor agent
-#: or an adapter's binary. A ``harness_plugin`` installs into a base harness, such as an evolved tree, a skill
-#: tree, or request defaults. A ``model`` is a whole model, such as a provider's model or full weights. A ``model_adapter`` is a LoRA
-#: adapter on a base model.
-ArtifactKind = Literal["harness", "harness_plugin", "model", "model_adapter"]
+#: A harness is a base agent with optional plugin files. A model is a provider's model or full weights.
+#: A model adapter is a LoRA adapter on a base model.
+ArtifactKind = Literal["harness", "model", "model_adapter"]
 
 
 ARTIFACT_KINDS: tuple[ArtifactKind, ...] = get_args(ArtifactKind)
@@ -34,7 +32,6 @@ class PolicyHarness:
     Harbor agent name, such as ``terminus-2``. ``plugin`` maps each relative path of the plugin's files to the
     file's text. An empty ``plugin`` runs the base harness as it is.
     Purpose: a ``RolloutRequest`` names the harness of its rollout, and a ``RolloutRunner`` runs it.
-    ``kind`` is ``harness_plugin`` when ``plugin`` has files, else ``harness``.
     """
 
     base: str
@@ -51,7 +48,7 @@ class PolicyHarness:
 
     @property
     def kind(self) -> ArtifactKind:
-        return "harness_plugin" if self.plugin else "harness"
+        return "harness"
 
     def to_json(self) -> dict[str, Any]:
         return {"base": self.base, "plugin": dict(self.plugin)}

@@ -44,6 +44,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.values import canonical_json
+from reef.storage.data.item_kinds import json_digest
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.sql.data.trajectory_nodes import trajectory_node_table
 from reef.storage.sql.schema_upgrades import SchemaStep
@@ -631,6 +632,50 @@ class DropTaskDigestMoves(SchemaStep):
             Table(name, tables).drop(connection, checkfirst=True)
 
 
+class HarnessArtifactKind(SchemaStep):
+    """Version 9 to 10: give harnesses with files the same kind as plain harnesses (RFC #2491).
+
+    The digest covers the kind. Change both together, including items that a restore can bring back.
+    """
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        for name in ("data_item", "data_deleted_item"):
+            items = Table(
+                name,
+                MetaData(schema=schema),
+                Column("owner", Text),
+                Column("item_id", Text),
+                Column("kind", String(16)),
+                Column("content_json", Text),
+                Column("digest", String(64)),
+            )
+            query = select(items.c.owner, items.c.item_id, items.c.content_json).where(
+                items.c.kind == "artifact", items.c.content_json.contains('"harness_plugin"', autoescape=True)
+            )
+            rewrite = (
+                update(items)
+                .where(items.c.owner == bindparam("row_owner"), items.c.item_id == bindparam("row_id"))
+                .values(content_json=bindparam("content_json"), digest=bindparam("digest"))
+            )
+            with connection.execute(query.execution_options(yield_per=MAX_QUERY_LIMIT)) as result:
+                for rows in result.partitions(MAX_QUERY_LIMIT):
+                    changes = []
+                    for row in rows:
+                        content = json.loads(row.content_json)
+                        if content.get("kind") == "harness_plugin":
+                            content["kind"] = "harness"
+                            changes.append(
+                                {
+                                    "row_owner": row.owner,
+                                    "row_id": row.item_id,
+                                    "content_json": canonical_json(content),
+                                    "digest": json_digest(content),
+                                }
+                            )
+                    if changes:
+                        connection.execute(rewrite, changes)
+
+
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -641,6 +686,7 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     DeletedItems(),
     TaskDigestMoves(),
     DropTaskDigestMoves(),
+    HarnessArtifactKind(),
 )
 
 

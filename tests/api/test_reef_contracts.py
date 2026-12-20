@@ -1256,7 +1256,7 @@ class HarnessRecipe(Recipe):
 
     def build_components(self, scenario: str) -> ScenarioComponents:
         return ScenarioComponents(
-            {HARNESS_COMPONENT: ComponentSpec(files=HarnessFiles(get_adapter("pi")), kind="harness_plugin")}
+            {HARNESS_COMPONENT: ComponentSpec(files=HarnessFiles(get_adapter("pi")), kind="harness")}
         )
 
 

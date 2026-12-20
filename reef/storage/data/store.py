@@ -499,6 +499,13 @@ def prepared_items(
             raise ValueError(f"item {item.item_id!r} is given twice")
         seen.add(item.item_id)
         metadata = created_metadata(owner, item.metadata)
+        # Normalize old clients' uploads before validation and hashing, so retries match upgraded items.
+        if (
+            metadata["kind"] == "artifact"
+            and isinstance(item.content, Mapping)
+            and item.content.get("kind") == "harness_plugin"
+        ):
+            item = replace(item, content={**item.content, "kind": "harness"})
         rules = ITEM_KIND_RULES[metadata["kind"]]
         prepared.append((item, metadata, rules.stored_digest(owner, item.item_id, item.content, metadata, task_files)))
     return prepared

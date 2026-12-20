@@ -2483,7 +2483,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -2599,7 +2599,7 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
         assert store.stored_sets.create("acme", "trajectory_set", name="day-1")[1]
         with store.transaction(read_only=True) as connection:
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):
@@ -2664,11 +2664,38 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(9,)]
+                assert versions.fetchall() == [(10,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 10")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 11")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
+
+
+def test_a_store_upgrades_live_and_deleted_harness_items_and_accepts_retries(open_durable_store):
+    content = {"source_uri": "s3://bucket/tree/", "kind": "harness", "component": None}
+    old = {**content, "kind": "harness_plugin"}
+    metadata = {"kind": "artifact", "adapter": "pi"}
+    with closing(open_durable_store()) as store:
+        items = store.items_table
+        prefix = f"{items.schema}." if items.schema else ""
+        live, _ = store.create("acme", [NewItem(name, content, metadata) for name in ("live", "deleted")])
+        with store.transaction() as connection:
+            connection.execute(items.update().values(content_json=canonical_json(old), digest=json_digest(old)))
+            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 9")
+        assert store.delete("acme", "deleted")
+    with closing(open_durable_store()) as store:
+        assert store.read("acme", "live").sequence == live.sequence
+        store.deleted_items.restore("acme", ["deleted"])
+        for name in ("live", "deleted"):
+            item = store.read("acme", name)
+            assert item.content == content and item.digest == json_digest(content)
+            assert item.metadata["adapter"] == "pi"
+            for retry in (old, content):
+                assert not store.create("acme", [NewItem(name, retry, metadata)])[0].inserted
+        with pytest.raises(ItemConflictError):
+            store.create("acme", [NewItem("live", {**old, "source_uri": "s3://bucket/other/"}, metadata)])
+        store.create("acme", [NewItem("legacy-client", old, metadata)])
+        assert store.read("acme", "legacy-client").content == content
 
 
 def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
@@ -2698,7 +2725,7 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
 
 
 def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):

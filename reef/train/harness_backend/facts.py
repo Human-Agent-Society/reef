@@ -86,10 +86,10 @@ class HarnessFacts(TrainingBackendFacts):
         return None
 
     def component_spec(self) -> ComponentSpec:
-        """The harness component: the adapter's files of a tree (``HarnessFiles``), of kind ``harness_plugin``, and
+        """The harness component: the adapter's files of a tree (``HarnessFiles``), of kind ``harness``, and
         an import that is a valid tree of the adapter (``HarnessLayout``)."""
         return ComponentSpec(
-            files=HarnessFiles(self.descriptor), kind="harness_plugin", layout=HarnessLayout(self.descriptor)
+            files=HarnessFiles(self.descriptor), kind="harness", layout=HarnessLayout(self.descriptor)
         )
 
     def check_tree(self, tree: HarnessTree) -> None:

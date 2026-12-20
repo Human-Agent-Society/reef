@@ -8,8 +8,8 @@ where they are. There are two kinds of artifact item of an owner ``o``.
   ID is unique within its scenario. Its metadata is ``kind: artifact`` and ``origin: {scenario: s, artifact_id}``
   of ``a``. Its content is ``{source_uri, kind, component}``: ``component`` of ``a``, ``kind`` the ``ArtifactKind`` of the component (null when the scenario declares none), and
   ``source_uri`` the URI of the component's files in the scenario's repository (``Repository.snapshot_uri``), or null
-  when the repository gives none. An item of the kind ``harness_plugin`` also has ``adapter`` in its metadata: the
-  adapter that its tree renders for.
+  when the repository gives none. When a harness tree names an adapter, its item keeps the name in
+  ``metadata.adapter``.
 * An item that a client creates for files that it stored, such as an upload. It has no ``origin``. Its content
   holds a ``source_uri``, a non-empty string, and may hold ``kind``; ``component`` is null. The client gives
   ``adapter`` in its metadata for a harness tree.
@@ -50,7 +50,7 @@ def artifact_item(
 ) -> NewItem:
     """The artifact item of ``row``, one artifact that ``scenario`` lists, as the module docstring defines it.
 
-    ``adapter`` is the adapter that a harness tree renders for; only an item of the kind ``harness_plugin`` keeps it.
+    ``adapter`` is the adapter that a harness tree renders for; only an item of the kind ``harness`` keeps it.
     """
     content = {
         "source_uri": source_uri,
@@ -64,7 +64,7 @@ def artifact_item(
         {
             "kind": "artifact",
             "origin": {"scenario": scenario, "artifact_id": row["artifact_id"]},
-            **({"adapter": adapter} if kind == "harness_plugin" and adapter is not None else {}),
+            **({"adapter": adapter} if kind == "harness" and adapter is not None else {}),
         },
     )
 
