@@ -383,6 +383,51 @@ def test_close_replaced_instances_closes_remaining_when_earlier_close_fails(disp
     assert not dispatcher.local_workers.instance_change_pending("s")
 
 
+def test_close_replaced_instances_raises_saved_error_when_retry_lock_is_busy(dispatcher, monkeypatch):
+    class FakeScenario:
+        def __init__(self, label, on_close=None):
+            self.name = "s"
+            self.label = label
+            self.on_close = on_close
+
+        def close(self):
+            if self.on_close is not None:
+                self.on_close()
+
+    class ContendedLock:
+        def __init__(self):
+            self.attempts = 0
+
+        def acquire(self, blocking=True):
+            self.attempts += 1
+            return self.attempts == 1
+
+        def release(self):
+            return None
+
+    fake_lock = ContendedLock()
+    second = FakeScenario("second")
+
+    def fail_and_enqueue():
+        dispatcher.local_workers.scenarios["s"].replaced.append(second)
+        raise OSError("first close failed")
+
+    first = FakeScenario("first", on_close=fail_and_enqueue)
+    cycle_lock = dispatcher.local_workers.cycle_lock("s")
+    cycle_lock.acquire()
+    try:
+        dispatcher.local_workers.close_replaced(first)
+    finally:
+        cycle_lock.release()
+    monkeypatch.setattr(dispatcher.local_workers, "cycle_lock", lambda scenario: fake_lock)
+
+    with pytest.raises(OSError, match="first close failed"):
+        dispatcher.local_workers.close_replaced_instances("s")
+    assert fake_lock.attempts == 2
+    assert dispatcher.local_workers.instance_change_pending("s")
+    dispatcher.local_workers.take_replaced()
+
+
 @pytest.mark.parametrize("deleted", [False, True])
 def test_process_step_retries_pending_delete_cancel_after_transient_lookup_error(dispatcher, monkeypatch, deleted):
     current = dispatcher.registry.require("s")

@@ -462,7 +462,7 @@ class LocalTrainingWorkers:
         first_error: BaseException | None = None
         while True:
             if not lock.acquire(blocking=False):
-                return  # The holder drains replacements when it releases the cycle lock.
+                break  # The holder drains replacements when it releases the cycle lock.
             try:
                 with self.lock:
                     state = self.scenarios[scenario]
