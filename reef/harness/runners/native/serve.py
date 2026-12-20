@@ -44,7 +44,8 @@ from reef.harness.runners.native.artifact_client import (
     HeadWatch,
 )
 from reef.harness.runners.native.enforce import Enforcer, select_enforcer
-from reef.harness.runners.native.graph import GraphError, Run, run_graph, run_loop_module
+from reef.harness.runners.native.graph import GraphError, Run, run_graph
+from reef.harness.runners.native.graph_loop import run_loop_module
 from reef.harness.runners.native.host import NativeHost
 from reef.harness.runners.native.mounts import HostMounts
 from reef.harness.runners.native.selftools import HostTool, ServeState, self_tools

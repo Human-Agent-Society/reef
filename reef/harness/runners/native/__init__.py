@@ -42,7 +42,7 @@ from reef.harness.runners.native.enforce import (
     ToolFailedError,
     select_enforcer,
 )
-from reef.harness.runners.native.graph import TurnLoop
+from reef.harness.runners.native.graph_loop import TurnLoop
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError
 from reef.harness.tree.checks import NATIVE_EVENTS, NATIVE_LOOP_DEFAULT_MAX_STEPS, scope_bindings, validate_native_loop
 
@@ -693,7 +693,9 @@ def run_loop(prompt: str, root: Path, session_dir: Path, workdir: Path) -> int:
         loop = _Loop(session, root, session_dir, header, enforcer=enforcer)
         run = graphs.Run(loop, prompt, binding, host, workdir)
         if module is not None:
-            return graphs.run_loop_module(run, module)
+            from reef.harness.runners.native import graph_loop
+
+            return graph_loop.run_loop_module(run, module)
         return graphs.run_graph(run, graph)
     finally:
         session.close()
