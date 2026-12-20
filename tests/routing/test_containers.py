@@ -180,6 +180,46 @@ def test_paused_owned_containers_unpause_before_stop(ownership: DeploymentOwners
     assert [command[0] for command in mutation_commands] == ["unpause", "stop"]
 
 
+def test_remove_unpauses_container_paused_after_initial_inspect(ownership: DeploymentOwnership) -> None:
+    runtime = FakeDocker(ownership)
+    inspections = iter(
+        [
+            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", False),), ()),
+            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", True),), ()),
+            ContainerInventory((), ()),
+            ContainerInventory((), ()),
+        ]
+    )
+    runtime.inspect = lambda _ownership: next(inspections)  # type: ignore[method-assign]
+    mutations: list[list[str]] = []
+    runtime.mutate = lambda args, _ownership, _timeout=5: mutations.append(list(args))  # type: ignore[method-assign]
+    runtime.remove(ownership, 1)
+    assert mutations == [
+        ["unpause", "student-router"],
+        ["stop", "--time", "1", "student-router"],
+        ["container", "rm", "--force", "--volumes", "student-router"],
+    ]
+
+
+def test_remove_skips_unpause_and_stop_when_reinspected_container_already_stopped(
+    ownership: DeploymentOwnership,
+) -> None:
+    runtime = FakeDocker(ownership)
+    inspections = iter(
+        [
+            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", True),), ()),
+            ContainerInventory((ContainerState("student-router", "semantic-router", False, "none", False),), ()),
+            ContainerInventory((), ()),
+            ContainerInventory((), ()),
+        ]
+    )
+    runtime.inspect = lambda _ownership: next(inspections)  # type: ignore[method-assign]
+    mutations: list[list[str]] = []
+    runtime.mutate = lambda args, _ownership, _timeout=5: mutations.append(list(args))  # type: ignore[method-assign]
+    runtime.remove(ownership, 1)
+    assert mutations == [["container", "rm", "--force", "--volumes", "student-router"]]
+
+
 def test_start_refuses_unreconciled_existing_resources(ownership: DeploymentOwnership) -> None:
     runtime = FakeDocker(ownership)
     with pytest.raises(ContainerCommandError, match="reconcile"):
