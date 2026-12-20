@@ -14,8 +14,8 @@ from reef.artifact import SnapshotRef
 from reef.core.job_data import TaskSample, TrajectorySample
 from reef.core.tasks import write_harbor_task
 from reef.storage.data.items import NewItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
 from reef.storage.scenario.store import ScenarioStore

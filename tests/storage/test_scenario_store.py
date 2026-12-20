@@ -19,7 +19,7 @@ from tests.support.records import memory_records
 from reef.core.errors import ReefError, ScenarioDeletedError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.snapshot import SnapshotRef
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.store import ScenarioStoreConflictError

@@ -23,7 +23,8 @@ from reef.storage.data.job_data import (
     write_job_data,
     write_job_data_batches,
 )
-from reef.storage.data.tasks import LocalTaskFileStore, TaskStoreError
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.tasks import TaskStoreError
 from reef.storage.sql.data.store import SQLiteDataStore
 
 

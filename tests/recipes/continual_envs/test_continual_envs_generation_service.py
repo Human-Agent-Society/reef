@@ -19,7 +19,7 @@ from recipes.beta.continual_envs.generation_service import (
     PlatformGenerationService,
     PublishedTask,
 )
-from reef.storage.data.tasks import TaskDirectoryDigest
+from reef.storage.data.local_tasks import TaskDirectoryDigest
 
 RUN = {"id": "run-1", "state": "queued", "error": None, "created_at": 1700000000.5}
 

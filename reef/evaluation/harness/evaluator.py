@@ -53,7 +53,7 @@ from reef.harness.runs.run import TrajectoryKeepError
 from reef.harness.runs.trajectory import sum_agents
 from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.harness.tree.checks import clip_record_text
-from reef.storage.data.tasks import files_digest
+from reef.storage.data.local_tasks import files_digest
 
 #: How many candidate runs an evaluation summarizes, and how much of each text it keeps: a summary for the
 #: pages, never the traffic.

@@ -40,11 +40,12 @@ from reef.storage.data.items import (
     StoredItem,
 )
 from reef.storage.data.job_data import JOB_DATA_PREFIX
+from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.sets import ScenarioHold
 from reef.storage.data.store import RecordLink
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
-from reef.storage.data.tasks import LocalTaskFileStore, TaskFilesNotFoundError, files_digest
+from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.record_items import (
     evaluation_call_item,
     evaluation_call_items,

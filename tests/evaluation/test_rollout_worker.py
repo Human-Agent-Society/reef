@@ -100,7 +100,7 @@ from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.http import HttpInferenceHandler
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError, WorkQueue
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue

@@ -19,7 +19,7 @@ from reef.core.trajectory.index import (
     sha256_text,
     trajectory_calls,
 )
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
 from reef.storage.sql.data.store import SQLiteDataStore
 

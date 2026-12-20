@@ -8,7 +8,7 @@ from threading import Event
 
 from reef.core.job_data import JobData, Sample, TaskFiles, TaskSample
 from reef.storage.data.job_data import JobDataRef, SampleBatches
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 
 #: The partition of the task file store that keeps the tasks of a test's job data.

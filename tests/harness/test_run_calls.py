@@ -9,7 +9,7 @@ from reef_client.serve import CapturedTurn
 
 from reef.core.trajectory.index import RecordLink
 from reef.harness.run_calls import CallWriters, RunCalls
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import RunCallStore
 from reef.storage.sql.data.store import SQLiteDataStore
 
