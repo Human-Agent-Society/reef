@@ -1,6 +1,5 @@
 """The SQL implementation of one scenario's state (``reef.storage.scenario``).
 
-- ``recipe_journal`` fences a procedure commit with the Control lease and any queue claim.
 - ``database`` holds ``SQLScenarioDatabase``: the settings table of a scenario, and the transactions that its stores
   share.
 - ``commits``, ``samples``, ``tasks`` and ``evaluations`` define the commit, training state, task and evaluation

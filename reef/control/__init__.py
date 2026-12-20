@@ -7,9 +7,8 @@ hold the dispatcher, the process-wide owner of every scenario:
   deletion and idle unload, inline consumption, and the lifecycle of the
   background threads. It delegates scenario table management (creation, resolution,
   per-scenario locking) to :class:`reef.control.scenario.ScenarioRegistry`, then layers
-  record acceptance and the training workers on top. Its methods are in five mixins:
+  record acceptance and the training workers on top. Its methods are in four mixins:
   ``dispatcher_lifecycle`` (scenario lifecycle, deletion, idle unload, archive pruning and preload),
-  ``dispatcher_commands`` (recipe command execution, procedure commit guards, and invocation run reads),
   ``dispatcher_records`` (record reads, record and request acceptance, sample listing), ``dispatcher_settings``
   (scenario settings, ownership, sync and contracts) and ``dispatcher_manager`` (training manager actions,
   artifact import and sync).

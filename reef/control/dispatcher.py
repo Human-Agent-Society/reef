@@ -14,7 +14,6 @@ from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
 from reef.control.candidates import ScenarioCandidates
-from reef.control.dispatcher_commands import DispatcherCommands, DispatcherCommandsHost
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle, DispatcherLifecycleHost
 from reef.control.dispatcher_manager import DispatcherManager, DispatcherManagerHost
 from reef.control.dispatcher_records import DispatcherRecords, DispatcherRecordsHost
@@ -32,7 +31,6 @@ from reef.control.status import TrainingStatus
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.training_errors import TrainingErrors
 from reef.control.training_requests import TrainingRequestQueue
-from reef.control.workers.recipe_commands import RecipeCommandWorker
 from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
 from reef.control.workers.store_changes import StoreChanges
 from reef.control.workers.training import LocalTrainingWorkers
@@ -72,7 +70,6 @@ class Dispatcher(
     DispatcherLifecycleHost,
     DispatcherRecordsHost,
     DispatcherSettingsHost,
-    DispatcherCommandsHost,
     DispatcherManagerHost,
     StoreChanges,
     ControlInstance,
@@ -99,7 +96,7 @@ class Dispatcher(
     - Training: ``job_components`` and their training workers, ``live`` (the trainers' view of the live objects),
       ``experiment_tracker``.
     - Scenarios: ``registry``, ``commit_follower``, ``access``, ``candidates``, ``errors``, ``local_workers``.
-    - Control's workers: ``publisher``, ``command_worker``, ``sweeper``, and the samples service's
+    - Control's workers: ``publisher``, ``sweeper``, and the samples service's
       ``sample_workers``. Each is None in a process that does not run its service.
     - Reads: ``serving``, ``training_status``, ``operational_metrics``.
     - Lifecycle: ``lease_lost``, ``background_threads``, ``started``, ``closed``, ``close_done``.
@@ -281,18 +278,15 @@ class Dispatcher(
         )
 
         # Control's workers. They are None before the build: the publisher takes the control lease while it is
-        # built, and a lease loss calls ``control_lease_lost``, which reads ``lease_lost`` and ``command_worker``.
+        # built, and a lease loss calls ``control_lease_lost``, which sets ``lease_lost``.
         #: Set when another control instance took the lease (``control_lease_lost``).
         self.lease_lost = Event()
         #: The writer of serving requests, when this process runs control.
         self.publisher: ServedModelsPublisher | None = None
-        self.command_worker: RecipeCommandWorker | None = None
         #: The sweep of ended work and deleted scenarios, when this process runs control.
         self.sweeper: EndedWorkSweeper | None = None
         #: The sample workers of this process's samples service, when its recipes run out of control's process.
         self.sample_workers: HostedSampleWorkers | None = None
-        #: Recipe command execution, procedure commit guards, and invocation run reads.
-        self.commands = DispatcherCommands(self)
         #: Training manager views/actions and artifact import/sync operations.
         self.manager = DispatcherManager(self)
         #: Record reads, record/request acceptance, cancellation, and sample listings.
@@ -327,17 +321,12 @@ class Dispatcher(
             training_manager=training_manager,
             data_store=self.data_store,
             recipes=recipes,
-            command_target=self.commands,
             store_changes=self,
             item_sync=self.settings,
             managed_training=self.manager,
         )
-        self.command_worker = assembled.command_worker
         self.sweeper = assembled.sweeper
         self.sample_workers = assembled.sample_workers
-        # The lease can be lost after the command worker is built and before ``self.command_worker`` is set.
-        if self.lease_lost.is_set() and self.command_worker is not None:
-            self.command_worker.begin_stop()
 
         # Reads.
         #: What each scenario serves, and the changes to it.
@@ -409,9 +398,6 @@ class Dispatcher(
                 "reef-idle-unload", self.lifecycle.run_idle_unload, self.scenario_idle_unload_seconds
             )
         self.workers.start()
-        # QueueWorker.start() clears stopped; stop the command worker again if lease loss ran before start().
-        if self.lease_lost.is_set() and self.command_worker is not None:
-            self.command_worker.begin_stop()
 
     def __enter__(self) -> Self:
         return self
@@ -509,8 +495,6 @@ class Dispatcher(
         """Another control instance took the lease: no local cycle of this instance runs or commits any more, and
         ``lease_lost`` is set for the process that owns the dispatcher."""
         self.lease_lost.set()
-        if self.command_worker is not None:
-            self.command_worker.begin_stop()
         self.local_workers.stop()
 
     def records_added(self, current: Scenario) -> None:
@@ -607,8 +591,6 @@ class Dispatcher(
         try:
             if self.local_workers.closed.is_set():
                 return
-            if self.command_worker is not None:
-                self.command_worker.begin_stop()
             local_workers = self.local_workers.begin_close()
             self.commit_follower.close()
             join_started(self.background_threads.preload_thread)

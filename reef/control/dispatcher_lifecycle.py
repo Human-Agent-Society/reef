@@ -11,7 +11,6 @@ from threading import Lock
 from typing import Any
 
 from reef.control.candidates import ScenarioCandidates
-from reef.control.dispatcher_commands import DispatcherCommands
 from reef.control.scenario.factory import ModelStart
 from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -47,9 +46,7 @@ class DispatcherLifecycleHost(ABC):
     publisher: ServedModelsPublisher | None
     sweeper: EndedWorkSweeper | None
     idle_unload_check_seconds: float
-    commands: DispatcherCommands
 
-    @abstractmethod
     @abstractmethod
     def get_or_create_scenario(
         self, scenario: str, start: ModelStart | None = None, *, allow_implicit_creation: bool | None = None
@@ -57,18 +54,15 @@ class DispatcherLifecycleHost(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    @abstractmethod
     def locked_scenario(
         self, scenario: str, *, wait_for_newest_commit: bool = True
     ) -> AbstractContextManager[Scenario]:
         raise NotImplementedError
 
     @abstractmethod
-    @abstractmethod
     def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
         raise NotImplementedError
 
-    @abstractmethod
     @abstractmethod
     def request_samples(self, current: Scenario, trigger: str) -> None:
         raise NotImplementedError
@@ -79,10 +73,6 @@ class DispatcherLifecycle(ScenarioLifecycle):
 
     def __init__(self, dispatcher: DispatcherLifecycleHost) -> None:
         self.dispatcher = dispatcher
-
-    def bind_procedures(self, scenario: Scenario) -> None:
-        """Bind procedure transitions on loaded trainers through ``commands``."""
-        self.dispatcher.commands.bind_procedures(scenario)
 
     def prune_record_archives(self, retention: RecordRetention) -> int:
         """Apply deployment-wide retention to the record items of the data store (``RecordRetentionStore.prune``)

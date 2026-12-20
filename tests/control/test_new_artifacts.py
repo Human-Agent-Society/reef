@@ -121,9 +121,9 @@ def test_automatic_evaluation_skips_a_component_that_an_earlier_commit_made(monk
 
     class Dispatcher:
         queue = None
-
-        def stored_settings(self, scenario: str) -> SimpleNamespace:
-            return SimpleNamespace(artifact_evaluation={"settings": "stored"})
+        settings = SimpleNamespace(
+            stored_settings=lambda scenario: SimpleNamespace(artifact_evaluation={"settings": "stored"})
+        )
 
         @contextlib.contextmanager
         def locked_scenario(self, scenario: str) -> Iterator[Catalog]:
@@ -224,13 +224,13 @@ def test_evaluate_new_supersedes_only_older_automatic_same_component(monkeypatch
 
     class Dispatcher:
         queue = None
-
-        def stored_settings(self, scenario: str) -> SimpleNamespace:
-            return SimpleNamespace(
+        settings = SimpleNamespace(
+            stored_settings=lambda scenario: SimpleNamespace(
                 artifact_evaluation=ArtifactEvaluationSettings(
                     component="model", harness={"name": "terminus-2"}, supersede_older=supersede_older
                 ).to_json()
             )
+        )
 
         @contextlib.contextmanager
         def locked_scenario(self, scenario: str) -> Iterator[Current]:
@@ -259,13 +259,13 @@ def test_evaluate_new_does_not_cancel_older_when_accept_fails(monkeypatch) -> No
 
     class Dispatcher:
         queue = None
-
-        def stored_settings(self, scenario: str) -> SimpleNamespace:
-            return SimpleNamespace(
+        settings = SimpleNamespace(
+            stored_settings=lambda scenario: SimpleNamespace(
                 artifact_evaluation=ArtifactEvaluationSettings(
                     component="model", harness={"name": "terminus-2"}, supersede_older=True
                 ).to_json()
             )
+        )
 
         @contextlib.contextmanager
         def locked_scenario(self, scenario: str) -> Iterator[Current]:
@@ -329,13 +329,13 @@ def test_evaluate_new_continues_cancelling_when_one_cancel_fails(monkeypatch) ->
 
     class Dispatcher:
         queue = None
-
-        def stored_settings(self, scenario: str) -> SimpleNamespace:
-            return SimpleNamespace(
+        settings = SimpleNamespace(
+            stored_settings=lambda scenario: SimpleNamespace(
                 artifact_evaluation=ArtifactEvaluationSettings(
                     component="model", harness={"name": "terminus-2"}, supersede_older=True
                 ).to_json()
             )
+        )
 
         @contextlib.contextmanager
         def locked_scenario(self, scenario: str) -> Iterator[Current]:
@@ -444,12 +444,12 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     class Dispatcher:
         def __init__(self) -> None:
             self.queue = queue
-
-        def stored_settings(self, scenario: str) -> SimpleNamespace:
-            return SimpleNamespace(
-                artifact_evaluation=ArtifactEvaluationSettings(
-                    component="model", harness={"name": "terminus-2"}, supersede_older=supersede
-                ).to_json()
+            self.settings = SimpleNamespace(
+                stored_settings=lambda scenario: SimpleNamespace(
+                    artifact_evaluation=ArtifactEvaluationSettings(
+                        component="model", harness={"name": "terminus-2"}, supersede_older=supersede
+                    ).to_json()
+                )
             )
 
         @contextlib.contextmanager

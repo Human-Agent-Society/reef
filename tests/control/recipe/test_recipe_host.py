@@ -23,7 +23,6 @@ from reef.control.recipe.channel import (
     RecipeHostError,
     SocketConnection,
     read_frame,
-    stages_from_json,
     stages_json,
     write_frame,
 )
@@ -112,8 +111,7 @@ def test_a_recipe_in_its_own_process_without_a_trainer_reader_keeps_each_body() 
 
 def test_a_recipe_in_its_own_process_gets_no_variable_of_controls_environment() -> None:
     secret = {"REEF_INTERNAL_TOKEN": "do-not-pass"}
-    settings = replace(stages(EnvironSamples), environ=secret, recipe_resources={"cpu": 12})
-    assert stages_from_json(stages_json(settings)).recipe_resources == {"cpu": 12}
+    settings = replace(stages(EnvironSamples), environ=secret)
     assert "do-not-pass" not in json.dumps(stages_json(settings))
     channel = SubprocessHost().start(settings, PipelineContext("s"))
     try:

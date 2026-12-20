@@ -5,7 +5,7 @@ its own thread, and gives the recipe the end of each one:
 
 - ``StartEvaluation``: it starts the evaluation (``ArtifactEvaluations.start``) and gives its end when the
   evaluation ends, whichever way it ends.
-- ``RequestTraining``: it files the training request (``Dispatcher.accept_request``) and gives the answer at once.
+- ``RequestTraining``: it files the training request (``DispatcherRecords.accept_request``) and gives the answer at once.
 - ``ProcessTrajectories``: it starts a run of the deployment's ``TrajectoryProcessor`` and gives the run's end when
   it ends. A Reef service uses Reef's own processor (``reef.control.operations.scored_rollouts``), and a deployment
   can give the runner another one (``RecipeCallRunner.use_processor``).

@@ -250,6 +250,153 @@ EVALUATION_ROUTES = re.compile(r"^/reef/scenarios/[^/]+(/components/[^/]+|/artif
 ROUND_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/rounds/v1/.+$")
 
 
+def constant_time_match(presented: bytes, expected_values: Iterable[bytes]) -> bool:
+    """Whether ``presented`` equals one of ``expected_values``.
+
+    Input: the presented bytes and the expected values, one for each accepted digest. Output: True when one value
+    equals ``presented``. The function compares every value in constant time and never stops early, so the response
+    time leaks nothing about which value matched or how much of it. It raises nothing.
+    """
+    matched = False
+    for expected in expected_values:
+        matched |= secrets.compare_digest(presented, expected)
+    return matched
+
+
+def presented_credential(request: web.Request) -> str | None:
+    """The credential that ``request`` presents in its headers, or None.
+
+    Input: a request. Output: the credential of the ``Authorization`` header when the header is present. The header
+    must have the scheme ``Bearer`` (in any case) and a non-empty credential, else the output is None. A request with
+    no ``Authorization`` header gives its non-empty ``x-api-key`` instead, the header that the Anthropic dialect's
+    clients send, or None. It raises nothing.
+    """
+    authorization = request.headers.get("Authorization")
+    if isinstance(authorization, str):
+        # The auth-scheme is case-insensitive per RFC 9110 §11.1; only the
+        # credential itself stays case-sensitive.
+        scheme, separator, credential = authorization.partition(" ")
+        if not separator or scheme.lower() != "bearer" or not credential:
+            return None
+        return credential
+    api_key = request.headers.get("x-api-key")
+    if isinstance(api_key, str) and api_key:
+        # A client speaking the Anthropic dialect (an evaluation rollout, a
+        # method's model call bound to this service) presents its key in this header.
+        return api_key
+    return None
+
+
+def page_key_opens(request: web.Request, accepted: tuple[bytes, ...]) -> bool:
+    """Whether ``request`` is a page GET that a valid page key in its query opens.
+
+    Input: a request and the digests of the accepted service tokens. Output: True only for a GET of a
+    ``PAGE_ROUTES`` path with no ``Authorization`` header whose ``?key=`` is the page key (``page_key_for_digest``)
+    of the query's non-empty ``scenario`` for one accepted digest. An ``x-reef-scenario`` header that names another
+    scenario gives False. It raises nothing.
+    """
+    if "Authorization" in request.headers or request.method != "GET" or not PAGE_ROUTES.match(request.path):
+        return False
+    key = request.query.get("key") or ""
+    scenario = request.query.get("scenario", "").strip()
+    if not key or not scenario:
+        return False
+    # The page renders the header's scenario when both are present: a key opens only the scenario it names.
+    header = request.headers.get("x-reef-scenario")
+    if header is not None and header.strip() != scenario:
+        return False
+    expected_keys = (page_key_for_digest(digest, scenario).encode("utf-8") for digest in accepted)
+    return constant_time_match(key.encode("utf-8"), expected_keys)
+
+
+def download_signature_opens(request: web.Request, accepted: tuple[bytes, ...]) -> bool:
+    """Whether ``request`` is a download GET that a valid, unexpired signature in its query opens.
+
+    Input: a request and the digests of the accepted service tokens. Output: True only for a GET of a route that
+    ``add_signed_download`` added, with no ``Authorization`` header, an integer ``expires`` that is not in the past,
+    and a ``signature`` that is the ``download_signature`` of the raw path, the query and ``expires`` for one
+    accepted digest. A missing or non-integer ``expires`` gives False. It raises nothing.
+    """
+    if "Authorization" in request.headers or request.method != "GET" or not is_signed_download(request):
+        return False
+    signature = request.query.get("signature") or ""
+    try:
+        expires_at = int(request.query.get("expires", ""))
+    except ValueError:
+        return False
+    if not signature or expires_at < time.time():
+        return False
+    raw_path = request.rel_url.raw_path
+    expected_signatures = (
+        download_signature(digest, raw_path, request.query, expires_at).encode("utf-8") for digest in accepted
+    )
+    return constant_time_match(signature.encode("utf-8"), expected_signatures)
+
+
+def round_token_opens(request: web.Request, credential: str, accepted: tuple[bytes, ...]) -> bool:
+    """Whether ``credential`` is a valid, unexpired round token of the scenario of the round route of ``request``.
+
+    Input: a request, the credential it presented, and the digests of the accepted service tokens. Output: True only
+    when the raw path is a ``ROUND_ROUTES`` path, ``credential`` is a ``round_token_for`` token whose signature
+    matches one accepted digest, the token has not expired, and its scenario is the scenario that the router read
+    from the path. On True, the function stores the token's claims in the request under ``ROUND_CREDENTIAL``. A
+    token that is not valid base64url gives False. It raises nothing for a token that Reef did not sign.
+    """
+    route = ROUND_ROUTES.match(request.rel_url.raw_path)
+    if route is None or not credential.startswith(ROUND_TOKEN_PREFIX):
+        return False
+    encoded, separator, signature = credential.removeprefix(ROUND_TOKEN_PREFIX).partition(".")
+    if not separator:
+        return False
+    try:
+        claims = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    except (binascii.Error, ValueError):
+        return False
+    expected_signatures = (
+        hmac.new(digest, ROUND_TOKEN_CONTEXT + claims, hashlib.sha256).hexdigest().encode("utf-8")
+        for digest in accepted
+    )
+    if not constant_time_match(signature.encode("utf-8"), expected_signatures):
+        return False
+    # The signature holds, so Reef made the claims: they parse.
+    round_token = RoundCredential(*json.loads(claims))
+    # The router's scenario, not a decoding of the raw path: the two differ for an invalid escape such as %FF.
+    if round_token.expires_at < time.time() or round_token.scenario != request.match_info.get("scenario"):
+        return False
+    request[ROUND_CREDENTIAL] = round_token
+    return True
+
+
+def request_authorized(
+    request: web.Request, accepted: tuple[bytes, ...], evaluation_accepted: tuple[bytes, ...]
+) -> bool:
+    """Whether a credential of ``request`` opens its route, with the checks in the order of
+    ``create_authentication_middleware``.
+
+    Input: a request, the digests of the accepted service tokens and the digests of the evaluation tokens. Output:
+    True when a page key or a download signature in the query opens the request, or when the header credential
+    (``presented_credential``) is a service token, an evaluation token on a POST of an ``EVALUATION_ROUTES`` path, or
+    a round token that ``round_token_opens`` accepts. For a service token, the function stores the token's digest in
+    the request under ``TOKEN_DIGEST``. It raises nothing.
+    """
+    if page_key_opens(request, accepted) or download_signature_opens(request, accepted):
+        return True
+    credential = presented_credential(request)
+    if credential is None:
+        return False
+    presented = token_digest(credential)
+    service_token = constant_time_match(presented, accepted)
+    if service_token:
+        # A service token, not an evaluation one: the routes that hand out page links derive their key from it.
+        request[TOKEN_DIGEST] = presented
+    evaluation_token = (
+        request.method == "POST"
+        and EVALUATION_ROUTES.match(request.rel_url.raw_path) is not None
+        and constant_time_match(presented, evaluation_accepted)
+    )
+    return service_token or evaluation_token or round_token_opens(request, credential, accepted)
+
+
 def create_authentication_middleware(
     tokens: str | Iterable[str] | None, *, evaluation_tokens: str | Iterable[str] | None = None
 ):
@@ -259,35 +406,50 @@ def create_authentication_middleware(
     trusted. Several tokens may be accepted at once so a caller (typically a
     gateway) can rotate its credential without downtime. Per-user
     authorization is the gateway's job, not Reef's. Error translation lives in
-    :mod:`reef.core.http.errors`.
+    :mod:`reef.core.http.errors`. With no ``tokens``, authentication is off and
+    ``evaluation_tokens`` change nothing.
 
-    The two harness pages (``PAGE_ROUTES``) also accept a credential in the
-    query on a GET that carries no Authorization header: they are links a
-    person opens in a browser, which cannot send the header. ``?key=`` is the
-    page key of the query's ``scenario`` (``page_key_for_digest``) for an
-    accepted token: it opens those two pages of that scenario alone, a
-    request whose ``x-reef-scenario`` header names another scenario is
-    refused, and the token cannot be read back from it, so a link a client
-    prints where a session's model reads it can carry the key. The token
-    itself is never read from a query. Every other route,
-    and any request that carries the header, is judged by the header alone. A
-    request with no Authorization header may present the token in
-    ``x-api-key`` instead, the header the Anthropic dialect's clients send.
+    The middleware judges a request in this order. The first check that opens
+    the request lets it through; a request that no check opens gets 401
+    ``invalid service token``.
 
-    A download (``add_signed_download``) also opens on a GET with no Authorization
-    header that carries ``expires`` in the future and the ``signature`` of
-    its raw path, its ``DOWNLOAD_PARAMETERS`` and ``expires`` for an accepted token
-    (``download_signature``): a signed URL that a browser or another service
-    fetches without the token (``signed_download_url``).
+    1. A queue route (``QUEUE_ROUTES``) skips this middleware: its handler
+       authenticates the deployment's queue credentials itself.
+    2. Without tokens, and on ``/healthz`` and ``/readyz``, every request opens.
+    3. A page key (``page_key_opens``). The two harness pages
+       (``PAGE_ROUTES``) accept a credential in the query on a GET that carries
+       no Authorization header: they are links a person opens in a browser,
+       which cannot send the header. ``?key=`` is the page key of the query's
+       ``scenario`` (``page_key_for_digest``) for an accepted token: it opens
+       those two pages of that scenario alone, a request whose
+       ``x-reef-scenario`` header names another scenario is refused, and the
+       token cannot be read back from it, so a link a client prints where a
+       session's model reads it can carry the key. The token itself is never
+       read from a query.
+    4. A download signature (``download_signature_opens``). A download
+       (``add_signed_download``) opens on a GET with no Authorization header
+       that carries ``expires`` in the future and the ``signature`` of its raw
+       path, its ``DOWNLOAD_PARAMETERS`` and ``expires`` for an accepted token
+       (``download_signature``): a signed URL that a browser or another service
+       fetches without the token (``signed_download_url``).
+    5. The header credential (``presented_credential``): the Authorization
+       Bearer credential or, on a request with no Authorization header,
+       ``x-api-key``, the header the Anthropic dialect's clients send. Every
+       other route, and any request that carries the Authorization header, is
+       judged by this credential alone. It opens the request when it is:
 
-    A round token (``round_token_for``) opens the round routes (``ROUND_ROUTES``) of its own scenario alone, on any
-    method, until it expires; the route reads its claims (``round_credential``) and checks that its round is open.
+       - a service token, on any route;
+       - an evaluation token, on a POST of an evaluation route
+         (``EVALUATION_ROUTES``) only. The service hands one to the recipe for
+         its evaluation rollouts and method, which run candidate code: that code
+         can sample the served artifact, and nothing else of the service;
+       - a round token (``round_token_for``, ``round_token_opens``), on the
+         round routes (``ROUND_ROUTES``) of its own scenario alone, on any
+         method, until it expires. The route reads its claims
+         (``round_credential``) and checks that its round is open.
 
-    ``evaluation_tokens`` open the evaluation routes (``EVALUATION_ROUTES``)
-    only, on POST. The service hands one to the recipe for its evaluation
-    rollouts and method, which run candidate code: that code can sample the
-    served artifact, and nothing else of the service. With no ``tokens``,
-    authentication is off and these tokens change nothing.
+    After the checks, the middleware stores under ``SERVICE_CREDENTIAL`` whether
+    the request holds the service's credential (``holds_service_token``).
     """
 
     # Compare digests in constant time so the response time leaks nothing
@@ -295,111 +457,17 @@ def create_authentication_middleware(
     accepted = tuple(token_digest(token) for token in normalize_tokens(tokens))
     evaluation_accepted = tuple(token_digest(token) for token in normalize_tokens(evaluation_tokens))
 
-    def _presented(request: web.Request) -> str | None:
-        """The credential to judge: the Bearer header's, else the Anthropic dialect's ``x-api-key``."""
-        authorization = request.headers.get("Authorization")
-        if isinstance(authorization, str):
-            # The auth-scheme is case-insensitive per RFC 9110 §11.1; only the
-            # credential itself stays case-sensitive.
-            scheme, separator, credential = authorization.partition(" ")
-            if not separator or scheme.lower() != "bearer" or not credential:
-                return None
-            return credential
-        api_key = request.headers.get("x-api-key")
-        if isinstance(api_key, str) and api_key:
-            # A client speaking the Anthropic dialect (an evaluation rollout, a
-            # method's model call bound to this service) presents its key in this header.
-            return api_key
-        return None
-
-    def _page_key_opens(request: web.Request) -> bool:
-        """Whether ``?key=`` on a page GET with no Authorization header is the page key of the query's scenario."""
-        if "Authorization" in request.headers or request.method != "GET" or not PAGE_ROUTES.match(request.path):
-            return False
-        key = request.query.get("key") or ""
-        scenario = request.query.get("scenario", "").strip()
-        if not key or not scenario:
-            return False
-        # The page renders the header's scenario when both are present: a key opens only the scenario it names.
-        header = request.headers.get("x-reef-scenario")
-        if header is not None and header.strip() != scenario:
-            return False
-        presented = key.encode("utf-8")
-        matched = False
-        for digest in accepted:
-            matched |= secrets.compare_digest(presented, page_key_for_digest(digest, scenario).encode("utf-8"))
-        return matched
-
-    def _signature_opens(request: web.Request) -> bool:
-        """Whether a download GET with no Authorization header carries a valid, unexpired signature."""
-        raw_path = request.rel_url.raw_path
-        if "Authorization" in request.headers or request.method != "GET" or not is_signed_download(request):
-            return False
-        signature = request.query.get("signature") or ""
-        try:
-            expires_at = int(request.query.get("expires", ""))
-        except ValueError:
-            return False
-        if not signature or expires_at < time.time():
-            return False
-        presented = signature.encode("utf-8")
-        matched = False
-        for digest in accepted:
-            expected = download_signature(digest, raw_path, request.query, expires_at)
-            matched |= secrets.compare_digest(presented, expected.encode("utf-8"))
-        return matched
-
-    def _round_token_opens(request: web.Request, credential: str) -> bool:
-        """Whether ``credential`` is a valid, unexpired round token of the scenario that the router resolved."""
-        route = ROUND_ROUTES.match(request.rel_url.raw_path)
-        if route is None or not credential.startswith(ROUND_TOKEN_PREFIX):
-            return False
-        encoded, separator, signature = credential.removeprefix(ROUND_TOKEN_PREFIX).partition(".")
-        if not separator:
-            return False
-        try:
-            claims = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
-        except (binascii.Error, ValueError):
-            return False
-        matched = False
-        for digest in accepted:
-            expected = hmac.new(digest, ROUND_TOKEN_CONTEXT + claims, hashlib.sha256).hexdigest()
-            matched |= secrets.compare_digest(signature.encode("utf-8"), expected.encode("utf-8"))
-        if not matched:
-            return False
-        # The signature holds, so Reef made the claims: they parse.
-        round_token = RoundCredential(*json.loads(claims))
-        # The router's scenario, not a decoding of the raw path: the two differ for an invalid escape such as %FF.
-        if round_token.expires_at < time.time() or round_token.scenario != request.match_info.get("scenario"):
-            return False
-        request[ROUND_CREDENTIAL] = round_token
-        return True
-
-    def _authorized(request: web.Request) -> bool:
-        if _page_key_opens(request) or _signature_opens(request):
-            return True
-        credential = _presented(request)
-        if credential is None:
-            return False
-        presented = token_digest(credential)
-        matched = False
-        for digest in accepted:
-            matched |= secrets.compare_digest(presented, digest)
-        if matched:
-            # A service token, not an evaluation one: the routes that hand out page links derive their key from it.
-            request[TOKEN_DIGEST] = presented
-        if request.method == "POST" and EVALUATION_ROUTES.match(request.rel_url.raw_path):
-            for digest in evaluation_accepted:
-                matched |= secrets.compare_digest(presented, digest)
-        return matched or _round_token_opens(request, credential)
-
     @web.middleware
     async def authenticate(request: web.Request, handler):
         if request.match_info.route in request.app.get(QUEUE_ROUTES, ()):
             return await handler(request)
         # /healthz and /readyz stay reachable without credentials: probes (the
         # bundled configs' ready checks, orchestrators) cannot authenticate.
-        if accepted and request.path not in ("/healthz", "/readyz") and not _authorized(request):
+        if (
+            accepted
+            and request.path not in ("/healthz", "/readyz")
+            and not request_authorized(request, accepted, evaluation_accepted)
+        ):
             raise web.HTTPUnauthorized(text="invalid service token")
         # Without tokens, authentication is off, and every client holds the service's credential.
         request[SERVICE_CREDENTIAL] = not accepted or TOKEN_DIGEST in request

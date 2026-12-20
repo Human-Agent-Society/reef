@@ -37,11 +37,9 @@ class DispatcherSettingsHost(ABC):
     local_workers: LocalTrainingWorkers
 
     @abstractmethod
-    @abstractmethod
     def has_scenario(self, scenario: str) -> bool:
         raise NotImplementedError
 
-    @abstractmethod
     @abstractmethod
     def locked_scenario(
         self, scenario: str, *, wait_for_newest_commit: bool = True
@@ -49,11 +47,9 @@ class DispatcherSettingsHost(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    @abstractmethod
     def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
         raise NotImplementedError
 
-    @abstractmethod
     @abstractmethod
     def request_samples(self, current: Scenario, trigger: str) -> None:
         raise NotImplementedError

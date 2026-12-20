@@ -55,7 +55,6 @@ from reef.control.scenario.live_objects import (
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker
-from reef.control.workers.recipe_commands import RecipeCommandWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
@@ -118,7 +117,7 @@ def worker_types(tmp_path: Path, components: frozenset[str]) -> set[type]:
 
 @pytest.mark.unit
 def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> None:
-    control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker, RecipeCommandWorker}
+    control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker}
     assert worker_types(tmp_path / "all", frozenset(SERVICE_NAMES)) == control | {
         SamplesWorker,
         DataWorker,

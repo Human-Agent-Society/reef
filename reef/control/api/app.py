@@ -54,7 +54,7 @@ from reef.routing.preview import PreviewSettings, RoutingPreviewClient
 from reef.storage.scenario.records import RecordRetention
 
 logger = logging.getLogger(__name__)
-#: How often an app with record retention calls ``Dispatcher.prune_record_archives``.
+#: How often an app with record retention calls ``DispatcherLifecycle.prune_record_archives``.
 RECORD_RETENTION_SECONDS = 60.0
 #: How often the data service calls ``DataStore.maintain``.
 DATA_STORE_MAINTENANCE_SECONDS = 300.0
@@ -326,7 +326,7 @@ def open_while_app_runs(app: web.Application, runner: ArtifactEvaluations | Reci
 
 
 def maintain_records(app: web.Application, dispatcher: Dispatcher, retention: RecordRetention) -> None:
-    """While ``app`` runs, call ``Dispatcher.prune_record_archives`` with ``retention`` when it starts and every
+    """While ``app`` runs, call ``DispatcherLifecycle.prune_record_archives`` with ``retention`` when it starts and every
     ``RECORD_RETENTION_SECONDS`` after that. A failed call is logged, and the next call tries again. A call that
     evicts record bodies logs a warning."""
 
@@ -439,7 +439,7 @@ def create_app(
     ``harness_inference_url`` is ``harness.inference_url``: where a client's harness layer sends its model calls.
     ``max_task_archive_bytes`` is ``data.max_task_archive_bytes``: the most bytes of the body of a task archive, when
     the app serves the data routes.
-    ``record_retention`` runs ``Dispatcher.prune_record_archives`` with it when the app starts and every
+    ``record_retention`` runs ``DispatcherLifecycle.prune_record_archives`` with it when the app starts and every
     ``RECORD_RETENTION_SECONDS`` after that (``maintain_records``); None runs no record retention.
 
     Without routing, the app serves control's routes and the routes of each other service that ``dispatcher`` runs

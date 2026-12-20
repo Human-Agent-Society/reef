@@ -24,8 +24,7 @@ reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tink
 imports ``reef.integration.tinker`` and never ``reef.inference``.
 ``work/`` defines internal work items, queue contracts and service messages; ``work/inference`` defines the models
 that a scenario serves.
-``http/wire`` defines headers and report payloads. ``recipe_commands`` defines submissions, revisions and receipts
-shared by API clients, Control and Data.
+``http/wire`` defines headers and report payloads.
 Importing core does not construct a service or load the web server.
 ``trajectory/`` builds, links and renders the ATIF trajectories that the samples
 classes, the stores and the training components all read.

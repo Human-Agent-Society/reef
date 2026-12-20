@@ -254,15 +254,14 @@ class TestHarness:
         with pytest.raises(ValueError, match="reef_url"):
             HermesStreamAgent(logs_dir=Path("/tmp"))
 
-    def test_mount_keeps_named_recipes_and_policy(self, harbor_runtime, tmp_path, monkeypatch):
+    def test_mount_keeps_the_sections_beside_the_recipe(self, harbor_runtime, tmp_path, monkeypatch):
         from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
 
         path = tmp_path / "recipe.yaml"
         path.write_text(
             "recipe: {implementation: recipe}\n"
-            "recipes:\n"
-            "  agent: {protocol: reef.recipe/v1, entrypoint: reef.plugins.recipe_host:Directed.run, config: {max_steps: 3}}\n"
-            "run-policy: {entrypoints: [agent]}\n"
+            "pipeline: {samples: {module: reef.plugins.samples:SFTSamples}}\n"
+            "activation: {module: never}\n"
         )
         monkeypatch.setattr(agent_module, "RECIPE_FILE", path)
         assert agent_module.mounted_recipe() == recipe_object(path)

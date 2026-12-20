@@ -137,6 +137,7 @@ include = ["reef", "reef.*"]
 [tool.setuptools.package-data]
 reef = [
     "harness/adapters/*/adapter.yaml",
+    "harness/adapters/pi/mcp.ts",
     "harness/adapters/codex/default_instructions.md",
     "harness/adapters/codex/bundled_models.json",
     "train/harness_backend/agent/protocol.md",

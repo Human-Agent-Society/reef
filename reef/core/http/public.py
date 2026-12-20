@@ -7,12 +7,6 @@ and request limits. Model providers own the unprefixed model API paths.
 
 from types import MappingProxyType
 
-from reef.core.http.commands import (
-    RECIPE_COMMAND_ROUTE,
-    RECIPE_QUEUE_ROUTE,
-    RECIPE_SNAPSHOT_ROUTE,
-    RECIPE_STATUS_ROUTE,
-)
 from reef.core.http.routes import Route, check_routes
 from reef.core.work.data import DATA_EXPORT_KIND, DATA_IMPORT_KIND
 
@@ -84,9 +78,6 @@ ROUTES = MappingProxyType(
         "harness.post_import_files": Route("POST", "/reef/harness/import"),
         "harness.get_artifacts": Route("GET", "/reef/harness/artifacts"),
         "harness.get_adapters": Route("GET", "/reef/harness/adapters"),
-        "recipe_commands.get_snapshot": Route("GET", RECIPE_SNAPSHOT_ROUTE),
-        "recipe_commands.post_submit": Route("POST", RECIPE_QUEUE_ROUTE),
-        "recipe_commands.get_status": Route("GET", RECIPE_STATUS_ROUTE),
         "recipe_runs.post_start": Route("POST", RECIPE_RUNS),
         "recipe_runs.get_runs": Route("GET", RECIPE_RUNS),
         "recipe_runs.get_run": Route("GET", RECIPE_RUNS + "/{run_id}"),
@@ -125,9 +116,6 @@ ROUTES = MappingProxyType(
         "scenarios.post_restore_selection": Route("POST", "/reef/scenarios/{scenario}/restore"),
         "scenarios.post_train_from_artifact": Route("POST", "/reef/scenarios/{scenario}/train-from"),
         "scenarios.post_redeploy_scenario": Route("POST", "/reef/scenarios/{scenario}/redeploy"),
-        "scenarios.post_give_recipe_command": Route("POST", RECIPE_COMMAND_ROUTE),
-        "scenarios.get_recipe_runs": Route("GET", "/reef/scenarios/{scenario}/recipe/runs"),
-        "scenarios.get_recipe_run": Route("GET", "/reef/scenarios/{scenario}/recipe/runs/{run_id}"),
         "scenarios.post_cancel_job": Route("POST", "/reef/scenarios/{scenario}/jobs/{job_id}/cancel"),
         "scenarios.post_cancel_request": Route("POST", "/reef/scenarios/{scenario}/requests/{request_id}/cancel"),
         "system.get_artifact_page": Route("GET", r"/reef/harness/artifacts/{step:\d{1,9}}/page"),

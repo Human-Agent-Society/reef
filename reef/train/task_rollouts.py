@@ -426,6 +426,83 @@ def rollout_assembly(settings: HarborSettings) -> SampleAssembly:
     )
 
 
+def run_task_batches(
+    runner: TaskRolloutRunner, tasks: Sequence[TaskSample], settings: RolloutSettings
+) -> tuple[list[TaskSample], list[TaskRollout]]:
+    """Run ``settings.rollouts_per_task`` rollouts of each task with ``runner``, in task order.
+
+    Without ``settings.step_deadline_seconds``, all rollouts run as one batch. With it, the tasks run in batches of
+    ``concurrency // rollouts_per_task`` tasks (at least one). When the deadline has passed after a batch, the rest of
+    the tasks do not run, and a warning names how many were skipped. Output: the tasks that ran, and their rollouts,
+    ``rollouts_per_task`` contiguous rollouts for each task in the same order. Failures of ``runner`` propagate.
+    """
+
+    def task_requests(batch: Sequence[TaskSample]) -> list[RolloutRequest]:
+        return [
+            RolloutRequest(runner.harness, runner.policy_model, str(task.task_path))
+            for task in batch
+            for _ in range(settings.rollouts_per_task)
+        ]
+
+    if settings.step_deadline_seconds is None:
+        return list(tasks), runner.run_rollouts(task_requests(tasks))
+    step_deadline = time.monotonic() + settings.step_deadline_seconds
+    group_batch = max(1, settings.concurrency // settings.rollouts_per_task)
+    executed_tasks: list[TaskSample] = []
+    completed: list[TaskRollout] = []
+    for start_index in range(0, len(tasks), group_batch):
+        remaining = remaining_step_seconds(step_deadline)
+        if executed_tasks and remaining is not None and remaining <= 0.0:
+            skipped = len(tasks) - start_index
+            logger.warning(
+                "Harbor step deadline (%.2fs) reached after %d/%d tasks; skipping %d remaining tasks",
+                settings.step_deadline_seconds,
+                len(executed_tasks),
+                len(tasks),
+                skipped,
+            )
+            break
+        batch_tasks = list(tasks[start_index : start_index + group_batch])
+        completed.extend(runner.run_rollouts(task_requests(batch_tasks)))
+        executed_tasks.extend(batch_tasks)
+    return executed_tasks, completed
+
+
+def task_group(
+    name: str,
+    rollouts: Sequence[TaskRollout],
+    assembly: SampleAssembly,
+    start: str,
+    max_tokens: int | None,
+) -> tuple[list[TrajectorySample], list[RolloutTokens], int]:
+    """The training group of the task ``name`` from its ``rollouts`` (as ``training_rollout`` reads them).
+
+    Each rollout that is not an infrastructure failure assembles into a sample (``rollout_sample``). A sample whose
+    targets, every token but the first, are more than ``max_tokens`` is left out before the group forms: Tinker
+    refuses a whole optimizer step for one such row. Output: the group's samples when at least two fit, else an empty
+    list, because a group of fewer than two samples has no relative reward; the ``RolloutTokens`` of each rollout that
+    ran, in order; and the count of samples left out. It raises nothing for a rollout that does not assemble.
+    """
+    rows: list[tuple[TaskRollout, TrajectorySample | None, bool]] = []
+    for rollout in rollouts:
+        if rollout.is_infrastructure_failure:
+            continue
+        sample = rollout_sample(rollout, name, assembly, start)
+        is_fitting = sample is not None and (max_tokens is None or len(sample.training["tokens"]) - 1 <= max_tokens)
+        rows.append((rollout, sample, is_fitting))
+    group = [sample for _, sample, is_fitting in rows if sample is not None and is_fitting]
+    left_out = sum(sample is not None and not is_fitting for _, sample, is_fitting in rows)
+    trains = len(group) >= 2
+    tokens: list[RolloutTokens] = []
+    for rollout, sample, is_fitting in rows:
+        sampled = sum(
+            len(recorded_training({"response": turn.response}).get("loss_mask", ())) for turn in rollout.turns
+        )
+        trained = sum(sample.training.get("loss_mask", [])) if sample is not None and is_fitting and trains else 0
+        tokens.append(RolloutTokens(name, sampled, trained, assembled=sample is not None))
+    return (group if trains else []), tokens, left_out
+
+
 def run_train_tasks(
     tasks: Sequence[TaskSample],
     settings: RolloutSettings,
@@ -468,77 +545,19 @@ def run_train_tasks(
             model_adapter=model_adapter,
             task_images=task_images,
         )
-        if settings.step_deadline_seconds is None:
-            executed_tasks: list[TaskSample] = list(tasks)
-            completed = runner.run_rollouts(
-                [
-                    RolloutRequest(runner.harness, runner.policy_model, str(task.task_path))
-                    for task in executed_tasks
-                    for _ in range(settings.rollouts_per_task)
-                ]
-            )
-        else:
-            step_deadline = time.monotonic() + settings.step_deadline_seconds
-            group_batch = max(1, settings.concurrency // settings.rollouts_per_task)
-            executed_tasks = []
-            completed = []
-            for start_index in range(0, len(tasks), group_batch):
-                remaining = remaining_step_seconds(step_deadline)
-                if executed_tasks and remaining is not None and remaining <= 0.0:
-                    skipped = len(tasks) - start_index
-                    logger.warning(
-                        "Harbor step deadline (%.2fs) reached after %d/%d tasks; skipping %d remaining tasks",
-                        settings.step_deadline_seconds,
-                        len(executed_tasks),
-                        len(tasks),
-                        skipped,
-                    )
-                    break
-                batch_tasks = list(tasks[start_index : start_index + group_batch])
-                completed.extend(
-                    runner.run_rollouts(
-                        [
-                            RolloutRequest(runner.harness, runner.policy_model, str(task.task_path))
-                            for task in batch_tasks
-                            for _ in range(settings.rollouts_per_task)
-                        ]
-                    )
-                )
-                executed_tasks.extend(batch_tasks)
+        executed_tasks, completed = run_task_batches(runner, tasks, settings)
     rollouts = [training_rollout(rollout) for rollout in completed]
+    per_task = settings.rollouts_per_task
     samples: list[TrajectorySample] = []
     tokens: list[RolloutTokens] = []
     left_out = 0
     for index, task in enumerate(executed_tasks):
-        name = task_name(task)
-        ran = [
-            rollout
-            for rollout in rollouts[index * settings.rollouts_per_task : (index + 1) * settings.rollouts_per_task]
-            if not rollout.is_infrastructure_failure
-        ]
-        assembled = [(rollout, rollout_sample(rollout, name, assembly, start)) for rollout in ran]
-        # A sample whose targets are longer than max_tokens is left out before the group forms: Tinker refuses a whole
-        # optimizer step for one such row.
-        rows = [
-            (
-                rollout,
-                sample,
-                sample is not None and (max_tokens is None or len(sample.training["tokens"]) - 1 <= max_tokens),
-            )
-            for rollout, sample in assembled
-        ]
-        group = [sample for _, sample, is_fitting in rows if sample is not None and is_fitting]
-        left_out += sum(sample is not None and not is_fitting for _, sample, is_fitting in rows)
-        # A group of fewer than two samples has no relative reward, so it does not train.
-        trains = len(group) >= 2
-        if trains:
-            samples.extend(group)
-        for rollout, sample, is_fitting in rows:
-            sampled = sum(
-                len(recorded_training({"response": turn.response}).get("loss_mask", ())) for turn in rollout.turns
-            )
-            trained = sum(sample.training.get("loss_mask", [])) if sample is not None and is_fitting and trains else 0
-            tokens.append(RolloutTokens(name, sampled, trained, assembled=sample is not None))
+        group, group_tokens, group_left_out = task_group(
+            task_name(task), rollouts[index * per_task : (index + 1) * per_task], assembly, start, max_tokens
+        )
+        samples.extend(group)
+        tokens.extend(group_tokens)
+        left_out += group_left_out
     scores = RolloutScores.by_task(
         [task_name(task) for task in executed_tasks], [runner.rollout_score(rollout) for rollout in rollouts]
     )

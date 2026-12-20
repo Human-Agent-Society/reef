@@ -2417,10 +2417,6 @@ components:
           $ref: '#/components/schemas/JsonObject'
         activation:
           $ref: '#/components/schemas/JsonObject'
-        recipes:
-          $ref: '#/components/schemas/JsonObject'
-        run_policy:
-          $ref: '#/components/schemas/JsonObject'
       required:
       - implementation
     ScenarioSettings:

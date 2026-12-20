@@ -27,9 +27,6 @@ shows complete requests and responses from a running server.
    * - `Training requests <runtime/training-requests.yaml>`__
      - ``/training/requests``
      - Control handles requests selected by scenario.
-   * - `Recipe commands <runtime/recipe-commands.yaml>`__
-     - ``/recipe/commands``
-     - Control claims commands that Data accepted through the public scenario endpoint.
    * - `Evaluations <runtime/evaluations.yaml>`__
      - ``/evaluations``
      - Submit a template or rollout. Read one ``/{rollout_id}`` or page ``/{evaluation_id}/results?scenario=demo``.

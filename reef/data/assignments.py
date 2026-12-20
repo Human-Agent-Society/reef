@@ -12,8 +12,6 @@ from collections.abc import Collection
 from itertools import pairwise
 from typing import Any, cast
 
-from reef.control.dispatcher import Dispatcher
-from reef.control.operations.recipe_snapshot import read_command_receipt
 from reef.core.http.data import (
     closed_fields,
     object_value,
@@ -25,9 +23,7 @@ from reef.core.http.data import (
 )
 from reef.core.http.resources import RESOURCES
 from reef.core.messages import read_bool, read_int, read_number, read_optional_text, read_text, read_texts
-from reef.core.recipe_commands import RecipeCommandResult
 from reef.core.work.catalog import CONTRACTS
-from reef.core.work.commands import RECIPE_COMMAND
 from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
     DECIDED_STOP_BYPASS_METADATA,
@@ -58,7 +54,7 @@ from reef.core.work.training import (
 )
 from reef.core.work.training_requests import REQUEST_FAILURE_KEY
 from reef.data.wire import verify_claim, verify_log_claim
-from reef.protocol.base import JsonValue, canonical_json
+from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -150,7 +146,6 @@ def worker_operation(
     body: dict[str, Any],
     secret: str,
     *,
-    dispatcher: Dispatcher | None,
     exclude_item_ids: Collection[str] = (),
 ) -> dict[str, Any]:
     """Apply one authenticated worker request under the HTTP wrapper's transaction.
@@ -203,7 +198,7 @@ def worker_operation(
             raise WorkConflictError("progress number already has different content")
         updated = queue.append_progress(name, item_id, worker, value, number=number, claim=item)
     elif action == "complete":
-        updated = complete_work(queue, contract, item, worker, body, dispatcher)
+        updated = complete_work(queue, contract, item, worker, body)
     elif action == "fail":
         problem = object_value(body.get("error"), "error")
         closed_fields(problem, {"code", "message", "retryable"}, {"details"})
@@ -344,37 +339,21 @@ def complete_work(
     item: WorkItem,
     worker: str,
     body: dict[str, Any],
-    dispatcher: Dispatcher | None,
 ) -> WorkItem:
     """Finish ``item`` for ``worker`` with the result of the complete request ``body``, and return the finished item.
 
-    Raise ``ValueError`` for a result that is not in its kind's canonical format, a recipe command result of another
-    scenario, or a generation result of another generation. A recipe command result must match the receipt that the
-    trainer committed: raise ``PermissionError`` without ``dispatcher``, and ``WorkConflictError`` for a missing or
-    different receipt. The enclosing transaction then rolls back the finish."""
+    Raise ``ValueError`` for a result that is not in its kind's canonical format, or a generation result of another
+    generation. The enclosing transaction then rolls back the finish."""
     work_kind = contract.work_kind(item.kind)
     value = object_value(body.get("result"), "result")
     result = work_kind.result.from_json(value)
     if result.to_json() != value:
         raise ValueError("result must use this operation's canonical format")
-    if isinstance(result, RecipeCommandResult) and not result.matches_scenario(item.scenario):
-        raise ValueError("recipe command result does not match its scenario")
     if isinstance(result, GeneratedTasks):
         payload = work_kind.payload_of(item)
         if not isinstance(payload, TaskWork) or result.generation != payload.generation:
             raise ValueError("generation result does not match its task")
-    updated = queue.finish(contract.name, item.id, worker, result.to_json(), claim=item)
-    if isinstance(result, RecipeCommandResult):
-        # finish holds the same item lock as a recipe commit. A conflict rolls back this entire request.
-        if dispatcher is None:
-            raise PermissionError("recipe commands require access to the trainer's journal")
-        component = RECIPE_COMMAND.payload_of(item).component
-        receipt = read_command_receipt(dispatcher, item.scenario, item.id, component)
-        if receipt is None and result.result is not None:
-            raise WorkConflictError("the trainer has not committed this recipe command")
-        if receipt is not None and canonical_json(receipt.to_json()) != canonical_json(value):
-            raise WorkConflictError("the result conflicts with the committed recipe command")
-    return updated
+    return queue.finish(contract.name, item.id, worker, result.to_json(), claim=item)
 
 
 __all__ = ["worker_operation"]

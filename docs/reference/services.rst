@@ -20,7 +20,7 @@ This page is generated from ``reef/deploy/server/service_contracts.py`` and ``re
      - Adds work to
    * - `control`_
      - Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides which version serves, and queues work for the other services. Each trainer reads the new records, groups them into record sets, and turns the samples of the sets into training jobs.
-     - `samples`_, `training_requests`_, `data_sync`_, `recipe_commands`_, `harness_sync`_, `scenario_deletes`_
+     - `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
      - `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
    * - `inference`_
      - Starts the engines for the versions that each scenario serves, answers model requests, and appends a record for each request.
@@ -41,7 +41,7 @@ This page is generated from ``reef/deploy/server/service_contracts.py`` and ``re
    * - `data`_
      - Stores the data items of each user: uploads, imports and exports, sets and collections. It also answers the read routes of each scenario.
      - `data`_
-     - `data`_, `data_sync`_, `recipe_commands`_
+     - `data`_, `data_sync`_
    * - `harness`_
      - Answers the harness client: it gives the current harness tree and queues the trees that clients send back.
      - none
@@ -56,7 +56,7 @@ control
 Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides which version serves, and queues work for the other services. Each trainer reads the new records, groups them into record sets, and turns the samples of the sets into training jobs.
 
 - **HTTP:** The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference), and the harness routes. In one process with other services, it also answers their routes.
-- **Takes work from:** `samples`_, `training_requests`_, `data_sync`_, `recipe_commands`_, `harness_sync`_, `scenario_deletes`_
+- **Takes work from:** `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
 - **Adds work to:** `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
 - **Stores:**
 
@@ -149,7 +149,7 @@ Stores the data items of each user: uploads, imports and exports, sets and colle
 
 - **HTTP:** The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, the scenario read routes and the recipe snapshot and command queue. Split services use the optional REST APIs under ``/internal/v1``.
 - **Takes work from:** `data`_
-- **Adds work to:** `data`_, `data_sync`_, `recipe_commands`_
+- **Adds work to:** `data`_, `data_sync`_
 - **Stores:**
 
   - data store: items, sets and collections
@@ -799,45 +799,6 @@ Sync the item's scenario, when it is loaded and has the owner, with the owner's 
        the non-empty name of the owner whose items the scenario of the item reads. A scenario of another owner does not sync.
 
 **Result**: an empty object, ``{}``.
-
-``recipe_commands``
-~~~~~~~~~~~~~~~~~~~
-
-Commands accepted by Data and executed by Control in submission order within each scenario.
-
-- **Added by:** `data`_
-- **Run by:** `control`_
-
-``recipe_command`` items
-^^^^^^^^^^^^^^^^^^^^^^^^
-
-Apply one command to the selected trainer's recipe if the snapshot version and mounted recipe still match.
-
-**Payload**
-
-.. container:: config
-
-   ``command`` : string
-       the nonempty name of the command, without surrounding spaces.
-   ``arguments`` : object
-       the arguments for this command.
-   ``expected_version`` : integer
-       the nonnegative version of the snapshot that the client read.
-   ``expected_recipe_sha256`` : string
-       the mounted recipe's SHA-256 digest in lowercase hexadecimal.
-   ``component`` : string
-       the nonempty trainer name, without surrounding spaces. Omit for the only trainer.
-
-**Result**
-
-.. container:: config
-
-   ``version`` : integer
-       the nonnegative snapshot version after the decision.
-   ``result`` : object
-       for an applied command, the nonempty scenario name and the recipe status object.
-   ``error`` : string
-       for a rejected command, the nonempty reason.
 
 ``harness_sync``
 ~~~~~~~~~~~~~~~~

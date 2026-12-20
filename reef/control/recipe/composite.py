@@ -47,7 +47,7 @@ from reef.core.artifact_selection import validate_component_name
 #: Metric prefixes experiment tracking keeps for itself; a component's metrics are prefixed with its name.
 RESERVED_COMPONENT_NAMES = ("train", "step", "reef", "operations")
 #: The sections a component keeps under its own ``config``; a file keeps them at its top level.
-COMPONENT_FRAMEWORK_SECTIONS = ("pipeline", "evaluation", "recipes", "run_policy")
+COMPONENT_FRAMEWORK_SECTIONS = ("pipeline", "evaluation")
 
 
 def configured_training_mode(config: Mapping[str, Any]) -> str | None:

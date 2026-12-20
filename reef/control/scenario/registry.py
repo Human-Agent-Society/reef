@@ -45,13 +45,6 @@ logger = logging.getLogger(__name__)
 class ScenarioLifecycle(ABC):
     """The registry owner's part in loading, replacing and unloading scenarios."""
 
-    def bind_procedures(self, scenario: Scenario) -> None:
-        """Attach any durable procedure state before workers can read the scenario from the registry.
-
-        A failure closes the new instance and leaves the registry unchanged.
-        """
-        return
-
     @abstractmethod
     def scenario_loaded(self, instance: Scenario) -> None:
         """React to a scenario that the registry loaded from durable state or created.
@@ -493,7 +486,6 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
                     instance.name,
                     exc,
                 )
-            self.lifecycle.bind_procedures(instance)
         except BaseException:
             instance.close()
             raise

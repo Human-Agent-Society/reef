@@ -38,20 +38,17 @@ class DispatcherRecordsHost(ABC):
     local_workers: LocalTrainingWorkers
 
     @abstractmethod
-    @abstractmethod
     def get_or_create_scenario(
         self, scenario: str, start: ModelStart | None = None, *, allow_implicit_creation: bool | None = None
     ) -> Scenario | None:
         raise NotImplementedError
 
     @abstractmethod
-    @abstractmethod
     def locked_scenario(
         self, scenario: str, *, wait_for_newest_commit: bool = True
     ) -> AbstractContextManager[Scenario]:
         raise NotImplementedError
 
-    @abstractmethod
     @abstractmethod
     def request_samples(self, current: Scenario, trigger: str) -> None:
         raise NotImplementedError

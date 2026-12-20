@@ -9,6 +9,7 @@ import logging
 import time
 import uuid
 from collections.abc import Mapping
+from functools import partial
 from typing import cast
 
 from aiohttp import web
@@ -136,6 +137,142 @@ def encode_response(value: dict[str, JsonValue]) -> bytes:
     return data
 
 
+def with_leases(
+    reply: dict[str, JsonValue], action: str, secret: str, *, replay_queue: WorkQueue | None
+) -> dict[str, JsonValue]:
+    """A copy of ``reply`` with the private lease of each assignment of a claim, or of a heartbeat.
+
+    Input: the token-free reply of ``action``, the caller's ``secret`` and, for a replayed receipt, the queue that
+    ``attach_lease`` checks the original assignment against. Output: a copy of ``reply``; for ``claims`` each
+    assignment, and for ``heartbeat`` the reply itself, carries its ``lease``. Other actions give an unchanged copy.
+    Failure: ``WorkLeaseLostError`` from ``attach_lease`` when an assignment or its lease is no longer current.
+    """
+    result = dict(reply)
+    if action == "claims":
+        assignments = [dict(entry) for entry in cast(list[dict[str, JsonValue]], reply["assignments"])]
+        for assignment in assignments:
+            attach_lease(assignment, secret, replay_queue=replay_queue)
+        result["assignments"] = cast(list[JsonValue], assignments)
+    elif action == "heartbeat":
+        attach_lease(result, secret, replay_queue=replay_queue)
+    return result
+
+
+def with_default_operations(name: str, role: str, action: str, body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """``body`` with the default ``operations`` of a claim, when the claim names none.
+
+    Input: the queue ``name``, the caller's ``role``, the ``action`` and the request body. Output: for a ``claims``
+    request without ``operations`` on a queue with a fixed set of operations, a copy of ``body`` that lists those
+    operations; else ``body`` itself. On the samples queue, only control takes the record selection, and only the
+    samples service takes the other operations. It raises nothing.
+    """
+    if action != "claims" or "operations" in body or not RESOURCES[name].operations:
+        return body
+    # A fixed family has an enumerable default. Samples and Control share a
+    # collection but can never take each other's operations.
+    operations: list[JsonValue] = [
+        operation
+        for operation in RESOURCES[name].operations
+        if name != SAMPLES_QUEUE or (operation == RECORD_SELECTION_KIND) == (role == "control")
+    ]
+    return {**body, "operations": operations}
+
+
+def requeue_expired_reply(
+    bound: SQLWorkQueue, role: str, body: dict[str, JsonValue], limit: int
+) -> dict[str, JsonValue]:
+    """Requeue at most ``limit`` expired assignments in the transaction of ``bound`` and give their reply.
+
+    Input: the transaction-bound queue, the caller's ``role``, the empty request body and the most items to requeue.
+    Output: the items that ``role`` consumes, and ``has_more`` when the page was full. When one item alone exceeds
+    the response limit (``limit`` is 1), the reply is ``{"items": [], "has_more": True}``, so that the recovery
+    commits and the next page makes progress. Failures: ``EmptyPollError`` when nothing expired;
+    ``QueueResponseTooLargeError`` when the page exceeds the response limit and ``limit`` is more than 1, so that the
+    caller can try again with 1; ``ValueError`` for a field in ``body``.
+    """
+    check_fields(body)
+    expired = bound.maintenance.requeue_expired(limit=limit)
+    if not expired:
+        raise EmptyPollError
+    visible = [item for item in expired if item.queue in CONTRACTS and role in CONTRACTS[item.queue].consumers]
+    reply: dict[str, JsonValue] = {**task_list(bound, visible), "has_more": len(expired) == limit}
+    try:
+        encode_response(reply)
+    except QueueResponseTooLargeError:
+        if limit != 1:
+            raise
+        # A legacy SQL row may exceed the wire limit by itself. Commit the
+        # recovery without its projection so the next page can make progress.
+        logger.warning("Recovered oversized %s item at sequence %d", expired[0].queue, expired[0].created_sequence)
+        reply = {"items": [], "has_more": True}
+        encode_response(reply)
+    return reply
+
+
+def mutation_receipt(
+    bound: SQLWorkQueue,
+    *,
+    role: str,
+    secret: str,
+    name: str,
+    item_id: str,
+    action: str,
+    body: dict[str, JsonValue],
+    recovery_limit: int,
+    excluded_item_ids: set[str],
+) -> dict[str, JsonValue]:
+    """Apply one changing ``action`` in the transaction of ``bound`` and give its token-free receipt.
+
+    Input: the transaction-bound queue, the caller's ``role`` and ``secret``, the queue ``name``, the ``item_id`` of
+    the path, the ``action``, the authorized request body, the most expired items
+    to requeue, and the IDs that a claim skips. Output: ``{"status": <HTTP status>, "body": <reply>}``. The reply has
+    no lease tokens, but the function checks its size with the leases that the caller attaches later.
+
+    Failures: ``EmptyPollError`` for a claim without assignments or a recovery without expired items.
+    ``QueueResponseTooLargeError`` when the reply exceeds the response limit, so that the transaction rolls back. For
+    a claim of one oversized assignment, the function first adds its ID to ``excluded_item_ids``. Each operation
+    also raises its own errors, such as ``PermissionError`` or ``WorkConflictError``.
+    """
+    if action == "requeue-expired":
+        return {"status": 200, "body": requeue_expired_reply(bound, role, body, recovery_limit)}
+    status = 200
+    if action == "submit":
+        status, reply = submit_task(bound, name, role, body)
+    elif action in SERVING_ACTIONS:
+        reply = serving_operation(bound, action, body, secret)
+    elif action == "retention":
+        reply = retain_tasks(bound, body)
+    elif action == "cancel-batch":
+        check_fields(body, "ids", "reason")
+        reply = {"count": bound.cancel_items(name, read_texts(body, "ids"), read_text(body, "reason"))}
+    elif action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
+        reply = worker_operation(
+            bound,
+            name,
+            item_id or None,
+            action,
+            body,
+            secret,
+            exclude_item_ids=excluded_item_ids,
+        )
+        if action == "claims" and not reply["assignments"]:
+            raise EmptyPollError
+    else:
+        reply = producer_operation(bound, name, item_id, action, role, body)
+    # Budget the actual wire body, including private lease fields, while rollback is still possible.
+    try:
+        encode_response(with_leases(reply, action, secret, replay_queue=None))
+    except QueueResponseTooLargeError:
+        assignments = cast(list[dict[str, JsonValue]], reply["assignments"]) if action == "claims" else []
+        if len(assignments) == 1:
+            # The assignment rolls back. Skip only this oversized row for this poll.
+            skipped_id = read_text(assignments[0], RESOURCES[name].id_field)
+            excluded_item_ids.add(skipped_id)
+            logger.warning("Skipping oversized %s assignment %s", name, skipped_id)
+        raise
+    return {"status": status, "body": reply}
+
+
 def queue_request(
     queue: SQLWorkQueue,
     role: str,
@@ -147,21 +284,20 @@ def queue_request(
     key: str,
     body: dict[str, JsonValue],
     query: Mapping[str, str],
-    dispatcher: Dispatcher | None,
 ) -> tuple[int, bytes]:
-    """Run authorization and SQL on a worker thread."""
+    """Authorize and run one queue request on a worker thread, and give its HTTP status and JSON body.
+
+    Input: the SQL queue, the caller's ``role``, ``principal`` and ``secret``, the queue ``name``, the ``item_id`` of
+    the path, the ``action``, the Idempotency-Key ``key``, and the request body and query. A read
+    runs at once. A change runs once for each ``key`` in ``request_transaction``, which keeps its receipt, so a
+    repeat with the same key gives the same reply. Each lease of the reply is attached after the commit.
+
+    Failures: ``TaskNotFoundError`` and ``PermissionError`` from ``authorize``; ``EmptyPollError`` when a claim or a
+    recovery changes nothing; ``QueueResponseTooLargeError`` when the reply stays too large after the retries with
+    one item; ``WorkRequestConflictError`` when ``key`` names a different request; and the errors of each operation.
+    """
     original = body
-    if action == "claims" and "operations" not in body and RESOURCES[name].operations:
-        # A fixed family has an enumerable default. Samples and Control share a
-        # collection but can never take each other's operations.
-        body = {
-            **body,
-            "operations": [
-                operation
-                for operation in RESOURCES[name].operations
-                if name != SAMPLES_QUEUE or (operation == RECORD_SELECTION_KIND) == (role == "control")
-            ],
-        }
+    body = with_default_operations(name, role, action, body)
     authorize(role, name, action, body)
     if action == "read-results" and name == EVALUATIONS_QUEUE:
         return 200, encode_response(evaluation_results(queue, item_id, query))
@@ -178,75 +314,28 @@ def queue_request(
     if action == "current-request":
         return 200, encode_response(serving_operation(queue, action, body, secret))
 
-    recovery_limit = 16
-    excluded_item_ids: set[str] = set()
-
-    def mutate(bound: SQLWorkQueue) -> dict[str, JsonValue]:
-        status = 200
-        if action == "submit":
-            status, reply = submit_task(bound, name, role, body)
-        elif action in SERVING_ACTIONS:
-            reply = serving_operation(bound, action, body, secret)
-        elif action == "retention":
-            reply = retain_tasks(bound, body)
-        elif action == "requeue-expired":
-            check_fields(body)
-            expired = bound.maintenance.requeue_expired(limit=recovery_limit)
-            if not expired:
-                raise EmptyPollError
-            visible = [item for item in expired if item.queue in CONTRACTS and role in CONTRACTS[item.queue].consumers]
-            reply = {**task_list(bound, visible), "has_more": len(expired) == recovery_limit}
-        elif action == "cancel-batch":
-            check_fields(body, "ids", "reason")
-            reply = {"count": bound.cancel_items(name, read_texts(body, "ids"), read_text(body, "reason"))}
-        elif action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
-            reply = worker_operation(
-                bound,
-                name,
-                item_id or None,
-                action,
-                body,
-                secret,
-                dispatcher=dispatcher,
-                exclude_item_ids=excluded_item_ids,
-            )
-            if action == "claims" and not reply["assignments"]:
-                raise EmptyPollError
-        else:
-            reply = producer_operation(bound, name, item_id, action, role, body)
-        # Budget the actual wire body, including private lease fields, while rollback is still possible.
-        encoded_reply = dict(reply)
-        if action == "claims":
-            assignments = [dict(entry) for entry in cast(list[dict[str, JsonValue]], reply["assignments"])]
-            for assignment in assignments:
-                attach_lease(assignment, secret, replay_queue=None)
-            encoded_reply["assignments"] = cast(list[JsonValue], assignments)
-        elif action == "heartbeat":
-            attach_lease(encoded_reply, secret, replay_queue=None)
-        try:
-            encode_response(encoded_reply)
-        except QueueResponseTooLargeError:
-            if action == "claims" and len(assignments) == 1:
-                # The assignment rolls back. Skip only this oversized row for this poll.
-                skipped_id = read_text(assignments[0], RESOURCES[name].id_field)
-                excluded_item_ids.add(skipped_id)
-                logger.warning("Skipping oversized %s assignment %s", name, skipped_id)
-            if action != "requeue-expired" or recovery_limit != 1:
-                raise
-            # A legacy SQL row may exceed the wire limit by itself. Commit the
-            # recovery without its projection so the next page can make progress.
-            logger.warning("Recovered oversized %s item at sequence %d", expired[0].queue, expired[0].created_sequence)
-            reply = {"items": [], "has_more": True}
-            encode_response(reply)
-        return {"status": status, "body": reply}
-
     fingerprint = hashlib.sha256(canonical_json(original).encode()).hexdigest()
     # Keep receipt identities distinct from any earlier, differently shaped transport.
     path = ROOT + canonical_json([name, item_id, action])
+    recovery_limit = 16
+    excluded_item_ids: set[str] = set()
+    # An oversized reply rolls back. Try again with one item: a claim skips each oversized assignment, and a
+    # recovery of one oversized item commits without it.
     while True:
         previous_excluded = len(excluded_item_ids)
+        operation = partial(
+            mutation_receipt,
+            role=role,
+            secret=secret,
+            name=name,
+            item_id=item_id,
+            action=action,
+            body=body,
+            recovery_limit=recovery_limit,
+            excluded_item_ids=excluded_item_ids,
+        )
         try:
-            receipt, replayed = queue.request_transaction(principal, "POST", path, key, fingerprint, mutate)
+            receipt, replayed = queue.request_transaction(principal, "POST", path, key, fingerprint, operation)
             break
         except QueueResponseTooLargeError:
             if action == "claims" and (len(excluded_item_ids) > previous_excluded or body.get("limit", 1) != 1):
@@ -255,12 +344,8 @@ def queue_request(
                 recovery_limit = 1
             else:
                 raise
-    result = cast(dict[str, JsonValue], receipt["body"])
-    if action == "claims":
-        for assignment in cast(list[dict[str, JsonValue]], result["assignments"]):
-            attach_lease(assignment, secret, replay_queue=queue if replayed else None)
-    elif action == "heartbeat":
-        attach_lease(result, secret, replay_queue=queue if replayed else None)
+    reply = cast(dict[str, JsonValue], receipt["body"])
+    result = with_leases(reply, action, secret, replay_queue=queue if replayed else None)
     return cast(int, receipt["status"]), encode_response(result)
 
 
@@ -369,7 +454,6 @@ def register_internal_routes(
                         key,
                         body,
                         dict(request.query),
-                        dispatcher,
                     )
                     break
                 except EmptyPollError:

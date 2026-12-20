@@ -83,27 +83,11 @@ def recorded_response(payload: Mapping[str, Any]) -> str:
 
 
 def common_prefix_length(left: list[int], right: list[int]) -> int:
+    """The number of leading tokens that ``left`` and ``right`` share."""
     for index, (left_token, right_token) in enumerate(zip(left, right, strict=False)):
         if left_token != right_token:
             return index
     return min(len(left), len(right))
-
-
-def extend_with_masked_context(
-    tokens: list[int],
-    token_mask: list[int],
-    token_log_probs: list[float],
-    context: list[int],
-    retain_log_probs: bool,
-    token_topk: list[TopkRow] | None,
-) -> None:
-    """Append ``context``, the tokens that a new prompt adds after the history that it repeats, as masked context."""
-    tokens.extend(context)
-    token_mask.extend([0] * len(context))
-    if retain_log_probs:
-        token_log_probs.extend([0.0] * len(context))
-    if token_topk is not None:
-        token_topk.extend(([], []) for _ in context)
 
 
 def drift_is_realignable(
@@ -121,24 +105,117 @@ def drift_is_realignable(
     return previous_call_length - common_prefix <= realign_threshold
 
 
-def realign_latest_response(
-    tokens: list[int],
-    token_mask: list[int],
-    token_log_probs: list[float],
-    replacement: list[int],
-    realign_start: int,
-    retain_log_probs: bool,
-    token_topk: list[TopkRow] | None,
-) -> None:
-    """Replace the transcript from ``realign_start``, the latest response and at most the scaffold tolerance of context
-    before it, with ``replacement``, a new prompt's rendering of it, as masked context: that response does not
-    train."""
-    tokens[realign_start:] = replacement
-    token_mask[realign_start:] = [0] * len(replacement)
-    if retain_log_probs:
-        token_log_probs[realign_start:] = [0.0] * len(replacement)
-    if token_topk is not None:
-        token_topk[realign_start:] = [([], []) for _ in replacement]
+def policy_turn_tokens(turn: TrajectorySample) -> tuple[list[int], list[int]] | None:
+    """The prompt and the output tokens of one call of a multi-turn rollout, or None when the call cannot train.
+
+    Input: ``turn``, the single-call sample of the call (``make_policy_trajectory``). Output: the call's tokens split
+    before its last ``len(loss_mask)`` tokens, the output. None when the loss mask is empty or holds a value other than
+    0 and 1, when no prompt token comes before the output, or when the call has log probabilities that are not one
+    finite value for each output token.
+    """
+    tokens = turn.training.get("tokens", [])
+    loss_mask = turn.training.get("loss_mask", [])
+    rollout_log_probs = turn.training.get("rollout_log_probs", [])
+    response_length = len(loss_mask)
+    if (
+        response_length == 0
+        or len(tokens) <= response_length
+        or any(value not in (0, 1) for value in loss_mask)
+        or (rollout_log_probs and len(rollout_log_probs) != response_length)
+        or any(not math.isfinite(value) for value in rollout_log_probs)
+    ):
+        return None
+    return list(tokens[:-response_length]), list(tokens[-response_length:])
+
+
+class PolicyTranscript:
+    """The token transcript of a multi-turn rollout, which ``make_multi_turn_policy_trajectory`` builds call by call.
+
+    Values: ``tokens``, ``token_mask`` and, when ``retain_log_probs``, ``token_log_probs`` have one entry for each
+    transcript token; so does ``token_topk`` when it is not None. A masked context token has mask 0, log probability
+    0.0 and an empty top-k row. ``previous_prompt`` and ``previous_output`` are the previous call as its sampler saw
+    it. The transcript also keeps the scaffold that later prompts dropped: from index ``aligned_start`` on, transcript
+    token ``i`` is the previous call's token ``i - offset``.
+    Purpose: ``make_multi_turn_policy_trajectory`` makes one for each rollout and reads its lists into the sample.
+    """
+
+    def __init__(self, retain_log_probs: bool, retain_topk: bool) -> None:
+        self.retain_log_probs = retain_log_probs
+        self.tokens: list[int] = []
+        self.token_mask: list[int] = []
+        self.token_log_probs: list[float] = []
+        self.token_topk: list[TopkRow] | None = [] if retain_topk else None
+        self.previous_prompt: list[int] = []
+        self.previous_output: list[int] = []
+        self.offset = 0
+        self.aligned_start = 0
+
+    def append_context(self, context: list[int]) -> None:
+        """Append ``context``, such as the tokens that a new prompt adds after the history that it repeats, as masked
+        context."""
+        self.tokens.extend(context)
+        self.token_mask.extend([0] * len(context))
+        if self.retain_log_probs:
+            self.token_log_probs.extend([0.0] * len(context))
+        if self.token_topk is not None:
+            self.token_topk.extend(([], []) for _ in context)
+
+    def append_prompt(self, prompt: list[int], realign_threshold: int, scaffold_tolerance: int) -> bool:
+        """Add the part of a later call's ``prompt`` that the transcript does not hold yet, as masked context.
+
+        Input: the prompt of the call after ``previous_prompt`` and ``previous_output``. Output: True when the prompt
+        continues the transcript, False when it is a fork. A prompt that repeats the whole previous call appends the
+        rest. A prompt that drops 1 to ``scaffold_tolerance`` tokens at the end of the previous prompt and then
+        repeats the previous output also appends only the rest: the transcript keeps the dropped tokens. Other drift
+        that ``drift_is_realignable`` accepts replaces the end of the transcript, from the first difference or from
+        the latest output, whichever comes first, with the prompt's tokens as masked context. Any other drift, or drift
+        that reaches tokens which an earlier prompt dropped, is a fork.
+        """
+        previous_call = self.previous_prompt + self.previous_output
+        common_prefix = common_prefix_length(previous_call, prompt)
+        dropped = len(self.previous_prompt) - common_prefix
+        history_end = common_prefix + len(self.previous_output)
+        if common_prefix == len(previous_call):
+            self.append_context(prompt[common_prefix:])
+            return True
+        if 0 < dropped <= scaffold_tolerance and prompt[common_prefix:history_end] == self.previous_output:
+            # The history dropped the end of the previous prompt and repeats its output: keep both, so the output
+            # trains.
+            self.aligned_start = self.offset + len(self.previous_prompt)
+            self.offset += dropped
+            self.append_context(prompt[history_end:])
+            return True
+        realign_start = min(len(self.previous_prompt), common_prefix)
+        if self.offset + realign_start < self.aligned_start or not drift_is_realignable(
+            common_prefix, len(self.previous_prompt), len(previous_call), realign_threshold, scaffold_tolerance
+        ):
+            # A genuine fork: the divergence reaches further back than the tolerance, into scaffold that an earlier
+            # prompt dropped, or past the realign budget.
+            return False
+        # The latest response, and at most the scaffold tolerance of context before it, become the new prompt's
+        # rendering of it as masked context: that response does not train.
+        replacement = prompt[realign_start:]
+        start = self.offset + realign_start
+        self.tokens[start:] = replacement
+        self.token_mask[start:] = [0] * len(replacement)
+        if self.retain_log_probs:
+            self.token_log_probs[start:] = [0.0] * len(replacement)
+        if self.token_topk is not None:
+            self.token_topk[start:] = [([], []) for _ in replacement]
+        return True
+
+    def append_output(self, turn: TrajectorySample, prompt: list[int], output: list[int]) -> None:
+        """Append the ``output`` of the call ``turn`` with its loss mask, log probabilities and top-k rows, and make
+        the call, with its ``prompt``, the previous call."""
+        self.previous_prompt, self.previous_output = prompt, output
+        self.tokens.extend(output)
+        self.token_mask.extend(turn.training.get("loss_mask", []))
+        if self.retain_log_probs:
+            self.token_log_probs.extend(turn.training.get("rollout_log_probs", []))
+        if self.token_topk is not None:
+            self.token_topk.extend(
+                zip(turn.training.get("topk_indices", []), turn.training.get("topk_log_probs", []), strict=True)
+            )
 
 
 def make_policy_trajectory(
@@ -210,7 +287,6 @@ def make_multi_turn_policy_trajectory(
     versions = {turn.training.get("artifact_id", None) for turn in turns}
     if len(versions) != 1 or None in versions or "" in versions:
         return None
-
     has_log_probs = [bool(turn.training.get("rollout_log_probs", [])) for turn in turns]
     if any(has_log_probs) and not all(has_log_probs):
         return None
@@ -225,99 +301,31 @@ def make_multi_turn_policy_trajectory(
         for turn in turns
     )
 
-    tokens: list[int] = []
-    token_mask: list[int] = []
-    token_log_probs: list[float] = []
-    token_topk: list[TopkRow] | None = [] if retain_topk else None
+    transcript = PolicyTranscript(retain_log_probs, retain_topk)
     leading_prompt_length = 0
-    # The previous call as its sampler saw it. The transcript also keeps the scaffold that later prompts dropped: from
-    # index ``aligned_start`` on, transcript token ``i`` is the previous call's token ``i - offset``.
-    previous_prompt: list[int] = []
-    previous_output: list[int] = []
-    offset = 0
-    aligned_start = 0
-
     for turn_index, turn in enumerate(turns):
-        response_length = len(turn.training.get("loss_mask", []))
-        if (
-            response_length == 0
-            or len(turn.training.get("tokens", [])) <= response_length
-            or any(value not in (0, 1) for value in turn.training.get("loss_mask", []))
-            or (
-                turn.training.get("rollout_log_probs", [])
-                and len(turn.training.get("rollout_log_probs", [])) != response_length
-            )
-            or any(not math.isfinite(value) for value in turn.training.get("rollout_log_probs", []))
-        ):
+        prompt_and_output = policy_turn_tokens(turn)
+        if prompt_and_output is None:
             return None
-
-        prompt = list(turn.training.get("tokens", [])[:-response_length])
-        output = list(turn.training.get("tokens", [])[-response_length:])
-
+        prompt, output = prompt_and_output
         if turn_index == 0:
-            tokens.extend(prompt)
-            token_mask.extend([0] * len(prompt))
-            if retain_log_probs:
-                token_log_probs.extend([0.0] * len(prompt))
-            if token_topk is not None:
-                token_topk.extend(([], []) for _ in prompt)
+            transcript.append_context(prompt)
             leading_prompt_length = len(prompt)
-        else:
-            previous_call = previous_prompt + previous_output
-            common_prefix = common_prefix_length(previous_call, prompt)
-            dropped = len(previous_prompt) - common_prefix
-            history_end = common_prefix + len(previous_output)
-            if common_prefix == len(previous_call):
-                extend_with_masked_context(
-                    tokens, token_mask, token_log_probs, prompt[common_prefix:], retain_log_probs, token_topk
-                )
-            elif 0 < dropped <= scaffold_tolerance and prompt[common_prefix:history_end] == previous_output:
-                # The history dropped the end of the previous prompt and repeats its output: keep both, so the
-                # output trains.
-                aligned_start = offset + len(previous_prompt)
-                offset += dropped
-                extend_with_masked_context(
-                    tokens, token_mask, token_log_probs, prompt[history_end:], retain_log_probs, token_topk
-                )
-            else:
-                realign_start = min(len(previous_prompt), common_prefix)
-                if offset + realign_start < aligned_start or not drift_is_realignable(
-                    common_prefix, len(previous_prompt), len(previous_call), realign_threshold, scaffold_tolerance
-                ):
-                    # A genuine fork: the divergence reaches further back than the tolerance, into scaffold that an
-                    # earlier prompt dropped, or past the realign budget.
-                    return None
-                realign_latest_response(
-                    tokens,
-                    token_mask,
-                    token_log_probs,
-                    prompt[realign_start:],
-                    offset + realign_start,
-                    retain_log_probs,
-                    token_topk,
-                )
+        elif not transcript.append_prompt(prompt, realign_threshold, scaffold_tolerance):
+            return None
+        transcript.append_output(turn, prompt, output)
 
-        previous_prompt, previous_output = prompt, output
-        tokens.extend(output)
-        token_mask.extend(turn.training.get("loss_mask", []))
-        if retain_log_probs:
-            token_log_probs.extend(turn.training.get("rollout_log_probs", []))
-        if token_topk is not None:
-            token_topk.extend(
-                zip(turn.training.get("topk_indices", []), turn.training.get("topk_log_probs", []), strict=True)
-            )
-
-    loss_mask = token_mask[leading_prompt_length:]
+    loss_mask = transcript.token_mask[leading_prompt_length:]
     if not loss_mask or sum(loss_mask) == 0:
         return None
-    response_topk = [] if token_topk is None else token_topk[leading_prompt_length:]
+    response_topk = [] if transcript.token_topk is None else transcript.token_topk[leading_prompt_length:]
     return (
         make_trajectory(items, reward)
         .with_metadata(source_agent_record_id=source_agent_record_id)
         .with_training(
-            tokens=tokens,
+            tokens=transcript.tokens,
             loss_mask=loss_mask,
-            rollout_log_probs=token_log_probs[leading_prompt_length:] if retain_log_probs else [],
+            rollout_log_probs=transcript.token_log_probs[leading_prompt_length:] if retain_log_probs else [],
             artifact_id=versions.pop(),
             turn_count=len(turns),
             topk_indices=[list(indices) for indices, _ in response_topk],

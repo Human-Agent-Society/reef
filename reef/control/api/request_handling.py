@@ -88,7 +88,7 @@ class RequestHandling:
     def accept_request(
         self, headers: Mapping[str, str], payload: Mapping[str, Any], *, request_id: str | None = None
     ) -> tuple[str, str]:
-        """Queue a training request (``Dispatcher.accept_request``); return its scenario and ID."""
+        """Queue a training request (``DispatcherRecords.accept_request``); return its scenario and ID."""
         item = self._dispatcher.records.accept_request(scenario_header(headers), payload, request_id=request_id)
         return item.scenario, item.id
 

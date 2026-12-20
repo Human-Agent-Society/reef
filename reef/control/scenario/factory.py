@@ -130,18 +130,17 @@ def request_component(recipe: Recipe, live: LiveObjects) -> str | None:
     """The component that a scenario of ``recipe`` trains on training requests alone, or None for a scenario that
     trains by its recipe or trains nothing.
 
-    ``recipe`` must be the record-only ``Recipe`` of a scenario that runs no recipe of its own, whose stages run no
-    named recipe or procedure and make no job (``NoJobData``); a samples overlay keeps it one. A component of a
-    composite is never one: the composite's recipe is not a ``Recipe``. The component is ``weights`` when ``live``
+    ``recipe`` must be the record-only ``Recipe`` of a scenario that runs no recipe of its own, whose stages make no
+    job (``NoJobData``); a samples overlay keeps it one. A component of a composite is never one: the composite's recipe is not a ``Recipe``. The component is ``weights`` when ``live``
     has a weights training backend, else ``harness`` when it has a harness backend, else there is none
     (``read_trainer_specs``).
     """
     if type(recipe) is not Recipe:
         return None
     stages = recipe.stages()
-    # A samples overlay keeps the recipe one that trains nothing; named recipes, a procedure or a jobs class do not.
+    # A samples overlay keeps the recipe one that trains nothing; a jobs class does not.
     jobs = stages.jobs
-    if stages.has_runs or not isinstance(jobs, PluginReference) or Jobs.referenced_class(jobs) is not NoJobData:
+    if not isinstance(jobs, PluginReference) or Jobs.referenced_class(jobs) is not NoJobData:
         return None
     if live.training_component is not None and live.training_facts is not None:
         return WEIGHTS_COMPONENT
@@ -187,17 +186,12 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
             raise RecipeConfigError(f"{type(recipe).__name__} requires a training component")
         # A weight trainer's job size has no default: the recipe file sets recipe.jobs.job-samples.
         job_component = live.training_component
-        backend = live.training_facts.algorithm_backend
-        job_parameters = recipe.parameters_by_kind(backend)
-        if stages.has_runs:
-            resources = live.training_facts.recipe_resources() if stages.runs is not None else {}
-            stages = replace(stages, algorithm_backend=backend, recipe_resources=resources)
+        job_parameters = recipe.parameters_by_kind(live.training_facts.algorithm_backend)
     return TrainerSpec(
         name=recipe.name,
         stages=stages,
         report_type=recipe.report_type,
-        # A trainer without jobs accepts only auto. Its installed recipes can still evaluate and process.
-        training_mode="auto" if job_component is None and stages.has_runs else recipe.training_mode,
+        training_mode=recipe.training_mode,
         job_parameters=job_parameters,
         component=recipe.trained_component,
         job_component=job_component,

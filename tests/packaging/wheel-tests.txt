@@ -92,7 +92,6 @@ tests/samples/test_scored_rollout_samples.py
 tests/control/recipe/test_composite_recipe.py
 tests/control/recipe/test_generated_tasks.py
 tests/control/recipe/test_recipe_config_fields.py
-tests/control/recipe/test_recipe_protocol.py
 tests/control/recipe/test_recipe_runtime_model.py
 tests/control/recipe/test_reef_interface_inheritance.py
 tests/control/recipe/test_reef_recipes.py

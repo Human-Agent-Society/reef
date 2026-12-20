@@ -28,7 +28,8 @@ Use this reference to find the method you need to implement. For a complete exam
      - An ``Evaluation`` subclass
      - Decides whether to accept a candidate version
 
-To run a sequence of jobs, `choose a recipe program <#run-a-recipe>`__.
+To decide each job from the results of the last one, `run a recipe directory
+<../../reference/http-api-recipe-runs.rst>`__.
 
 Report
 ------
@@ -463,38 +464,3 @@ Reef constructs a recipe's ``evaluation`` without arguments. Choose a class that
 (`the activation section <recipe-file.rst#the-activation-section>`__). For a weight recipe, that section
 replaces the recipe's ``evaluation`` class, and a scenario's ``activation`` setting replaces both.
 
-Run a recipe
-------------
-
-Use a `recipe program <recipe-programs.rst>`__ to decide which jobs to run and how to use their results.
-
-- .. _what-a-call-can-do:
-
-  `Choose an operation <recipe-programs.rst#what-a-call-can-do>`__ to train, evaluate or call another recipe.
-- .. _a-named-weight-recipe:
-
-  `Run a weight recipe <recipe-programs.rst#a-named-weight-recipe>`__ on a set or benchmark.
-- .. _compare-two-updates-on-held-out-tasks:
-
-  `Compare two updates <recipe-programs.rst#compare-two-updates-on-held-out-tasks>`__ on held-out tasks.
-- .. _call-another-recipe:
-
-  `Try several recipes <recipe-programs.rst#call-another-recipe>`__ from the same artifact.
-- .. _combine-built-in-recipes:
-
-  `Chain a fixed list of steps <recipe-programs.rst#combine-built-in-recipes>`__ with ``Sequence``.
-- .. _rounds:
-
-  `Repeat training and evaluation <recipe-programs.rst#rounds>`__ with ``Rounds``.
-- .. _directed:
-
-  `Let a client choose each step <recipe-programs.rst#directed>`__ with ``Directed``.
-- .. _save-progress-between-steps:
-
-  `Save a summary <recipe-programs.rst#save-progress-between-steps>`__ with ``Checkpoint``.
-- .. _run-independent-steps-together:
-
-  `Run independent steps together <recipe-programs.rst#run-independent-steps-together>`__.
-- .. _recover-a-run:
-
-  `Resume a run <recipe-programs.rst#recover-a-run>`__ after a failure.
