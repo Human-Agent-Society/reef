@@ -27,13 +27,13 @@ from reef.inference.remote.runtime import RemoteServingRuntimeFactory
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
 from reef.integration.tinker.weights import TinkerSamplerWeights
+from reef.protocol.training.job_data import JobData, TrajectorySample
 from reef.train.component import TrainingJob, job_id_for
 from reef.train.objectives import TrainingSignal, class_reference
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
-from reef.train.types import JobData, TrajectorySample
 
 TOKENS = ("REEF_REMOTE_CONTROL_TOKEN", "REEF_REMOTE_INFERENCE_TOKEN")
 #: What the engines load: the adapter at each snapshot's sampler path, at the configs' LoRA rank.

@@ -7,9 +7,9 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
+from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.schedule import MaterializedSchedule, materialize_schedule, next_steps, schedule_job_data
 from reef.train.step_scheduling import StepScheduling, rollout_ids, schedule_seed
-from reef.train.types import JobData
 
 
 def grouped_batch(group_ids) -> JobData:

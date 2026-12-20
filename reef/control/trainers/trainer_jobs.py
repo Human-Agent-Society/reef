@@ -14,11 +14,12 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult
 from reef.observability.operations import OperationMetrics
+from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.records import RecordStore
 from reef.train.component import JobCheckPendingError
-from reef.train.types import JobData, PreparedCommit, TrainingCommit
+from reef.train.types import PreparedCommit, TrainingCommit
 
 
 class TrainerJobsBase(ABC):

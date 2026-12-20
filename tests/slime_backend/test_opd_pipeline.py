@@ -11,6 +11,7 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamplesSettings, StudentSequenceSamples
 from reef.train.jobs import DistillJobData
@@ -20,7 +21,6 @@ from reef.train.slime_backend.objectives.loss_families import resolve_loss_famil
 from reef.train.slime_backend.objectives.opd import OpdAlgorithm, OpdSettings
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData
 
 #: The built-in name of the OPD algorithm on Slime: each job's objective, and the workers' loss family.
 OPD = "opd"

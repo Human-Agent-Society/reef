@@ -6,9 +6,9 @@ from tests.support.records import inference
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import TrajectorySample
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import ReportContext
-from reef.train.types import TrajectorySample
 
 TASK = {"name": "openenv-00012-003-deduction", "path": "/tasks/openenv-00012-003-deduction", "digest": "ab" * 32}
 

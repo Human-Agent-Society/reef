@@ -49,7 +49,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
-from reef.protocol.training.job_data import TrajectorySample
+from reef.protocol.training.job_data import JobData, TrajectorySample
 from reef.samples.reports import ReportSamples
 from reef.testing.pipeline import OfflinePipeline
 from reef.train.harness_backend.backend import HarnessBackend
@@ -58,7 +58,7 @@ from reef.train.harness_backend.methods.gepa.algorithm import ARCHIVE_FILE, arch
 from reef.train.harness_backend.methods.gepa.archive import Archive, Candidate
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types import TrainingCommit
 
 MARKER = "SHOW-YOUR-WORK"
 SEED_TEXT = "Answer briefly."

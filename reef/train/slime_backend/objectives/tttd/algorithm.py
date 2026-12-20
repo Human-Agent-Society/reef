@@ -2,9 +2,9 @@
 
 The training service resolves ``TttdAlgorithm`` when it starts, and so does each GPU worker. Once for each job,
 the service calls ``prepare_job`` with the job's complete data: one step of the search, as the comparison sets
-that the recipe's jobs class made (``reef.train.types.trajectory_groups``). ``prepare_job`` gives each rollout its
-adaptive-entropic advantage (``reef.train.entropic_advantages``). It runs before the service cuts the data into
-optimizer steps and data-parallel parts, so each advantage comes from the whole comparison set.
+that the recipe's jobs class made (``reef.protocol.training.job_data.trajectory_groups``). ``prepare_job`` gives
+each rollout its adaptive-entropic advantage (``reef.train.entropic_advantages``). It runs before the service cuts
+the data into optimizer steps and data-parallel parts, so each advantage comes from the whole comparison set.
 
 The class also says what the loss needs from Slime, and checks the backend's arguments for it. This module
 imports no torch. The KL penalty and the loss run on the GPU workers, in the two functions of ``worker.py`` that
@@ -17,11 +17,11 @@ from argparse import Namespace
 from collections.abc import Mapping
 from typing import Any
 
+from reef.protocol.training.job_data import JobData
 from reef.train.entropic_advantages import comparison_set_advantages
 from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, is_finite_number
 from reef.train.slime_backend.schedule import next_steps
-from reef.train.types import JobData
 
 
 class TttdAlgorithm(SlimeAlgorithm):

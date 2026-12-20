@@ -45,6 +45,7 @@ from reef.core.trajectory.atif import call_summary, source_record_id, trajectory
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
+from reef.protocol.training.job_data import JobData
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.samples.service import ProducedSamples
 from reef.samples.trajectories import TrajectorySamples
@@ -60,7 +61,7 @@ from reef.train.component import ScenarioRoot
 from reef.train.jobs import DistillJobData
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData, PreparedCommit, TrainingCommit
+from reef.train.types import PreparedCommit, TrainingCommit
 
 NUM_GPUS = 0
 

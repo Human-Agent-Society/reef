@@ -27,7 +27,7 @@ from reef.core.errors import CommitPendingError, ReefError, TrainingStartRefused
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import JobOutcome
+from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.samples import ReportStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.data.items import NewItem
@@ -36,7 +36,6 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import JobStatus, SavedCheckpoint, ScenarioRoot, TrainingComponent, TrainingJob
 from reef.train.jobs import Jobs
-from reef.train.types import JobData
 
 
 class FakeFacts(LocalFacts):

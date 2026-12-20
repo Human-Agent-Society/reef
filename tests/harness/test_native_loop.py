@@ -53,9 +53,9 @@ from reef.harness.runs.run import TaskResult
 from reef.harness.runs.trajectory import stage_path
 from reef.harness.tree import HarnessTree, RenderError, TreePatch, render_tree, validate_tree
 from reef.harness.tree.checks import NATIVE_GRAPH_MAX_STEPS, validate_native_loop
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData
 
 NATIVE = get_adapter("native")
 # The seed graph as code: ask the model, run its tool calls while it asks for them, return on text.

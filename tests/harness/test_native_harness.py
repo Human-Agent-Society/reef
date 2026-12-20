@@ -64,10 +64,10 @@ from reef.harness.runs.trajectory import reader_for
 from reef.harness.tree import HarnessTree, RenderError, TreePatch, render_tree, validate_tree
 from reef.harness.tree.checks import validate_native_agent, validate_native_graph
 from reef.inference.http import InferenceProxyRuntime
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData
 
 NATIVE = get_adapter("native")
 SHOUT_PARAMETERS = {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}

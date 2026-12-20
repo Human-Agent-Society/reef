@@ -36,7 +36,7 @@ from reef.core.work.commands import RECIPE_COMMAND
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.protocol.reports import Report
-from reef.protocol.training.job_data import SAMPLE_KINDS, SampleKind
+from reef.protocol.training.job_data import SAMPLE_KINDS, JobData, SampleKind
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service.records import TrainerRecords
 from reef.storage.coordination.work_queue import WorkItem
@@ -47,7 +47,7 @@ from reef.storage.scenario.record_items import used_records
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleListing, TrainerSamples, memory_samples
 from reef.train.component import ScenarioRoot
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types import TrainingCommit
 
 logger = logging.getLogger(__name__)
 

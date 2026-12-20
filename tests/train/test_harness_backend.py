@@ -39,11 +39,11 @@ from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.harness.tree.checks import RECORD_TEXT_CAP
-from reef.protocol.training.job_data import TaskSample
+from reef.protocol.training.job_data import JobData, TaskSample
 from reef.train.harness_backend import Workspace
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput
-from reef.train.types import JobData, NoArtifactPublication, SavedArtifactPublication, TrainingCommit
+from reef.train.types import NoArtifactPublication, SavedArtifactPublication, TrainingCommit
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 PLAIN = TreePatch(changed_rules("plain rules\n"))

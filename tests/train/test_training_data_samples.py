@@ -22,9 +22,9 @@ from reef.core.trajectory.atif import (
 from reef.inference.api.streaming import stream_record
 from reef.inference.contracts import InferenceStream
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData, TaskSample, TrajectorySample, trajectories, trajectory_groups
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData, TaskSample, TrajectorySample, trajectories, trajectory_groups
 
 
 def captured_trajectory(record_id="inference-1", reward=1.0):

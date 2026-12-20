@@ -102,6 +102,7 @@ from reef.harness.runs.run import TaskResult, TrajectoryKeepError
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.inference.contracts import InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.storage.data.items import NewItem
@@ -115,7 +116,7 @@ from reef.train.harness_backend.job_values import ComponentArtifacts
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings, HarnessJobSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types import TrainingCommit
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 #: The models a scorer receives in a run worker's tests: the deployment's served model alone.

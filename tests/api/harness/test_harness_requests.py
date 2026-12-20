@@ -33,10 +33,10 @@ from reef.core.requirements import REQUIRE_KINDS, merge_requires, parse_requires
 from reef.core.training_request import TrainingRequest
 from reef.evaluation.activation import NeverActivate
 from reef.harness.tree import TreePatch
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend import Workspace
 from reef.train.harness_backend.job_values import ComponentArtifacts
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData
 
 TEXT = "add a skill that texts me when the run is blocked"
 

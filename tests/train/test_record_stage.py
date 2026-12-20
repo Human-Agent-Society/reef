@@ -28,7 +28,7 @@ from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import JobOutcome
+from reef.protocol.training.job_data import JobData, JobOutcome, Sample, TaskSample, TrajectorySample
 from reef.samples import (
     GroupDecision,
     NoSamples,
@@ -53,7 +53,6 @@ from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
 from reef.train import PipelineContext
 from reef.train.jobs import Jobs, JobsSettings
-from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 
 
 class RecordingSamples(EachRecordSamples):

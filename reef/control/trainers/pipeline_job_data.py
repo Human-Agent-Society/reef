@@ -20,10 +20,10 @@ from reef.control.recipe.interface import (
     TrainingRequested,
 )
 from reef.core.training_request import TrainingRequest
+from reef.protocol.training.job_data import JobData, Sample, TrajectorySample
 from reef.storage.data.job_data import JobDataRef, SampleBatches, StoredJobData, WrittenSamples
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.samples import ListedSample, StoredSample, TrainerSamples, consumed_sample_id
-from reef.train.types import JobData, Sample, TrajectorySample
 
 
 @dataclass(frozen=True)

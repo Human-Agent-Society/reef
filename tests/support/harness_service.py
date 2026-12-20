@@ -39,12 +39,13 @@ from reef.core.snapshot import RootSource
 from reef.evaluation.harness import ComparePolicy
 from reef.inference.contracts import InferenceHandler
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.manager import TrainingManager
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types import TrainingCommit
 
 #: The repository of each test directory, so that a dispatcher that a test opens again finds its snapshots, as a
 #: restarted service finds its artifact store.

@@ -73,6 +73,7 @@ from reef.execution.jobs import SupportsReceipt
 from reef.execution.listener import bind_listener
 from reef.execution.workers import SERVICE_NAMES
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData, Sample
 from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
@@ -89,7 +90,6 @@ from reef.train.component import JobStatus, SnapshotStart, TrainingJob
 from reef.train.jobs.traces import TraceJobData
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, job_records_content
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
-from reef.train.types import JobData, Sample
 
 
 class _HeldJobData(ThresholdJobData):

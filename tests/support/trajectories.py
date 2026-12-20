@@ -2,7 +2,7 @@
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.protocol.records import AgentRecord, RequestType
-from reef.train.types import TrajectorySample
+from reef.protocol.training.job_data import TrajectorySample
 
 
 def policy_trajectory(

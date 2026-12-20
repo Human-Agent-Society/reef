@@ -69,6 +69,7 @@ from reef.core.training_request import TrainingRequest, TrainingSource
 from reef.core.trajectory.atif import source_record_id
 from reef.harness.tree import TreePatch
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData, Sample
 from reef.samples.context import PipelineContext
 from reef.samples.traces import InferenceSamples
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -81,7 +82,6 @@ from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs import Jobs
 from reef.train.manager import MANAGER_REQUEST_PREFIX, MANAGER_SESSION, Train, TrainFrom, TrainingManager
 from reef.train.service.job_queue import scenario_jobs
-from reef.train.types import JobData, Sample
 
 
 def commit_running_job(trainer):

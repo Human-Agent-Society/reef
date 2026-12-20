@@ -36,10 +36,10 @@ from reef.execution.sandbox.process import LocalExecutor, SandboxUnavailableErro
 from reef.execution.sandbox.remote import deployment_owner
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 from reef.harness.runs.model_binding import ModelBinding
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend import AgentMethod
 from reef.train.harness_backend.agent.settings import AgentSettings, agent_settings
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData
 
 FAKE_AGENT = textwrap.dedent(
     """\

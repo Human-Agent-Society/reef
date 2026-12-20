@@ -24,7 +24,7 @@ from reef.core.tasks import write_harbor_task
 from reef.core.trajectory.atif import recorded_payload, recorded_payloads, source_record_id
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
-from reef.protocol.training.job_data import TaskSample
+from reef.protocol.training.job_data import JobData, TaskSample
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import InferenceSamples
@@ -32,7 +32,6 @@ from reef.storage.data.items import NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
-from reef.train.types import JobData
 
 
 def _inference(agent_record_id: str, payload: dict) -> AgentRecord:

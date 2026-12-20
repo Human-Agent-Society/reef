@@ -29,12 +29,12 @@ from reef.core.training_request import TrainingRequest
 from reef.core.work import training_requests as work_requests
 from reef.core.work.training_requests import request_json
 from reef.protocol.training import requirements
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs import Jobs
-from reef.train.types import JobData
 
 
 def request(request_id: str, text: str | None = None) -> TrainingRequest:

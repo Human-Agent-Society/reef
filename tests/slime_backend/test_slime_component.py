@@ -37,7 +37,7 @@ from reef.core.snapshot import RootSource
 from reef.core.trajectory.atif import trajectory_reward
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.execution.executor import ExecutorFuture, base
-from reef.protocol.training.job_data import TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData, TaskSample, TrajectorySample, trajectories
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import ScenarioRoot, TrainingJob
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
@@ -79,7 +79,6 @@ from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import SlimeJobRunner, start_slime_runner
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.settings import SlimeSettings
-from reef.train.types import JobData, trajectories
 
 #: A policy algorithm over the suite's ``pg`` family, named by dotted reference like a cookbook method's.
 REWARD_OBJECTIVE = "tests.slime_backend.test_slime_component:RewardObjective"

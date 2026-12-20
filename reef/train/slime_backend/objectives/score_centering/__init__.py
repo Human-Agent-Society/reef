@@ -47,8 +47,8 @@ from dataclasses import dataclass
 from numbers import Integral
 from typing import Any
 
+from reef.protocol.training.job_data import TrajectorySample
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, is_finite_number
-from reef.train.types import TrajectorySample
 
 #: Payload and rollout-data keys of the sampler's top-K: one ``[R, top_k]`` block per sample.
 TOPK_INDICES_KEY = "sampler_topk_indices"

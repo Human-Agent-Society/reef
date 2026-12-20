@@ -88,7 +88,7 @@ from reef.core.values import JsonValue
 from reef.execution.jobs import Failed
 from reef.observability import ExperimentLogger
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import JobOutcome
+from reef.protocol.training.job_data import JobData, JobOutcome, Sample
 from reef.samples import NoSamples, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
@@ -107,7 +107,6 @@ from reef.storage.data.store import DataStore
 from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.samples import ListedSample, TrainerSamples, memory_samples
 from reef.train.jobs import Jobs, NoJobData
-from reef.train.types import JobData, Sample
 
 logger = logging.getLogger(__name__)
 

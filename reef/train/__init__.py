@@ -47,9 +47,10 @@ for service-facing contracts, with runnable examples owned by their method
 packages.
 """
 
+from reef.protocol.training.job_data import JobData, Sample, TaskSample, TrajectorySample
 from reef.samples.context import PipelineContext
 from reef.train.jobs import Jobs
-from reef.train.types import JobData, Sample, TaskSample, TrainingCommit, TrajectorySample
+from reef.train.types import TrainingCommit
 
 __all__ = [
     "JobData",

@@ -33,11 +33,11 @@ from gepa.core.state import GEPAState
 from reef.evaluation.harness import ComparePolicy
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree import HarnessTree
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.methods.gepa import GEPA, Feedback, GEPASettings
 from reef.train.harness_backend.methods.gepa.algorithm import ARCHIVE_FILE, archive_for_job
 from reef.train.harness_backend.methods.gepa.archive import Archive
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData
 
 TRAIN = [{"input": f"train problem {i}", "answer": "### 1"} for i in range(45)]
 VAL = [{"input": f"validation problem {i}", "answer": "### 1"} for i in range(45)]

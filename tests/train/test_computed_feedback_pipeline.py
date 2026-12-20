@@ -26,10 +26,10 @@ from reef.core.trajectory.atif import source_record_id
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, JobContext, SupportsReceipt
 from reef.execution.sandbox.process import LocalExecutor, ProgramLaunchError
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData, Sample, TrajectorySample
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
 from reef.train.jobs import Jobs
-from reef.train.types import JobData, Sample, TrajectorySample
 
 pytestmark = pytest.mark.unit
 

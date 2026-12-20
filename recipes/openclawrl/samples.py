@@ -56,10 +56,10 @@ from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import declared_parent
 from reef.core.trajectory.rendering import TeacherRequest, trajectory_tools
 from reef.protocol.records import AgentRecord
+from reef.protocol.training.job_data import TrajectorySample
 from reef.samples import TrajectorySamples
 from reef.samples.context import PipelineContext
 from reef.samples.trajectories import TrajectorySet
-from reef.train.types import TrajectorySample
 
 
 @dataclass(frozen=True)

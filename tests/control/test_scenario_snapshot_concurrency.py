@@ -25,13 +25,13 @@ from reef.control.scenario.factory import FixedRecipe
 from reef.core.errors import CommitPendingError
 from reef.core.work.training import CHECKS_QUEUE
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
 from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.service.job_queue import JobQueueComponent
-from reef.train.types import JobData
 
 
 class _LocalJobs(StubTrainingComponent):
