@@ -29,7 +29,6 @@ from reef.train.learning_rate import (
 from reef.train.slime_backend.checkpoints import START_STATE, SlimeRound, SlimeStart, write_rollout_start
 from reef.train.slime_backend.component import (
     ROLLOUT_FILE,
-    SERVING_DISPOSE_TIMEOUT_S,
     SlimeJobs,
     SlimeSettings,
     continued_rollout_id,
@@ -78,6 +77,9 @@ from reef.train.slime_backend.rollouts import (
 from reef.train.task_rollouts import HarborSettings, task_name
 
 logger = logging.getLogger(__name__)
+
+#: How long the disposal of another scenario's serving session may take, in seconds.
+SERVING_DISPOSE_TIMEOUT_S = 120.0
 
 
 class SlimeJobRunner(SlimeJobs):

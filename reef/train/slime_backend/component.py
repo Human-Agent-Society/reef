@@ -113,8 +113,6 @@ DRIVER_LOG = "driver.log"
 DRIVER_STOP_TIMEOUT_S = 60
 #: The output of the disposal of the component's Slime serving session, in the save root.
 SERVING_LOG = "reef-serving.log"
-#: How long the disposal of another scenario's serving session may take, in seconds.
-SERVING_DISPOSE_TIMEOUT_S = 120.0
 #: Under the component's save root, the save root of each scenario that trains from the startup weights.
 SCENARIO_ROOTS = "reef-scenarios"
 #: Under the component's save root, the save roots of deleted scenarios (``archive_scenario``).
