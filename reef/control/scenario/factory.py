@@ -55,7 +55,7 @@ from reef.control.training_requests import TrainingRequestQueue
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT, SnapshotComponents, snapshot_components
 from reef.core.errors import ReefError, ScenarioDeletedError
-from reef.core.plugins import PluginConfigError
+from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports import shared_report_type
 from reef.core.snapshot import ItemIdentity, RootSource
 from reef.observability import ExperimentTracker, NullExperimentTracker
@@ -73,7 +73,7 @@ from reef.storage.scenario.commits import (
 )
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
-from reef.train.jobs import NoJobData
+from reef.train.jobs import Jobs, NoJobData
 from reef.train.jobs.sft import SFTJobData
 
 
@@ -124,15 +124,16 @@ class ModelStart:
 
 
 def trains_requests_only(recipe: Recipe, live: LiveObjects) -> bool:
-    """Whether a scenario of ``recipe`` trains on training requests alone: ``recipe`` is the record-only ``Recipe``,
-    with no pipeline, of a scenario that runs no recipe of its own, and ``live`` has a training backend
-    (``read_trainer_specs``). A component of a composite is never one: the composite's recipe is not a ``Recipe``."""
-    return (
-        type(recipe) is Recipe
-        and recipe.pipeline_stages is None
-        and live.training_component is not None
-        and live.training_facts is not None
-    )
+    """Whether a scenario of ``recipe`` trains on training requests alone: ``recipe`` is the record-only ``Recipe`` of a
+    scenario that runs no recipe of its own, whose stages run no named recipe or procedure and make no job
+    (``NoJobData``), and ``live`` has a training backend (``read_trainer_specs``). A samples overlay keeps it one. A
+    component of a composite is never one: the composite's recipe is not a ``Recipe``."""
+    if type(recipe) is not Recipe or live.training_component is None or live.training_facts is None:
+        return False
+    stages = recipe.stages()
+    # A samples overlay keeps the recipe one that trains nothing; named recipes, a procedure or a jobs class do not.
+    jobs = stages.jobs
+    return not stages.has_runs and isinstance(jobs, PluginReference) and Jobs.referenced_class(jobs) is NoJobData
 
 
 def scenario_trained_component(recipe: Recipe, live: LiveObjects) -> str | None:
@@ -247,7 +248,7 @@ def read_trainer_specs(recipe: Recipe, live: LiveObjects) -> TrainerSpec | Compo
     """The trainer specs of ``recipe`` on the objects of ``live``: one spec for each component of a
     ``CompositeRecipe``, with the scenario's report type (``scenario_report_type``), or the one spec of any other
     recipe (``read_trainer_spec``). A scenario that trains on training requests alone (``trains_requests_only``) has
-    one weights trainer in ``manual`` mode, whose samples are ``NoSamples`` and whose jobs are ``SFTJobData``.
+    one weights trainer in ``manual`` mode: the recipe's samples stage, and ``SFTJobData`` for its jobs.
 
     A component of a composite whose trainer only reads records has no mode to run in: its spec has the mode
     ``auto``.
@@ -256,9 +257,12 @@ def read_trainer_specs(recipe: Recipe, live: LiveObjects) -> TrainerSpec | Compo
         # A scenario that runs no recipe of its own trains on training requests alone: a recipe run's train action
         # files them (RFC #2370). A job holds the request's samples in order, uploaded trajectories and imported
         # train tasks among them.
+        stages = recipe.stages()
+        jobs = PipelineSettings.from_setting(None, spec=PipelineSpec(NoSamples, SFTJobData), environ={}).jobs
         return replace(
             read_trainer_spec(recipe, live),
-            stages=PipelineSettings.from_setting(None, spec=PipelineSpec(NoSamples, SFTJobData), environ={}),
+            # The recipe's own samples stage, with its overlay, and jobs that hold each request's samples.
+            stages=replace(stages, jobs=jobs),
             training_mode="manual",
             component=WEIGHTS_COMPONENT,
             job_component=live.training_component,

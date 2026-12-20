@@ -10,9 +10,10 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
 from tests.support.trajectory_uploads import TOKEN, UploadComponent, dispatcher_for, upload_trajectories
 
-from reef.artifact import DefaultStart
+from reef.artifact import DefaultStart, InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.recipe import Recipe
+from reef.control.scenario.factory import trains_requests_only
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
@@ -77,3 +78,83 @@ def test_a_scenario_binds_a_deployment_that_trains_one_scenario_at_its_first_req
             assert other.status == 400 and "already bound to scenario 's'" in await other.text()
 
     asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_a_refused_first_request_leaves_the_training_unbound(tmp_path) -> None:
+    batches: list[RecordedJob] = []
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=False)
+    dispatcher = dispatcher_for(
+        tmp_path, Recipe(), live=live_objects(UploadComponent(batches, DefaultStart()), runtime)
+    )
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            for name in ("s", "other"):
+                assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": name})).status in (200, 201)
+            empty = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": "no-such-set"}]}
+            refused = await client.post("/reef/train", headers={**AUTH, "x-reef-scenario": "s"}, json=empty)
+            assert refused.status == 400
+            # s queued nothing, so it holds nothing: other's valid request binds the training.
+            assert (
+                await upload_trajectories(client, AUTH, "t1", scenario="other", base="/reef/namespaces/other/data")
+            ).status == 201
+            current = dispatcher.get_or_create_scenario("other")
+            store = dispatcher.storage.sample_store("other", current.store)
+            store.data.update(store.owner, ["t1"], {"trajectory_sets": ["pick"]})
+            body = {**empty, "sets": [{"name": "pick"}]}
+            accepted = await client.post("/reef/train", headers={**AUTH, "x-reef-scenario": "other"}, json=body)
+            assert accepted.status == 200, await accepted.text()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_a_scenario_that_trained_binds_the_training_again_when_it_loads_after_a_restart(tmp_path) -> None:
+    batches: list[RecordedJob] = []
+    factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+
+    def open_dispatcher():
+        runtime = StubInferenceRuntime(shared_by_training_scenarios=False)
+        live = live_objects(UploadComponent(batches, DefaultStart()), runtime)
+        return dispatcher_for(tmp_path, Recipe(), factory, live=live)
+
+    async def train_s(dispatcher) -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            for name in ("s", "other"):
+                assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": name})).status in (200, 201)
+            assert (await upload_trajectories(client, AUTH, "t1")).status == 201
+            current = dispatcher.get_or_create_scenario("s")
+            store = dispatcher.storage.sample_store("s", current.store)
+            store.data.update(store.owner, ["t1"], {"trajectory_sets": ["pick"]})
+            body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
+            assert (
+                await client.post("/reef/train", headers={**AUTH, "x-reef-scenario": "s"}, json=body)
+            ).status == 200
+            async with asyncio.timeout(20):
+                while not dispatcher.get_or_create_scenario("s").trainer.has_trained:
+                    await asyncio.sleep(0.02)
+
+    async def other_after_restart(dispatcher) -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            # s loads first and binds the training again, as its job ended before the restart.
+            assert dispatcher.get_or_create_scenario("s") is not None
+            body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
+            other = await client.post("/reef/train", headers={**AUTH, "x-reef-scenario": "other"}, json=body)
+            assert other.status == 400 and "already bound to scenario 's'" in await other.text()
+
+    first = open_dispatcher()
+    asyncio.run(train_s(first))
+    first.close()
+    second = open_dispatcher()
+    try:
+        asyncio.run(other_after_restart(second))
+    finally:
+        second.close()
+
+
+@pytest.mark.unit
+def test_a_samples_overlay_keeps_a_scenario_that_trains_on_requests_alone() -> None:
+    live = live_objects(UploadComponent([], DefaultStart()), StubInferenceRuntime())
+    assert trains_requests_only(Recipe(), live)
+    assert trains_requests_only(Recipe().with_samples_config({"max_artifact_lag": 3}), live)

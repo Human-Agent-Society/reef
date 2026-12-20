@@ -92,6 +92,14 @@ class InstanceState(Enum):
     REMOVED = "removed"
 
 
+def has_training_work(current: Scenario) -> bool:
+    """Whether ``current`` holds training work: a queued training request, or a trainer that has trained or trains
+    (``Trainer.has_trained``)."""
+    if current.training_requests is not None and current.training_requests.queued():
+        return True
+    return any(component_trainer.trainer.has_trained for component_trainer in current.trainers)
+
+
 class ScenarioRegistry(ScenarioRegistrySettingsMixin):
     """In-memory scenario table with factory, per-scenario locks, and the
     single-training-scenario invariant.
@@ -224,8 +232,9 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         with self.lock_for(instance.name):
             yield self.instance_state(instance)
 
-    def claim_training(self, current: Scenario) -> None:
-        """Bind the deployment's training to ``current`` when it trains, unless another scenario holds it.
+    def claim_training(self, current: Scenario) -> bool:
+        """Bind the deployment's training to ``current`` when it trains, unless another scenario holds it; return
+        whether this call bound it (``release_training`` undoes that).
 
         Scenarios share a deployment only when its training component trains each job from the job's own start and
         its runtime serves each scenario its own weights, such as its own adapter. Otherwise the first scenario that
@@ -233,7 +242,7 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         trains nothing claims nothing. The call is safe from any thread.
         """
         if current.training_component is None:
-            return
+            return False
         shared = (
             current.training_component.facts.shares_scenarios
             and current.runtime is not None
@@ -247,8 +256,16 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
                     f"trains one scenario for its lifetime, so {current.name!r} needs its own stack "
                     f"(restart this one, or run a second stack on other ports)"
                 )
-            if current.name not in self._training_scenarios:
-                self._training_scenarios.append(current.name)
+            if current.name in self._training_scenarios:
+                return False
+            self._training_scenarios.append(current.name)
+            return True
+
+    def release_training(self, scenario: str) -> None:
+        """Undo the binding of ``claim_training`` that just bound ``scenario``, such as when its first training
+        request is refused before it queues: the scenario never trained. The call is safe from any thread."""
+        with self._lock:
+            self._training_scenarios = [name for name in self._training_scenarios if name != scenario]
 
     def get_or_create(
         self,
@@ -545,7 +562,9 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         # (``claim_training``), so a process can hold any number of scenarios that train none. One whose recipe
         # trains by itself binds it now.
         loaded_recipe = self._scenario_factory.scenario_recipe(scenario, self._storage.read_settings(scenario))
-        if not trains_requests_only(loaded_recipe, self._scenario_factory.live):
+        # A scenario that trains on requests alone and recovers training work (a queued request, a job, a pending
+        # commit, or a job that ended) binds it now too, before its workers resume that work.
+        if not trains_requests_only(loaded_recipe, self._scenario_factory.live) or has_training_work(current):
             try:
                 self.claim_training(current)
             except ReefError:
