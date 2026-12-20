@@ -10,8 +10,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe

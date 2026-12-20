@@ -6,7 +6,8 @@ from tests.support.artifact_versions import ImportingComponent, ImportingInferen
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
 
-from reef.artifact import ArtifactBackend, InMemoryRepositoryBackend
+from reef.artifact.backend import ArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.inference.contracts import InferenceHandler

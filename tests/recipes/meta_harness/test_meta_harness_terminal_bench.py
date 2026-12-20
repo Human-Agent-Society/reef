@@ -15,8 +15,8 @@ from tests.support.harness_jobs import objects_of, rebuilt_recipe
 
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.execution.sandbox.bwrap import BwrapExecutor
-from reef.harness import TaskResult
 from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.train.harness_backend.methods.meta_harness import MetaHarness
 

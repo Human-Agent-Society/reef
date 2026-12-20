@@ -105,7 +105,8 @@ def test_lora_checkpoint_records_auditable_metadata(tmp_path) -> None:
 def test_lora_checkpoint_metadata_passes_reefs_own_validator(tmp_path) -> None:
     """Export and validation are one contract, so what Reef writes it must accept."""
     pytest.importorskip("safetensors.torch")
-    from reef.artifact import Artifact, PEFTValidator
+    from reef.artifact.artifact import Artifact
+    from reef.artifact.peft import PEFTValidator
 
     base = tmp_path / "Qwen3-8B"
     base.mkdir()

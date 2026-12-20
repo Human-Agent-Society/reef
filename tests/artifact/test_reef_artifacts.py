@@ -5,18 +5,12 @@ from pathlib import Path
 import pytest
 from tests.support.artifact_backend_plugin import TestArtifactBackend
 
-from reef.artifact import (
-    Artifact,
-    ArtifactConflictError,
-    ArtifactSnapshotChain,
-    HuggingFaceSource,
-    InMemoryRepositoryBackend,
-    Repository,
-    RepositoryBackend,
-    RepositoryBackendContext,
-    download_huggingface_snapshot,
-    parse_huggingface_source,
-)
+from reef.artifact.artifact import Artifact, ArtifactConflictError
+from reef.artifact.backend import RepositoryBackend, RepositoryBackendContext
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.repository import Repository
+from reef.artifact.snapshot_chain import ArtifactSnapshotChain
+from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, parse_huggingface_source
 from reef.core.snapshot import SnapshotRef
 
 

@@ -15,7 +15,7 @@ from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import TOKEN, UploadComponent, UploadRecipe, dispatcher_for, upload_trajectories
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher

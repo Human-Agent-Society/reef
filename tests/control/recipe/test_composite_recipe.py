@@ -23,10 +23,12 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.artifact import Artifact, DefaultStart, GitLFSArtifactBackend, InMemoryRepositoryBackend
-from reef.artifact.artifact import ArtifactValidator
+from reef.artifact.artifact import Artifact, ArtifactValidator
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.composite import compose_snapshot
+from reef.artifact.git_lfs import GitLFSArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
@@ -66,9 +68,9 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import TrainingCommit
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
+from reef.train.types import TrainingCommit
 
 
 class _FileJobs(StubTrainingComponent):

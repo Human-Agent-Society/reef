@@ -14,19 +14,17 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.artifact import (
-    BASE_FILE,
+from reef.artifact.artifact import training_starts_of
+from reef.artifact.base_root import BASE_FILE, BaseRoot, read_base_root
+from reef.artifact.files import directory_checksum
+from reef.artifact.sources import (
     REFERENCE_FILE,
     ArtifactSourceReader,
     ArtifactSources,
-    BaseRoot,
     DirectorySource,
     SourceFiles,
-    directory_checksum,
-    read_base_root,
     read_reference,
 )
-from reef.artifact.artifact import training_starts_of
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports

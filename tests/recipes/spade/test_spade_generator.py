@@ -28,7 +28,7 @@ from reef.samples.generated_tasks.generator import (
 )
 from reef.samples.generated_tasks.results import TaskRolloutResult
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
-from reef.samples.generator import GeneratorError, TaskNameConflictError
+from reef.samples.generator.client import GeneratorError, TaskNameConflictError
 
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
 REQUEST = TaskGenerationRequest((), DESCRIPTION)

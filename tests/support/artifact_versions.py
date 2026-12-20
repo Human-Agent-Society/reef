@@ -7,7 +7,7 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.observability import ExperimentTracker, NullExperimentLogger

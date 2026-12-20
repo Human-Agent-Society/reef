@@ -10,8 +10,15 @@ from typing import Any
 
 import pytest
 
-from reef.artifact import AdapterArtifactError, Artifact, PEFTValidator, read_peft_config
-from reef.artifact.peft import ADAPTER_METADATA, METADATA_SCHEMA, read_adapter_metadata
+from reef.artifact.artifact import Artifact
+from reef.artifact.peft import (
+    ADAPTER_METADATA,
+    METADATA_SCHEMA,
+    AdapterArtifactError,
+    PEFTValidator,
+    read_adapter_metadata,
+    read_peft_config,
+)
 
 
 @contextmanager

@@ -12,15 +12,9 @@ import pytest
 from tests.support.runtime_stubs import RunningEngines, StubInferenceRuntime
 from tests.support.serving import Engines
 
-from reef.artifact import (
-    BASE_FILE,
-    REFERENCE_FILE,
-    BaseRoot,
-    DownloadedSnapshot,
-    HuggingFaceRevision,
-    HuggingFaceSource,
-)
 from reef.artifact.artifact import Artifact
+from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.sources import REFERENCE_FILE, DownloadedSnapshot, HuggingFaceRevision, HuggingFaceSource
 from reef.core.http.remote import ENGINE_GROUP_NAME
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef

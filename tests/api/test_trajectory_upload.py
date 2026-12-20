@@ -20,7 +20,7 @@ from tests.support.trajectory_uploads import (
     upload_trajectories,
 )
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.protocol.samples import TrajectorySample

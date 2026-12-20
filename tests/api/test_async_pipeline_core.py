@@ -13,7 +13,8 @@ from tests.support.polling import became_true, wait_for_value
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.artifact import Artifact, ArtifactPublicationError, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact, ArtifactPublicationError
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operational_metrics import OperationalMetrics

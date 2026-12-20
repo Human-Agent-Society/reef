@@ -9,7 +9,7 @@ import pytest
 from aiohttp import web
 from sqlalchemy.exc import OperationalError
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings, recipe_owned_config
 from reef.control.dispatcher import Dispatcher

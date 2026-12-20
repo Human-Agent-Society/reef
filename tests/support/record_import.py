@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from tests.support.runtime_stubs import RecordedJob, RecordingComponent, StubInferenceRuntime, job_sized_stages
 from tests.support.samples import made_task
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSpec

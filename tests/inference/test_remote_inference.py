@@ -19,7 +19,8 @@ import yaml
 from aiohttp import ClientSession, web
 from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
 
-from reef.artifact import BASE_FILE, Artifact, BaseRoot
+from reef.artifact.artifact import Artifact
+from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.core.errors import RuntimeConfigError
 from reef.core.http.remote import DEFAULT_ENGINE_GROUP, engine_group_url
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat, WeightFiles

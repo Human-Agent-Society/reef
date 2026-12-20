@@ -9,7 +9,7 @@ import pytest
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import VERSION_FILE, StubInferenceRuntime, StubTrainingComponent
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects

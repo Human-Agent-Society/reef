@@ -5,8 +5,9 @@ from collections.abc import Mapping
 import pytest
 from tests.support.artifact_backend_plugin import FixedArtifactBackend
 
-from reef.artifact import Artifact, InMemoryRepositoryBackend, RepositoryBackend
-from reef.artifact.backend import StoredFiles
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import RepositoryBackend, StoredFiles
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import build_default_dispatcher
 from reef.core.snapshot import SnapshotRef
 from reef.storage.sql.coordination.store import memory_coordination

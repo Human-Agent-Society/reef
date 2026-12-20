@@ -14,14 +14,14 @@ from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects, job_sized_stages
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario import Scenario
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
 from reef.core.training_jobs import SavedCheckpoint
 from reef.evaluation.harness import EvaluationSettings

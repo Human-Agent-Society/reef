@@ -16,9 +16,9 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
-from reef.train import TrainingCommit
 from reef.train.component import TrainingComponent
 from reef.train.harness_backend.job_values import PreparedHarnessJob
+from reef.train.types import TrainingCommit
 
 
 class ExamplePipeline(TrainingPipeline):

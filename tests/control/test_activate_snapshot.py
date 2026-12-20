@@ -6,7 +6,7 @@ from pathlib import Path
 
 from tests.support.runtime_stubs import StubInferenceRuntime
 
-from reef.artifact import Artifact
+from reef.artifact.artifact import Artifact
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.scenario.binding import activate_snapshot
 

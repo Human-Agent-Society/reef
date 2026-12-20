@@ -12,8 +12,9 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.runtime_stubs import DeclaredFacts, RecordedJob, StubInferenceRuntime, live_objects
 from tests.support.trajectory_uploads import TOKEN, UploadComponent, dispatcher_for, upload_trajectories
 
-from reef.artifact import DefaultStart, InMemoryRepositoryBackend
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ScenarioComponents
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.recipe import Recipe
 from reef.control.scenario.factory import request_component, with_samples_configs

@@ -27,7 +27,7 @@ from tests.support.artifact_evaluations import (
 from tests.support.runtime_stubs import served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations

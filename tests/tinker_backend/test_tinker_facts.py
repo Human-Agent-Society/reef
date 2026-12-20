@@ -16,8 +16,9 @@ from tests.support.spindle import SPINDLE, Exporter, SpindleClient
 from tests.support.spindle import settings as spindle_settings
 from tests.support.tinker_client import MODEL, RemoteClient
 
-from reef.artifact import REFERENCE_FILE, Artifact, HuggingFaceRevision
+from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision
 from reef.core.snapshot import RootSource
 from reef.core.weight_layout import ArtifactFormat
 from reef.train.component import ScenarioRoot, TrainingBackendFacts, TrainingComponent, training_backend_facts

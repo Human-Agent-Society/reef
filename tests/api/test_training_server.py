@@ -20,7 +20,10 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef.artifact import Artifact, GitLFSArtifactBackend, InMemoryRepositoryBackend, RepositoryBackendContext
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import RepositoryBackendContext
+from reef.artifact.git_lfs import GitLFSArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.loading import PROJECT_ROOT
 from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping, service_config_from_mapping
 from reef.config.recipe_settings import RecipeSettings

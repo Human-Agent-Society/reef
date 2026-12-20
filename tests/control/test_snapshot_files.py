@@ -13,7 +13,7 @@ import pytest
 from tests.support.harness_jobs import COMPONENT, PI_SEED, changed_rules, harness_recipe
 from tests.support.harness_service import harness_repository, run_step
 
-from reef.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
+from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario

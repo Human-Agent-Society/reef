@@ -15,25 +15,21 @@ from threading import Event
 
 import pytest
 
-from reef.artifact import (
+from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
     ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactSourceError,
-    DefaultStart,
-    GitLFSArtifactBackend,
-    GitLFSRepositoryBackend,
-    InMemoryRepositoryBackend,
-    RepositoryBackend,
-    RepositoryBackendContext,
-    StoredFiles,
 )
+from reef.artifact.backend import DefaultStart, RepositoryBackend, RepositoryBackendContext, StoredFiles
 from reef.artifact.composite import compose_snapshot, link_or_copy
 from reef.artifact.git_client import GitClient
+from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import token_config
 from reef.artifact.git_lfs_workspace import HUB_REFS, GitWorkspace, LocalLFSObjects, local_directory, same_file
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.core.plugins import PluginConfigError
 from reef.core.snapshot import SnapshotRef
 

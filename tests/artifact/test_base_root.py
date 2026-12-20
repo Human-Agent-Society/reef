@@ -7,17 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from reef.artifact import (
-    BASE_FILE,
-    Artifact,
-    BaseRoot,
-    DirectoryFiles,
-    GitLFSRepositoryBackend,
-    InMemoryRepositoryBackend,
-    base_root_of,
-    read_base_root,
-)
-from reef.artifact.base_root import BASE_FORMAT
+from reef.artifact.artifact import Artifact
+from reef.artifact.base_root import BASE_FILE, BASE_FORMAT, BaseRoot, base_root_of, read_base_root
+from reef.artifact.files import DirectoryFiles
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 
 LORA_INPUTS = {"model": "/models/qwen", "lora_rank": "8", "lora_alpha": "16", "lora_target_modules": "q_proj,v_proj"}
 

@@ -38,8 +38,10 @@ from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import VERSION_FILE, StubFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.samples import data_storage
 
-from reef.artifact import Artifact, ArtifactBackend, ArtifactValidator, GitLFSRepositoryBackend
+from reef.artifact.artifact import Artifact, ArtifactValidator
+from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentSpec
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRevision
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import, harness_manifest, harness_step_records, step_progress

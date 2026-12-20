@@ -25,7 +25,9 @@ from tests.support.harness_jobs import head_of, objects_of
 from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 
-from reef.artifact import Artifact, ArtifactBackend, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import ArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe

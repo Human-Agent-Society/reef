@@ -18,7 +18,9 @@ from tests.support.polling import wait_until
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
-from reef.artifact import Artifact, ArtifactConflictError, InMemoryRepositoryBackend, Repository
+from reef.artifact.artifact import Artifact, ArtifactConflictError
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.repository import Repository
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.core.snapshot import SnapshotRef

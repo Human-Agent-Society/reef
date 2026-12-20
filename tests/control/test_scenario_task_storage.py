@@ -10,8 +10,8 @@ from tests.support.component_trainers import HARNESS, WEIGHTS, two_trainer_live,
 from tests.support.runtime_stubs import StubTrainingComponent
 from tests.support.samples import data_storage, sample_store
 
-from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import read_trainer_specs
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers

@@ -31,8 +31,9 @@ from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcesso
 from tests.support.slime_stack import Stack, batch_for, parameters, worker_args
 from tests.support.trajectories import policy_trajectory
 
-from reef.artifact import Artifact, DirectoryFiles
+from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.files import DirectoryFiles
 from reef.core.snapshot import RootSource
 from reef.core.trajectory.atif import trajectory_reward
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat

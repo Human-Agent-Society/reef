@@ -14,8 +14,7 @@ import pytest
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation import EvaluationResult, UpdateCandidate
-from reef.evaluation import AlwaysActivate, EvaluatedActivation, NeverActivate
-from reef.evaluation.activation import EvaluationActivation
+from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
 from reef.evaluation.harness import (
     ComparePolicy,
     EvaluationPolicy,

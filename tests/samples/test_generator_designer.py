@@ -12,7 +12,7 @@ from tests.support.stand_in_reef import StandInReef
 
 from reef.core.http.generator import designer_request_document
 from reef.protocol.samples.generator import DesignerRequest, TaskGenerationRequest
-from reef.samples.generator import (
+from reef.samples.generator.designer import (
     DesignerError,
     DesignerReplyError,
     ReefDesigner,

@@ -46,8 +46,3 @@ integration subtree: ``tests/slime_backend/`` for runtime internals,
 for service-facing contracts, with runnable examples owned by their method
 packages.
 """
-
-from reef.train.jobs import Jobs
-from reef.train.types import TrainingCommit
-
-__all__ = ["Jobs", "TrainingCommit"]

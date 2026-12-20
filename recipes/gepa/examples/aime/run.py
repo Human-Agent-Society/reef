@@ -61,10 +61,10 @@ from reef.control.trainers.job_loop import JobLoopState
 from reef.core.http.wire import SCENARIO_HEADER
 from reef.evaluation.harness import History, evaluation_selection
 from reef.execution.executor.config import role_executor_settings
-from reef.harness import run_task
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.run import run_task
 from reef.harness.sync import HARNESS_COMPONENT
 from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.inference.http import HttpInferenceHandler, InferenceProxyRuntime, provider_request_headers

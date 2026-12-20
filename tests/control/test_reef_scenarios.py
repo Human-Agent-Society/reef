@@ -11,7 +11,10 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.artifact import Artifact, DefaultStart, DirectorySource, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import DefaultStart
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.sources import DirectorySource
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe, RecipeConfigError
 from reef.control.recipe.stages import PipelineSettings
