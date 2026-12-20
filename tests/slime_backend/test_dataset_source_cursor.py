@@ -457,6 +457,52 @@ def test_dataset_source_load_state_dict_rejects_invalid_state_without_mutation(
             reader.load_state_dict(bad_job_id)
         assert reader.cursor_state.to_record() == prior_cursor
 
+        # A failing base load rolls back every base field on both cold and warm paths.
+        def failing_base_load(self: Any, state: dict[str, Any]) -> None:
+            self.sample_group_index = state["sample_group_index"]
+            self.sample_index = state["sample_index"]
+            self.metadata = dict(state["metadata"])
+            self.epoch_id = state["epoch_id"]
+            self.sample_offset = state["sample_offset"]
+            raise TypeError("bad epoch_id")
+
+        partial_state: dict[str, Any] = {
+            "sample_offset": 99,
+            "epoch_id": None,
+            "sample_group_index": 77,
+            "sample_index": 88,
+            "metadata": {
+                "poisoned": True,
+                dataset_source.CURSOR_STATE_METADATA_KEY: RolloutCursorState().to_record(),
+            },
+            "buffer": [],
+        }
+        monkeypatch.setattr(StubDataSourceWithBuffer, "load_state_dict", failing_base_load)
+
+        cold_fail = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        cold_fail.metadata = {"initial": "cold"}
+        with pytest.raises(TypeError, match="bad epoch_id"):
+            cold_fail.load_state_dict(partial_state)
+        assert cold_fail.token is None
+        assert cold_fail.job_id is None
+        assert cold_fail.dataset is None
+        assert cold_fail.cursor_state is None
+        assert cold_fail.sample_group_index == 0
+        assert cold_fail.sample_index == 0
+        assert cold_fail.metadata == {"initial": "cold"}
+
+        reader.metadata = {"initial": "warm"}
+        prior_group_index = reader.sample_group_index
+        prior_sample_index = reader.sample_index
+        with pytest.raises(TypeError, match="bad epoch_id"):
+            reader.load_state_dict(partial_state)
+        assert reader.cursor_state.to_record() == prior_cursor
+        assert reader.epoch_id == prior_epoch
+        assert reader.sample_offset == prior_offset
+        assert reader.sample_group_index == prior_group_index
+        assert reader.sample_index == prior_sample_index
+        assert reader.metadata == {"initial": "warm"}
+
 
 @pytest.mark.unit
 def test_dataset_source_load_state_dict_checks_job_id_and_allows_cold_legacy_restore(
@@ -539,6 +585,16 @@ def test_dataset_source_load_state_dict_checks_job_id_and_allows_cold_legacy_res
         legacy_cursor_reader.load_state_dict(no_job_id)
         assert legacy_cursor_reader.cursor_state is not None
         assert legacy_cursor_reader.cursor_state.pending["e0-c0"].completed_turns == 2
+
+        # A warm source refreshes to a replacement driver's token for the same job before restoring the cursor.
+        job1_third_driver = make_task_source(tmp_path, token="tok-1-third-driver", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(job1_third_driver.to_record()))
+        restarted.load_state_dict(saved)
+        assert restarted.token == "tok-1-third-driver"
+        batch = restarted.get_samples(1)
+        assert [[s.metadata["prompt_id"] for s in group] for group in batch] == [["e0-c0", "e0-c0"]]
+        assert restarted.cursor_state is not None
+        assert restarted.cursor_state.pending["e0-c0"].completed_turns == 2
 
 
 @pytest.mark.unit

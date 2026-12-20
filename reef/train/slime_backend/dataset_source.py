@@ -231,8 +231,8 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Restore Slime's data-source checkpoint and validate ``cursor_state`` before mutating live state.
 
-        Bind the current job record before applying an active cursor when ``token`` is still None so the first
-        ``refresh()`` does not overwrite the restored cursor. Defer ``refresh()`` for legacy checkpoints without a
+        Bind the current job record before applying an active cursor so the next ``refresh()`` does not overwrite
+        the restored cursor, including when a warm source has not seen a replacement driver's token for the same job. Defer ``refresh()`` for legacy checkpoints without a
         cursor so cold restore does not require a published record. Reject checkpoints whose ``reef_cursor_job_id``
         does not match the active job. Keep an active cursor when a legacy checkpoint omits ``reef_cursor_state``;
         clear it only when the key is explicitly None.
@@ -263,16 +263,19 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
                     raise ValueError(f"invalid reef_cursor_state: {exc}") from exc
         clean_state = dict(state)
         clean_state["metadata"] = metadata
-        should_refresh = self.token is None and has_cursor_key and parsed_cursor is not None
-        prior_state = (
-            self.token,
-            self.job_id,
-            self.dataset,
-            self.buffer,
-            self.cursor_state,
-            self.epoch_id,
-            self.sample_offset,
-        )
+        should_refresh = has_cursor_key and parsed_cursor is not None
+        prior_token = self.token
+        prior_job_id = self.job_id
+        prior_dataset = self.dataset
+        prior_buffer = self.buffer
+        prior_cursor = self.cursor_state
+        prior_epoch = self.epoch_id
+        prior_offset = self.sample_offset
+        prior_base = {
+            name: copy.copy(getattr(self, name))
+            for name in ("sample_group_index", "sample_index", "metadata")
+            if hasattr(self, name)
+        }
         try:
             if should_refresh:
                 self.refresh()
@@ -281,16 +284,15 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
             refreshed_epoch = self.epoch_id
             super().load_state_dict(clean_state)
         except Exception:
-            if should_refresh:
-                (
-                    self.token,
-                    self.job_id,
-                    self.dataset,
-                    self.buffer,
-                    self.cursor_state,
-                    self.epoch_id,
-                    self.sample_offset,
-                ) = prior_state
+            self.token = prior_token
+            self.job_id = prior_job_id
+            self.dataset = prior_dataset
+            self.buffer = prior_buffer
+            self.cursor_state = prior_cursor
+            self.epoch_id = prior_epoch
+            self.sample_offset = prior_offset
+            for name, value in prior_base.items():
+                setattr(self, name, value)
             raise
         if has_cursor_key:
             self.cursor_state = parsed_cursor
