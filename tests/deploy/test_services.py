@@ -864,7 +864,7 @@ def _import_weights(control: Dispatcher, tmp_path: Path) -> str:
     (weights / "model.safetensors").write_bytes(b"w9")
     directory = tmp_path / "store"
     directory.mkdir()
-    imported = control.import_artifact(
+    imported = control.manager.import_artifact(
         "math",
         DirectorySource(weights, source_version="", link=False),
         None,

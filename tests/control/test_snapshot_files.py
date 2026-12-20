@@ -127,14 +127,14 @@ def test_a_sync_moves_the_head_to_the_persons_tree(tmp_path: Path) -> None:
     try:
         run_step(scenario, "1")
         active = scenario.artifact_selection()
-        synced = dispatcher.sync_artifact(
+        synced = dispatcher.manager.sync_artifact(
             "demo", Artifact.local(tmp_path / "person"), component=COMPONENT, expected_selection=active, metrics={}
         )
         # The synced artifact serves and is the training start, so the next step builds on the person's tree.
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(synced.artifact_id, dict(person.files))
         history = scenario.store.history()
         with pytest.raises(ArtifactConflictError, match="changed its active artifacts"):
-            dispatcher.sync_artifact(
+            dispatcher.manager.sync_artifact(
                 "demo", Artifact.local(tmp_path / "person"), component=COMPONENT, expected_selection=active, metrics={}
             )
         assert scenario.store.history() == history

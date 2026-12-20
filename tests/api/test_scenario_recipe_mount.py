@@ -530,10 +530,10 @@ def test_a_composite_runs_named_recipes_only_on_the_configured_trainer(
         mounted["config"]["components"]["weights"]["config"]["recipes"] = recipes
         dispatcher.set_recipe("agents", mounted)
         arguments = {"name": "agent", "request_id": "first"}
-        result = dispatcher.give_recipe_command("agents", "run", arguments, component="weights")
+        result = dispatcher.commands.give_recipe_command("agents", "run", arguments, component="weights")
         assert result["status"]["procedure"]["step_options"]["remaining_steps"] == 2
         with pytest.raises(ValueError, match="takes no command"):
-            dispatcher.give_recipe_command("agents", "run", arguments, component="harness")
+            dispatcher.commands.give_recipe_command("agents", "run", arguments, component="harness")
 
 
 @pytest.mark.unit
@@ -805,7 +805,7 @@ def test_applied_command_survives_unmount_before_acknowledgement(
         control.create_scenario("math", recipe=recipe)
         requests = []
         monkeypatch.setattr(control, "request_samples", lambda current, trigger: requests.append(current.name))
-        control.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
+        control.commands.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
         snapshot = read_snapshot(control, "math")
         assert snapshot
         body = {
@@ -819,14 +819,14 @@ def test_applied_command_survives_unmount_before_acknowledgement(
         queue = control.queue
         first = queue.take(RECIPE_COMMANDS, "first", [RECIPE_COMMAND.kind])
         assert first and first.id == command_id
-        applied = control.apply_recipe_command(first)
+        applied = control.commands.apply_recipe_command(first)
         assert applied.result is not None
         after_commands = requests.copy()
         control.set_recipe("math", None)
         queue.give_back(RECIPE_COMMANDS, command_id, "first", claim=first)
         second = queue.take(RECIPE_COMMANDS, "second", [RECIPE_COMMAND.kind])
         assert second and second.id == command_id
-        replay = control.apply_recipe_command(second)
+        replay = control.commands.apply_recipe_command(second)
         assert replay == applied
         queue.finish(RECIPE_COMMANDS, command_id, "second", replay.to_json(), claim=second)
         assert command_status(control, "math", command_id)["status"] == "applied"
@@ -882,7 +882,7 @@ def test_failed_journal_read_never_exposes_an_unbound_trainer(
         assert len(closed) == 1 and closed[0] is not original
         current = registry.require("math")
         assert current.trainer.pipeline.transitions is not None
-        control.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
+        control.commands.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
 
 
 @pytest.mark.integration
@@ -921,7 +921,7 @@ def test_data_takes_a_command_while_control_is_down_and_recovers_a_lost_ack(
         options = {"environ": {}, "components": frozenset({"control"})}
         with closing(assembly.build_dispatcher(settings, **options)) as first:
             first.create_scenario("math", recipe=recipe)
-            first.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
+            first.commands.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
             snapshot = read_snapshot(data, "math")
             assert snapshot and not snapshot["stale"]
         offline = read_snapshot(data, "math")
@@ -948,7 +948,7 @@ def test_data_takes_a_command_while_control_is_down_and_recovers_a_lost_ack(
             claim = queue.take(RECIPE_COMMANDS, "second", kinds)
             assert claim is not None
             with pytest.raises(WorkLeaseLostError):
-                second.apply_recipe_command(lost)
+                second.commands.apply_recipe_command(lost)
             assert read_snapshot(data, "math")["version"] == snapshot["version"]
             assert calls.submitted.empty()
             # Even with the right queue claim, a former lease epoch cannot publish a transition.
@@ -957,11 +957,11 @@ def test_data_takes_a_command_while_control_is_down_and_recovers_a_lost_ack(
             assert transitions is not None
             transitions.journal = replace(transitions.journal, epoch=transitions.journal.epoch - 1)
             with pytest.raises(ControlLeaseConflictError):
-                second.apply_recipe_command(claim)
+                second.commands.apply_recipe_command(claim)
             assert read_snapshot(data, "math")["version"] == snapshot["version"]
             assert command_status(data, "math", identifier)["status"] == "processing"
             assert calls.submitted.empty()
-            decision = second.apply_recipe_command(claim)
+            decision = second.commands.apply_recipe_command(claim)
             assert decision.result is not None, decision
             call = calls.submitted.get(timeout=5)
             assert call is not None
@@ -973,7 +973,7 @@ def test_data_takes_a_command_while_control_is_down_and_recovers_a_lost_ack(
         with closing(assembly.build_dispatcher(settings, recipe_calls=resumed, **options)) as third:
             retry = queue.take(RECIPE_COMMANDS, "third", kinds)
             assert retry is not None
-            assert third.apply_recipe_command(retry) == decision
+            assert third.commands.apply_recipe_command(retry) == decision
             queue.finish(RECIPE_COMMANDS, retry.id, "third", decision.to_json(), claim=retry)
             assert resumed.submitted.get(timeout=5) == call
             latest = read_snapshot(data, "math")
@@ -996,7 +996,7 @@ def test_data_takes_a_command_while_control_is_down_and_recovers_a_lost_ack(
             )
             noop = queue.take(RECIPE_COMMANDS, "third", kinds)
             assert noop and noop.id == duplicate["command_id"]
-            outcome = third.apply_recipe_command(noop)
+            outcome = third.commands.apply_recipe_command(noop)
             assert outcome.result is not None
             queue.finish(RECIPE_COMMANDS, noop.id, "third", outcome.to_json(), claim=noop)
             journal = third.registry.require("math").trainer_for(None).pipeline.transitions.journal
@@ -1032,15 +1032,15 @@ def test_a_queued_command_checks_the_restored_run_after_a_downgrade(
     }
     with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
         current, _ = control.create_scenario("math", recipe=recipe)
-        control.give_recipe_command("math", "run", {"name": "study", "request_id": "old"})
+        control.commands.give_recipe_command("math", "run", {"name": "study", "request_id": "old"})
         snapshot = read_snapshot(control, "math")
         assert snapshot and snapshot["state"]["procedure"]["request_id"] == "old"
 
         # A release without the journal still changes the runner's private state on the same mount.
         current.trainer.pipeline.transitions = None
-        control.give_recipe_command("math", "stop", {})
-        control.give_recipe_command("math", "restart", {})
-        control.give_recipe_command("math", "run", {"name": "study", "request_id": "new"})
+        control.commands.give_recipe_command("math", "stop", {})
+        control.commands.give_recipe_command("math", "restart", {})
+        control.commands.give_recipe_command("math", "run", {"name": "study", "request_id": "new"})
         control.registry.reload("math")
         assert read_snapshot(control, "math") == snapshot
         submitted = enqueue_command(
@@ -1056,7 +1056,7 @@ def test_a_queued_command_checks_the_restored_run_after_a_downgrade(
         )
         claim = control.queue.take(RECIPE_COMMANDS, "worker", [RECIPE_COMMAND.kind])
         assert claim and claim.id == submitted["command_id"]
-        decision = control.apply_recipe_command(claim)
+        decision = control.commands.apply_recipe_command(claim)
         assert decision.error and decision.version == snapshot["version"] + 1
         restored = read_snapshot(control, "math")
         assert restored and restored["version"] == decision.version
@@ -1089,7 +1089,7 @@ def test_memory_trainer_recovers_a_lost_selection_during_journal_restore(
     }
     with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
         control.create_scenario("math", recipe=recipe)
-        control.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
+        control.commands.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
         original = read_snapshot(control, "math")
         current = control.registry.reload("math")
         assert original and not current.store.durable
@@ -1138,7 +1138,7 @@ def test_control_restores_each_concurrent_call_from_the_journal(
     options = {"environ": {}, "components": frozenset({"control"})}
     with closing(assembly.build_dispatcher(settings, recipe_calls=calls, **options)) as control:
         control.create_scenario("math", recipe=recipe)
-        answer = control.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
+        answer = control.commands.give_recipe_command("math", "run", {"name": "study", "request_id": "trial"})
         state = answer["status"]["procedure"]
         for artifact in ("a0", "a1"):
             args = {
@@ -1147,7 +1147,7 @@ def test_control_restores_each_concurrent_call_from_the_journal(
                 "expected_step": state["number"],
                 "expected_run_id": state["procedure"]["active_run_id"],
             }
-            control.give_recipe_command("math", "step", args)
+            control.commands.give_recipe_command("math", "step", args)
         first, second = (calls.submitted.get(timeout=5) for _ in range(2))
         assert first.key != second.key
         journal = control.registry.require("math").trainer.pipeline.transitions.journal
@@ -1262,7 +1262,7 @@ def test_a_stale_selection_after_recipe_reload_cannot_commit_over_the_new_mount(
         expected_digest = reloaded.recipe_sha256
         assert expected_digest is not None
         assert read_entry(control, "math", None, "snapshot") is None
-        reply = control.give_recipe_command(
+        reply = control.commands.give_recipe_command(
             "math",
             "run",
             {"request_id": "trial", "name": "研究", "expected_recipe_sha256": expected_digest},
@@ -1369,7 +1369,7 @@ def test_a_reload_waits_for_an_in_flight_procedure_commit_and_reads_its_version(
         snapshot_before_command = read_entry(control, "math", None, "snapshot")
         assert snapshot_before_command is not None and snapshot_before_command["version"] == 1
         assert reloaded.trainer.pipeline.transitions.version == 1
-        reply = control.give_recipe_command(
+        reply = control.commands.give_recipe_command(
             "math",
             "run",
             {"request_id": "trial", "name": "研究", "expected_recipe_sha256": reloaded.recipe_sha256},

@@ -1535,7 +1535,7 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
         # The person's tree: the seed's rules with a line of their own, without the trained marker.
         person = tmp_path / "person"
         PI_SEED.apply(TreePatch(changed_rules("Answer briefly.\nmarker person\n"))).write(person)
-        synced = dispatcher.sync_artifact(
+        synced = dispatcher.manager.sync_artifact(
             "sync",
             Artifact.local(person),
             component=COMPONENT,

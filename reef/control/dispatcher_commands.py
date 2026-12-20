@@ -13,6 +13,7 @@ from reef.control.scenario.registry import InstanceState, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.pipeline_decisions import RECIPE_STATE_STORE_NAME
 from reef.control.trainers.procedure import ProcedureCommitGuard, ProcedureTransitions, read_receipt
+from reef.control.workers.recipe_commands import CommandTarget
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.core.recipe_commands import CommandReply, RecipeCommandResult
@@ -76,7 +77,7 @@ class DispatcherCommandsHost(ABC):
         """Queue a record selection for each trainer of ``current`` that trains for ``trigger``."""
 
 
-class DispatcherCommands:
+class DispatcherCommands(CommandTarget):
     """Recipe command handling, procedure binding, and invocation run reads for ``Dispatcher``.
 
     Values: ``dispatcher`` is the owning dispatcher (``DispatcherCommandsHost``).

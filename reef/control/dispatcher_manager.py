@@ -16,6 +16,7 @@ from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.factory import ModelStart
 from reef.control.scenario.registry import InstanceState, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
+from reef.control.workers.training_manager import ManagedTraining
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
@@ -90,7 +91,7 @@ class DispatcherManagerHost(ABC):
         """Queue artifact copy work for ``scenario``."""
 
 
-class DispatcherManager:
+class DispatcherManager(ManagedTraining):
     """Training manager views/actions, artifact import/sync, and copy requests for ``Dispatcher``.
 
     Values: ``dispatcher`` is the owning dispatcher (``DispatcherManagerHost``).

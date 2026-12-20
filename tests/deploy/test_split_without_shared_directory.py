@@ -387,7 +387,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         (given / MODEL).write_bytes(SENTINEL + b"given")
         for work in ("import-work", "refused-import-work"):
             (control_directory / work).mkdir()
-        imported = control.import_artifact(
+        imported = control.manager.import_artifact(
             "math",
             PinnedWeights(given, "org/weights"),
             None,
@@ -398,7 +398,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         assert check.directories[-1] == control_directory / "import-work"
         checked("an import")
         with pytest.raises(ValueError, match="the check refused the weights"):
-            control.import_artifact(
+            control.manager.import_artifact(
                 "math",
                 PinnedWeights(given, "org/refused-weights"),
                 None,
@@ -689,7 +689,7 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         given = tmp_path / "given"
         given.mkdir()
         (given / "rules.md").write_text("imported rules\n")
-        imported = control.import_artifact(
+        imported = control.manager.import_artifact(
             "agent",
             DirectorySource(given, source_version="v1", link=False),
             "harness",

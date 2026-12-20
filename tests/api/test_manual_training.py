@@ -1322,11 +1322,11 @@ def test_a_training_manager_decides_the_jobs_of_a_scenario_in_auto_mode(tmp_path
         # The selection serves once the serving worker took it, on another thread, so the wait covers both.
         assert became_true(
             lambda: (
-                [(view.untrained_samples, view.selection_serves) for view in dispatcher.manager_views()]
+                [(view.untrained_samples, view.selection_serves) for view in dispatcher.manager.manager_views()]
                 == [(samples[:1], True)]
             )
         )
-        [view] = dispatcher.manager_views()
+        [view] = dispatcher.manager.manager_views()
         assert (view.scenario, view.job_samples, view.selection_serves, view.jobs) == ("s", 1, True, ())
         assert view.training_start is not None and component.submitted == []
 
@@ -1338,7 +1338,7 @@ def test_a_training_manager_decides_the_jobs_of_a_scenario_in_auto_mode(tmp_path
         requests = [(record.metrics or {}).get("training_request") for record in scenario.store.history()]
         assert {request["session"] for request in requests if request} == {MANAGER_SESSION}
         # The trained sample no longer waits.
-        assert became_true(lambda: samples[0] not in dispatcher.manager_views()[0].untrained_samples)
+        assert became_true(lambda: samples[0] not in dispatcher.manager.manager_views()[0].untrained_samples)
     finally:
         dispatcher.close()
 
@@ -1350,26 +1350,28 @@ def test_reef_runs_a_managers_actions_and_drops_a_request_above_its_job_limit(tm
     try:
         scenario = dispatcher.get_or_create_scenario("s")
         samples = stored_samples_of(dispatcher, "a", "b")
-        assert became_true(lambda: [view.untrained_samples for view in dispatcher.manager_views()] == [samples[:1]])
-        [view] = dispatcher.manager_views()
+        assert became_true(
+            lambda: [view.untrained_samples for view in dispatcher.manager.manager_views()] == [samples[:1]]
+        )
+        [view] = dispatcher.manager.manager_views()
         select_set(dispatcher, "first", samples[:1])
         select_set(dispatcher, "second", samples[1:])
-        dispatcher.run_manager_action(view, Train((TrainingSource("set", "first"),), "first"), job_limit=1)
-        dispatcher.run_manager_action(view, Train((TrainingSource("set", "second"),), "second"), job_limit=1)
+        dispatcher.manager.run_manager_action(view, Train((TrainingSource("set", "first"),), "first"), job_limit=1)
+        dispatcher.manager.run_manager_action(view, Train((TrainingSource("set", "second"),), "second"), job_limit=1)
         assert [request.text for request in scenario.training_requests.queued()] == ["first"]
-        dispatcher.run_manager_action(
+        dispatcher.manager.run_manager_action(
             view, Train((TrainingSource("set", "second"),), "second", train_from=view.training_start), job_limit=2
         )
         second = scenario.training_requests.queued()[1]
         assert (second.text, second.train_from) == ("second", view.training_start)
-        [view] = dispatcher.manager_views()
+        [view] = dispatcher.manager.manager_views()
         assert view.waiting_requests == 2
 
         step = scenario.commit_number
-        dispatcher.run_manager_action(view, TrainFrom(view.training_start), job_limit=1)
+        dispatcher.manager.run_manager_action(view, TrainFrom(view.training_start), job_limit=1)
         assert scenario.store.history()[-1].operation == "train_from" and scenario.commit_number == step + 1
         with pytest.raises(ArtifactNotFoundError):
-            dispatcher.run_manager_action(view, TrainFrom("no-such-artifact"), job_limit=1)
+            dispatcher.manager.run_manager_action(view, TrainFrom("no-such-artifact"), job_limit=1)
     finally:
         dispatcher.close()
 
@@ -1853,7 +1855,7 @@ def test_a_procedure_observes_the_end_of_a_training_request_once(tmp_path, case,
         scenario = dispatcher.get_or_create_scenario("s")
         pipeline = scenario.trainer.pipeline
         produce_samples(scenario)
-        dispatcher.give_recipe_command("s", command, arguments)
+        dispatcher.commands.give_recipe_command("s", command, arguments)
         call = calls.submitted.get_nowait()
         RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher)).make(call)
         # For late_ack the pipeline reads the request ID only after the job ends.
@@ -1916,8 +1918,8 @@ def test_early_stop_of_an_accepted_request_waits_for_the_cancel_commit(tmp_path)
         scenario = dispatcher.get_or_create_scenario("s")
         runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
         produce_samples(scenario)
-        dispatcher.give_recipe_command("s", "run", {"name": "fit", "request_id": "one"})
-        dispatcher.give_recipe_command("s", "step", {"kind": "train", "request": train_body("train")})
+        dispatcher.commands.give_recipe_command("s", "run", {"name": "fit", "request_id": "one"})
+        dispatcher.commands.give_recipe_command("s", "step", {"kind": "train", "request": train_body("train")})
         call = calls.submitted.get_nowait()
         runner.make(call)
         produce_samples(scenario)
@@ -1928,7 +1930,7 @@ def test_early_stop_of_an_accepted_request_waits_for_the_cancel_commit(tmp_path)
             "expected_attempt": 0,
             "reason": "Insufficient data.",
         }
-        dispatcher.give_recipe_command("s", "early_stop", args)
+        dispatcher.commands.give_recipe_command("s", "early_stop", args)
         cancel = calls.submitted.get_nowait()
         runner.make(cancel)
         runner.make(cancel)

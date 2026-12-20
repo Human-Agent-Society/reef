@@ -152,7 +152,7 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
         assert scenario.trainer.state["jobs"] == []
         assert scenario.commit_number == COMMITS_PER_JOB * total
         # Each job published one saved checkpoint; the head is the last one.
-        head = Path(dispatcher.current_artifact("math").materialize().local_path)
+        head = Path(dispatcher.manager.current_artifact("math").materialize().local_path)
         assert (head / "model.txt").read_text() == f"w{total}"
 
 

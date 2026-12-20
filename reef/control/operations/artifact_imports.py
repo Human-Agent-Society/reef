@@ -62,14 +62,14 @@ class ArtifactImports:
         take the import (``Dispatcher.import_target``). The layout check then runs on the source, before anything is
         copied; otherwise raise as ``ArtifactSources.open`` and ``Dispatcher.import_artifact`` do.
         """
-        component = dispatcher.import_target(scenario, component)
+        component = dispatcher.manager.import_target(scenario, component)
         files = self.sources.open(uri)
         source = {"uri": uri, "version": files.version}
         if item is not None:
             source["item"] = item.item_id
         self.work_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="import-", dir=self.work_dir) as work:
-            imported = dispatcher.import_artifact(
+            imported = dispatcher.manager.import_artifact(
                 scenario,
                 files,
                 component,
