@@ -1,0 +1,80 @@
+"""A recipe directory in the format ``reef.recipe/1`` (RFC #2370), read from the recipe source that holds it.
+
+A scenario runs such a recipe: ``POST /reef/scenarios/{scenario}/recipe-runs`` names a recipe source
+(``reef.control.recipe.sources``) that holds the directory, with ``recipe.yml`` at its top, and keys of the
+manifest's ``config`` that the run replaces. ``read_recipe_directory`` reads and checks the manifest when a run
+starts. Control imports nothing from the directory: its scripts run in sandboxes, one round at a time.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
+
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.sources import (
+    RecipeSourceError,
+    RecipeSourceNotFoundError,
+    RecipeSources,
+    check_source_digest,
+    unpack_source,
+)
+from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
+from reef.core.values import deep_merge
+from reef.protocol.base import JsonValue, object_copy
+
+
+def read_recipe_directory(
+    source: object,
+    config: object,
+    sources: RecipeSources | None,
+    components: frozenset[str],
+    builtin_objectives: frozenset[str] | None,
+) -> RecipeManifest:
+    """The checked manifest of the recipe directory in the recipe source ``source``, with ``config`` merged in.
+
+    ``source`` is a recipe source's digest, and ``config`` an object merged into the manifest's ``config``, key by
+    key. The checks: the deployment keeps the source in ``sources``; the source unpacks and holds a valid
+    ``recipe.yml`` at its top (``read_recipe_manifest``); ``components`` holds the manifest's ``target``; and each
+    objective of ``permissions.objectives`` is in ``builtin_objectives``, when the training backend lists its
+    built-ins (None: it checks each job's objective itself). Raise ``RecipeConfigError`` for a failed check.
+    """
+    if not isinstance(config, Mapping):
+        raise RecipeConfigError("the config of a recipe run is an object")
+    try:
+        digest = check_source_digest(source)
+    except RecipeSourceError as exc:
+        raise RecipeConfigError(str(exc)) from exc
+    if sources is None:
+        raise RecipeConfigError("this deployment keeps no recipe sources: its recipe host (reef.recipe_host) sets them")
+    try:
+        data = sources.get(digest)
+    except RecipeSourceNotFoundError as exc:
+        raise RecipeConfigError(
+            f"control keeps no recipe source {digest}: PUT /reef/recipe-sources/{digest} before the run"
+        ) from exc
+    with tempfile.TemporaryDirectory(prefix="reef-recipe-") as directory:
+        try:
+            unpack_source(data, Path(directory))
+            manifest = read_recipe_manifest(Path(directory))
+        except (RecipeSourceError, RecipeManifestError) as exc:
+            raise RecipeConfigError(f"recipe source {digest}: {exc}") from exc
+    if manifest.target not in components:
+        raise RecipeConfigError(
+            f"the recipe trains the {manifest.target} component, which the deployment does not declare: it declares "
+            f"{sorted(components)}"
+        )
+    if builtin_objectives is not None:
+        missing = sorted(set(manifest.permissions.objectives) - builtin_objectives)
+        if missing:
+            raise RecipeConfigError(
+                f"permissions.objectives names {missing}, which the training backend does not have: it has "
+                f"{sorted(builtin_objectives)}"
+            )
+    try:
+        merged: dict[str, JsonValue] = object_copy(deep_merge(manifest.config, config))
+    except ValueError as exc:
+        raise RecipeConfigError("the config of a recipe run is a JSON object") from exc
+    return replace(manifest, config=merged)

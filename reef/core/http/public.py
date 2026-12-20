@@ -25,6 +25,8 @@ DELETED = "/reef/namespaces/{owner}/deleted-items"
 COLLECTIONS = "/reef/namespaces/{owner}/collections"
 HOLDS = "/reef/namespaces/{owner}/scenarios/{scenario}/{sets:" + "|".join(HOLD_ROUTES) + "}"
 #: The routes of the scripts of a recipe's rounds (RFC #2370); ``reef.core.http.auth.ROUND_ROUTES`` matches them.
+#: The recipe runs of a scenario (RFC #2370).
+RECIPE_RUNS = "/reef/scenarios/{scenario}/recipe-runs"
 ROUND = "/reef/scenarios/{scenario}/rounds/v1"
 ROUND_STATE = ROUND + "/state/{owner}"
 
@@ -85,6 +87,10 @@ ROUTES = MappingProxyType(
         "recipe_commands.get_snapshot": Route("GET", RECIPE_SNAPSHOT_ROUTE),
         "recipe_commands.post_submit": Route("POST", RECIPE_QUEUE_ROUTE),
         "recipe_commands.get_status": Route("GET", RECIPE_STATUS_ROUTE),
+        "recipe_runs.post_start": Route("POST", RECIPE_RUNS),
+        "recipe_runs.get_runs": Route("GET", RECIPE_RUNS),
+        "recipe_runs.get_run": Route("GET", RECIPE_RUNS + "/{run_id}"),
+        "recipe_runs.post_stop": Route("POST", RECIPE_RUNS + "/{run_id}/stop"),
         "recipe_rounds.get_round": Route("GET", ROUND + "/round"),
         "recipe_rounds.get_state_keys": Route("GET", ROUND_STATE),
         "recipe_rounds.get_state": Route("GET", ROUND_STATE + "/{key}"),

@@ -1,4 +1,5 @@
-"""The routes that the scripts of a recipe's round call with their round token (RFC #2370).
+"""The routes of recipe runs (RFC #2370): a person starts, reads and stops a scenario's recipe run with the
+service token, and the scripts of each round call the round routes with their round token.
 
 Every route needs a round token (``reef.core.http.auth.round_token_for``) whose round is open in the token's phase
 (``reef.control.operations.recipe_rounds.open_round``). ``src`` reads and writes its state (``state/src``) and proposes
@@ -13,8 +14,16 @@ from aiohttp import web
 
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.control.api.request_handling import RequestHandling
-from reef.control.operations.recipe_rounds import RoundPermissionError, StateNamespace, open_round, require_phase
-from reef.core.http.auth import RoundCredential, round_credential
+from reef.control.operations.recipe_rounds import (
+    RoundPermissionError,
+    StateNamespace,
+    open_round,
+    require_phase,
+    scenario_runs,
+    start_recipe_run,
+    stop_recipe_run,
+)
+from reef.core.http.auth import RoundCredential, holds_service_token, round_credential
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route
 from reef.core.values import JsonValue, require_text
@@ -24,7 +33,7 @@ NAMESPACES: dict[str, StateNamespace] = {"src": "state", "tests": "tests_state"}
 
 
 def register_recipe_round_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
-    """Install the round routes of control's app."""
+    """Install the recipe run routes and the round routes of control's app."""
     dispatcher = request_handling.dispatcher
 
     def credential_of(request: web.Request) -> RoundCredential:
@@ -110,6 +119,41 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
         record = await asyncio.to_thread(propose, credential, artifact_id)
         return web.json_response(record)
 
+    def require_service_token(request: web.Request) -> None:
+        if not holds_service_token(request):
+            raise web.HTTPForbidden(text="only the service token starts, reads and stops recipe runs")
+
+    def read_runs(scenario: str, run_id: str | None) -> dict[str, JsonValue]:
+        with dispatcher.registry.lock_for(scenario):
+            runs = scenario_runs(dispatcher, scenario)
+            if run_id is None:
+                return {"runs": [run.document() for run in runs.runs()]}
+            run = runs.read(run_id)
+            if run is None:
+                raise web.HTTPNotFound(text=f"scenario {scenario!r} has no recipe run {run_id!r}")
+            return run.document()
+
+    async def post_start(request: web.Request) -> web.Response:
+        require_service_token(request)
+        body = await read_object(request, strict=True)
+        run = await asyncio.to_thread(start_recipe_run, dispatcher, request.match_info["scenario"], body)
+        return web.json_response(run.document(), status=201)
+
+    async def get_runs(request: web.Request) -> web.Response:
+        require_service_token(request)
+        body = await asyncio.to_thread(read_runs, request.match_info["scenario"], request.match_info.get("run_id"))
+        return web.json_response(body, headers={"Cache-Control": "no-store"})
+
+    async def post_stop(request: web.Request) -> web.Response:
+        require_service_token(request)
+        scenario, run_id = request.match_info["scenario"], request.match_info["run_id"]
+        run = await asyncio.to_thread(stop_recipe_run, dispatcher, scenario, run_id)
+        return web.json_response(run.document())
+
+    add_public_route(app, "recipe_runs.post_start", post_start)
+    add_public_route(app, "recipe_runs.get_runs", get_runs)
+    add_public_route(app, "recipe_runs.get_run", get_runs)
+    add_public_route(app, "recipe_runs.post_stop", post_stop)
     add_public_route(app, "recipe_rounds.get_round", get_round)
     add_public_route(app, "recipe_rounds.get_state_keys", get_state)
     add_public_route(app, "recipe_rounds.get_state", get_state)

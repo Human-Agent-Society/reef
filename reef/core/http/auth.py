@@ -173,9 +173,10 @@ RoundPhase = Literal["src", "tests"]
 
 @dataclass(frozen=True)
 class RoundCredential:
-    """What a round token claims: the script of one attempt of one round of a scenario's recipe (RFC #2370).
+    """What a round token claims: the script of one attempt of one round of a recipe run of a scenario (RFC #2370).
 
-    Values: ``scenario`` is a non-empty scenario name. ``round`` is an integer from 0 and ``attempt`` an integer
+    Values: ``scenario`` is a non-empty scenario name. ``run_id`` is the non-empty ID of the recipe run, without
+    ``/``: a token of one run opens nothing of another. ``round`` is an integer from 0 and ``attempt`` an integer
     from 1. ``phase`` is ``src`` or ``tests``: the script that holds the token. ``expires_at`` is a positive Unix
     time in whole seconds, after which the token opens nothing. Purpose: control makes one for each script of a
     round (``round_token_for``); the authentication middleware reads it back from a valid token, and the round
@@ -183,6 +184,7 @@ class RoundCredential:
     """
 
     scenario: str
+    run_id: str
     round: int
     attempt: int
     phase: RoundPhase
@@ -191,6 +193,8 @@ class RoundCredential:
     def __post_init__(self) -> None:
         if not isinstance(self.scenario, str) or not self.scenario:
             raise ValueError("a round credential names a scenario")
+        if not isinstance(self.run_id, str) or not self.run_id or "/" in self.run_id:
+            raise ValueError("a round credential names a recipe run, without '/'")
         for name, value, minimum in (
             ("round", self.round, 0),
             ("attempt", self.attempt, 1),
@@ -202,8 +206,9 @@ class RoundCredential:
             raise ValueError(f"the phase of a round credential is one of {list(get_args(RoundPhase))}")
 
     def claims(self) -> bytes:
-        """The canonical JSON of the five values, in order: what the token carries and its HMAC covers."""
-        return canonical_json([self.scenario, self.round, self.attempt, self.phase, self.expires_at]).encode()
+        """The canonical JSON of the six values, in order: what the token carries and its HMAC covers."""
+        values = [self.scenario, self.run_id, self.round, self.attempt, self.phase, self.expires_at]
+        return canonical_json(values).encode()
 
 
 def round_token_for(tokens: str | Iterable[str] | None, credential: RoundCredential) -> str | None:
