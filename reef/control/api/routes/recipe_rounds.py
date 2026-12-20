@@ -11,6 +11,7 @@ import asyncio
 
 from aiohttp import web
 
+from reef.artifact.artifact import ArtifactNotFoundError
 from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.recipe_rounds import RoundPermissionError, StateNamespace, open_round, require_phase
 from reef.core.http.auth import RoundCredential, round_credential
@@ -32,10 +33,14 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
             raise RoundPermissionError("the round routes take a round token")
         return credential
 
-    def namespace_of(request: web.Request, credential: RoundCredential, *, writes: bool) -> StateNamespace:
+    def owner_of(request: web.Request) -> str:
         owner = request.match_info["owner"]
         if owner not in NAMESPACES:
             raise web.HTTPNotFound(text="a round's state belongs to src or tests")
+        return owner
+
+    def check_access(credential: RoundCredential, owner: str, *, writes: bool) -> StateNamespace:
+        # Called after open_round: a token of a round that moved on gets round_closed, not round_forbidden.
         if owner == "tests" and credential.phase != "tests":
             raise RoundPermissionError("only the tests read the tests' state")
         if writes and credential.phase != owner:
@@ -47,24 +52,27 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
             _, record = open_round(dispatcher, credential)
             return record.document()
 
-    def read_state(credential: RoundCredential, namespace: StateNamespace, key: str | None) -> dict[str, JsonValue]:
+    def read_state(credential: RoundCredential, owner: str, key: str | None) -> dict[str, JsonValue]:
         with dispatcher.registry.lock_for(credential.scenario):
             rounds, _ = open_round(dispatcher, credential)
+            namespace = check_access(credential, owner, writes=False)
             if key is None:
                 return {"keys": list(rounds.state_keys(namespace))}
             return {"key": key, "value": rounds.read_state(namespace, key)}
 
-    def write_state(credential: RoundCredential, namespace: StateNamespace, key: str, value: JsonValue) -> None:
+    def write_state(credential: RoundCredential, owner: str, key: str, value: JsonValue) -> None:
         with dispatcher.registry.lock_for(credential.scenario):
             rounds, _ = open_round(dispatcher, credential)
-            rounds.write_state(namespace, key, value)
+            rounds.write_state(check_access(credential, owner, writes=True), key, value)
 
     def propose(credential: RoundCredential, artifact_id: str) -> dict[str, JsonValue]:
-        require_phase(credential, "src", "propose a candidate")
         with dispatcher.registry.lock_for(credential.scenario):
             rounds, record = open_round(dispatcher, credential)
-            # An artifact of another scenario, or no artifact at all, is refused here.
-            dispatcher.registry.require(credential.scenario).artifact_snapshot(artifact_id)
+            require_phase(credential, "src", "propose a candidate")
+            # An artifact of any of the scenario's components; one of another scenario, or none, is refused.
+            catalog = dispatcher.registry.require(credential.scenario).artifacts()
+            if not any(row["artifact_id"] == artifact_id for row in catalog):
+                raise ArtifactNotFoundError(f"scenario {credential.scenario!r} has no artifact {artifact_id!r}")
             return rounds.propose(record, artifact_id).document()
 
     async def get_round(request: web.Request) -> web.Response:
@@ -73,30 +81,29 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
 
     async def get_state(request: web.Request) -> web.Response:
         credential = credential_of(request)
-        namespace = namespace_of(request, credential, writes=False)
-        body = await asyncio.to_thread(read_state, credential, namespace, request.match_info.get("key"))
+        body = await asyncio.to_thread(read_state, credential, owner_of(request), request.match_info.get("key"))
         return web.json_response(body, headers={"Cache-Control": "no-store"})
 
     async def put_state(request: web.Request) -> web.Response:
         credential = credential_of(request)
-        namespace = namespace_of(request, credential, writes=True)
-        body = await read_object(request)
+        owner = owner_of(request)
+        body = await read_object(request, strict=True)
         if set(body) != {"value"}:
             raise ValueError("the body is an object with the one key value")
         key = request.match_info["key"]
-        await asyncio.to_thread(write_state, credential, namespace, key, body["value"])
+        await asyncio.to_thread(write_state, credential, owner, key, body["value"])
         return web.json_response({"key": key, "value": body["value"]})
 
     async def delete_state(request: web.Request) -> web.Response:
         credential = credential_of(request)
-        namespace = namespace_of(request, credential, writes=True)
+        owner = owner_of(request)
         key = request.match_info["key"]
-        await asyncio.to_thread(write_state, credential, namespace, key, None)
+        await asyncio.to_thread(write_state, credential, owner, key, None)
         return web.json_response({"key": key, "value": None})
 
     async def post_propose(request: web.Request) -> web.Response:
         credential = credential_of(request)
-        body = await read_object(request)
+        body = await read_object(request, strict=True)
         if set(body) != {"artifact_id"}:
             raise ValueError("the body is an object with the one key artifact_id")
         artifact_id = require_text(body["artifact_id"], "artifact_id")

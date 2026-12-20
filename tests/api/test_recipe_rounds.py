@@ -50,6 +50,13 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(tmp_path: Pat
             assert (await client.put(f"{ROUND}/state/tests/best", headers=src, json={"value": 1})).status == 403
             assert (await client.get(f"{ROUND}/state/tests", headers=src)).status == 403
             assert (await client.put(f"{ROUND}/state/src/..x", headers=src, json={"value": 1})).status in (400, 404)
+            nested = "[" * 100_000 + "]" * 100_000
+            deep = await client.put(
+                f"{ROUND}/state/src/x",
+                headers={**src, "Content-Type": "application/json"},
+                data='{"value": ' + nested + "}",
+            )
+            assert deep.status == 400
             proposed = await client.post(f"{ROUND}/propose", headers=src, json={"artifact_id": artifact_id})
             assert (await proposed.json())["candidates"] == [artifact_id]
             unknown = await client.post(f"{ROUND}/propose", headers=src, json={"artifact_id": "no-such-artifact"})
@@ -59,8 +66,10 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(tmp_path: Pat
                 current = rounds.current()
                 assert current is not None and current.candidates == (artifact_id,)
                 record = rounds.advance(current, "tests")
-            # src's token closes when the round moves on.
-            assert (await client.get(f"{ROUND}/state/src/lr", headers=src)).status == 403
+            # src's token closes when the round moves on: round_closed comes before what src may not do.
+            for path in ("state/src/lr", "state/tests"):
+                closed = await client.get(f"{ROUND}/{path}", headers=src)
+                assert closed.status == 403 and "round_closed" in await closed.text(), path
             assert (await (await client.get(f"{ROUND}/state/src/lr", headers=tests)).json())["value"] == 1e-5
             assert (await client.put(f"{ROUND}/state/src/lr", headers=tests, json={"value": 2})).status == 403
             assert (await client.put(f"{ROUND}/state/tests/best", headers=tests, json={"value": 0.7})).status == 200
