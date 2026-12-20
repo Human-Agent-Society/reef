@@ -37,8 +37,8 @@ class _GitLFSPublishBase(RepositoryBackend):
       the same repository identity.
 
     Hook contracts (implemented by ``GitLFSRepositoryBackend``; never instantiated alone):
-    - ``stored_snapshot(commit)`` returns the ``Artifact`` recorded at fetched Git ``commit`` (with its
-      metadata and without its files). It validates only the outer manifest and metadata mapping;
+    - ``stored_snapshot(commit)`` returns the ``Artifact`` recorded at local Git ``commit`` (fetched or
+      newly created), with its metadata and without its files. It validates only the outer manifest and metadata mapping;
       component validation runs lazily when ``Artifact.components`` is read. Raises
       ``ArtifactSourceError`` for invalid manifest or outer metadata structure, ``ValueError`` for
       invalid snapshot or ``artifact_id`` values, and ``ArtifactPublicationError`` when reading
