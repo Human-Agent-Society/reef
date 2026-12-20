@@ -469,7 +469,9 @@ class ScenarioFactory:
         ``ReefError``. The registration metadata records the root's ``RootSource`` and, for several components, the
         manifest of the components that the root makes. An item that the component's layout or admission check
         refuses raises ``ValueError``, and so does an item root that the training component cannot
-        start from (``reef.control.scenario.live_objects.check_root_start``). Nothing is registered after a refusal.
+        start from (``reef.control.scenario.live_objects.check_root_start``), or the default root of a scenario that
+        evolves its harness on training requests (``request_component``) that the harness backend cannot start from.
+        Nothing is registered after a refusal.
         """
         if self._local_artifact_dir is not None:
             self._local_artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -477,6 +479,21 @@ class ScenarioFactory:
             root, source = self.root_snapshot(scenario, components, start, Path(work))
             if isinstance(start, ItemStart):
                 check_root_start(self.live, ScenarioRoot(root, source))
+            elif (
+                start is None
+                and self.request_component(scenario, self._storage.read_settings(scenario)) == HARNESS_COMPONENT
+            ):
+                # The scenario's harness trainer starts from the default root when it loads. The backend's default
+                # is the empty tree, which an adapter whose tree needs files refuses: refuse the scenario now, not at
+                # each later load.
+                try:
+                    check_root_start(self.live, ScenarioRoot(root, source))
+                except ValueError as exc:
+                    raise ValueError(
+                        f"scenario {scenario!r} evolves its harness on training requests from its root, and the "
+                        f"default root cannot start it: {exc}. Create the scenario from an artifact item that holds "
+                        "a valid tree"
+                    ) from exc
             registration_metadata: dict[str, object] = {
                 SCENARIO_METADATA_KEY: scenario_metadata_for(name=scenario, source=source)
             }

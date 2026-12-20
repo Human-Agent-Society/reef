@@ -14,11 +14,16 @@ from reef.control.api.app import create_app
 from reef.control.recipe import Recipe
 from reef.control.scenario.factory import request_component
 from reef.control.scenario.live_objects import LiveObjects
+from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness import EvaluationSettings
+from reef.harness.adapters import get_adapter
+from reef.protocol.training.job_data import JobData
+from reef.samples.context import PipelineContext
 from reef.train.component import TrainingJob
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.harness_backend.methods import BUILTIN_METHODS
 from reef.train.harness_backend.settings import HarnessJobSettings, JobLimits
+from reef.train.jobs.traces import TraceJobData
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
@@ -52,6 +57,12 @@ def test_a_harness_job_takes_its_method_from_its_objective() -> None:
     # A recipe's settings keep their evaluation and limits; an objective gives the method over the recipe's.
     assert HarnessJobSettings.of_parameters({"harness": recipe.to_json()}) == recipe
     assert HarnessJobSettings.of_parameters({"harness": recipe.to_json(), "objective": "gepa"}).method == "gepa"
+    # A job without a recipe can give its own evaluation, which a method such as GEPA needs.
+    compared = HarnessJobSettings.of_parameters({"objective": "gepa", "evaluation": {"tasks": ["task"]}})
+    assert compared.evaluation == evaluation
+
+
+NO_EVALUATION = HarnessJobSettings(method="ace", evaluation=EvaluationSettings(policy="none"))
 
 
 @pytest.mark.unit
@@ -61,11 +72,50 @@ def test_a_harness_job_takes_its_method_from_its_objective() -> None:
         ({}, "names its method"),
         ({"objective": ""}, "must name its method"),
         ({"algorithm_options": {"x": 1}}, "config of its objective"),
+        ({"evaluation": {"policy": "none"}}, "goes with its objective"),
+        ({"objective": "ace", "evaluation": {}, "harness": NO_EVALUATION.to_json()}, "goes with its objective"),
+        ({"objective": "ace", "evaluation": {"policy": "every"}}, "policy must be one of"),
     ],
 )
 def test_a_harness_job_without_a_method_is_refused(parameters, message) -> None:
     with pytest.raises(ValueError, match=message):
         HarnessJobSettings.of_parameters(parameters)
+
+
+@pytest.mark.unit
+def test_a_request_that_changes_the_objective_does_not_get_the_recipes_options() -> None:
+    recipe = {"trajectory": {"objective": "ace", "algorithm_options": {"a": 1}}}
+    stage = TraceJobData(PipelineContext("s", training_mode="manual", job_parameters=recipe), None, None)
+
+    def parameters(request_parameters) -> dict:
+        request = TrainingRequest(text="evolve", session="", artifact_id="", parameters=request_parameters, id="r")
+        return dict(stage.job_parameters(JobData("d", (), request=request), ()))
+
+    # With no samples, as with samples: another objective takes only the options that the request gives.
+    assert "algorithm_options" not in parameters({"objective": "gepa"})
+    assert parameters({"objective": "gepa", "algorithm_options": {"b": 2}})["algorithm_options"] == {"b": 2}
+    assert parameters({})["algorithm_options"] == {"a": 1}
+
+
+@pytest.mark.integration
+def test_a_scenario_whose_default_tree_the_adapter_refuses_is_not_created(tmp_path) -> None:
+    component = ParameterJobs()
+    # The python adapter's tree needs program/main.py, which the backend's empty default tree does not have.
+    component.facts = HarnessFacts(get_adapter("python"))
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=LiveObjects(harness=component))
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            for _ in range(2):
+                # Refused before it is registered: the same request is refused again, not found to exist.
+                response = await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})
+                assert response.status == 400
+                assert "the default root cannot start it" in await response.text()
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
 
 
 @pytest.mark.integration
@@ -85,7 +135,7 @@ def test_a_scenario_without_a_recipe_evolves_its_harness_with_the_method_a_reque
             headers = {**AUTH, "x-reef-scenario": "s"}
             body = {"text": "evolve", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
             response = await client.post(
-                "/reef/train", headers=headers, json={**body, "parameters": {"objective": "gepa"}}
+                "/reef/train", headers=headers, json={**body, "parameters": {"objective": "meta_harness"}}
             )
             assert response.status == 200, await response.text()
             # A request with no samples gives its method too: the job reads the request beside no traces.
@@ -96,7 +146,7 @@ def test_a_scenario_without_a_recipe_evolves_its_harness_with_the_method_a_reque
                 while len(component.jobs) < 2:
                     await asyncio.sleep(0.02)
             first, second = component.jobs
-            assert (first.component, first.parameters["objective"]) == ("harness", "gepa")
+            assert (first.component, first.parameters["objective"]) == ("harness", "meta_harness")
             assert [sample.trajectory["session_id"] for sample in first.read_data().samples] == ["t1"]
             assert second.parameters["objective"] == "ace" and second.parameters["request"] is not None
             settings = await (await client.get("/reef/scenarios/s/settings", headers=AUTH)).json()

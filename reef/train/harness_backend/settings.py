@@ -323,15 +323,25 @@ class HarnessJobSettings:
         - ``objective`` names the job's method, as a training request names a job's algorithm: a name of
           ``BUILTIN_METHODS`` or a ``package.module:Name`` reference. ``algorithm_options`` is the method's config.
           Both can be missing.
+        - ``evaluation`` is an ``evolution.evaluation`` section (``EvaluationSettings``) for a job without
+          ``harness``, or missing.
 
-        An ``objective`` gives the method, over the method of ``harness``. A job without ``harness`` runs with no
-        evaluation of its own (the ``none`` policy) and no limits: the scenario's activation rule decides whether its
-        tree serves. Raise ``ValueError`` for a job that names no method, for an ``objective`` that is not a non-empty
-        text, for ``algorithm_options`` without an ``objective``, and for a ``harness`` that ``from_json`` refuses.
+        An ``objective`` gives the method, over the method of ``harness``. A job without ``harness`` runs with its
+        ``evaluation``, else with no evaluation of its own (the ``none`` policy), and with no limits: the scenario's
+        activation rule decides whether its tree serves. A method that needs an evaluation, such as GEPA, refuses the
+        ``none`` policy when the component checks the job (``HarnessAlgorithm.check_recipe``). Raise ``ValueError``
+        for a job that names no method, for an ``objective`` that is not a non-empty text, for ``algorithm_options``
+        without an ``objective``, for ``evaluation`` beside ``harness`` or without an ``objective``, and for a
+        ``harness`` or an ``evaluation`` that does not parse.
         """
         recipe = None if parameters.get("harness") is None else cls.from_json(parameters["harness"])
         objective = parameters.get("objective")
         options = parameters.get("algorithm_options")
+        evaluation = parameters.get("evaluation")
+        if evaluation is not None and (recipe is not None or objective is None):
+            raise ValueError(
+                "parameters.evaluation of a harness job goes with its objective, for a job without a harness recipe"
+            )
         if objective is None:
             if options is not None:
                 raise ValueError("parameters.algorithm_options of a harness job is the config of its objective")
@@ -344,9 +354,13 @@ class HarnessJobSettings:
         if not isinstance(objective, str) or not objective:
             raise ValueError("parameters.objective of a harness job must name its method")
         method: str | Mapping[str, Any] = objective if options is None else {"module": objective, "config": options}
-        if recipe is None:
+        if recipe is not None:
+            return dataclasses.replace(recipe, method=method)
+        if evaluation is None:
             return cls(method=method, evaluation=EvaluationSettings(policy="none"))
-        return dataclasses.replace(recipe, method=method)
+        return cls(
+            method=method, evaluation=EvaluationSettings.from_config(evaluation, setting="parameters.evaluation")
+        )
 
     def key(self) -> str:
         """The settings as one text, equal for equal settings: the JSON of ``to_json`` with sorted keys."""
