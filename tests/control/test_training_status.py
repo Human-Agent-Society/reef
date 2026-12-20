@@ -557,3 +557,86 @@ def test_exiting_worker_does_not_remove_replacement_worker(monkeypatch: pytest.M
         assert workers.workers.get(("s", "c")) is replacement
     finally:
         workers.begin_close()
+
+
+def test_concurrent_start_during_worker_teardown_transfers_wake(monkeypatch: pytest.MonkeyPatch) -> None:
+    recording = Event()
+    release_record = Event()
+    second_ran = Event()
+    attempts = [0]
+
+    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise RuntimeError("boom in wait")
+        ready.wait(timeout=2.0)
+        ready.clear()
+        with self.lock:
+            worker = self.workers.get((scenario, component))
+            return self.phase != "closed" and worker is not None and worker.ready is ready
+
+    errors = TrainingErrors()
+    original_record = errors.record
+
+    def blocking_record(scenario: str, error: str, source: str) -> None:
+        recording.set()
+        assert release_record.wait(timeout=2.0)
+        original_record(scenario, error, source)
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
+    monkeypatch.setattr(errors, "record", blocking_record)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), errors, held=False)
+    monkeypatch.setattr(workers, "drain", lambda sc, component: second_ran.set())
+    try:
+        workers.start("s", "c")
+        assert recording.wait(timeout=2.0)
+        first_worker = workers.workers[("s", "c")]
+        # Concurrent start arrives while the exiting worker records its error.
+        workers.start("s", "c")
+        release_record.set()
+        assert second_ran.wait(timeout=2.0), "concurrent start() wake was lost during teardown"
+        assert workers.workers[("s", "c")] is not first_worker
+        assert workers.exiting_wakes == {}
+    finally:
+        release_record.set()
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
+
+
+def test_concurrent_start_during_worker_teardown_does_not_restart_when_stopping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recording = Event()
+    release_record = Event()
+
+    def failing_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        raise RuntimeError("boom in wait")
+
+    errors = TrainingErrors()
+    original_record = errors.record
+
+    def blocking_record(scenario: str, error: str, source: str) -> None:
+        recording.set()
+        assert release_record.wait(timeout=2.0)
+        original_record(scenario, error, source)
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", failing_wait)
+    monkeypatch.setattr(errors, "record", blocking_record)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), errors, held=False)
+    try:
+        workers.start("s", "c")
+        assert recording.wait(timeout=2.0)
+        first_worker = workers.workers[("s", "c")]
+        workers.start("s", "c")
+        workers.stop()
+        release_record.set()
+        first_worker.thread.join(timeout=2.0)
+        assert not first_worker.thread.is_alive()
+        assert ("s", "c") not in workers.workers
+        assert workers.exiting_wakes == {}
+    finally:
+        release_record.set()
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
