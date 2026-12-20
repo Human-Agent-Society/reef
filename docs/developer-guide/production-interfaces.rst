@@ -1296,8 +1296,8 @@ declares them:
    @abstractmethod
    def delete(self, partition: str, segment_id: str) -> None: ...
 
-A segment store is also a ``DirectoryStore``: it keeps the data directories of training jobs. Its abstract methods
-for directories:
+A segment store also gives its ``DirectoryStore`` to ``SegmentStore.__init__``. The data store keeps the data
+directories of training jobs in it, as ``segments.directories``. Its abstract methods:
 
 .. code:: python
 
