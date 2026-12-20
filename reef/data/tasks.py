@@ -413,7 +413,7 @@ def retain_tasks(queue: WorkQueue, body: dict[str, JsonValue]) -> dict[str, Json
     if keep.keys() - by_path.keys():
         raise ValueError("unknown retention resource")
     return {
-        "count": queue.delete_final(
+        "count": queue.maintenance.delete_final(
             finished_before=parse_time(body.get("finished_before"), "finished_before"),
             keep={by_path[path]: read_texts(keep, path) for path in keep},
         )

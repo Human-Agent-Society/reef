@@ -131,7 +131,7 @@ def append_worker_logs(queue: WorkQueue, item: WorkItem, body: dict[str, Any], s
     existing: dict[int, WorkLogLine] = {}
     after = max(-1, lines[0].number - 2)
     while True:
-        page = queue.read_log(item.queue, item.id, attempt, after=after, limit=1000)
+        page = queue.logs.read(item.queue, item.id, attempt, after=after, limit=1000)
         if not page:
             break
         existing.update((line.number, line) for line in page)
@@ -147,7 +147,7 @@ def append_worker_logs(queue: WorkQueue, item: WorkItem, body: dict[str, Any], s
             raise WorkConflictError("log number already has different content")
         if stored is None:
             added.append(line)
-    queue.append_log(item.queue, item.id, attempt, added, created_sequence=item.created_sequence)
+    queue.logs.append(item.queue, item.id, attempt, added, created_sequence=item.created_sequence)
     return {"next_number": lines[-1].number, "truncated": lines[-1].number >= MAX_LOG_LINES}
 
 

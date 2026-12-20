@@ -325,7 +325,7 @@ def test_expired_admission_key_cannot_return_an_old_receipt_for_another_payload(
             now = 129.0
             assert (await client.post(QUEUE, headers=AUTH, json=changed)).status == 409
             now = 131.0
-            dispatcher.queue.delete_final(finished_before=now - dispatcher.work_retention_seconds)
+            dispatcher.queue.maintenance.delete_final(finished_before=now - dispatcher.work_retention_seconds)
             assert (await client.get(f"{QUEUE}/{first}", headers=AUTH)).status == 404
             assert (await client.post(QUEUE, headers=AUTH, json={**COMMAND, "replay_only": True})).status == 404
             response = await client.post(QUEUE, headers=AUTH, json=changed)

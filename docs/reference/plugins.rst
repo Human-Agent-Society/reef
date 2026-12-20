@@ -450,7 +450,7 @@ Import from ``reef.plugins.training_backend``.
 work_queue
 ----------
 
-The services of Reef talk only through queues: one service appends a work item, and a worker of another service takes it, runs it and writes its result. ``WorkQueue`` is Reef's store of the queues, in SQLite or PostgreSQL (``storage.coordination_backend``); a deployment's service appends and reads items through it. Implement a ``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a ``Message``.
+The services of Reef talk only through queues: one service appends a work item, and a worker of another service takes it, runs it and writes its result. ``WorkQueue`` is Reef's store of the queues, in SQLite or PostgreSQL (``storage.coordination_backend``); a deployment's service appends and reads items through it. Its part ``logs`` (``WorkLogs``) keeps the log lines of the attempts, and its part ``maintenance`` (``WorkMaintenance``) returns expired work and deletes old final items. Implement a ``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a ``Message``.
 
 Import from ``reef.plugins.work_queue``.
 
@@ -469,7 +469,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Other classes and values**
 
-``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``ServiceWorker``, ``SetToMake``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkItem``, ``WorkLogLine``, ``WorkQueue``.
+``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``ServiceWorker``, ``SetToMake``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
 
 **Constants**
 

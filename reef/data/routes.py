@@ -95,9 +95,9 @@ def read_task(
         attempt = int(query.get("attempt", "0"))
         if attempt < 1:
             raise ValueError("a log read needs a positive attempt")
-        lines = queue.read_log(name, item_id, attempt, after=after, limit=limit)
+        lines = queue.logs.read(name, item_id, attempt, after=after, limit=limit)
         last = lines[-1].number if lines else after
-        more = len(lines) == limit and bool(queue.read_log(name, item_id, attempt, after=last, limit=1))
+        more = len(lines) == limit and bool(queue.logs.read(name, item_id, attempt, after=last, limit=1))
         return {"lines": [log_line(line) for line in lines], "next_number": last, "has_more": more}
     entries: list[JsonValue] = [
         {"number": number, "progress": dict(entry)}
@@ -190,7 +190,7 @@ def queue_request(
             reply = retain_tasks(bound, body)
         elif action == "requeue-expired":
             check_fields(body)
-            expired = bound.requeue_expired(limit=recovery_limit)
+            expired = bound.maintenance.requeue_expired(limit=recovery_limit)
             if not expired:
                 raise EmptyPollError
             visible = [item for item in expired if item.queue in CONTRACTS and role in CONTRACTS[item.queue].consumers]

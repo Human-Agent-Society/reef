@@ -33,6 +33,8 @@ from reef.storage.coordination.work_queue import (
     WorkItem,
     WorkLeaseLostError,
     WorkLogLine,
+    WorkLogs,
+    WorkMaintenance,
     WorkQueue,
     check_id_prefix,
     check_log_page,
@@ -145,6 +147,8 @@ class RemoteWorkQueue(WorkQueue):
             follow_redirects=False,
             transport=transport,
         )
+        self.logs = RemoteWorkLogs(self)
+        self.maintenance = RemoteWorkMaintenance(self)
 
     def close(self) -> None:
         """Release this client's connections once; the separately owned local queue remains open."""
@@ -316,17 +320,6 @@ class RemoteWorkQueue(WorkQueue):
             max_attempts=self.attempts_allowed(queue),
         )
         return self.response_item(self.request_json("POST", path, body))
-
-    def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
-        value = self.request_json(
-            "POST",
-            data_path("maintenance", "retention"),
-            {
-                "finished_before": utc_time(finished_before),
-                "keep": {self.resource(queue).path: list(ids) for queue, ids in (keep or {}).items()},
-            },
-        )
-        return self.response_count(value)
 
     def response_count(self, value: object) -> int:
         """Read the nonnegative integer count of a bulk mutation."""
@@ -621,79 +614,6 @@ class RemoteWorkQueue(WorkQueue):
                 body["expected_revision"] = current.changed_sequence
         raise RevisionConflictError("resource kept changing during annotation")
 
-    def append_log(
-        self,
-        queue: str,
-        item_id: str,
-        attempt: int,
-        lines: Sequence[WorkLogLine],
-        *,
-        created_sequence: int | None = None,
-    ) -> None:
-        if not lines:
-            return
-        current = self.read(queue, item_id)
-        if current is None or (created_sequence is not None and current.created_sequence != created_sequence):
-            return
-        with self.claim_lock:
-            matches = [
-                credential
-                for key, credential in self.claims.items()
-                if key[:4] == (queue, item_id, current.created_sequence, attempt)
-            ]
-        if len(matches) != 1:
-            raise WorkLeaseLostError("this client has no unique credential for the logged attempt")
-        for start in range(0, len(lines), 500):
-            self.request_json(
-                "POST",
-                self.item_path(queue, item_id, "logs"),
-                {
-                    "claim": matches[0],
-                    "lines": [log_line(line) for line in lines[start : start + 500]],
-                    "created_sequence": current.created_sequence,
-                },
-                missing_ok=True,
-            )
-
-    def read_log(
-        self,
-        queue: str,
-        item_id: str,
-        attempt: int,
-        *,
-        after: int = -1,
-        limit: int = 500,
-    ) -> tuple[WorkLogLine, ...]:
-        check_log_page(after, limit)
-        item = self.read(queue, item_id)
-        if item is None:
-            return ()
-        value = self.request_json(
-            "GET",
-            self.item_path(queue, item_id, "read-logs"),
-            params={
-                "incarnation": task_incarnation(item),
-                "attempt": attempt,
-                "after": after,
-                "limit": limit,
-            },
-            missing_ok=True,
-        )
-        if value is None:
-            return ()
-        lines = value.get("lines")
-        if not isinstance(lines, list):
-            raise ValueError("the queue log response must contain lines")
-        return tuple(parse_log_line(line) for line in lines)
-
-    def requeue_expired(self, *, now: float | None = None) -> tuple[WorkItem, ...]:
-        recovered: list[WorkItem] = []
-        while True:
-            page = self.request_json("POST", data_path("maintenance", "requeue-expired"), {})
-            recovered.extend(self.response_items(page))
-            if page is None or page.get("has_more") is not True:
-                return tuple(recovered)
-
     def read(self, queue: str, item_id: str) -> WorkItem | None:
         value = self.request_json("GET", self.item_path(queue, item_id), missing_ok=True)
         return None if value is None else self.response_item(value)
@@ -887,4 +807,121 @@ class RemoteWorkQueue(WorkQueue):
         return counts
 
 
-__all__ = ["RemoteQueueSizeError", "RemoteQueueUnavailableError", "RemoteWorkQueue", "RevisionConflictError"]
+class RemoteWorkLogs(WorkLogs):
+    """The log lines of the attempts, through the Data Service of one ``RemoteWorkQueue``.
+
+    Values: ``work_queue`` is the client that holds this part. A write uses the one assignment credential that ``work_queue``
+    keeps for the attempt; a read names the item's current incarnation.
+
+    Purpose: ``RemoteWorkQueue.logs``.
+    """
+
+    def __init__(self, work_queue: RemoteWorkQueue) -> None:
+        self.work_queue = work_queue
+
+    def append(
+        self,
+        queue: str,
+        item_id: str,
+        attempt: int,
+        lines: Sequence[WorkLogLine],
+        *,
+        created_sequence: int | None = None,
+    ) -> None:
+        if not lines:
+            return
+        current = self.work_queue.read(queue, item_id)
+        if current is None or (created_sequence is not None and current.created_sequence != created_sequence):
+            return
+        with self.work_queue.claim_lock:
+            matches = [
+                credential
+                for key, credential in self.work_queue.claims.items()
+                if key[:4] == (queue, item_id, current.created_sequence, attempt)
+            ]
+        if len(matches) != 1:
+            raise WorkLeaseLostError("this client has no unique credential for the logged attempt")
+        for start in range(0, len(lines), 500):
+            self.work_queue.request_json(
+                "POST",
+                self.work_queue.item_path(queue, item_id, "logs"),
+                {
+                    "claim": matches[0],
+                    "lines": [log_line(line) for line in lines[start : start + 500]],
+                    "created_sequence": current.created_sequence,
+                },
+                missing_ok=True,
+            )
+
+    def read(
+        self,
+        queue: str,
+        item_id: str,
+        attempt: int,
+        *,
+        after: int = -1,
+        limit: int = 500,
+    ) -> tuple[WorkLogLine, ...]:
+        check_log_page(after, limit)
+        item = self.work_queue.read(queue, item_id)
+        if item is None:
+            return ()
+        value = self.work_queue.request_json(
+            "GET",
+            self.work_queue.item_path(queue, item_id, "read-logs"),
+            params={
+                "incarnation": task_incarnation(item),
+                "attempt": attempt,
+                "after": after,
+                "limit": limit,
+            },
+            missing_ok=True,
+        )
+        if value is None:
+            return ()
+        lines = value.get("lines")
+        if not isinstance(lines, list):
+            raise ValueError("the queue log response must contain lines")
+        return tuple(parse_log_line(line) for line in lines)
+
+
+class RemoteWorkMaintenance(WorkMaintenance):
+    """The sweeps over all the queues, through the Data Service of one ``RemoteWorkQueue``.
+
+    Values: ``work_queue`` is the client that holds this part. The server's clock decides which leases expired; the
+    ``now`` argument does not override it.
+
+    Purpose: ``RemoteWorkQueue.maintenance``.
+    """
+
+    def __init__(self, work_queue: RemoteWorkQueue) -> None:
+        self.work_queue = work_queue
+
+    def requeue_expired(self, *, now: float | None = None) -> tuple[WorkItem, ...]:
+        recovered: list[WorkItem] = []
+        while True:
+            page = self.work_queue.request_json("POST", data_path("maintenance", "requeue-expired"), {})
+            recovered.extend(self.work_queue.response_items(page))
+            if page is None or page.get("has_more") is not True:
+                return tuple(recovered)
+
+    def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
+        value = self.work_queue.request_json(
+            "POST",
+            data_path("maintenance", "retention"),
+            {
+                "finished_before": utc_time(finished_before),
+                "keep": {self.work_queue.resource(queue).path: list(ids) for queue, ids in (keep or {}).items()},
+            },
+        )
+        return self.work_queue.response_count(value)
+
+
+__all__ = [
+    "RemoteQueueSizeError",
+    "RemoteQueueUnavailableError",
+    "RemoteWorkLogs",
+    "RemoteWorkMaintenance",
+    "RemoteWorkQueue",
+    "RevisionConflictError",
+]
