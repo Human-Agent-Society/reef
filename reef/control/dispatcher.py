@@ -17,14 +17,15 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import ArtifactBackend
 from reef.artifact.sources import SourceFiles
 from reef.control import ingest
+from reef.control.assembly import assemble_service_workers, assemble_training_workers
 from reef.control.candidates import ScenarioCandidates
 from reef.control.operational_metrics import OperationalMetrics
-from reef.control.recipe.host import HostedSampleWorkers, ProcessHost
+from reef.control.recipe.host import HostedSampleWorkers
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.committer import ComponentArtifact
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
-from reef.control.scenario.live_objects import LiveObjects, close_runtimes, deployment_checks, refuses_images
+from reef.control.scenario.live_objects import LiveObjects, close_runtimes, refuses_images
 from reef.control.scenario.registry import CommitFollower, InstanceState, ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
@@ -33,22 +34,19 @@ from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import RECIPE_STATE_STORE_NAME
 from reef.control.trainers.procedure import ProcedureTransitions, read_receipt
 from reef.control.training_errors import TrainingErrors
-from reef.control.workers.data_sync import DataSyncWorker, ItemSync
+from reef.control.workers.data_sync import ItemSync
 from reef.control.workers.recipe_commands import CommandTarget, RecipeCommandWorker
-from reef.control.workers.samples import LocalSampleProducers
-from reef.control.workers.scenario_deletes import DeletedScenarioCleanup, DeletedScenarioFollower, request_cleanup
-from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher, take_control_lease
-from reef.control.workers.serving import ServingWorker
-from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
+from reef.control.workers.scenario_deletes import request_cleanup
+from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
+from reef.control.workers.store_changes import StoreChanges
 from reef.control.workers.training import LocalTrainingWorkers
-from reef.control.workers.training_manager import ManagedTraining, TrainingManagerWorker
+from reef.control.workers.training_manager import ManagedTraining
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.recipe_commands import CommandReply, RecipeCommandResult
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.served_models import CACHE_SECONDS
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity
 from reef.core.trajectory.atif import has_image_content
@@ -58,10 +56,10 @@ from reef.core.work.jobs import JobRequestSummary
 from reef.core.work.requests import RequestCancel
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers, WorkerStoppedError
 from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration, request_selection
+from reef.samples.service import request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.store import Coordination, instance_id
+from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.artifact_items import request_artifact_copy
 from reef.storage.data.metadata import check_owner
@@ -84,8 +82,6 @@ from reef.train.manager import (
 from reef.train.service.worker import (
     JobExperimentRecorder,
     JobQueueComponent,
-    TrainingCheckWorker,
-    TrainingJobWorker,
     cancel_request_jobs,
     cancel_scenario_job,
     unended_jobs,
@@ -93,9 +89,6 @@ from reef.train.service.worker import (
 from reef.train.training_requests import TrainingRequestQueue
 
 logger = logging.getLogger(__name__)
-
-#: The generation rounds that one samples service process runs at once, each of another trainer.
-GENERATION_SLOTS = 8
 
 
 @dataclass
@@ -239,30 +232,17 @@ class Dispatcher(
         #: The components that the process built. Its training workers run their jobs and close them; a process
         #: that runs no training service should hold none, and the dispatcher closes those that it holds.
         self.job_components = live.job_components()
-        if self.services.runs_training:
-            for component in self.job_components:
-                self.workers.add(
-                    TrainingJobWorker(
-                        component,
-                        self.queue,
-                        self.job_directory_store,
-                        backend_factory,
-                        checks=deployment_checks(live),
-                        worker_id=instance_id(f"training-{component.facts.name}"),
-                        local_artifact_dir=local_artifact_dir,
-                        slots=training_max_jobs,
-                    )
-                )
-                self.workers.add(
-                    TrainingCheckWorker(
-                        component,
-                        self.queue,
-                        self.job_directory_store,
-                        backend_factory,
-                        worker_id=instance_id(f"training-check-{component.facts.name}"),
-                        local_artifact_dir=local_artifact_dir,
-                    )
-                )
+        assemble_training_workers(
+            self.workers,
+            services=self.services,
+            job_components=self.job_components,
+            queue=self.queue,
+            job_directory_store=self.job_directory_store,
+            backend_factory=backend_factory,
+            live=live,
+            local_artifact_dir=local_artifact_dir,
+            training_max_jobs=training_max_jobs,
+        )
         #: The live objects as the trainers see them: each component is the jobs queue's view of the backend whose
         #: facts the process holds, and the data store is the store of the job data directories. The trainers send
         #: their record sets to the samples queue, unless this process runs the samples service and the class calls
@@ -311,102 +291,38 @@ class Dispatcher(
         self.local_workers = LocalTrainingWorkers(
             self.registry, self.errors, held=hold_local_cycles, automatic_jobs=training_manager is None
         )
-        #: The writer of serving requests, when this process runs control.
-        self.publisher: ServedModelsPublisher | None = None
-        self.command_worker: RecipeCommandWorker | None = None
-        #: The sweep of ended work and deleted scenarios, when this process runs control.
-        self.sweeper: EndedWorkSweeper | None = None
         #: Set when another control instance took the lease (``control_lease_lost``).
         self.lease_lost = Event()
-        if self.services.runs_control:
-            lease = (
-                take_control_lease(coordination.control_lease, instance_id("control"))
-                if control_lease is None
-                else control_lease
-            )
-            runtime = self.live.runtime
-            request_timeout_seconds = 300.0 if runtime is None else runtime.inference_timeout_s
-            publisher = ServedModelsPublisher(
-                self.registry,
-                coordination,
-                self,
-                lease,
-                instance_id=lease.instance_id,
-                stop_delay_seconds=CACHE_SECONDS + request_timeout_seconds,
-            )
-            self.workers.add(publisher)
-            self.publisher = publisher
-            # The publisher extends the lease; it starts now, so a slow start-up does not let the lease expire.
-            publisher.start()
-            self.command_worker = RecipeCommandWorker(self.queue, self, worker_id=instance_id("recipe-command"))
-            self.workers.add(self.command_worker)
-            self.workers.add(StoreChangesWatcher(self.registry, coordination.work_queue, self))
-            deletions = DeletedScenarioCleanup(
-                coordination.work_queue,
-                self.registry,
-                backend_factory,
-                publisher=publisher,
-                job_components=self.live.job_components(),
-                record_retention_lock=self.record_retention_lock,
-                worker_id=instance_id("scenario-cleanup"),
-            )
-            self.sweeper = EndedWorkSweeper(
-                coordination.work_queue,
-                backend_factory,
-                retention_seconds=work_retention_seconds,
-                deletions=deletions,
-                scenarios=self.access,
-            )
-            self.workers.add(self.sweeper)
-            if training_manager is not None:
-                self.workers.add(TrainingManagerWorker(training_manager, self))
-            if data_store is not None:
-                self.workers.add(DataSyncWorker(coordination.work_queue, self, worker_id=instance_id("data-sync")))
-        else:
-            # Another process runs control: this one drops what it keeps of each scenario that a delete marked.
-            self.workers.add(DeletedScenarioFollower(coordination.work_queue, self.registry))
-        if self.services.runs_inference and self.live.runtime is not None and self.live.runtime.serves_requests:
-            self.workers.add(
-                ServingWorker(
-                    self.live,
-                    backend_factory,
-                    coordination,
-                    worker_id=instance_id("inference-startup"),
-                    local_artifact_dir=local_artifact_dir,
-                )
-            )
-        if self.services.runs_control or self.services.runs_samples:
-            # Control runs the record selections with its loaded scenarios and wakes their trainers. The samples
-            # service makes the samples of the record sets that control queued.
-            stage_environ = {} if recipes is None else recipes.stage_environ()
-            # Where recipes run out of control's process, their samples classes run out of this one too.
-            host = self.live.recipe_host
-            self.sample_workers = (
-                HostedSampleWorkers(host) if self.services.runs_samples and isinstance(host, ProcessHost) else None
-            )
-            self.workers.add(
-                SamplesWorker(
-                    self.queue,
-                    LocalSampleProducers(self.registry, self.local_workers) if self.services.runs_control else None,
-                    worker_id=instance_id("samples"),
-                    maker=(
-                        SampleMaker(StoredSampleSources(self.record_storage), stage_environ, self.sample_workers)
-                        if self.services.runs_samples
-                        else None
-                    ),
-                )
-            )
-        if self.services.runs_samples:
-            # The rounds of the generated-task stages run on a worker of their own: a round can take minutes.
-            self.workers.add(
-                SamplesWorker(
-                    self.queue,
-                    None,
-                    worker_id=instance_id("task-generation"),
-                    generation=TaskGeneration(StoredSampleSources(self.record_storage), stage_environ),
-                    slots=GENERATION_SLOTS,
-                )
-            )
+        assembled = assemble_service_workers(
+            self.workers,
+            services=self.services,
+            coordination=coordination,
+            queue=self.queue,
+            live=self.live,
+            registry=self.registry,
+            access=self.access,
+            backend_factory=backend_factory,
+            record_storage=self.record_storage,
+            record_retention_lock=self.record_retention_lock,
+            local_workers=self.local_workers,
+            local_artifact_dir=local_artifact_dir,
+            control_lease=control_lease,
+            work_retention_seconds=work_retention_seconds,
+            training_manager=training_manager,
+            data_store=data_store,
+            recipes=recipes,
+            command_target=self,
+            store_changes=self,
+            control_instance=self,
+            item_sync=self,
+            managed_training=self,
+        )
+        #: The writer of serving requests, when this process runs control.
+        self.publisher: ServedModelsPublisher | None = assembled.publisher
+        self.command_worker: RecipeCommandWorker | None = assembled.command_worker
+        #: The sweep of ended work and deleted scenarios, when this process runs control.
+        self.sweeper: EndedWorkSweeper | None = assembled.sweeper
+        self.sample_workers = assembled.sample_workers
         #: What each scenario serves, and the changes to it.
         self.serving = ScenarioServing(self.registry, coordination, self.publisher, self)
         self.training_status = TrainingStatus(self.live, self.registry, self.errors)
