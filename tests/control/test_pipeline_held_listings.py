@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-from reef.control.recipe.interface import StartJob
+from reef.control.recipe.classic import ClassicRecipe
+from reef.control.recipe.interface import JobSlotFree, SampleSummary, StartJob
 from reef.control.trainers.pipeline import PipelineQueries, TrainingPipeline
 from reef.protocol.samples import TrajectorySample
 from reef.storage.scenario.samples import ListedSample
@@ -389,3 +390,46 @@ def test_build_job_data_rejects_deleted_cached_sample_without_reserving() -> Non
     assert pipeline.pending is None
     assert pipeline.reserved_sample_ids == ()
     assert pipeline.queries.planned_samples is None
+
+
+@pytest.mark.unit
+def test_classic_recipe_does_not_drain_stage_when_job_sample_read_fails() -> None:
+    drained: list[str] = []
+
+    def fail_take(name: str) -> Any:
+        def record() -> tuple[Any, ...]:
+            drained.append(name)
+            return ()
+
+        return record
+
+    recipe = ClassicRecipe.__new__(ClassicRecipe)
+    recipe.context = SimpleNamespace(training_mode="auto", job_parameters=frozenset(), scenario="s")  # type: ignore[assignment]
+    recipe.jobs = SimpleNamespace(  # type: ignore[assignment]
+        supported_sample_kinds=frozenset({"trajectory"}),
+        accepts_trajectories=True,
+        accepts_imported_tasks=False,
+        reads_evaluation_tasks=False,
+        buffer_size=None,
+        take_metrics=tuple,
+    )
+    recipe.stage = SimpleNamespace(  # type: ignore[assignment]
+        take_ready_units=fail_take("ready_units"),
+        made_samples=fail_take("made_samples"),
+        releasable_record_ids=lambda: frozenset(),
+        requests=SimpleNamespace(take_sent=fail_take("sent")),
+    )
+    recipe.skipped = set()
+    summary = SampleSummary("s1", "trajectory", "g1", "recipe", "train")
+
+    def fail_samples(sample_ids: tuple[str, ...]) -> tuple[Any, ...]:
+        raise ConnectionError("sample store unavailable")
+
+    control = SimpleNamespace(
+        untrained_samples=lambda limit, after=None: (summary,) if after is None else (),
+        samples=fail_samples,
+    )
+
+    with pytest.raises(ConnectionError, match="sample store unavailable"):
+        recipe.handle(JobSlotFree("s:data:1", 1), control)  # type: ignore[arg-type]
+    assert drained == []
