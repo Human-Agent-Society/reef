@@ -325,3 +325,21 @@ def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> No
     assert publisher.desired("math") is None
     assert publisher.run_once(now=1.0)
     assert store.served_models.current_request("math").id == published.id
+
+
+@pytest.mark.unit
+def test_a_stopped_publisher_released_its_lease_and_does_not_start_again() -> None:
+    store = coordination()
+    lease = store.control_lease.acquire("control-1", now=99.0)
+    publisher = ServedModelsPublisher(
+        Registry(Runtime()),
+        store,
+        Instance(),
+        lease,
+        instance_id="control-1",
+        stop_delay_seconds=CACHE_SECONDS + 10,
+    )
+    publisher.stop()
+    assert not publisher.held
+    with pytest.raises(RuntimeError, match="released the control lease"):
+        publisher.start()

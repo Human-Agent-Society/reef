@@ -152,7 +152,9 @@ class IntervalWorker(ServiceWorker):
         """Start the thread, or do nothing when it runs."""
         if self.thread is not None:
             return
+        # A wake that the last stop left must not shorten the new thread's first wait.
         self.stopped.clear()
+        self.woken.clear()
         self.thread = threading.Thread(target=self.run, name=self.thread_name, daemon=True)
         self.thread.start()
 

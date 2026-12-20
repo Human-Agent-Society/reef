@@ -124,6 +124,13 @@ class ServedModelsPublisher(IntervalWorker):
         self.held = True
         self.lock = threading.Lock()
 
+    def start(self) -> None:
+        """Start the thread. Raise ``RuntimeError`` after ``stop``, which released the control lease: a new lease
+        needs a new publisher."""
+        if not self.held:
+            raise RuntimeError("the publisher released the control lease, so it does not start again")
+        super().start()
+
     def stop(self) -> None:
         """End the thread, then release the control lease that this instance holds."""
         super().stop()
