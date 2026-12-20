@@ -15,13 +15,20 @@ from pathlib import Path
 
 from reef.core.errors import ReefError
 from reef.core.values import JsonValue
-from reef.core.work.evaluation import EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND, EvaluationRollout, TaskTemplateResult
+from reef.core.work.evaluation import (
+    EVALUATIONS_QUEUE,
+    TASK_TEMPLATE_KIND,
+    EvaluationRollout,
+    TaskTemplateResult,
+    rollout_of,
+)
+from reef.core.work.images import PreparedImage, prepared_images_from_json
+from reef.core.work.queue import WorkItem
 from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
-from reef.evaluation.service.worker import rollout_of, run_while_held
-from reef.execution.sandbox.prepared_images import PreparedImage, prepared_images_from_json
+from reef.evaluation.service.worker import run_while_held
 from reef.execution.workers import ItemFailedError, QueueWorker
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
+from reef.storage.coordination.work_queue import WorkQueue
 
 logger = logging.getLogger(__name__)
 
