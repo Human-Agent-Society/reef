@@ -14,7 +14,7 @@ from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from ipaddress import ip_address
-from typing import ClassVar
+from typing import ClassVar, Literal
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -158,6 +158,23 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
 
     def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
         return self.reads.read_items(queue, item_ids, payload=payload)
+
+    def read_pages(
+        self,
+        queue: str,
+        action: Literal["search", "changes"],
+        filters: Mapping[str, object],
+        *,
+        after_sequence: int = 0,
+        limit: int | None = None,
+    ) -> tuple[WorkItem, ...]:
+        return self.reads.read_pages(
+            queue,
+            action,
+            filters,
+            after_sequence=after_sequence,
+            limit=limit,
+        )
 
     def read_changes(self, queue: str, after_sequence: int, *, limit: int = 1000) -> tuple[WorkItem, ...]:
         return self.reads.read_changes(queue, after_sequence, limit=limit)
