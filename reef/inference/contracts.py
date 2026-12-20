@@ -724,7 +724,7 @@ class InferenceRuntime(ABC):
     def __init__(self, *, base_url: str, inference_timeout_s: float = 300.0) -> None:
         if not base_url:
             raise ValueError("base_url must be non-empty")
-        if inference_timeout_s <= 0:
+        if not inference_timeout_s > 0:
             raise ValueError("inference_timeout_s must be positive")
         self._base_url = base_url.rstrip("/")
         self.inference_timeout_s = inference_timeout_s
