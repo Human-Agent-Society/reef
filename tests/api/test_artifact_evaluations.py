@@ -32,12 +32,8 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import (
-    ArtifactEvaluations,
-    NewArtifact,
-    NewArtifacts,
-    RetrySelectionConflictError,
-)
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations, RetrySelectionConflictError
+from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
 from reef.control.operations.data import DataAccess
 from reef.control.operations.evaluation_reads import CALLS_SETTLE_SECONDS, EvaluationReads
 from reef.control.operations.evaluation_results import (

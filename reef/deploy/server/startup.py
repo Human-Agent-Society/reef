@@ -27,8 +27,9 @@ from reef.config.settings import RecipeSettings, ServiceSettings
 from reef.config.training import training_deployment_for, training_recipe_config
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations, NewArtifacts
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.operations.automatic_evaluations import NewArtifacts
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.harness_imports import HarnessSyncWorker
