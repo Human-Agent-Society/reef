@@ -283,6 +283,7 @@ class SSERelay:
     the held-back terminal frame, once it arrived. ``captured_stream`` requires consuming and checking bytes
     after that frame; an opaque proxy instead ends at the first terminal frame, regardless of chunk boundaries.
     ``error`` is None until a decoded frame reports failure, then retains the first failure description.
+    ``stream_error`` is None until a decoded frame reports a non-abort failure, then retains the first description.
 
     Purpose: the replica writes the record's receipt frames before the terminal event.
     """
@@ -296,6 +297,7 @@ class SSERelay:
         self.chat_identity: dict[str, Any] = {}
         self.terminal: bytes | None = None
         self.error: str | None = None
+        self.stream_error: str | None = None
 
     async def feed(self, chunk: bytes) -> bool:
         """Write the frames that ``chunk`` completes; return whether the terminal event arrived."""
@@ -321,7 +323,11 @@ class SSERelay:
                 ):
                     continue
                 raise ValueError("the engine sent data after its terminal event")
-            self.error = self.error or sse_failure(frame)
+            failure = sse_failure(frame)
+            if failure is not None:
+                self.error = self.error or failure
+                if failure != INFERENCE_ABORT_ERROR:
+                    self.stream_error = self.stream_error or failure
             if self.for_codex:
                 frame = frame_for_codex(frame)
             if is_terminal_sse_event(self.path, frame):

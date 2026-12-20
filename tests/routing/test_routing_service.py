@@ -856,11 +856,22 @@ def test_a_routed_stream_whose_headers_name_another_scenario_never_reaches_the_p
 
 
 @pytest.mark.unit
-def test_routed_stream_records_error_frame_without_terminal_or_receipt(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "provider_body",
+    [
+        b'event: error\ndata: {"error": "boom"}\n\ndata: [DONE]\n\n',
+        (
+            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"abort"}]}\n\n'
+            b'event: error\ndata: {"error": "boom"}\n\n'
+            b"data: [DONE]\n\n"
+        ),
+    ],
+    ids=["error_frame", "abort_then_error_frame"],
+)
+def test_routed_stream_records_error_frame_without_terminal_or_receipt(tmp_path: Path, provider_body: bytes) -> None:
     async def run() -> None:
         async def upstream(request: web.Request) -> web.Response:
-            body = b'event: error\ndata: {"error": "boom"}\n\ndata: [DONE]\n\n'
-            return web.Response(body=body, content_type="text/event-stream")
+            return web.Response(body=provider_body, content_type="text/event-stream")
 
         async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
             adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
