@@ -658,7 +658,7 @@ def test_the_training_section_names_a_training_manager_plugin() -> None:
 
 
 def test_the_evaluation_section_names_a_trial_observer_plugin() -> None:
-    observer = "tests.evaluation.test_rollout_worker:ReadingObserver"
+    observer = "tests.support.rollout_worker:ReadingObserver"
     resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"trial_observer": observer}})
     assert service_config_from_mapping(resolved).evaluation_trial_observer == observer
 
