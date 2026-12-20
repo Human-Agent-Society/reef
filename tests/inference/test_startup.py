@@ -46,7 +46,8 @@ from reef.core.work.inference import (
     SERVING_QUEUE,
     STOP_SERVING_KIND,
 )
-from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
+from reef.inference.api.app import build_inference_app
+from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER
 from reef.inference.contracts import (
     FixedEngineClients,
     InferenceHandler,

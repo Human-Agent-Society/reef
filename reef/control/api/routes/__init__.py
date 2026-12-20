@@ -26,7 +26,8 @@ from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.harness_imports import DirectImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
-from reef.inference.api.service import InferenceReplica, add_inference_routes
+from reef.inference.api.app import add_inference_routes
+from reef.inference.api.service import InferenceReplica
 
 
 def register_routes(

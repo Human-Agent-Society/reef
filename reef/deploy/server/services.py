@@ -57,9 +57,9 @@ from reef.deploy.server.startup_recipes import (
     harness_components,
 )
 from reef.execution.workers import SERVICE_NAMES, ServiceWorkers
+from reef.inference.api.app import add_inference_routes, deployment_replica
 from reef.inference.api.routed import ReplicaRecords, add_replica_routing
 from reef.inference.api.served_models import ServedModelsCache
-from reef.inference.api.service import add_inference_routes, deployment_replica
 from reef.observability import build_record_observer
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.store import DataStore

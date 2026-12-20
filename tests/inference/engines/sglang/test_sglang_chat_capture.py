@@ -17,7 +17,7 @@ from reef.artifact import Artifact
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.harness.capture import call_answered
-from reef.inference.api.service import build_inference_app
+from reef.inference.api.app import build_inference_app
 from reef.inference.api.streaming import stream_record
 from reef.inference.chat_streaming import (
     ChatStreamRelay,

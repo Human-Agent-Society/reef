@@ -17,13 +17,8 @@ from reef.core.records_types import RequestType
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE, WITHDRAWAL
-from reef.inference.api.service import (
-    ARTIFACT_HEADER,
-    ATTEMPT_HEADER,
-    BINDING_HEADER,
-    RECORD_HEADER,
-    build_inference_app,
-)
+from reef.inference.api.app import build_inference_app
+from reef.inference.api.service import ARTIFACT_HEADER, ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
 from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler
@@ -983,7 +978,7 @@ def test_bound_request_keeps_its_target_during_activation(tmp_path: Path) -> Non
 
 @pytest.mark.unit
 def test_a_deployment_replica_waits_the_runtimes_timeout_and_its_proxies_send_the_upstream_key(tmp_path):
-    from reef.inference.api.service import deployment_replica
+    from reef.inference.api.app import deployment_replica
     from reef.inference.engine_clients import DeploymentEngineClients
     from reef.inference.null import NullInferenceRuntime
 
