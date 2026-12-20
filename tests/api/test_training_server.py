@@ -23,7 +23,8 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 from reef import deploy
 from reef.artifact import Artifact, GitLFSArtifactBackend, InMemoryRepositoryBackend, RepositoryBackendContext
 from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping
-from reef.config.settings import RecipeSettings, ServiceSettings
+from reef.config.recipe_settings import RecipeSettings
+from reef.config.settings import ServiceSettings
 from reef.config.training import training_recipe_config
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher

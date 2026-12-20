@@ -17,7 +17,8 @@ from reef.config.parsing import (
     recipe_settings_from_mapping,
     service_config_from_mapping,
 )
-from reef.config.settings import ServiceSettings, recipe_config_arguments, service_config_arguments
+from reef.config.recipe_settings import recipe_config_arguments
+from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.deploy import inference, load_service_settings, orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
 

@@ -14,7 +14,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.config.loading import config_value, interpolate_config, interpolate_config_values
-from reef.config.settings import recipe_config_arguments, recipe_owned_config, service_config_arguments
+from reef.config.recipe_settings import recipe_config_arguments
+from reef.config.settings import recipe_owned_config, service_config_arguments
 from reef.config.training import training_recipe_config
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe

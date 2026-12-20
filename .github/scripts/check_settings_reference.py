@@ -29,7 +29,8 @@ import reef
 from reef.artifact.git_lfs import GitLFSSettings
 from reef.artifact.sources import S3ReaderSettings
 from reef.config.layout import deployment_config_arguments, public_name, translate_layout
-from reef.config.settings import recipe_config_arguments, service_config_arguments
+from reef.config.recipe_settings import recipe_config_arguments
+from reef.config.settings import service_config_arguments
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.deploy.generator import GeneratorSettings
 from reef.evaluation.harness.settings import EvaluationSettings
@@ -332,7 +333,7 @@ DERIVED_DEFAULTS = {"inference.retry-timeout-s": "``inference.timeout-s``"}
 #: Settings classes that the page does not list, each with the reason.
 EXCLUDED = {
     "reef.config.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
-    "reef.config.settings.RecipeSettings": "its fields are the top-level keys of the recipe file, by public paths",
+    "reef.config.recipe_settings.RecipeSettings": "its fields are the top-level keys of the recipe file, by public paths",
     "reef.config.layout.DeploymentSettings": "its fields are top-level keys of the reef section",
     "reef.control.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
     "reef.samples.assembly.SampleAssemblySettings": "the base of DistillSamplesSettings",
