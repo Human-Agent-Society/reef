@@ -25,7 +25,7 @@ from reef.inference.remote.config import (
 )
 from reef.inference.remote.engine_group import EngineGroup
 from reef.inference.remote.pins import generation_stopped
-from reef.inference.remote.server_weights import RemoteInferenceWeightsMixin
+from reef.inference.remote.server_weights import RemoteInferenceControlHost, RemoteInferenceWeights
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ MAX_REQUEST_BYTES = 64 * 1024 * 1024
 CONTROL_WAIT_S = 30.0
 
 
-class RemoteInferenceServer(RemoteInferenceWeightsMixin):
+class RemoteInferenceServer(RemoteInferenceControlHost):
     """Serve this host's engine groups to one Reef control plane over HTTP.
 
     Values: ``control_token`` and ``inference_token`` are different non-empty
@@ -67,7 +67,8 @@ class RemoteInferenceServer(RemoteInferenceWeightsMixin):
     full weights, the directory that its ``path`` query names, in place.
     ``instance_id`` names this process: ``PUT engines``, a group's ``GET health`` and the component's
     ``GET groups`` report it, so the control plane sees a restarted component, which runs no
-    engines. ``GET health`` reports whether the group's engines run and never waits behind
+    engines. ``weights`` holds the version, receiver operation, weight-load, and adapter-unload handlers.
+    ``GET health`` reports whether the group's engines run and never waits behind
     a control call: it observes their failures through ``InferenceService.poll``. The component's ``GET groups``
     reports each group's GPUs and whether its engines run, and the GPUs that are free.
     Uploaded full weight files are removed after the load, and an adapter's files when it is unloaded or
@@ -101,6 +102,7 @@ class RemoteInferenceServer(RemoteInferenceWeightsMixin):
         self.pinned_session: ClientSession | None = None
         self.instance_id = uuid4().hex
         self.owner_sequence = 0
+        self.weights = RemoteInferenceWeights(self)
 
     def free_gpus(self, group: EngineGroup) -> int | None:
         """The GPUs that the groups other than ``group`` leave free, or None when ``num_gpus`` is None."""
@@ -198,10 +200,10 @@ class RemoteInferenceServer(RemoteInferenceWeightsMixin):
             remote.STOP: self.stop_engines,
             remote.HEALTH: self.health,
             remote.LOAD_IDS: self.runtime_load_ids,
-            remote.INITIALIZE: self.initialize_version,
-            remote.RECEIVER: self.receiver_operation,
-            remote.WEIGHTS: self.load_weights,
-            remote.UNLOAD: self.unload_adapter,
+            remote.INITIALIZE: self.weights.initialize_version,
+            remote.RECEIVER: self.weights.receiver_operation,
+            remote.WEIGHTS: self.weights.load_weights,
+            remote.UNLOAD: self.weights.unload_adapter,
         }
         for operation, endpoint in remote.GROUP_ROUTES.items():
             app.router.add_route(endpoint.method, endpoint.path, handlers[operation])

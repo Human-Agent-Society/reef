@@ -8,8 +8,9 @@ from __future__ import annotations
 import asyncio
 import shutil
 import tarfile
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
+from contextlib import AbstractAsyncContextManager, suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -30,27 +31,38 @@ def unpack_archive(archive: Path, directory: Path) -> None:
         tar.extractall(directory, filter="data")
 
 
-class _RemoteInferenceWeightsBase:
-    """Typed attributes and hooks that ``RemoteInferenceServer`` provides to ``RemoteInferenceWeightsMixin``."""
+class RemoteInferenceControlHost(ABC):
+    """Control operations and paths that ``RemoteInferenceWeights`` uses on its server.
+
+    Values: ``control_token`` authenticates control requests. ``shared_filesystem`` is True when full-weight loads
+    may name a host directory path. ``work_dir`` holds uploaded weight files until they are removed.
+
+    Purpose: decouple ``RemoteInferenceWeights`` from ``RemoteInferenceServer`` without mixin inheritance.
+    """
 
     control_token: str
     shared_filesystem: bool
     work_dir: Path
 
+    @abstractmethod
     def authorize(self, request: web.Request, token: str) -> None:
-        raise NotImplementedError
+        """Raise ``HTTPUnauthorized`` when ``request`` does not carry ``token``."""
 
+    @abstractmethod
     def control_group(self, request: web.Request) -> EngineGroup:
-        raise NotImplementedError
+        """Return the engine group named by an authorized control ``request``."""
 
+    @abstractmethod
     def check_owner(self, request: web.Request, group: EngineGroup | None, *, required: bool = False) -> None:
-        raise NotImplementedError
+        """Fence delayed calls against the serving-owner sequence."""
 
+    @abstractmethod
     async def control_call[
         **P, T
     ](self, group: EngineGroup, function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-        raise NotImplementedError
+        """Run a mutating blocking control call inside ``group``'s lock."""
 
+    @abstractmethod
     async def _control_call[
         T
     ](
@@ -62,32 +74,40 @@ class _RemoteInferenceWeightsBase:
         *,
         mutates: bool,
     ) -> T:
-        raise NotImplementedError
+        """Run a blocking control call in a worker thread, quarantining on cancel only when ``mutates`` is True."""
 
-    @asynccontextmanager
-    async def control_lock(self, request: web.Request, group: EngineGroup) -> AsyncIterator[None]:
-        raise NotImplementedError
-        yield  # pragma: no cover
+    @abstractmethod
+    def control_lock(self, request: web.Request, group: EngineGroup) -> AbstractAsyncContextManager[None]:
+        """Acquire exclusive control ownership of ``group`` for ``request``."""
 
 
-class RemoteInferenceWeightsMixin(_RemoteInferenceWeightsBase):
-    """Version, receiver operation, weight-load, and adapter-unload HTTP handlers."""
+class RemoteInferenceWeights:
+    """Version, receiver operation, weight-load, and adapter-unload HTTP handlers for ``RemoteInferenceServer``.
+
+    Values: ``host`` is the ``RemoteInferenceControlHost`` that owns authentication, locking, owner fencing, and
+    the upload directory.
+
+    Purpose: ``RemoteInferenceServer.weights``.
+    """
+
+    def __init__(self, host: RemoteInferenceControlHost) -> None:
+        self.host = host
 
     async def initialize_version(self, request: web.Request) -> web.StreamResponse:
-        self.authorize(request, self.control_token)
-        group = self.control_group(request)
-        self.check_owner(request, group)
+        self.host.authorize(request, self.host.control_token)
+        group = self.host.control_group(request)
+        self.host.check_owner(request, group)
         body = await request.json()
         try:
             runtime_load_id = remote.version_id(body)
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
-        async with self.control_lock(request, group):
+        async with self.host.control_lock(request, group):
             if group.pins.enabled and group.pins.loaded:
                 raise web.HTTPConflict(text="a loaded binding cannot be relabelled")
             try:
-                await self.control_call(group, group.running_backend().initialize_version, runtime_load_id)
-                self.check_owner(request, group)
+                await self.host.control_call(group, group.running_backend().initialize_version, runtime_load_id)
+                self.host.check_owner(request, group)
                 if group.pins.enabled and group.pins.layout == "adapter":
                     group.pins.base_load_id = runtime_load_id
             except BaseException:
@@ -98,12 +118,12 @@ class RemoteInferenceWeightsMixin(_RemoteInferenceWeightsBase):
 
     async def receiver_operation(self, request: web.Request) -> web.StreamResponse:
         """Pause, resume, recover or abort the group's engines, as the route names."""
-        self.authorize(request, self.control_token)
-        group = self.control_group(request)
-        self.check_owner(request, group)
+        self.host.authorize(request, self.host.control_token)
+        group = self.host.control_group(request)
+        self.host.check_owner(request, group)
         operation = request.match_info["operation"]
         pins = group.pins
-        async with self.control_lock(request, group):
+        async with self.host.control_lock(request, group):
             backend = group.running_backend()
             resume = pins.enabled and pins.accepting
             mutated = False
@@ -121,17 +141,19 @@ class RemoteInferenceWeightsMixin(_RemoteInferenceWeightsBase):
                             text="replace the engine stack to restore an uncertain binding"
                         )
                     if operation == "resume" and pins.layout == "full":
-                        versions = await self._control_call(group, backend.runtime_load_ids, (), {}, mutates=False)
+                        versions = await self.host._control_call(
+                            group, backend.runtime_load_ids, (), {}, mutates=False
+                        )
                         if pins.full_load_id is None or set(versions) != {pins.full_load_id}:
                             raise web.HTTPServiceUnavailable(text="no verified full-weight binding to resume")
-                self.check_owner(request, group)
+                self.host.check_owner(request, group)
                 mutated = True
                 if pins.enabled and operation == "pause" and pins.uncertain:
                     # Recovery replaces the whole stack; pausing a dead engine again would prevent reaching it.
                     result = None
                 elif pins.enabled and operation == "abort":
                     try:
-                        await self.control_call(group, group.stop_stack)
+                        await self.host.control_call(group, group.stop_stack)
                     finally:
                         group.settle_reserved_gpus()
                     result = None
@@ -142,13 +164,13 @@ class RemoteInferenceWeightsMixin(_RemoteInferenceWeightsBase):
                         "recover": backend.recover,
                         "abort": backend.abort,
                     }
-                    result = await self.control_call(group, operations[operation])
-                self.check_owner(request, group)
+                    result = await self.host.control_call(group, operations[operation])
+                self.host.check_owner(request, group)
                 if pins.enabled:
                     if operation == "abort" or (operation == "recover" and result):
                         pins.reset()
                     if operation == "recover":
-                        group.inference_url = (await self.control_call(group, backend.inference_url)).rstrip("/")
+                        group.inference_url = (await self.host.control_call(group, backend.inference_url)).rstrip("/")
                     if operation == "resume":
                         pins.accepting = True
             except BaseException:
@@ -163,9 +185,9 @@ class RemoteInferenceWeightsMixin(_RemoteInferenceWeightsBase):
         return web.json_response({"ok": True})
 
     async def load_weights(self, request: web.Request) -> web.StreamResponse:
-        self.authorize(request, self.control_token)
-        group = self.control_group(request)
-        self.check_owner(request, group)
+        self.host.authorize(request, self.host.control_token)
+        group = self.host.control_group(request)
+        self.host.check_owner(request, group)
         try:
             layout, adapter_name, runtime_load_id, path = remote.weight_fields(request.query)
         except ValueError as exc:
@@ -173,13 +195,13 @@ class RemoteInferenceWeightsMixin(_RemoteInferenceWeightsBase):
         # Only an uploaded directory is this component's own, to remove after the load.
         uploaded = path is None
         if path is not None:
-            if not self.shared_filesystem:
+            if not self.host.shared_filesystem:
                 raise web.HTTPBadRequest(text="this component reads no paths: start it with --shared-filesystem")
             directory = Path(path)
             if layout != "full" or not directory.is_absolute() or not directory.is_dir():
                 raise web.HTTPBadRequest(text="a path names the absolute directory of full weights on this host")
         else:
-            directory = self.work_dir / uuid4().hex
+            directory = self.host.work_dir / uuid4().hex
             archive = directory.with_suffix(".tar")
             try:
                 with archive.open("wb") as stream:
@@ -234,7 +256,7 @@ class RemoteInferenceWeightsMixin(_RemoteInferenceWeightsBase):
                 shutil.rmtree(previous, ignore_errors=True)
 
         try:
-            async with self.control_lock(request, group):
+            async with self.host.control_lock(request, group):
                 backend = group.running_backend()
                 pins = group.pins
                 if pins.enabled:
@@ -255,11 +277,11 @@ class RemoteInferenceWeightsMixin(_RemoteInferenceWeightsBase):
                     backend_loaded = True
 
                 try:
-                    await self.control_call(group, run_load)
-                    self.check_owner(request, group)
+                    await self.host.control_call(group, run_load)
+                    self.host.check_owner(request, group)
                     if pins.enabled:
-                        versions = await self.control_call(group, backend.runtime_load_ids)
-                        self.check_owner(request, group)
+                        versions = await self.host.control_call(group, backend.runtime_load_ids)
+                        self.host.check_owner(request, group)
                         if set(versions) != {runtime_load_id}:
                             raise RuntimeError("the engines did not acknowledge the loaded revision")
                         pins.loaded = True
@@ -283,12 +305,12 @@ class RemoteInferenceWeightsMixin(_RemoteInferenceWeightsBase):
         return web.json_response({"ok": True})
 
     async def unload_adapter(self, request: web.Request) -> web.StreamResponse:
-        self.authorize(request, self.control_token)
-        group = self.control_group(request)
-        self.check_owner(request, group)
+        self.host.authorize(request, self.host.control_token)
+        group = self.host.control_group(request)
+        self.host.check_owner(request, group)
         name = request.match_info["name"]
         pins = group.pins
-        async with self.control_lock(request, group):
+        async with self.host.control_lock(request, group):
             backend = group.running_backend()
             resume = pins.enabled and pins.accepting
             mutated = False
@@ -302,19 +324,19 @@ class RemoteInferenceWeightsMixin(_RemoteInferenceWeightsBase):
             try:
                 if pins.enabled:
                     await pins.drain()
-                    self.check_owner(request, group)
+                    self.host.check_owner(request, group)
                     if pins.uncertain:
                         raise web.HTTPServiceUnavailable(text="recover uncertain engines before unloading adapters")
                     pins.adapters.discard(name)
                     mutated = True
-                    await self.control_call(group, backend.pause)
-                self.check_owner(request, group)
+                    await self.host.control_call(group, backend.pause)
+                self.host.check_owner(request, group)
                 mutated = True
-                await self.control_call(group, run_unload)
-                self.check_owner(request, group)
+                await self.host.control_call(group, run_unload)
+                self.host.check_owner(request, group)
                 if resume:
-                    await self.control_call(group, backend.resume)
-                    self.check_owner(request, group)
+                    await self.host.control_call(group, backend.resume)
+                    self.host.check_owner(request, group)
                     pins.accepting = True
             except BaseException:
                 if pins.enabled:
@@ -329,3 +351,6 @@ class RemoteInferenceWeightsMixin(_RemoteInferenceWeightsBase):
                     if directory is not None:
                         shutil.rmtree(directory, ignore_errors=True)
         return web.json_response({"ok": True})
+
+
+__all__ = ["UPLOAD_CHUNK_BYTES", "RemoteInferenceControlHost", "RemoteInferenceWeights", "unpack_archive"]
