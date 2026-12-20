@@ -291,6 +291,11 @@ class Dispatcher(
         self.local_workers = LocalTrainingWorkers(
             self.registry, self.errors, held=hold_local_cycles, automatic_jobs=training_manager is None
         )
+        #: The writer of serving requests, when this process runs control.
+        self.publisher: ServedModelsPublisher | None = None
+        self.command_worker: RecipeCommandWorker | None = None
+        #: The sweep of ended work and deleted scenarios, when this process runs control.
+        self.sweeper: EndedWorkSweeper | None = None
         #: Set when another control instance took the lease (``control_lease_lost``).
         self.lease_lost = Event()
         assembled = assemble_service_workers(
@@ -317,12 +322,13 @@ class Dispatcher(
             item_sync=self,
             managed_training=self,
         )
-        #: The writer of serving requests, when this process runs control.
-        self.publisher: ServedModelsPublisher | None = assembled.publisher
-        self.command_worker: RecipeCommandWorker | None = assembled.command_worker
-        #: The sweep of ended work and deleted scenarios, when this process runs control.
-        self.sweeper: EndedWorkSweeper | None = assembled.sweeper
+        self.publisher = assembled.publisher
+        self.command_worker = assembled.command_worker
+        self.sweeper = assembled.sweeper
         self.sample_workers = assembled.sample_workers
+        # Close the window where lease loss fires after command_worker is built but before self.command_worker is set.
+        if self.lease_lost.is_set() and self.command_worker is not None:
+            self.command_worker.begin_stop()
         #: What each scenario serves, and the changes to it.
         self.serving = ScenarioServing(self.registry, coordination, self.publisher, self)
         self.training_status = TrainingStatus(self.live, self.registry, self.errors)
@@ -350,7 +356,11 @@ class Dispatcher(
                 daemon=True,
             )
             self.background_threads.idle_unload_thread.start()
-        self.workers.start()
+        # QueueWorker.start() clears stopped; do not start workers after losing the control lease.
+        if not self.lease_lost.is_set():
+            self.workers.start()
+        if self.lease_lost.is_set() and self.command_worker is not None:
+            self.command_worker.begin_stop()
 
     # -- Scenario API (delegates to registry) ----------------------------
 

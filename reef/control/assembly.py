@@ -44,12 +44,41 @@ GENERATION_SLOTS = 8
 
 @dataclass(frozen=True)
 class AssembledWorkers:
-    """The worker handles that ``Dispatcher`` keeps after service-worker assembly."""
+    """The worker handles that ``Dispatcher`` keeps after service-worker assembly.
+
+    Values:
+    - ``publisher``: ``ServedModelsPublisher | None``. Non-``None`` iff ``services.runs_control`` is true.
+    - ``command_worker``: ``RecipeCommandWorker | None``. Non-``None`` iff ``services.runs_control`` is true.
+    - ``sweeper``: ``EndedWorkSweeper | None``. Non-``None`` iff ``services.runs_control`` is true.
+    - ``sample_workers``: ``HostedSampleWorkers | None``. Non-``None`` iff ``services.runs_samples`` is true and
+      ``live.recipe_host`` is a ``ProcessHost``.
+
+    Invariant: ``publisher``, ``command_worker``, and ``sweeper`` are either all ``None`` (non-control process) or
+    all non-``None`` (control process).
+
+    Purpose: ``assemble_service_workers`` constructs this value and ``Dispatcher.__init__`` stores its fields for
+    serving publication, recipe command shutdown, retention sweeping, and hosted sample-worker cleanup.
+    """
 
     publisher: ServedModelsPublisher | None = None
     command_worker: RecipeCommandWorker | None = None
     sweeper: EndedWorkSweeper | None = None
     sample_workers: HostedSampleWorkers | None = None
+
+    def __post_init__(self) -> None:
+        if self.publisher is not None and not isinstance(self.publisher, ServedModelsPublisher):
+            raise TypeError("publisher must be a ServedModelsPublisher or None")
+        if self.command_worker is not None and not isinstance(self.command_worker, RecipeCommandWorker):
+            raise TypeError("command_worker must be a RecipeCommandWorker or None")
+        if self.sweeper is not None and not isinstance(self.sweeper, EndedWorkSweeper):
+            raise TypeError("sweeper must be an EndedWorkSweeper or None")
+        if self.sample_workers is not None and not isinstance(self.sample_workers, HostedSampleWorkers):
+            raise TypeError("sample_workers must be a HostedSampleWorkers or None")
+        control_handles = (self.publisher, self.command_worker, self.sweeper)
+        if any(handle is not None for handle in control_handles) and not all(
+            handle is not None for handle in control_handles
+        ):
+            raise ValueError("publisher, command_worker, and sweeper must all be set or all be None")
 
 
 def assemble_training_workers(
