@@ -49,6 +49,7 @@ from reef.control.trainers import builder as trainer_builder
 from reef.core.plugins import PluginReference
 from reef.core.reports import ScoredRolloutReport, TeacherContextReport
 from reef.core.snapshot import RootSource
+from reef.core.training_jobs import SavedCheckpoint
 from reef.deploy.server.startup_recipes import with_harness_components
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness import EvaluationSettings
@@ -61,11 +62,12 @@ from reef.inference.http import resolve_proxy_runtime
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
 from reef.samples.context import PipelineContext
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
-from reef.train.component import SavedCheckpoint, ScenarioRoot, TrainingJob
+from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 
 
@@ -101,7 +103,7 @@ CONFIG_FILE = "config.json"
 #: The default start of the weights component: the settings file with request defaults.
 CONFIG_START = DefaultStart(files={CONFIG_FILE: json.dumps({"request_defaults": {"temperature": 0.2}})})
 #: The harness component of the deployment: the pi adapter's file tree.
-TREE_SPEC = ComponentSpec(files=HarnessFiles(get_adapter("pi")), kind="harness_plugin")
+TREE_SPEC = ComponentSpec(files=HarnessFiles(get_adapter("pi")), kind="harness")
 
 COMPOSITE = "reef.control.recipe.composite:CompositeRecipe"
 TREE = "tests.control.recipe.test_composite_recipe:_TreeRecipe"

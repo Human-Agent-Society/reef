@@ -8,7 +8,6 @@ a final reply, and none of a call in the middle of a run: a job of ``job_samples
 finished runs.
 
 A trace never goes stale: a recipe that trains no weights judges no sample stale (``Recipe.max_artifact_lag``).
-``TraceSamples`` is the older name of ``ReportSamples`` that recipe files can still name.
 """
 
 from __future__ import annotations
@@ -19,9 +18,8 @@ from typing import Any, Self
 from reef.core.plugins import NoSettings
 from reef.core.trajectory.atif import make_trajectory, prompt_of, reply_of
 from reef.protocol.records import AgentRecord
-from reef.protocol.training.job_data import TrajectorySample
+from reef.protocol.samples import TrajectorySample
 from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportSamples
 from reef.samples.trajectories import TrajectorySamples, TrajectorySet
 
 
@@ -72,7 +70,4 @@ class FinishedRunSamples(InferenceSamples):
         return sample
 
 
-#: The older name of ``ReportSamples``: a recipe file that names ``reef.samples.traces:TraceSamples`` gets it.
-TraceSamples = ReportSamples
-
-__all__ = ["FinishedRunSamples", "InferenceSamples", "TraceSamples"]
+__all__ = ["FinishedRunSamples", "InferenceSamples"]

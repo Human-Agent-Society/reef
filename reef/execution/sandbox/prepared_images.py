@@ -13,13 +13,7 @@ from pathlib import Path
 from typing import Self
 
 from reef.core.values import strict_json_object
-from reef.core.work.images import (
-    IMAGE_REFERENCE,
-    PREPARED_IMAGE_FIELDS,
-    PreparedImage,
-    PreparedImageJson,
-    prepared_images_from_json,
-)
+from reef.core.work.images import PreparedImage, prepared_images_from_json
 
 
 def select_prepared_image(
@@ -101,12 +95,4 @@ class TaskImages:
         return cls(by_task)
 
 
-__all__ = [
-    "IMAGE_REFERENCE",
-    "PREPARED_IMAGE_FIELDS",
-    "PreparedImage",
-    "PreparedImageJson",
-    "TaskImages",
-    "prepared_images_from_json",
-    "select_prepared_image",
-]
+__all__ = ["TaskImages", "select_prepared_image"]

@@ -11,30 +11,25 @@ from tests.support.trainers import give_requests
 from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
-from reef.control.training_requests import (
+from reef.control.training_requests import TrainingRequestQueue
+from reef.core.training_request import TrainingRequest
+from reef.core.work.queue import NewWork
+from reef.core.work.training_requests import (
     REQUEST_CANCELLED_ERROR,
     TRAINING_REQUEST_KIND_CONTRACT,
     TRAINING_REQUESTS_CONTRACT,
     TRAINING_REQUESTS_QUEUE,
     RequestConsumed,
-    TrainingRequestQueue,
     request_failure,
     request_of,
     training_request_kind,
 )
-from reef.core import training_request as requests
-from reef.core.messages import MessageError
-from reef.core.requirements import parse_requires
-from reef.core.training_request import TrainingRequest
-from reef.core.work import training_requests as work_requests
-from reef.core.work.training_requests import request_json
-from reef.protocol.training import requirements
+from reef.protocol.base import MessageError
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
-from reef.storage.coordination.work_queue import NewWork
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs import Jobs
-from reef.train.types import JobData
 
 
 def request(request_id: str, text: str | None = None) -> TrainingRequest:
@@ -108,13 +103,13 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
         assert len(trainer.pipeline.training_requests) == 2
         make_samples(trainer)
         # The commit that submits a job consumes its request; the job's end is the next commit.
-        trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
-        trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
         # The next hand-over finishes the consumed request's item and keeps the other queued.
         give_requests(training_requests, trainer)
         assert training_requests.get("one").final and [request.id for request in training_requests.queued()] == ["two"]
-        trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
-        trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
         give_requests(training_requests, trainer)
         assert [batch.request_id for batch in component.batches] == ["one", "two"] and training_requests.queued() == ()
         assert trainer.pipeline.training_requests == {}
@@ -198,15 +193,3 @@ def test_the_failure_of_a_request_is_its_metadata_and_a_cancel_keeps_the_first_f
     training_requests.file(request("two"))
     training_requests.cancel("two")
     assert training_requests.failures() == {"one": "RuntimeError: poison method", "two": REQUEST_CANCELLED_ERROR}
-
-
-@pytest.mark.unit
-def test_training_request_imports_share_the_protocol_definitions() -> None:
-    assert TrainingRequest is requests.TrainingRequest
-    assert RequestConsumed is work_requests.RequestConsumed
-    assert TRAINING_REQUEST_KIND_CONTRACT is work_requests.TRAINING_REQUEST_KIND_CONTRACT
-    assert TRAINING_REQUESTS_CONTRACT is work_requests.TRAINING_REQUESTS_CONTRACT
-    assert parse_requires is requirements.parse_requires
-    assert request_of is work_requests.request_of
-    assert request_json is work_requests.request_json
-    assert training_request_kind is work_requests.training_request_kind

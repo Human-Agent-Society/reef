@@ -17,17 +17,8 @@ adapter's parts (``reef.harness.adapters.parts``), declared in the ``evolve``
 section of its ``adapter.yaml``.
 """
 
-from reef.harness.adapters.descriptor import RenderError
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.harness.tree.validate import ValidationResult, validate_patch, validate_tree
 
-__all__ = [
-    "HarnessTree",
-    "RenderError",
-    "TreePatch",
-    "ValidationResult",
-    "render_tree",
-    "validate_patch",
-    "validate_tree",
-]
+__all__ = ["HarnessTree", "TreePatch", "ValidationResult", "render_tree", "validate_patch", "validate_tree"]

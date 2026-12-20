@@ -9,15 +9,9 @@ import sqlalchemy
 from sqlalchemy import ColumnElement, case, exists, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 
-from reef.core.values import require_integer
-from reef.storage.coordination.work_queue import (
-    WORK_STATES,
-    WorkItem,
-    check_id_prefix,
-    check_page,
-    check_prefix_state_counts,
-    check_states,
-)
+from reef.core.work.queue import WORK_STATES, WorkItem
+from reef.protocol.base import require_integer
+from reef.storage.coordination.work_queue import check_id_prefix, check_page, check_prefix_state_counts, check_states
 from reef.storage.sql.coordination.work_queue_rows import (
     SQLWorkPart,
     SQLWorkQueueBase,

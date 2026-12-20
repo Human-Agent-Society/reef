@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager
 
 from reef.core.errors import InternalError
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 
 
 class HandoffRecordError(InternalError):

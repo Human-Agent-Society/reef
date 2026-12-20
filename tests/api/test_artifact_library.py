@@ -16,7 +16,6 @@ from tests.support.runtime_stubs import live_objects
 from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
 
 from reef.artifact import InMemoryRepositoryBackend
-from reef.artifact.artifact import SnapshotRef
 from reef.artifact.files import directory_checksum
 from reef.artifact.sources import ArtifactSources
 from reef.control.api.app import create_app
@@ -25,9 +24,10 @@ from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe
+from reef.core.snapshot import SnapshotRef
 from reef.data.worker import DataWorker, copy_scenario_artifacts, data_jobs
+from reef.storage.data.items import StoredItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.data.store import StoredItem
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore

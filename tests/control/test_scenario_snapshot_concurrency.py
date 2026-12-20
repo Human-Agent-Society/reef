@@ -23,15 +23,16 @@ from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import Scenario
 from reef.control.scenario.factory import FixedRecipe
 from reef.core.errors import CommitPendingError
+from reef.core.training_jobs import SavedCheckpoint
 from reef.core.work.training import CHECKS_QUEUE
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
-from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.service.job_queue import JobQueueComponent
-from reef.train.types import JobData
 
 
 class _LocalJobs(StubTrainingComponent):
@@ -189,7 +190,7 @@ def test_snapshot_reads_remain_live_during_local_training(local_scenario) -> Non
     scenario.commit(_prepare(scenario))
     _finish(scenario)
     current_ref = scenario.current_snapshot()
-    expected_rows = scenario.artifact_rows()
+    expected_rows = scenario.artifact_catalog.artifact_rows()
     expected_selection = scenario.artifact_selection()
     _queue_batch(scenario, 2)
     # The cycle that waits is the one that submits the job, so the job's check has its answer first.
@@ -209,7 +210,7 @@ def test_snapshot_reads_remain_live_during_local_training(local_scenario) -> Non
             assert writer_started.wait(2), "writer did not start"
             # A queued writer must wait on the operation lock without first
             # taking the publication lock and starving the read-side callers.
-            catalog = executor.submit(scenario.artifact_rows)
+            catalog = executor.submit(scenario.artifact_catalog.artifact_rows)
             selection = executor.submit(scenario.artifact_selection)
             version = executor.submit(scenario.snapshot_queries.artifact_for_version, current_ref.revision)
             old_version = executor.submit(scenario.snapshot_queries.artifact_for_version, initial_ref.revision)
@@ -264,7 +265,7 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
 
     def read_catalog():
         readers_started[0].set()
-        return scenario.artifact_rows()
+        return scenario.artifact_catalog.artifact_rows()
 
     def read_selection():
         readers_started[1].set()

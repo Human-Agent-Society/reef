@@ -18,14 +18,16 @@ from tests.support.polling import wait_until
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
-from reef.artifact import Artifact, ArtifactConflictError, InMemoryRepositoryBackend, Repository, SnapshotRef
+from reef.artifact import Artifact, ArtifactConflictError, InMemoryRepositoryBackend, Repository
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.factory import FixedRecipe
+from reef.core.snapshot import SnapshotRef
+from reef.core.training_jobs import SavedCheckpoint
 from reef.protocol.records import AgentRecord
 from reef.samples.service import SamplesWorker
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types import TrainingCommit
 
@@ -152,7 +154,7 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
         assert scenario.trainer.state["jobs"] == []
         assert scenario.commit_number == COMMITS_PER_JOB * total
         # Each job published one saved checkpoint; the head is the last one.
-        head = Path(dispatcher.current_artifact("math").materialize().local_path)
+        head = Path(dispatcher.manager.current_artifact("math").materialize().local_path)
         assert (head / "model.txt").read_text() == f"w{total}"
 
 
@@ -179,13 +181,13 @@ def test_async_worker_serializes_slow_trainer_commits(tmp_path, monkeypatch) -> 
         poll_jobs_quickly(dispatcher)
         scenario = dispatcher.get_or_create_scenario("math")
         base_artifact_id = scenario.serving_artifact_id()
-        original_prepare_commit = scenario.trainer.prepare_commit
+        original_prepare_commit = scenario.trainer.jobs.prepare_commit
 
         def slow_prepare_commit(result, correlation_metrics=None):
             time.sleep(0.05)
             return original_prepare_commit(result, correlation_metrics)
 
-        monkeypatch.setattr(scenario.trainer, "prepare_commit", slow_prepare_commit)
+        monkeypatch.setattr(scenario.trainer.jobs, "prepare_commit", slow_prepare_commit)
 
         def worker(seed: int) -> None:
             dispatcher.accept_record(sft_inference(f"i{seed}", base_artifact_id))

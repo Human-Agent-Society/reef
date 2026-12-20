@@ -15,10 +15,9 @@ from typing import Any
 from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
 from reef.core.model_calls import CallSummary
 from reef.core.trajectory.index import declared_parent
-from reef.core.values import require_integer
-from reef.core.work.data import check_owner
+from reef.core.work.data import ITEM_KINDS, ItemKind, check_owner
+from reef.protocol.base import require_integer
 from reef.storage.data.item_kinds import EVALUATION_SESSION, evaluation_call_location
-from reef.storage.data.items import ITEM_KINDS, ItemKind
 from reef.storage.data.sets import HOLD_ITEM_KINDS, SET_KEYS
 from reef.storage.data.task_collections import check_names
 from reef.storage.data.tasks import SPLIT_NAMES

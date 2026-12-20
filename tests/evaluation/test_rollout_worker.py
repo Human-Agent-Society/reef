@@ -30,28 +30,41 @@ from tests.support.provider_streams import STREAMS, folded
 from reef.artifact.artifact import Artifact
 from reef.control.candidates import ScenarioCandidates
 from reef.control.operations.evaluation_progress import rollout_failure_cause
-from reef.core.errors import ReefError, UpstreamLimit
-from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
-from reef.core.messages import MessageError
+from reef.core.errors import UpstreamLimit
+from reef.core.evaluation import EvaluationCall, EvaluationTrajectory, PolicyModel
 from reef.core.model_calls import reply_summary
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
-from reef.core.values import JsonValue
-from reef.core.work import evaluation as evaluation_queues
 from reef.core.work.evaluation import (
+    AGENT_CALLS_METADATA,
+    AGENT_TIMEOUT_ENV,
+    AGENT_TIMEOUT_MULTIPLIER_ENV,
+    CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_CONTRACT,
+    EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
     PREPARED_DIGEST_RESULT,
     PREPARED_IMAGES_RESULT,
+    RETRY_WAIT_METADATA,
+    SANDBOX_REQUEUE_COUNT_METADATA,
+    SANDBOX_STOP_RECORD_METADATA,
     TASK_TEMPLATE_KIND,
+    TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRollout,
     RolloutResult,
     TaskTemplateResult,
     TreeHarnessSpec,
+    agent_calls_kept,
+    agent_timeout_multiplier,
+    agent_timeout_seconds,
     item_position,
     rollout_item_id,
+    rollout_of,
     template_item_id,
 )
 from reef.core.work.inference import SERVE_ARTIFACT_KIND, SERVING_QUEUE
+from reef.core.work.queue import NewWork, WorkItem
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service import calls as service_calls
 from reef.evaluation.service.calls import (
@@ -67,33 +80,15 @@ from reef.evaluation.service.endpoints import (
     CandidateEndpoints,
     LocalCandidateEndpoints,
 )
-from reef.evaluation.service.harnesses import (
-    AGENT_TIMEOUT_ENV,
-    AGENT_TIMEOUT_MULTIPLIER_ENV,
-    TREE_AGENT_TIMEOUT_S,
-    TreeHarness,
-    agent_timeout_multiplier,
-    agent_timeout_seconds,
-)
+from reef.evaluation.service.harnesses import TREE_AGENT_TIMEOUT_S, TreeHarness
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.evaluation.service.worker import (
-    AGENT_CALLS_METADATA,
-    CAPACITY_WAIT_ERROR,
-    EVALUATIONS_CONTRACT,
-    EVALUATIONS_QUEUE,
-    FAILURE_CAUSE_METADATA,
-    RETRY_WAIT_METADATA,
-    SANDBOX_REQUEUE_COUNT_METADATA,
-    SANDBOX_STOP_RECORD_METADATA,
-    TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRolloutWorker,
     MovableAttempt,
-    agent_calls_kept,
     check_finish_timeout,
     failed_attempt,
-    rollout_of,
     run_while_held,
     stop_sandboxes,
 )
@@ -103,7 +98,9 @@ from reef.execution.workers import ItemDeferredError, ItemFailedError, ServiceWo
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.http import HttpInferenceHandler
-from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.protocol.base import JsonValue, MessageError, ReefError
+from reef.protocol.evaluation.scores import FAILED, RolloutScore
+from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.store import memory_coordination
@@ -2288,8 +2285,6 @@ def tree_rollout() -> EvaluationRollout:
 @pytest.mark.unit
 def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_before_them():
     tree = tree_rollout()
-    assert EvaluationRollout is evaluation_queues.EvaluationRollout
-    assert TASK_TEMPLATE_KIND_CONTRACT is evaluation_queues.TASK_TEMPLATE_KIND_CONTRACT
     assert type(tree.tree) is TreeHarnessSpec
     assert TreeHarness.from_spec(tree.tree).to_json() == tree.tree.to_json()
     pinned = replace(tree, task_digest=TASK_DIGEST)

@@ -19,7 +19,7 @@ from typing import Literal
 
 from reef.core.prompts import untrusted_text
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.samples.generator.designer import SKILL_PATTERN
+from reef.protocol.samples.generator import SKILL_PATTERN
 
 MAX_EXPERIENCE_RECORDS = 12
 INSTRUCTION_EXCERPT_CHARS = 1200

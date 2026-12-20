@@ -16,10 +16,10 @@ from dataclasses import dataclass, field
 from typing import Self, cast
 
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.evaluation import LEGACY_SANDBOX_KEY, PolicyModel, RolloutScore
+from reef.core.evaluation import LEGACY_SANDBOX_KEY, PolicyModel
 from reef.core.messages import (
+    EmptyMessage,
     Message,
-    MessageError,
     read_bool,
     read_int,
     read_object,
@@ -39,8 +39,9 @@ from reef.core.work.inference import (
     SERVING_QUEUE,
     ServeArtifactRequest,
 )
-from reef.core.work.queue import EmptyMessage, NewWork, QueueContract, WorkItem, WorkKind
-from reef.protocol.base import JsonValue, require_text
+from reef.core.work.queue import NewWork, QueueContract, WorkItem, WorkKind
+from reef.protocol.base import JsonValue, MessageError, require_text
+from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples import FILES_DIGEST_PATTERN
 
 #: The queue of evaluations and their rollouts.

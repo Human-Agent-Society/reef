@@ -16,9 +16,8 @@ from pathlib import Path
 from harbor.models.trial.result import TrialResult
 from pydantic import ValidationError
 
-from reef.core.errors import ReefError
 from reef.core.tasks.harbor import primary_reward
-from reef.protocol.base import JsonValue, object_copy
+from reef.protocol.base import JsonValue, ReefError, object_copy
 
 DECISION_FILE = "decision.json"
 DECISION_KEYS = frozenset(("activate", "reason", "feedback"))

@@ -205,8 +205,4 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
     ]
 
 
-__all__ = [
-    "compute_openclaw_teacher_cands",
-    "gather_teacher_rows",
-    "pack_forward_schedule",
-]
+__all__ = ["compute_openclaw_teacher_cands", "gather_teacher_rows"]

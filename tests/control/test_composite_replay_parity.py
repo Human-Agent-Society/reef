@@ -51,10 +51,11 @@ from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobData
 from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.types import JobData, Sample
 
 
 class _SessionSamples(JudgedTurns):

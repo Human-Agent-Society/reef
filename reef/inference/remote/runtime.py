@@ -18,8 +18,9 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.core.config import config_metadata, config_option
-from reef.core.errors import ReefError, RuntimeConfigError
+from reef.core.errors import RuntimeConfigError
 from reef.core.http import remote
+from reef.core.http.remote import DEFAULT_ENGINE_GROUP, ENGINE_GROUP_NAME, ENGINE_GROUPS_PATH, engine_group_url
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights, WeightLayout
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.deployment import BUILTIN_ENGINES, InferenceConnection
@@ -31,14 +32,7 @@ from reef.inference.engine_groups import (
 )
 from reef.inference.http import ProviderRequestHeaders
 from reef.inference.registry import RuntimeFactory
-from reef.inference.remote.config import (
-    DEFAULT_ENGINE_GROUP,
-    ENGINE_GROUP_NAME,
-    ENGINE_GROUPS_PATH,
-    RemoteInferenceSettings,
-    engine_group_url,
-    require_no_external_kv_cache,
-)
+from reef.inference.remote.config import RemoteInferenceSettings, require_no_external_kv_cache
 from reef.inference.remote.service import RemoteControl, RemoteInferenceService
 from reef.inference.serving import (
     AdapterServingRuntime,
@@ -47,6 +41,7 @@ from reef.inference.serving import (
     SavedWeightServingRuntime,
     ServingEngines,
 )
+from reef.protocol.base import ReefError
 
 
 def serving_engine_config(

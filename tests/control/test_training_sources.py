@@ -4,7 +4,8 @@ import pytest
 
 from reef.control.ingest import replay_selection, resolve_selection
 from reef.control.trainers.memory_store import memory_data_store
-from reef.core.training_request import TrainingRequest, request_parameter, request_sets
+from reef.core.training_request import TrainingRequest, request_parameter
+from reef.protocol.training import request_sets
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.scenario.samples import memory_samples

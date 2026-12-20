@@ -20,11 +20,12 @@ from reef.config.layout import (
     translate_layout,
     translate_references,
 )
-from reef.config.loading import DeployConfigError, load_config
+from reef.config.loading import load_config
 from reef.config.parsing import mounted_recipe_settings, normalize_service_config, service_config_from_mapping
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.activation import ActivationRule
+from reef.core.errors import DeployConfigError
 from reef.core.plugins import import_plugin_class
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides

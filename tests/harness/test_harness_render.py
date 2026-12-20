@@ -19,13 +19,13 @@ from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import BUILTIN_ADAPTERS, available_adapters, get_adapter
 from reef.harness.adapters.codex.render import bundled_model_catalog
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterDescriptor, AdapterRenderer, DescriptorError
+from reef.harness.adapters.descriptor import AdapterDescriptor, AdapterRenderer, DescriptorError, RenderError
 from reef.harness.adapters.descriptor_parser import load_descriptor
 from reef.harness.adapters.hermes.render import DEFAULT_IDENTITY
 from reef.harness.adapters.opencode.render import read_frontmatter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError
 from reef.harness.runs.run import headless_argv
-from reef.harness.tree import HarnessTree, RenderError, render_tree, validate_tree
+from reef.harness.tree import HarnessTree, render_tree, validate_tree
 
 GOLDENS = Path(__file__).parent / "data" / "harness_goldens"
 

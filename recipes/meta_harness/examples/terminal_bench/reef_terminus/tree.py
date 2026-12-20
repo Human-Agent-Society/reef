@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 
 CONFIG_PATH = "terminus/config.json"
 RULES_PATH = "terminus/AGENTS.md"

@@ -115,8 +115,9 @@ def test_automatic_evaluation_skips_a_component_that_an_earlier_commit_made(monk
     )
 
     class Catalog:
-        def artifact_rows(self) -> tuple[dict[str, object], ...]:
-            return catalog
+        @property
+        def artifact_catalog(self) -> SimpleNamespace:
+            return SimpleNamespace(artifact_rows=lambda: catalog)
 
     class Dispatcher:
         queue = None
@@ -217,9 +218,9 @@ def test_evaluate_new_supersedes_only_older_automatic_same_component(monkeypatch
 
     class Current:
         store = SimpleNamespace(evaluations=EvalStore())
-
-        def artifact_rows(self) -> tuple[dict[str, object], ...]:
-            return ({"artifact_id": "art:new", "snapshot": SnapshotRef("storage:2", None)},)
+        artifact_catalog = SimpleNamespace(
+            artifact_rows=lambda: ({"artifact_id": "art:new", "snapshot": SnapshotRef("storage:2", None)},)
+        )
 
     class Dispatcher:
         queue = None
@@ -252,8 +253,9 @@ def test_evaluate_new_supersedes_only_older_automatic_same_component(monkeypatch
 
 def test_evaluate_new_does_not_cancel_older_when_accept_fails(monkeypatch) -> None:
     class Current:
-        def artifact_rows(self) -> tuple[dict[str, object], ...]:
-            return ({"artifact_id": "art:new", "snapshot": SnapshotRef("storage:2", None)},)
+        artifact_catalog = SimpleNamespace(
+            artifact_rows=lambda: ({"artifact_id": "art:new", "snapshot": SnapshotRef("storage:2", None)},)
+        )
 
     class Dispatcher:
         queue = None
@@ -321,9 +323,9 @@ def test_evaluate_new_continues_cancelling_when_one_cancel_fails(monkeypatch) ->
 
     class Current:
         store = SimpleNamespace(evaluations=EvalStore())
-
-        def artifact_rows(self) -> tuple[dict[str, object], ...]:
-            return ({"artifact_id": "art:new", "snapshot": SnapshotRef("storage:2", None)},)
+        artifact_catalog = SimpleNamespace(
+            artifact_rows=lambda: ({"artifact_id": "art:new", "snapshot": SnapshotRef("storage:2", None)},)
+        )
 
     class Dispatcher:
         queue = None
@@ -356,14 +358,8 @@ def test_evaluate_new_continues_cancelling_when_one_cancel_fails(monkeypatch) ->
 
 
 def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_cancel_cleanup(monkeypatch) -> None:
-    from reef.core.evaluation import (
-        ArtifactEvaluationRequest,
-        PolicyEvaluation,
-        PolicyHarness,
-        PolicyModel,
-        RolloutScore,
-        RolloutScores,
-    )
+    from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation, PolicyHarness, PolicyModel
+    from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
     from reef.storage.scenario.evaluations import StoredEvaluation
 
     sample_result = PolicyEvaluation(
@@ -424,11 +420,12 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     class Current:
         store = SimpleNamespace(evaluations=EvalStore())
 
-        def artifact_rows(self) -> tuple[dict[str, object], ...]:
-            return (
+        artifact_catalog = SimpleNamespace(
+            artifact_rows=lambda: (
                 {"artifact_id": "art:new", "snapshot": SnapshotRef("storage:2", None)},
                 {"artifact_id": "art:next", "snapshot": SnapshotRef("storage:3", None)},
             )
+        )
 
     supersede = False
 

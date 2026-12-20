@@ -13,8 +13,8 @@ from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.errors import ReefError
 from reef.core.trajectory.atif import source_record_id
+from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -106,7 +106,7 @@ def test_a_shared_runtime_trains_each_scenario_on_the_one_training_component(tmp
             "code-i1",
         ]
         for scenario, version in (("math", "w1"), ("code", "w2")):
-            head = dispatcher.current_artifact(scenario).materialize()
+            head = dispatcher.manager.current_artifact(scenario).materialize()
             assert (Path(head.local_path) / VERSION_FILE).read_text() == version
     finally:
         dispatcher.close()

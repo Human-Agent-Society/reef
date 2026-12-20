@@ -33,7 +33,8 @@ from reef.core.work.jobs import job_id_for
 from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.storage.data.job_data import JobDataRef, job_data_key
 from reef.storage.data.store import DataStore
-from reef.train.component import TrainingComponent, TrainingJob
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import TrainingComponent
 from reef.train.types import TrainingCommit
 
 #: The key of a checkpoint commit's metrics that the job loop writes itself.

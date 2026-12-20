@@ -14,7 +14,7 @@ from recipes.beta.continual_envs.generation_service import (
     PublishedTask,
 )
 from reef.core.tasks import write_harbor_task
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 
 SCENARIO = "traffic"

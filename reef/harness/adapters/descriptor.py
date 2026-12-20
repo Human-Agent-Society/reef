@@ -63,11 +63,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.core.errors import ReefError
 from reef.core.plugins import Plugin
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters.matchers import Matcher
 from reef.harness.adapters.parts import TreeLayout
+from reef.protocol.base import ReefError
 
 
 class ExecutionValidator(Plugin, ABC):

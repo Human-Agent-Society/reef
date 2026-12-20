@@ -14,7 +14,7 @@ from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings, recipe_owned_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
-from reef.control.workers.scenario_deletes import DELETES_QUEUE
+from reef.core.work.scenario import DELETES_QUEUE
 from reef.deploy.server import startup as assembly
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore

@@ -22,7 +22,8 @@ from reef.core.config import config_option
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, PluginSettings
 from reef.core.values import deep_merge
 from reef.protocol.records import RequestType
-from reef.protocol.training.job_data import JobData, Sample
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobData
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 

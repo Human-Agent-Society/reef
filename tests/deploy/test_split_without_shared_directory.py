@@ -48,15 +48,17 @@ from reef.control.recipe import Recipe
 from reef.control.recipe.composite import CompositeRecipe
 from reef.control.scenario.factory import FixedRecipe, ItemStart
 from reef.control.scenario.live_objects import LiveObjects, deployment_checks
-from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.snapshot import ItemIdentity
+from reef.core.training_jobs import SavedCheckpoint
+from reef.core.work.samples import MAKE_SAMPLES_KIND, SAMPLES_QUEUE
+from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.execution.workers import SERVICE_NAMES
 from reef.harness.tree import TreePatch
-from reef.samples.service import MAKE_SAMPLES_KIND, SAMPLES_QUEUE
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import open_coordination
-from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
+from reef.train.component import TrainingComponent
 from reef.train.service.job_queue import scenario_jobs
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
 
@@ -387,7 +389,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         (given / MODEL).write_bytes(SENTINEL + b"given")
         for work in ("import-work", "refused-import-work"):
             (control_directory / work).mkdir()
-        imported = control.import_artifact(
+        imported = control.manager.import_artifact(
             "math",
             PinnedWeights(given, "org/weights"),
             None,
@@ -398,7 +400,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         assert check.directories[-1] == control_directory / "import-work"
         checked("an import")
         with pytest.raises(ValueError, match="the check refused the weights"):
-            control.import_artifact(
+            control.manager.import_artifact(
                 "math",
                 PinnedWeights(given, "org/refused-weights"),
                 None,
@@ -689,7 +691,7 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         given = tmp_path / "given"
         given.mkdir()
         (given / "rules.md").write_text("imported rules\n")
-        imported = control.import_artifact(
+        imported = control.manager.import_artifact(
             "agent",
             DirectorySource(given, source_version="v1", link=False),
             "harness",

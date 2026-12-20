@@ -13,9 +13,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.control.operations.data import DataAccess, Use, check_uses, sync_touched
-from reef.core.http.public import HOLD_ROUTES
-from reef.storage.data.metadata import check_owner
-from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.sets import check_hold
 from reef.storage.data.store import DataStore
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
@@ -213,7 +211,6 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
 
 
 __all__ = [
-    "HOLD_ROUTES",
     "add_to_scenario",
     "benchmark_tasks",
     "collection_tasks",

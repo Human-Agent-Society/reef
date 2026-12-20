@@ -47,13 +47,14 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema
 from sqlalchemy.sql.elements import ColumnElement
 
-from reef.core.errors import ReefError
+from reef.core.trajectory.index import RecordLink
+from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind
+from reef.protocol.base import ReefError
 from reef.storage.data.item_kinds import TaskFilesReference
-from reef.storage.data.items import ItemGroup, ItemKind, NewItem, StoredItem
+from reef.storage.data.items import ItemGroup, NewItem, StoredItem
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
-from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.segments import DirectoryStore, LocalDirectoryStore, SegmentStore
-from reef.storage.data.store import DataStore, RecordLink
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.collections import SQLTaskCollections

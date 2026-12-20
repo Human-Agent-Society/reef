@@ -11,8 +11,8 @@ from typing import Any
 from sqlalchemy import insert, select, update
 from sqlalchemy.engine import Connection
 
-from reef.core.values import canonical_json
-from reef.storage.data.metadata import check_owner
+from reef.core.work.data import check_owner
+from reef.protocol.base import canonical_json
 from reef.storage.data.sets import StoredSet, StoredSets, check_set_attributes, check_set_key, existing_set
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK

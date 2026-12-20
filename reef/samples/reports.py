@@ -25,8 +25,8 @@ from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report, ReportValidationError, validate_report_payload
-from reef.protocol.training.job_data import Sample, TaskSample, TrajectorySample
-from reef.samples.base import SampleResult, Samples, SampleStage
+from reef.protocol.samples import Sample, SampleResult, TaskSample, TrajectorySample
+from reef.samples.base import Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit
 

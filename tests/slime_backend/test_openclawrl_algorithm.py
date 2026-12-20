@@ -10,12 +10,13 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference
 from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlAlgorithm
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData, TrajectorySample
 
 #: The built-in name of the OpenClaw-RL algorithm on Slime: each job's objective, and the workers' loss family.
 OPENCLAWRL = "openclawrl"

@@ -14,10 +14,10 @@ from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.reports import ScoredRolloutReport
+from reef.protocol.training.job_data import JobData
 from reef.samples import ReportSamples
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import JobData
 from reef.train.jobs import Jobs, JobsSettings
 
 

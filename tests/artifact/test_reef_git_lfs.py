@@ -28,7 +28,6 @@ from reef.artifact import (
     InMemoryRepositoryBackend,
     RepositoryBackend,
     RepositoryBackendContext,
-    SnapshotRef,
     StoredFiles,
 )
 from reef.artifact.composite import compose_snapshot, link_or_copy
@@ -36,6 +35,7 @@ from reef.artifact.git_client import GitClient
 from reef.artifact.git_lfs_contents import token_config
 from reef.artifact.git_lfs_workspace import HUB_REFS, GitWorkspace, LocalLFSObjects, local_directory, same_file
 from reef.core.plugins import PluginConfigError
+from reef.core.snapshot import SnapshotRef
 
 
 def link_model_files(snapshot: Path, directory: Path) -> None:

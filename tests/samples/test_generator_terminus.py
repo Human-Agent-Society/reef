@@ -52,7 +52,7 @@ def test_a_full_context_or_a_lost_terminal_ends_the_run_for_verification(
     monkeypatch: pytest.MonkeyPatch, error: BaseException, reason: str
 ) -> None:
     context = run_raising(monkeypatch, error)
-    assert context.metadata == {"n_rollouts": 3, generator_terminus.ROLLOUT_END_KEY: reason}
+    assert context.metadata == {"n_rollouts": 3, harness_terminus.ROLLOUT_END_KEY: reason}
 
 
 def test_a_finished_run_is_unmarked_and_other_errors_still_fail_the_trial(monkeypatch: pytest.MonkeyPatch) -> None:

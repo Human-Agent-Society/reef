@@ -33,8 +33,10 @@ from reef.core.work.data import (
     ExportResult,
     ItemCount,
 )
+from reef.core.work.queue import WorkItem
 from reef.execution.workers import QueueWorker
-from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
+from reef.protocol.base import JsonValue
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.artifact_items import artifact_item
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem
 

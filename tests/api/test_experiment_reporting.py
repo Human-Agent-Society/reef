@@ -9,7 +9,7 @@ from tests.support.component_trainers import HARNESS, _dispatcher, _RecordingTra
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 
-from reef.observability import ExperimentRun
+from reef.core.work.training import ExperimentRun
 from reef.train.service.job_queue import scenario_jobs
 
 
@@ -121,7 +121,7 @@ def test_local_tracker_read_locks(tmp_path, monkeypatch, callback, failing):
                     assert operation.result(timeout=2)
                     assert value.get_or_create_scenario("agent") is scenario
                 else:
-                    pool.submit(scenario.artifact_rows).result(timeout=2)
+                    pool.submit(scenario.artifact_catalog.artifact_rows).result(timeout=2)
                     assert not operation.done()
             finally:
                 release.set()

@@ -32,18 +32,10 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, ClassVar
 
-from reef.core.evaluation import (
-    CandidateEvaluationPlugin,
-    Evaluation,
-    EvaluationResult,
-    PairedMeans,
-    RolloutScores,
-    SelectionDecision,
-    UpdateCandidate,
-    VersionScores,
-    pair_rollouts,
-)
-from reef.evaluation.harness.evaluator import EVALUATION_SIDES, HarnessCandidateEvaluator
+from reef.core.evaluation import CandidateEvaluationPlugin, EvaluationResult, SelectionDecision, UpdateCandidate
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.protocol.evaluation.scores import PairedMeans, RolloutScores, pair_rollouts
+from reef.protocol.evaluation.selection import EVALUATION_SIDES, Evaluation, VersionScores
 
 #: The ``evolution.evaluation.policy`` names, and the ``statistic`` names of ``compare``.
 POLICIES = ("compare", "floor", "none")

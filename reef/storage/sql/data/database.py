@@ -18,8 +18,9 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
-from reef.core.errors import ReefError
 from reef.core.trajectory.atif_calls import provider_payload
+from reef.protocol.base import ReefError
+from reef.storage.data.item_kinds import LEGACY_HARNESS_KIND
 from reef.storage.data.items import StoredItem
 from reef.storage.data.segments import (
     DirectoryStore,
@@ -231,6 +232,12 @@ class SQLDataDatabase(ABC):
         for row in rows:
             text = texts.get(int(row["sequence"]), row["content_json"])
             item_content = None if text is None else json.loads(text)
+            if (
+                row["kind"] == "artifact"
+                and item_content is not None
+                and item_content.get("kind") == LEGACY_HARNESS_KIND
+            ):
+                item_content["kind"] = "harness"
             if item_content is not None and row["message_field"] is not None:
                 item_content["payload"] = provider_payload(contents[int(row["sequence"])].atif_call())
             items.append(

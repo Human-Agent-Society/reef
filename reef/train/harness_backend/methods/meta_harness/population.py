@@ -11,9 +11,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.evaluation import mean_score
 from reef.evaluation.harness import CandidateRecord, History, RunRecord
 from reef.harness.tree import HarnessTree
+from reef.protocol.evaluation.scores import mean_score
 
 #: What happened to a candidate: the job builds on it, a decision selected it, decisions only rejected it, or none
 #: decided it.

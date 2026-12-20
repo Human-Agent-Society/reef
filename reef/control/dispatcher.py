@@ -15,7 +15,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
 from reef.control.candidates import ScenarioCandidates
 from reef.control.dispatcher_lifecycle import DispatcherLifecycleMixin
-from reef.control.dispatcher_manager import DispatcherManagerMixin
+from reef.control.dispatcher_manager import DispatcherManager, DispatcherManagerHost
 from reef.control.dispatcher_records import DispatcherRecordsMixin
 from reef.control.dispatcher_settings import DispatcherSettingsMixin
 from reef.control.operational_metrics import OperationalMetrics
@@ -35,7 +35,6 @@ from reef.control.workers.data_sync import ItemSync
 from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
 from reef.control.workers.store_changes import StoreChanges
 from reef.control.workers.training import LocalTrainingWorkers
-from reef.control.workers.training_manager import ManagedTraining
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
@@ -72,13 +71,12 @@ class Dispatcher(
     DispatcherLifecycleMixin,
     DispatcherRecordsMixin,
     DispatcherSettingsMixin,
-    DispatcherManagerMixin,
+    DispatcherManagerHost,
     ScenarioLifecycle,
     StoreChanges,
     ControlInstance,
     ItemSync,
     ScenarioUses,
-    ManagedTraining,
 ):
     """Coordinate scenario creation, inference state, training, and model commits.
 
@@ -290,6 +288,8 @@ class Dispatcher(
         self.sweeper: EndedWorkSweeper | None = None
         #: The sample workers of this process's samples service, when its recipes run out of control's process.
         self.sample_workers: HostedSampleWorkers | None = None
+        #: Training manager views/actions and artifact import/sync operations.
+        self.manager = DispatcherManager(self)
         self.publisher = assemble_control_publisher(
             self.workers,
             services=self.services,
@@ -320,7 +320,7 @@ class Dispatcher(
             recipes=recipes,
             store_changes=self,
             item_sync=self,
-            managed_training=self,
+            managed_training=self.manager,
         )
         self.sweeper = assembled.sweeper
         self.sample_workers = assembled.sample_workers
@@ -516,7 +516,7 @@ class Dispatcher(
 
     def request_samples(self, current: Scenario, trigger: str) -> None:
         """Queue a record selection of the new records of each trainer of ``current`` that trains,
-        because of ``trigger`` (``reef.samples.service.TRIGGERS``)."""
+        because of ``trigger`` (``reef.core.work.samples.TRIGGERS``)."""
         for component_trainer in current.trainers:
             if component_trainer.trainer.trains:
                 request_selection(self.queue, current.name, component_trainer.component, trigger=trigger)

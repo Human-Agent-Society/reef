@@ -5,16 +5,9 @@ from __future__ import annotations
 
 import re
 
-from reef.core.work import data
+from reef.core.work.data import ITEM_KINDS, MAX_QUERY_LIMIT, check_owner
 from reef.protocol.records import RequestType
-from reef.storage.data.metadata import check_owner
 from reef.storage.data.sets import HOLD_ITEM_KINDS
-
-ITEM_KINDS = data.ITEM_KINDS
-
-#: The most items that one query returns.
-MAX_QUERY_LIMIT = data.MAX_QUERY_LIMIT
-
 
 #: A metadata key that ``DataStore.groups`` can group by: 1 to 64 letters, digits and underscores.
 GROUP_KEY = re.compile(r"[A-Za-z0-9_]{1,64}")

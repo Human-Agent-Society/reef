@@ -10,7 +10,7 @@ import pytest
 from tests.support.conversations import conversation
 
 from reef.core.trajectory.atif import trajectory_reward
-from reef.train.types import trajectory_groups
+from reef.protocol.training.job_data import trajectory_groups
 
 reef_types = pytest.importorskip("reef.train.types", reason="requires a reef checkout")
 
@@ -18,8 +18,8 @@ from recipes.beta.coral.jobs import CoralJobData
 from recipes.beta.coral.samples import ROOT_GROUP, CoralSamples, CoralSettings
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
-from reef.train.types import JobData
 
 SCENARIO = "coral-demo"
 

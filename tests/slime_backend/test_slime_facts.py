@@ -17,7 +17,8 @@ from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.core.snapshot import RootSource
 from reef.core.weight_layout import ArtifactFormat
 from reef.protocol.training.job_data import JobData
-from reef.train.component import ScenarioRoot, TrainingJob, training_backend_facts
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import ScenarioRoot, training_backend_facts
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend.arguments import startup_architecture_arguments

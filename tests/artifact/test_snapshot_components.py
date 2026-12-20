@@ -22,7 +22,7 @@ from reef.artifact import (
     InMemoryRepositoryBackend,
     Repository,
 )
-from reef.artifact.artifact import ArtifactValidator, SnapshotRef
+from reef.artifact.artifact import ArtifactValidator
 from reef.artifact.backend import StoredFiles
 from reef.artifact.components import AcceptAnyArtifact, ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.composite import compose_snapshot
@@ -35,9 +35,10 @@ from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, snapshot_components
-from reef.core.errors import ReefError
+from reef.core.snapshot import SnapshotRef
 from reef.evaluation.activation import activation_reference
 from reef.observability import NullExperimentTracker
+from reef.protocol.base import ReefError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types import TrainingCommit
@@ -727,7 +728,7 @@ def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tm
         # The first harness artifact serves already: activating it changes nothing.
         assert scenario.activate(first_harness_id, HARNESS).artifact_id == first_harness_id
         assert scenario.commit_number == steps
-        rows = scenario.harness_rows()
+        rows = scenario.artifact_catalog.harness_rows()
         assert next(row["artifact_id"] for row in rows if row["active"]) == first_harness_id
         assert all("release_id" not in row and "snapshot" not in row for row in rows)
         # Newest first: the rejected step's row (named by the first harness artifact), that snapshot, the creation.

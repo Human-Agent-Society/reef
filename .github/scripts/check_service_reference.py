@@ -20,9 +20,9 @@ import sys
 from pathlib import Path
 
 from reef.core.http.public import ROUTES
-from reef.core.messages import Message, message_field_specs
+from reef.core.messages import EmptyMessage, Message, message_field_specs
 from reef.core.work.catalog import QUEUES
-from reef.core.work.queue import AnyWorkKind, EmptyMessage, QueueContract
+from reef.core.work.queue import AnyWorkKind, QueueContract
 from reef.deploy.server.service_contracts import SERVICES, ServiceContract
 
 ROOT = Path(__file__).resolve().parents[2]

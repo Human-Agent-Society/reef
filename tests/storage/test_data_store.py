@@ -21,13 +21,13 @@ from tests.support.records import item_records
 from tests.support.trajectories import policy_trajectory
 
 from reef.config.settings import ServiceSettings
-from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import RecordLoss
-from reef.core.trajectory.index import TrajectoryIndex, call_key, trajectory_calls
-from reef.core.trajectory.payloads import canonical_json
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex, call_key, trajectory_calls
+from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.deploy.server.startup import build_dispatcher
+from reef.protocol.base import ReefError, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.storage.data import store as data_module
@@ -42,9 +42,7 @@ from reef.storage.data.items import (
 )
 from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
-from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.sets import ScenarioHold
-from reef.storage.data.store import RecordLink
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.record_items import (
@@ -353,6 +351,30 @@ def test_metadata_says_what_an_item_is_and_which_scenarios_use_it(store):
         store.create("acme", [trajectory("y"), trajectory("y")])
     with pytest.raises(ValueError, match="owner"):
         store.create("a/b", [trajectory("y")])
+
+
+@pytest.mark.parametrize("kind", ["harness", "harness_plugin"])
+@pytest.mark.parametrize("adapter", [None, "pi"])
+def test_harness_items_keep_their_storage_format_and_digest_across_versions(open_durable_store, kind, adapter):
+    content = {"source_uri": "s3://bucket/tree/", "kind": "harness", "component": None}
+    legacy = {**content, "kind": "harness_plugin"}
+    metadata = {"kind": "artifact", **({"adapter": adapter} if adapter else {})}
+    expected = legacy if adapter or kind == "harness_plugin" else content
+    with closing(open_durable_store()) as store:
+        (made,) = store.create("acme", [NewItem("tree", {**content, "kind": kind}, metadata)])
+        assert made.digest == json_digest(expected)
+        with store.transaction(read_only=True) as connection:
+            assert connection.scalar(select(store.items_table.c.content_json)) == canonical_json(expected)
+        assert store.delete("acme", "tree")
+    with closing(open_durable_store()) as store:
+        store.deleted_items.restore("acme", ["tree"])
+        assert store.read("acme", "tree").content == content
+        assert store.query("acme", kind="artifact", content=True)[0].content == content
+        for retry in (legacy, content):
+            (again,) = store.create("acme", [NewItem("tree", retry, metadata)])
+            assert not again.inserted and again.digest == made.digest
+        with pytest.raises(ItemConflictError):
+            store.create("acme", [NewItem("tree", {**legacy, "source_uri": "s3://bucket/other/"}, metadata)])
 
 
 def test_changes_to_returned_content_and_metadata_do_not_edit_the_stored_item(store):

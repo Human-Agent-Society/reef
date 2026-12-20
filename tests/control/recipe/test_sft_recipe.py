@@ -21,11 +21,12 @@ from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TokenizerChatTemplate, render_trajectory, rendered_job_data
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import JobData, TrajectorySample
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData
+from reef.samples.context import PipelineContext
 from reef.samples.sft import SFTSamples, SFTSettings
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.items import NewItem
-from reef.train import PipelineContext
 from reef.train.jobs import DistillJobData
 from reef.train.jobs.sft import SFTJobData
 from reef.train.slime_backend.objectives import resolve_objective

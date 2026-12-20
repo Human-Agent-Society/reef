@@ -17,7 +17,8 @@ from reef.control.operations.evaluation_trajectories import (
 )
 from reef.core.evaluation import Caller, EvaluationCall
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, agent_calls_kept, item_position, rollout_item_id, rollout_of
-from reef.storage.coordination.work_queue import JsonValue, WorkItem
+from reef.core.work.queue import WorkItem
+from reef.protocol.base import JsonValue
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import check_evaluation_trajectory, record_source

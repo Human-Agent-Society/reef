@@ -15,9 +15,9 @@ from typing import Any
 
 from aiohttp import web
 
+from reef.core.http.remote import ENGINE_GROUP_NAME
 from reef.inference.contracts import InferenceBackend
 from reef.inference.deployment import InferenceResources, InferenceService, inference_service_for
-from reef.inference.remote.config import ENGINE_GROUP_NAME
 from reef.inference.remote.pins import RequestPins
 
 logger = logging.getLogger(__name__)

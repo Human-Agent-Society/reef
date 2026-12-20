@@ -22,7 +22,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.reports import report_score
 

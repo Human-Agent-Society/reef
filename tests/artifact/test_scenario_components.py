@@ -23,7 +23,7 @@ def test_a_weight_kind_marks_the_component_the_runtime_loads() -> None:
     assert components.loaded_component == "weights"
     assert components.files_component == "notes"
     assert ComponentSpec(kind="model_adapter").loaded
-    assert not ComponentSpec(kind="harness_plugin").loaded
+    assert not ComponentSpec(kind="harness").loaded
     assert not ComponentSpec().loaded
 
 

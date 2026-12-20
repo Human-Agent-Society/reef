@@ -17,8 +17,9 @@ from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.trainer import Trainer
-from reef.control.workers.scenario_deletes import DELETES_QUEUE
+from reef.control.trainers.trainer_data import TrainerData
 from reef.core.errors import ScenarioDeletedError
+from reef.core.work.scenario import DELETES_QUEUE
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import NoSamples
 from reef.samples.context import PipelineContext
@@ -312,7 +313,7 @@ def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatc
             if failure_point == "binding":
                 patch.setattr(Recipe, "activation_rule", fail_restore)
             else:
-                patch.setattr(Trainer, "restore_consumed_records", fail_restore)
+                patch.setattr(TrainerData, "restore_consumed_records", fail_restore)
             with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
                 dispatcher.registry.reload("math")
         assert dispatcher.get_or_create_scenario("math") is current

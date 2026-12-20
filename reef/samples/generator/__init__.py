@@ -15,8 +15,7 @@ it uses no shared store and no work queue.
 - ``terminus``: Terminus 2 for the generator's rollouts, whose rollout is still verified when the agent fills its
   context or a send-keys to its terminal fails (selected by ``import_path``; the only module here that imports
   harbor).
-- ``inputs``: ``TaskGenerationRequest``, what a task generator is asked for, and the materials the designer
-  reads.
+- ``inputs``: reads the assets and records for a ``reef.protocol.samples.generator.TaskGenerationRequest``.
 - ``server``: the HTTP API and its job runner; ``client``: the same steps as asynchronous calls; ``wire``:
   the Harbor adapter for the JSON forms in ``reef.core.http.generator``. The ``generator`` section that starts the generator is parsed in
   ``reef.deploy.generator``, and ``reef.deploy.generator_process`` runs the process.
@@ -39,7 +38,6 @@ from reef.samples.generator.designer import (
     DesignerAnswer,
     DesignerError,
     DesignerReplyError,
-    DesignerRequest,
     HarborReply,
     ReefDesigner,
     designer_messages,
@@ -48,20 +46,17 @@ from reef.samples.generator.designer import (
 )
 from reef.samples.generator.harbor import (
     GeneratedHarborTask,
-    OracleResult,
     OracleUnavailableError,
     content_hash,
     harbor_task,
     oracle_check,
     reply_errors,
 )
-from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.samples.generator.server import (
     GeneratorRollouts,
     GeneratorServer,
     HarborChecks,
     JobRunner,
-    ReadinessProbe,
     ReefGeneratorRollouts,
     TaskChecks,
     readiness_probes,
@@ -72,7 +67,6 @@ __all__ = [
     "DesignerAnswer",
     "DesignerError",
     "DesignerReplyError",
-    "DesignerRequest",
     "DuplicateTaskError",
     "GeneratedHarborTask",
     "Generator",
@@ -83,14 +77,11 @@ __all__ = [
     "HarborReply",
     "HttpGenerator",
     "JobRunner",
-    "OracleResult",
     "OracleUnavailableError",
     "ProposedTask",
-    "ReadinessProbe",
     "ReefDesigner",
     "ReefGeneratorRollouts",
     "TaskChecks",
-    "TaskGenerationRequest",
     "TaskNameConflictError",
     "WrittenTask",
     "content_hash",

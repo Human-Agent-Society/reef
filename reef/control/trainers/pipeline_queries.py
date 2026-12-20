@@ -9,13 +9,12 @@ from typing import Any, Literal
 from reef.control.recipe.interface import ControlQueries, RecipeAlgorithm, RecipeFacts, SampleOrigin, SampleSummary
 from reef.control.trainers.pipeline_job_data import PipelineJobData
 from reef.core.training_request import TrainingRequest
-from reef.core.values import JsonValue
+from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
-from reef.protocol.training.job_data import SampleKind
+from reef.protocol.samples import Sample, SampleKind, TrajectorySample
 from reef.samples.context import PipelineContext
-from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.scenario.samples import ListedSample, StoredSample, TrainerSamples
-from reef.train.types import Sample, TrajectorySample
 
 
 class PipelineReadsBase(ABC):

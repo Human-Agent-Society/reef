@@ -18,9 +18,8 @@ from recipes.beta.continual_envs.sessions import record_files, traffic_sessions
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import read_harbor_task, write_harbor_task
 from reef.protocol.records import AgentRecord
+from reef.protocol.samples.generator import OracleResult, TaskGenerationRequest
 from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
-from reef.samples.generator.harbor import OracleResult
-from reef.samples.generator.inputs import TaskGenerationRequest
 
 SETTINGS = {"service_url": "https://console.example", "spec": "terminal-failures", "generator": "tw-ours"}
 

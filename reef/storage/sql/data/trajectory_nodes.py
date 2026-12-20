@@ -15,10 +15,10 @@ from typing import Any, NamedTuple
 from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
-from reef.core.errors import ReefError
 from reef.core.trajectory.atif_calls import AtifCall, CallShape, atif_entries, atif_reply, call_shape
 from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent
-from reef.core.trajectory.payloads import atif_agent, canonical_json
+from reef.core.trajectory.payloads import atif_agent
+from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.segments import SegmentLine, SegmentPartition
 from reef.storage.sql.tables import ScopedTable, batches
 

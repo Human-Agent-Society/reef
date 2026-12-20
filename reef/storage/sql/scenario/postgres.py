@@ -21,7 +21,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.schema import CreateSchema
 
-from reef.core.errors import ReefError, ScenarioDeletedError
+from reef.core.errors import ScenarioDeletedError
+from reef.protocol.base import ReefError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore

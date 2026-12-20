@@ -69,16 +69,16 @@ from reef.execution.sandbox.task_environment import (
     checked_task_environment,
     task_environment_probes,
 )
-from reef.harness.harbor.rollouts import TaskRollout, TaskRolloutError, TaskRolloutRunner, checked_labels
+from reef.harness.harbor.rollouts import TaskRolloutError, TaskRolloutRunner, checked_labels
+from reef.protocol.samples.generator import DesignerRequest, OracleResult, TaskRollout
 from reef.samples.generator.designer import (
     Designer,
     DesignerError,
     DesignerReplyError,
-    DesignerRequest,
     designer_messages,
     parse_harbor_reply,
 )
-from reef.samples.generator.harbor import GeneratedHarborTask, OracleResult, content_hash, harbor_task, oracle_check
+from reef.samples.generator.harbor import GeneratedHarborTask, content_hash, harbor_task, oracle_check
 from reef.samples.generator.wire import task_document, task_from_document
 
 logger = logging.getLogger(__name__)

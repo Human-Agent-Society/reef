@@ -18,8 +18,9 @@ from reef.core.http.web import service_application
 from reef.core.messages import EmptyMessage, Message
 from reef.core.training_request import TrainingRequest
 from reef.core.work import catalog
+from reef.core.work.catalog import QUEUES
 from reef.data.routes import register_internal_routes
-from reef.deploy.server.service_contracts import QUEUES, SERVICES
+from reef.deploy.server.service_contracts import SERVICES
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
@@ -51,7 +52,6 @@ def test_there_is_one_contract_for_each_service_in_the_order_of_the_service_name
 
 @pytest.mark.unit
 def test_every_queue_contract_in_the_code_is_registered() -> None:
-    assert QUEUES is catalog.QUEUES
     assert tuple(catalog.CONTRACTS) == tuple(queue.name for queue in QUEUES)
     assert all(catalog.CONTRACTS[queue.name] is queue for queue in QUEUES)
     declared = []

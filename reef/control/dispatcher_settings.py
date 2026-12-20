@@ -14,11 +14,11 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.training import LocalTrainingWorkers
-from reef.core.errors import ReefError
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
-from reef.protocol.training.job_data import SAMPLE_KINDS
-from reef.storage.data.metadata import check_owner
+from reef.core.work.data import check_owner
+from reef.protocol.base import ReefError
+from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 
@@ -138,7 +138,7 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
         self.local_workers.wake(current)
         for component_trainer in current.trainers:
             if not component_trainer.trainer.trains:
-                component_trainer.trainer.read_new_records()
+                component_trainer.trainer.data.read_new_records()
 
     def set_evaluation_and_activation(
         self, scenario: str, *, artifact_evaluation: Mapping[str, object] | None, activation: object

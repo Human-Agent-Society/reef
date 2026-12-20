@@ -25,7 +25,6 @@ from tests.support.trajectory_uploads import (
     upload_trajectories,
 )
 
-from reef.artifact.artifact import SnapshotRef
 from reef.artifact.backend import DefaultStart, FileDownload
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
@@ -34,15 +33,16 @@ from reef.artifact.sources import ArtifactSources
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import data_transfer
+from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import write_harbor_task
 from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, ItemCount
 from reef.core.work.jobs import JobPayload
+from reef.core.work.queue import NewWork
 from reef.core.work.training import JOBS_QUEUE, job_kind
+from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR
 from reef.data.worker import DataImport
 from reef.protocol.training.job_data import JobData
-from reef.storage.coordination.work_queue import NewWork
-from reef.train.component import TrainingJob
-from reef.train.service.job_queue import JOB_CANCELLED_ERROR
+from reef.storage.data.training_job import TrainingJob
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 DATA = "/reef/namespaces/acme/data"
@@ -357,7 +357,7 @@ def test_a_client_cancels_a_training_job_of_its_scenario_and_an_ended_job_stays_
         cancel = "/reef/scenarios/s/jobs/job-1/cancel"
         answer = await (await client.post(cancel, headers=AUTH)).json()
         assert answer["scenario"] == "s"
-        assert (answer["job"]["state"], answer["job"]["error"]) == ("failed", JOB_CANCELLED_ERROR)
+        assert (answer["job"]["state"], answer["job"]["error"]) == ("failed", REQUEST_CANCELLED_ERROR)
         # A job that never ran has no start; the cancel ended it.
         assert answer["job"]["started_at"] is None and answer["job"]["ended_at"] is not None
         # The cancel is idempotent: the job ended, so a second cancel changes nothing.

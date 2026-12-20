@@ -5,18 +5,17 @@ from __future__ import annotations
 import pytest
 
 from reef.artifact.artifact import ArtifactConflictError, ArtifactError, ArtifactNotFoundError
-from reef.control.operations.harness import HarnessImportAnswer
-from reef.control.operations.harness_imports import (
+from reef.control.operations.harness_imports import import_answer
+from reef.core.work.harness import (
     HARNESS_SYNC_CONTRACT,
     HARNESS_SYNC_KIND,
+    HarnessImportAnswer,
     HarnessSyncRequest,
     HarnessSyncResult,
     ImportRefusal,
-    import_answer,
 )
-from reef.core.messages import MessageError
-from reef.core.work import harness
-from reef.storage.coordination.work_queue import WorkItem
+from reef.core.work.queue import WorkItem
+from reef.protocol.base import MessageError
 
 ANSWER = {
     "parent_artifact_id": "a1",
@@ -103,12 +102,7 @@ def test_import_answer_gives_the_answer_or_raises_the_error_of_the_refusal() -> 
 
 
 @pytest.mark.unit
-def test_control_reexports_the_harness_contract_and_preserves_the_sync_id() -> None:
-    assert HARNESS_SYNC_CONTRACT is harness.HARNESS_SYNC_CONTRACT
-    assert HarnessImportAnswer is harness.HarnessImportAnswer
-    assert HarnessSyncRequest is harness.HarnessSyncRequest
-    assert HarnessSyncResult is harness.HarnessSyncResult
-    assert ImportRefusal is harness.ImportRefusal
+def test_harness_sync_preserves_the_sync_id() -> None:
     body = {"files": {"rules.md": "café\n", "agent.py": "hi"}, "base_artifact_id": None, "version": 1}
     request = HarnessSyncRequest.from_json(body)
     assert request.base_id("agent") == "harness_sync:e1ee740c6223d55e027a2da06086a9213a85c55e2247014700512f73173152f9"

@@ -15,7 +15,7 @@ from __future__ import annotations
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-from reef.harness.harbor.terminus import ROLLOUT_END_KEY, ContextEndedTerminus2
+from reef.harness.harbor.terminus import ContextEndedTerminus2
 
 
 class VerifiedTerminus2(ContextEndedTerminus2):
@@ -33,4 +33,4 @@ class VerifiedTerminus2(ContextEndedTerminus2):
             self.end_for_verification(context, "terminal_lost")
 
 
-__all__ = ["ROLLOUT_END_KEY", "VerifiedTerminus2"]
+__all__ = ["VerifiedTerminus2"]

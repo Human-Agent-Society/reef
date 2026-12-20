@@ -15,10 +15,7 @@ from reef.core.evaluation import (
     ROLLOUT_FAILURE_CAUSES,
     TRIAL_EXCEPTION_CAUSES,
     ArtifactEvaluationRequest,
-    mean_benchmark_score,
-    mean_score,
 )
-from reef.core.messages import MessageError
 from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
@@ -33,7 +30,9 @@ from reef.core.work.evaluation import (
     item_position,
     template_item_id,
 )
-from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
+from reef.core.work.queue import NewWork, WorkItem
+from reef.protocol.base import JsonValue, MessageError
+from reef.protocol.evaluation.scores import mean_benchmark_score, mean_score
 from reef.storage.scenario.evaluations import StoredEvaluation
 
 #: The error of an evaluation whose rollouts are no longer in the queue, so they never end.

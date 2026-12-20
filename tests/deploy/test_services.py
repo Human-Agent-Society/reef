@@ -61,6 +61,8 @@ from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
+from reef.core.work.queue import NewWork
+from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.core.work.training import JOBS_QUEUE
 from reef.data.app import create_data_app
 from reef.data.worker import DataJob, DataWorker
@@ -74,11 +76,11 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.protocol.training.job_data import JobData
-from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE, SamplesWorker, request_selection
-from reef.storage.coordination.work_queue import NewWork
+from reef.samples.service import SamplesWorker, request_selection
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout, TrainingJob
+from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.service.worker import TrainingJobWorker
@@ -92,7 +94,7 @@ import signal
 from tests.support.job_data import job_data_ref
 
 from reef.control.dispatcher import build_default_dispatcher
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 
 
 def settings(tmp_path: Path) -> ServiceSettings:
@@ -863,7 +865,7 @@ def _import_weights(control: Dispatcher, tmp_path: Path) -> str:
     (weights / "model.safetensors").write_bytes(b"w9")
     directory = tmp_path / "store"
     directory.mkdir()
-    imported = control.import_artifact(
+    imported = control.manager.import_artifact(
         "math",
         DirectorySource(weights, source_version="", link=False),
         None,

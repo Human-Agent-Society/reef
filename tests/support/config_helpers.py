@@ -18,8 +18,9 @@ from reef.config.loading import load_config
 from reef.config.parsing import normalize_service_config, service_config_from_mapping
 from reef.config.training import training_deployment_for
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.scenario_cli import RECIPE_FILE_SECTIONS, recipe_object
+from reef.deploy.scenario_cli import recipe_object
 from reef.deploy.server.startup_recipes import DeploymentRecipes, connect_weight_objects
+from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
 from reef.testing import OfflinePipeline
 from reef.train.component import training_backend_facts
 

@@ -294,31 +294,54 @@ def test_http_app_requires_dispatcher_without_selecting_storage() -> None:
     assert inspect.signature(module.create_app).parameters["dispatcher"].default is inspect.Parameter.empty
 
 
+def test_implementation_modules_export_only_their_own_names() -> None:
+    # Package entry points and plugin catalogs deliberately collect names for callers.
+    root = REPO_ROOT / "reef"
+    forwarded = []
+    for path in root.rglob("*.py"):
+        if path.name == "__init__.py" or path.parent == root / "plugins":
+            continue
+        source = path.read_text(encoding="utf-8")
+        if "__all__" not in source:
+            continue
+        imported = set()
+        for node in ast.parse(source).body:
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("reef."):
+                imported.update(alias.asname or alias.name for alias in node.names)
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+            ):
+                for name in ast.literal_eval(node.value):
+                    if name in imported:
+                        forwarded.append(f"{path.relative_to(root)} exports {name}")
+    assert not forwarded
+
+
 def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> None:
     allowed_domains = {
-        "reef.storage.scenario.commits": ("reef.core",),
-        "reef.storage.data.tasks": ("reef.core", "reef.protocol.training.job_data"),
+        "reef.storage.scenario.commits": ("reef.core", "reef.protocol.base"),
+        "reef.storage.data.tasks": ("reef.core", "reef.protocol.base", "reef.protocol.samples"),
         "reef.storage.durable_files": (),
-        "reef.storage.data.segments": ("reef.core", "reef.storage.durable_files"),
+        "reef.storage.data.segments": ("reef.core", "reef.protocol.base", "reef.storage.durable_files"),
         "reef.storage.scenario.samples": (
             "reef.core",
-            "reef.protocol.training.job_data",
+            "reef.protocol.samples",
             "reef.storage.data.items",
-            "reef.storage.data.queries",
             "reef.storage.data.store",
             "reef.storage.data.tasks",
         ),
         "reef.storage.data.item_kinds": (
             "reef.core",
+            "reef.protocol.base",
             "reef.protocol.records",
-            "reef.protocol.training.job_data",
+            "reef.protocol.samples",
             "reef.storage.data.tasks",
         ),
         "reef.storage.data.job_data": (
             "reef.core",
+            "reef.protocol.samples",
             "reef.protocol.training.JobDataKind",
             "reef.protocol.training.job_data",
-            "reef.storage.data.segments",
         ),
         "reef.storage.data.training_job": (
             "reef.protocol.training.JobDataKind",
@@ -330,15 +353,16 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         "reef.storage.data.items": (
             "reef.core",
             "reef.core.work.data",
+            "reef.protocol.base",
             "reef.storage.data.item_kinds",
             "reef.storage.data.tasks",
         ),
-        "reef.storage.data.sets": ("reef.core", "reef.storage.data.items", "reef.storage.data.tasks"),
+        "reef.storage.data.sets": ("reef.core", "reef.protocol.base", "reef.storage.data.tasks"),
         "reef.storage.data.metadata": (
             "reef.core",
             "reef.core.work.data.check_owner",
+            "reef.protocol.base",
             "reef.storage.data.item_kinds",
-            "reef.storage.data.items",
             "reef.storage.data.sets",
             "reef.storage.data.task_collections",
             "reef.storage.data.tasks",
@@ -347,7 +371,6 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.core",
             "reef.core.work.data",
             "reef.protocol.records",
-            "reef.storage.data.metadata",
             "reef.storage.data.sets",
         ),
         "reef.storage.data.job_directories": (
@@ -359,13 +382,13 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.tasks",
             "reef.storage.data.training_job",
         ),
-        "reef.storage.data.deleted_items": ("reef.storage.data.items", "reef.storage.data.queries"),
-        "reef.storage.data.item_uses": ("reef.storage.data.items", "reef.storage.data.queries"),
+        "reef.storage.data.deleted_items": ("reef.core.work.data", "reef.storage.data.items"),
+        "reef.storage.data.item_uses": ("reef.core.work.data", "reef.storage.data.items"),
         "reef.storage.data.call_totals": ("reef.storage.data.metadata",),
         "reef.storage.data.record_retention": ("reef.core.records_types",),
         "reef.storage.data.store": (
             "reef.core",
-            "reef.protocol.training.job_data",
+            "reef.protocol.samples",
             "reef.storage.data.call_totals",
             "reef.storage.data.deleted_items",
             "reef.storage.data.item_kinds",
@@ -375,22 +398,20 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.metadata",
             "reef.storage.data.queries",
             "reef.storage.data.record_retention",
-            "reef.storage.data.segments",
             "reef.storage.data.sets",
             "reef.storage.data.task_collections",
             "reef.storage.data.tasks",
         ),
         "reef.storage.data.task_collections": ("reef.core",),
-        "reef.storage.scenario.evaluations": ("reef.core",),
+        "reef.storage.scenario.evaluations": ("reef.core", "reef.protocol.base"),
         "reef.storage.scenario.store": (
             "reef.core",
-            "reef.storage.data.metadata",
-            "reef.storage.data.store",
-            "reef.storage.scenario.records",
-            "reef.storage.scenario.commits",
+            "reef.protocol.base",
             "reef.storage.data.tasks",
-            "reef.storage.scenario.samples",
+            "reef.storage.scenario.commits",
             "reef.storage.scenario.evaluations",
+            "reef.storage.scenario.records",
+            "reef.storage.scenario.samples",
         ),
     }
     for module_name, allowed in allowed_domains.items():
@@ -575,7 +596,7 @@ def test_executor_config_and_the_modal_executor_do_not_require_the_modal_package
         "import reef.execution.sandbox.e2b\n"
         "import reef.execution.sandbox.modal\n"
         "from reef.execution.sandbox.config import REMOTE_EXECUTORS, remote_executor\n"
-        "from reef.execution.sandbox.modal import NODE_IMAGE, ModalExecutor, ModalSession\n"
+        "from reef.execution.sandbox.modal.executor import NODE_IMAGE, ModalExecutor, ModalSession\n"
         "from reef.execution.sandbox.process import SandboxUnavailableError\n"
         "assert REMOTE_EXECUTORS['modal'] is ModalExecutor and ModalSession and NODE_IMAGE\n"
         "assert 'reef.execution.sandbox.modal.trial' not in sys.modules\n"
@@ -741,6 +762,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.core",
             "reef.protocol.base",
             "reef.protocol.records",
+            "reef.protocol.samples",
             "reef.protocol.training.JobDataKind",
             "reef.protocol.training.job_data",
             "reef.storage",
@@ -751,6 +773,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.execution.owner_guard",
             "reef.execution.processes",
             "reef.execution.sandbox",
+            "reef.protocol.base",
         ),
     }
     for owner, prefixes in allowed.items():
@@ -778,7 +801,8 @@ def test_training_jobs_and_serving_import_require_no_model_framework() -> None:
     _assert_isolated_import(
         "import sys; "
         "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron'))); "
-        "from reef.train.component import TrainingComponent, TrainingJob; "
+        "from reef.train.component import TrainingComponent; "
+        "from reef.storage.data.training_job import TrainingJob; "
         "from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime; "
         "from reef.control.trainers.job_loop import JobLoop; "
         "from reef.train.local_jobs import LocalJobComponent"
@@ -953,6 +977,7 @@ def test_record_to_sample_stage_depends_only_on_contracts_below_training() -> No
         "reef.protocol.samples.Sample",
         "reef.protocol.samples.SampleResult",
         "reef.protocol.samples.SampleStatus",
+        "reef.protocol.samples.TaskSample",
         "reef.protocol.samples.TrajectorySample",
         "reef.protocol.training.job_data",
         "reef.samples.context",
@@ -978,6 +1003,10 @@ def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
         "reef.observability",
         "reef.protocol.records",
         "reef.protocol.reports",
+        "reef.protocol.samples.SAMPLE_KINDS",
+        "reef.protocol.samples.Sample",
+        "reef.protocol.samples.SampleKind",
+        "reef.protocol.samples.TrajectorySample",
         "reef.protocol.training.job_data",
         "reef.samples.context",
         "reef.samples",
@@ -986,7 +1015,7 @@ def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
         "reef.train.jobs",
     )
     paths = [
-        *sorted((REPO_ROOT / "reef" / "train" / "sample2job").rglob("*.py")),
+        *sorted((REPO_ROOT / "reef" / "train" / "jobs").rglob("*.py")),
         REPO_ROOT / "reef" / "samples" / "context.py",
     ]
     for path in paths:

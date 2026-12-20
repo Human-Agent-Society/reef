@@ -26,14 +26,13 @@ from reef.core.work.samples import (
     MAKE_SAMPLES_KIND,
     MAKE_SAMPLES_KIND_CONTRACT,
     SAMPLES_QUEUE,
-    SET_KINDS,
-    SET_STATUSES,
     SETS_PER_ITEM,
     MadeSamples,
     MadeSet,
     SampleWork,
     SetToMake,
 )
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
 from reef.samples.base import Samples
@@ -42,7 +41,7 @@ from reef.samples.reports import ReportCandidate, ReportContext, report_score
 from reef.samples.service.records import TrainerRecords
 from reef.samples.sets import RecordSet, SingleRecordSet
 from reef.samples.trajectories import TrajectorySet
-from reef.storage.coordination.work_queue import JsonValue, WorkQueue
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.tasks import ComponentTaskStorage, TaskStorage
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore
@@ -363,21 +362,11 @@ class StoredSampleSources(SampleSources):
 
 
 __all__ = [
-    "MAKE_SAMPLES_KIND",
-    "MAKE_SAMPLES_KIND_CONTRACT",
-    "SAMPLES_QUEUE",
-    "SETS_PER_ITEM",
-    "SET_KINDS",
-    "SET_STATUSES",
-    "MadeSamples",
-    "MadeSet",
     "QueuedSampleSets",
     "SampleMaker",
     "SampleSources",
-    "SampleWork",
     "SampleWorkers",
     "ScenarioStores",
-    "SetToMake",
     "StoredSampleSources",
     "built_set",
     "made_set",

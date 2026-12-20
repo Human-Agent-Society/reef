@@ -22,21 +22,22 @@ from reef.artifact import (
     Repository,
 )
 from reef.artifact.components import ComponentSpec, ScenarioComponents
-from reef.control.api.app import RequestHandling, create_app
+from reef.control.api.app import create_app
+from reef.control.api.request_handling import RequestHandling
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core import ReefError
 from reef.core.http.wire import ROLLOUT_HEADER
+from reef.core.work.samples import SAMPLES_QUEUE
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
 from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceStream, RuntimeLoadMismatchError
 from reef.inference.http import HttpInferenceHandler
+from reef.protocol.base import ReefError
 from reef.protocol.records import RequestType
 from reef.samples import NoSamples
-from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
@@ -1256,7 +1257,7 @@ class HarnessRecipe(Recipe):
 
     def build_components(self, scenario: str) -> ScenarioComponents:
         return ScenarioComponents(
-            {HARNESS_COMPONENT: ComponentSpec(files=HarnessFiles(get_adapter("pi")), kind="harness_plugin")}
+            {HARNESS_COMPONENT: ComponentSpec(files=HarnessFiles(get_adapter("pi")), kind="harness")}
         )
 
 

@@ -15,9 +15,9 @@ from typing import Self
 from reef.artifact.backend import DefaultStart
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, read_reference
-from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
 from reef.integration.tinker.checkpoint import MANIFEST
+from reef.protocol.base import JsonValue
 from reef.train.component import ScenarioRoot
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint

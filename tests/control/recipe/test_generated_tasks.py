@@ -33,7 +33,6 @@ from tests.support.recipe_files import GENERATED_TASKS_MOUNT, flat_config, gener
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
-from reef.artifact import SnapshotRef
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
@@ -44,13 +43,16 @@ from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
+from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.core.values import deep_merge
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import JobOutcome, TaskSample
-from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
+from reef.protocol.samples import SampleResult, TaskSample
+from reef.protocol.samples.generator import TaskGenerationRequest
+from reef.protocol.training.job_data import JobOutcome
+from reef.samples import NoSamples, NoStage, RecordSet, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks import GeneratedTaskStage
 from reef.samples.generated_tasks.generation import (
@@ -71,7 +73,6 @@ from reef.samples.generated_tasks.results import TaskRolloutResult, delivered_ge
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generated_tasks.settings import StoredGeneratorState
 from reef.samples.generated_tasks.training import train_task_names
-from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import GenerationState, TaskStorage
 from reef.storage.scenario.commits import CommitRecord
@@ -907,7 +908,7 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
         scenario_store.records.append_many([*session_calls[name], reports[name]])
     # The report of session c comes later.
     scenario_store.records.append_many(session_calls["c"])
-    trainer.produce_samples()
+    trainer.data.produce_samples()
     stage = generated_task_stage(trainer)
     assert set(stage.inferences) == {call.agent_record_id for calls in session_calls.values() for call in calls}
     assert not any(call.payload for call in stage.inferences.values()), "the stage keeps no body of a stored call"
@@ -920,12 +921,12 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
     # The late report makes its session wait; a retry of a stored report adds no record.
     scenario_store.records.append(reports["c"])
     assert not scenario_store.records.append_result(reports["a"]).inserted
-    assert trainer.produce_samples().records_read == 1
+    assert trainer.data.produce_samples().records_read == 1
     assert [source.report.agent_record_id for source in stage.waiting_sources] == ["rep-c"]
 
     # The generation fails, so the next round takes the same sessions and reads their calls again.
     worker.finish()
-    trainer.produce_samples()
+    trainer.data.produce_samples()
     (retried,) = worker.waiting
     assert isinstance(retried, GenerationJob) and retried.source_records == first.source_records
     assert generation_numbers(worker) == [0, 0]
@@ -934,7 +935,7 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
     # A restart replays the records: the sessions wait again, and the first round resumes generation 0.
     restarted_worker = DeferredGenerations()
     restarted, _ = replaying_trainer(tmp_path, ScriptedGenerator(), restarted_worker, **config)
-    restarted.produce_samples()
+    restarted.data.produce_samples()
     restarted_stage = generated_task_stage(restarted)
     (resumed,) = restarted_worker.waiting
     assert isinstance(resumed, GenerationJob)
@@ -944,7 +945,7 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
 
     # Generation 0 completes: its reports are releasable, and the next round takes the late session.
     restarted_worker.finish()
-    restarted.produce_samples()
+    restarted.data.produce_samples()
     (late,) = restarted_worker.waiting
     assert isinstance(late, GenerationJob) and late.generation == 1
     late_ids = [*(call.agent_record_id for call in session_calls["c"]), "rep-c"]
@@ -1014,12 +1015,12 @@ def test_a_round_reads_the_stored_calls_of_each_session_at_once_and_leaves_out_o
             data.update(owner, [f"other/{record.agent_record_id}"], {"scenarios": {"tasks": "train"}})
     a_calls = source_calls("a", 3)
     scenario_store.records.append_many([*a_calls, source_report("a", a_calls)])
-    trainer.produce_samples()
+    trainer.data.produce_samples()
     # Three sessions wait for a fourth. Meanwhile scenario tasks stops using a call of x.
     data.update(owner, ["other/x-1"], {"scenarios": {"tasks": None}})
     b_calls = source_calls("b", 2)
     scenario_store.records.append_many([*b_calls, source_report("b", b_calls)])
-    trainer.produce_samples()
+    trainer.data.produce_samples()
 
     # The round reads the stored calls of each session in one read, in session order and call order. The trainer
     # reads only each report's reference alone, to check that it is stored.
@@ -1050,17 +1051,17 @@ def test_a_replay_reads_no_call_to_tell_a_source_session_or_to_replay_a_complete
     for name, call_count in (("a", 3), ("b", 2)):
         calls = source_calls(name, call_count)
         scenario_store.records.append_many([*calls, source_report(name, calls)])
-    trainer.produce_samples()
+    trainer.data.produce_samples()
     # Generation 0 takes both sessions and completes.
     worker.finish()
-    trainer.produce_samples()
+    trainer.data.produce_samples()
     trainer.close()
 
     _, samples = scenario_session(tmp_path)
     counted = CountedRecords(samples.data, samples.owner, "tasks")
     restarted_worker = DeferredGenerations()
     restarted, _ = replaying_trainer(tmp_path, ScriptedGenerator(), restarted_worker, records=counted, **SOURCES)
-    restarted.produce_samples()
+    restarted.data.produce_samples()
     # The trainer reads only the reference of each report, to check that it is stored. Telling the source sessions
     # reads no call, and the first round, of sessions that generation 0 used, reads none and submits nothing.
     assert counted.reads == ["a-3", "b-2"] and counted.batches == []
@@ -1082,7 +1083,7 @@ def decoded_bytes(records: RecordStore, scenario: str) -> int:
 
 @pytest.mark.integration
 def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(tmp_path: Path) -> None:
-    # Twelve pages of calls (``Trainer.read_records`` reads 256 records at a time). Each call resends its session's
+    # Twelve pages of calls (``TrainerData.read_records`` reads 256 records at a time). Each call resends its session's
     # calls before it, so a call body is about 20 KB in memory.
     session_count, call_count = 384, 8
     scenario_store, _ = scenario_session(tmp_path)
@@ -1095,7 +1096,7 @@ def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(tmp_path:
     tracemalloc.start()
     try:
         before = tracemalloc.get_traced_memory()[0]
-        produced = trainer.produce_samples()
+        produced = trainer.data.produce_samples()
         retained, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -1700,12 +1701,12 @@ def test_a_generation_keeps_its_number_when_retention_deleted_one_of_its_session
         other.append_many(records)
         for record in records:
             data.update(owner, [f"other/{record.agent_record_id}"], {"scenarios": {"tasks": "train"}})
-    trainer.produce_samples()
+    trainer.data.produce_samples()
     worker.finish()
     # Before the retry, scenario tasks stops using a call of session x, as retention deletes it.
     data.update(owner, ["other/x-1"], {"scenarios": {"tasks": None}})
     task_generator.failing = None
-    trainer.produce_samples()
+    trainer.data.produce_samples()
     first, retried = worker.submitted
     assert isinstance(first, GenerationJob) and isinstance(retried, GenerationJob)
     assert (first.generation, retried.generation) == (0, 0)
@@ -1715,7 +1716,7 @@ def test_a_generation_keeps_its_number_when_retention_deleted_one_of_its_session
     if candidates_saved:
         assert retried.source_records == (), "the saved candidates need no session"
         worker.finish()
-        trainer.produce_samples()
+        trainer.data.produce_samples()
         assert store.generation(0).is_complete
     else:
         retried_ids = [record.agent_record_id for record in retried.source_records]

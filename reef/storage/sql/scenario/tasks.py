@@ -17,7 +17,7 @@ from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, MetaData, String
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
-from reef.protocol.training.job_data import TaskFiles
+from reef.protocol.samples import TaskFiles
 from reef.storage.data.tasks import (
     SPLIT_NAMES,
     GenerationState,

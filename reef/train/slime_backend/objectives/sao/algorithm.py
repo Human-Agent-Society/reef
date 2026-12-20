@@ -39,11 +39,11 @@ from dataclasses import dataclass
 from numbers import Integral, Real
 from typing import Any
 
-from reef.protocol.training.job_data import JobData, TrajectorySample, trajectories
-from reef.train.objectives import TrainingSignal
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData, trajectories
+from reef.train.objectives import TrainingSignal, next_steps
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight, SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.sao.rows import build_sao_rollout_data, sao_sample_row
-from reef.train.slime_backend.schedule import next_steps
 
 logger = logging.getLogger(__name__)
 

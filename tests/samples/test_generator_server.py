@@ -25,6 +25,13 @@ from tests.support.task_service_stubs import generator_state
 
 from recipes.beta.spade import SpadeTaskGenerator
 from reef.config.parsing import service_config_from_mapping
+from reef.core.http.generator import (
+    WireError,
+    designer_request_document,
+    rollout_document,
+    rollout_from_document,
+    source_records_from_document,
+)
 from reef.core.tasks import HarborTask, read_harbor_task
 from reef.core.work.inference import ACTIVE
 from reef.deploy.generator import GeneratorSettings
@@ -36,41 +43,37 @@ from reef.execution.sandbox.task_environment import (
     DockerProbe,
     EnvironmentVariableProbe,
     ModuleProbe,
+    ReadinessProbe,
 )
-from reef.harness.harbor.rollouts import ReefEvalLab, RolloutTurn, TaskRollout, TaskRolloutRunner, rewards_of
+from reef.harness.harbor.rollouts import ReefEvalLab, TaskRolloutRunner, rewards_of
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples.generator import (
+    DesignerRequest,
+    OracleResult,
+    RolloutTurn,
+    TaskGenerationRequest,
+    TaskRollout,
+)
 from reef.samples.generated_tasks.results import TaskRolloutResult
 from reef.samples.generator import (
     Designer,
     DesignerAnswer,
     DesignerError,
-    DesignerRequest,
     DuplicateTaskError,
     GeneratorError,
     GeneratorRollouts,
     GeneratorServer,
     HarborChecks,
     HttpGenerator,
-    OracleResult,
     OracleUnavailableError,
-    ReadinessProbe,
     ReefGeneratorRollouts,
     TaskChecks,
     TaskNameConflictError,
     WrittenTask,
     readiness_probes,
 )
-from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.samples.generator.server import HarborProbe
-from reef.samples.generator.wire import (
-    WireError,
-    designer_request_document,
-    rollout_document,
-    rollout_from_document,
-    source_records_from_document,
-    task_document,
-    task_from_document,
-)
+from reef.samples.generator.wire import task_document, task_from_document
 
 pytestmark = pytest.mark.unit
 
@@ -1138,13 +1141,8 @@ def test_worker_scope_stops_harbor_without_a_shared_registry(tmp_path: Path, mon
 def test_generator_contracts_decode_without_a_task_loader():
     from reef.core.http import generator
     from reef.core.http.generator import task_document
-    from reef.protocol.samples import generator as values
-    from reef.samples.generator import DesignerRequest, OracleResult, TaskGenerationRequest, wire
+    from reef.protocol.samples.generator import DesignerRequest, TaskGenerationRequest
 
-    assert values.DesignerRequest is DesignerRequest
-    assert values.TaskGenerationRequest is TaskGenerationRequest
-    assert values.OracleResult is OracleResult
-    assert generator.rollout_from_document is wire.rollout_from_document
     request = DesignerRequest(TaskGenerationRequest((), "compare two rows", asset_files={"table.txt": "a"}))
     body = generator.propose_body(request, scenario="s", generation=1, index=2, tags={}, model=None)
     assert generator.designer_request(body) == ("s", request)

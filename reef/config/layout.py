@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from reef.config.loading import config_value, interpolate_config, interpolate_config_values
+from reef.config.loading import interpolate_config_values
 from reef.config.recipe_settings import recipe_config_arguments
 from reef.config.settings import recipe_owned_config, service_config_arguments
 from reef.config.training import training_recipe_config
@@ -25,7 +25,14 @@ from reef.control.recipe.loading import weight_training_selection
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.stages import pipeline_section
 from reef.core.activation import ActivationRule
-from reef.core.config import ConfigArgument, config_arguments, config_metadata, parse_config_values
+from reef.core.config import (
+    ConfigArgument,
+    config_arguments,
+    config_metadata,
+    config_value,
+    interpolate_config,
+    parse_config_values,
+)
 from reef.core.errors import DeployConfigError
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.evaluation.activation import EvaluationActivation, activation_setting

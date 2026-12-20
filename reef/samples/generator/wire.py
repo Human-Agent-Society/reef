@@ -1,22 +1,6 @@
-"""Build Harbor tasks at the service boundary and preserve the original generator codec imports."""
+"""Build Harbor tasks at the service boundary from the generator wire format."""
 
-from reef.core.http.generator import (
-    WireError,
-    checked_object,
-    checked_optional_number,
-    checked_reward_map,
-    checked_string,
-    checked_string_list,
-    checked_task_files,
-    checked_text_files,
-    designer_request_document,
-    oracle_document,
-    oracle_from_document,
-    rollout_document,
-    rollout_from_document,
-    source_records_from_document,
-    task_fields,
-)
+from reef.core.http.generator import WireError, task_fields
 from reef.core.tasks import HarborTask, HarborTaskError
 
 
@@ -33,21 +17,4 @@ def task_from_document(document: object) -> HarborTask:
         raise WireError(f"not a Harbor task: {exc}") from exc
 
 
-__all__ = [
-    "WireError",
-    "checked_object",
-    "checked_optional_number",
-    "checked_reward_map",
-    "checked_string",
-    "checked_string_list",
-    "checked_task_files",
-    "checked_text_files",
-    "designer_request_document",
-    "oracle_document",
-    "oracle_from_document",
-    "rollout_document",
-    "rollout_from_document",
-    "source_records_from_document",
-    "task_document",
-    "task_from_document",
-]
+__all__ = ["task_document", "task_from_document"]

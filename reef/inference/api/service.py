@@ -67,7 +67,7 @@ from aiohttp import web
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from sqlalchemy.exc import SQLAlchemyError
 
-from reef.core.errors import INFERENCE_ABORT_ERROR, ReefError, UpstreamStatusError, inference_aborted
+from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
 from reef.core.http.wire import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
@@ -80,9 +80,7 @@ from reef.core.http.wire import (
     parse_request_headers,
     with_request_tags,
 )
-from reef.core.messages import MessageError
 from reef.core.serving import ServedArtifact
-from reef.core.values import JsonValue
 from reef.core.work.inference import ACTIVE, SERVE_KIND_CONTRACT, is_recovery
 from reef.inference.api.served_models import (
     NotServedError,
@@ -106,6 +104,7 @@ from reef.inference.contracts import (
 )
 from reef.inference.replicas import EngineReplicas, StartupSteps
 from reef.inference.startup import reported_steps
+from reef.protocol.base import JsonValue, MessageError, ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.store import ScenarioStorage
 
@@ -710,12 +709,4 @@ class InferenceReplica:
         return response
 
 
-__all__ = [
-    "ARTIFACT_HEADER",
-    "ATTEMPT_HEADER",
-    "BINDING_HEADER",
-    "INFERENCE_PATHS",
-    "RECORD_HEADER",
-    "SESSION_KEY_HEADER",
-    "InferenceReplica",
-]
+__all__ = ["INFERENCE_PATHS", "InferenceReplica"]

@@ -55,37 +55,30 @@ from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import CommitPendingError, InternalError, ReefError, UpstreamLimit, UpstreamStatusError
-from reef.core.evaluation import (
-    ArtifactEvaluationRequest,
-    EvaluationCall,
-    EvaluationCallSummary,
-    PolicyModel,
-    RolloutScore,
-)
+from reef.core.errors import CommitPendingError, InternalError, UpstreamLimit, UpstreamStatusError
+from reef.core.evaluation import ArtifactEvaluationRequest, EvaluationCall, EvaluationCallSummary, PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import write_harbor_task
 from reef.core.work.evaluation import (
+    AGENT_CALLS_METADATA,
     EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
+    RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND,
     EvaluationRollout,
     item_position,
     rollout_item_id,
+    rollout_of,
     template_item_id,
 )
+from reef.core.work.queue import NewWork, WorkItem
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.template_worker import TaskTemplateWorker
-from reef.evaluation.service.worker import (
-    AGENT_CALLS_METADATA,
-    EVALUATIONS_QUEUE,
-    FAILURE_CAUSE_METADATA,
-    RETRY_WAIT_METADATA,
-    EvaluationRolloutWorker,
-    rollout_of,
-)
+from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.sandbox.task_environment import HARBOR_MODAL_ENVIRONMENT
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import TreeAgent
@@ -93,7 +86,9 @@ from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.tree import HarnessTree
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.startup import serving_evaluation
-from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
+from reef.protocol.base import ReefError
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import files_digest
 from reef.storage.scenario.commits import CommitRecord
@@ -3135,9 +3130,7 @@ def harness_tree(root: Path) -> str:
     return f"file://{root}/"
 
 
-def tree_item(
-    dispatcher: Dispatcher, uri: str | None, *, kind: str = "harness_plugin", adapter: str | None = "pi"
-) -> str:
+def tree_item(dispatcher: Dispatcher, uri: str | None, *, kind: str = "harness", adapter: str | None = "pi") -> str:
     """Store an artifact item of a harness in another scenario of the owner of ``s``, and return its ID."""
     item_id = f"other/artifact:{uuid.uuid4().hex}"
     metadata = {
@@ -3254,7 +3247,7 @@ def test_a_tree_in_a_remote_environment_bridges_its_container_to_the_proxy(tmp_p
 @pytest.mark.parametrize(
     ("options", "reason"),
     [
-        ({"kind": "model"}, "not an artifact of the kind harness_plugin"),
+        ({"kind": "model"}, "not an artifact of the kind harness"),
         ({"uri": None}, "only a published artifact"),
         ({"adapter": None}, "names no adapter"),
         ({"adapter": "missing"}, "unknown harness adapter"),
@@ -3333,14 +3326,27 @@ def test_retention_after_read_preserves_legacy_rollout_names_and_scores(tmp_path
             queue.start(EVALUATIONS_QUEUE, item.id, "w")
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(float(index)).to_json()})
         items = queue.items
+        caller_thread = threading.get_ident()
+        expired = False
 
         def expire_after_read(*args, **kwargs):
+            nonlocal expired
             rows = items(*args, **kwargs)
-            queue.maintenance.delete_final(finished_before=time.time() + 1)
+            queue_name = args[0] if args else kwargs.get("queue")
+            if (
+                not expired
+                and threading.get_ident() == caller_thread
+                and queue_name == EVALUATIONS_QUEUE
+                and kwargs.get("kind") == EVALUATION_ROLLOUT_KIND
+                and rows
+            ):
+                expired = True
+                queue.maintenance.delete_final(finished_before=time.time() + 1)
             return rows
 
         monkeypatch.setattr(queue, "items", expire_after_read)
         results.settle("s", "eval")
+        assert expired is True
         with dispatcher.locked_scenario("s") as current:
             result = current.store.evaluations.read("eval").result
             assert result.scores.to_json() == [{"task": "add", "scores": [0.0]}, {"task": "sort", "scores": [1.0]}]
@@ -3942,7 +3948,9 @@ def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_th
             # queue, and the evaluation workers run them.
             with dispatcher.locked_scenario("s") as scenario:
                 snapshot = next(
-                    row["snapshot"] for row in scenario.artifact_rows() if row["artifact_id"] == artifact_id
+                    row["snapshot"]
+                    for row in scenario.artifact_catalog.artifact_rows()
+                    if row["artifact_id"] == artifact_id
                 )
             commit = CommitRecord(
                 scenario="s",
@@ -4656,13 +4664,11 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
 def test_client_evaluation_types_have_one_definition() -> None:
     from reef.core import evaluation
     from reef.core.evaluation import calls, collection, requests
-    from reef.protocol.evaluation import scores
 
     assert evaluation.request_settings is requests.request_settings
     assert evaluation.ArtifactEvaluationRequest is requests.ArtifactEvaluationRequest
     assert evaluation.EvaluationCollection is collection.EvaluationCollection
     assert evaluation.EvaluationCall is calls.EvaluationCall
-    assert evaluation.RolloutScores is scores.RolloutScores
 
 
 @pytest.mark.integration

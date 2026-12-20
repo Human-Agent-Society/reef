@@ -46,6 +46,7 @@ from recipes.beta.spade.generation import (
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask
 from reef.harness.harbor.rollouts import rewards_of
+from reef.protocol.samples.generator import DIFFICULTIES, DesignerRequest, TaskGenerationRequest
 from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
@@ -64,8 +65,6 @@ from reef.samples.generator.client import (
     TaskNameConflictError,
     WrittenTask,
 )
-from reef.samples.generator.designer import DIFFICULTIES, DesignerRequest
-from reef.samples.generator.inputs import TaskGenerationRequest
 
 logger = logging.getLogger(__name__)
 

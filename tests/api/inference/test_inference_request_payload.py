@@ -18,15 +18,16 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.serving import serve_payload
 
 from reef.artifact.artifact import Artifact
+from reef.core.http.wire import ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import trained_turns
-from reef.core.values import JsonValue
 from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, ScenarioModel
 from reef.inference.api.app import add_inference_routes
 from reef.inference.api.served_models import ServedModelsCache
-from reef.inference.api.service import ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER, InferenceReplica
+from reef.inference.api.service import InferenceReplica
 from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
+from reef.protocol.base import JsonValue
 from reef.protocol.records import RequestType
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

@@ -47,6 +47,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
+from reef.core.work.queue import WorkItem
 from reef.core.work.samples import (
     BACKGROUND_POLL_METADATA_KEY,
     GENERATE_TASKS_KIND,
@@ -56,23 +57,21 @@ from reef.core.work.samples import (
     PROGRESS_METADATA_KEY,
     RECORD_SELECTION_KIND,
     RECORD_SELECTION_KIND_CONTRACT,
-    SAMPLES_CONTRACT,
     SAMPLES_QUEUE,
     TRIGGER_METADATA_PREFIX,
     TRIGGERS,
     ProducedSamples,
     RecordSelection,
     SelectionProgress,
-    running_progress,
     selection_key,
-    selection_triggers,
     service_item_component,
 )
 from reef.execution.jobs import JOB_LISTENER, JobListener
 from reef.execution.workers import QueueWorker
+from reef.protocol.base import JsonValue
 from reef.samples.service.generating import TaskGeneration
 from reef.samples.service.making import SampleMaker
-from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 
 #: The first wait, in seconds, until a worker looks again at a trainer whose stages still run background work. A
 #: ``BackgroundJobWorker`` job that ends asks for a selection at once; this look is for other background work.
@@ -300,27 +299,13 @@ def background_poll_seconds(item: WorkItem, *, changed: bool) -> float:
 
 
 __all__ = [
-    "BACKGROUND_POLL_METADATA_KEY",
     "BACKGROUND_POLL_SECONDS",
     "MAX_BACKGROUND_POLL_SECONDS",
-    "PROGRESS_METADATA_KEY",
-    "RECORD_SELECTION_KIND",
-    "RECORD_SELECTION_KIND_CONTRACT",
-    "SAMPLES_CONTRACT",
-    "SAMPLES_QUEUE",
-    "TRIGGERS",
-    "TRIGGER_METADATA_PREFIX",
     "ItemSelection",
-    "ProducedSamples",
-    "RecordSelection",
     "SampleProducers",
     "SamplesWorker",
     "Selection",
-    "SelectionProgress",
     "SelectionRequest",
     "background_poll_seconds",
     "request_selection",
-    "running_progress",
-    "selection_key",
-    "selection_triggers",
 ]

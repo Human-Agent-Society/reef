@@ -5,9 +5,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from reef.core.messages import read_bool, read_object, read_optional_number, read_optional_object, read_texts
+from reef.core.messages import (
+    EmptyMessage,
+    read_bool,
+    read_object,
+    read_optional_number,
+    read_optional_object,
+    read_texts,
+)
 from reef.core.work.jobs import CheckPayload, CheckResult, JobPayload, JobResult, StoredCheckpoint
-from reef.core.work.queue import EmptyMessage, QueueContract, WorkItem, WorkKind
+from reef.core.work.queue import QueueContract, WorkItem, WorkKind
 from reef.protocol.base import JsonValue
 
 #: The queue of training jobs.

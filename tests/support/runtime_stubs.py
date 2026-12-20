@@ -11,27 +11,21 @@ from reef.artifact import Artifact, DefaultStart
 from reef.artifact.components import ComponentSpec
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.errors import ReefError
 from reef.core.evaluation import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
-from reef.core.values import JsonValue
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ArtifactFormat
 from reef.harness.adapters import get_adapter
 from reef.inference.contracts import InferenceBackend, InferenceHandler, InferenceRuntime
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.serving import OpenedEngines, ServingEngines
-from reef.protocol.training.job_data import Sample
-from reef.storage.data.job_data import JobDataKind
+from reef.protocol.base import JsonValue, ReefError
+from reef.protocol.samples import Sample
+from reef.protocol.training import JobDataKind
 from reef.storage.data.store import DataStore
-from reef.train.component import (
-    JobStatus,
-    SavedCheckpoint,
-    ScenarioRoot,
-    TrainingBackendFacts,
-    TrainingComponent,
-    TrainingJob,
-)
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import ScenarioRoot, TrainingBackendFacts, TrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS as SLIME_ALGORITHMS
 

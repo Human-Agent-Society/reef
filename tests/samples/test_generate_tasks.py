@@ -16,10 +16,20 @@ from tests.support.samples import data_storage, sample_store
 from tests.support.task_service_stubs import task_for
 
 from reef.control.trainers.pipeline_job_data import PipelineStores
-from reef.core.messages import MessageError
 from reef.core.tasks import HarborTask
+from reef.core.work.samples import (
+    GENERATE_TASKS_KIND,
+    GENERATE_TASKS_KIND_CONTRACT,
+    RECORD_SELECTION_KIND,
+    SAMPLES_QUEUE,
+    GeneratedTasks,
+    TaskWork,
+    selection_triggers,
+)
+from reef.protocol.base import MessageError
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import TaskSample
+from reef.protocol.samples import TaskSample
+from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
     DELIVERY_RECEIPT,
@@ -40,21 +50,13 @@ from reef.samples.generated_tasks.generator import (
     TaskValidationResult,
 )
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
-from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.samples.service import (
-    GENERATE_TASKS_KIND,
-    GENERATE_TASKS_KIND_CONTRACT,
-    RECORD_SELECTION_KIND,
-    SAMPLES_QUEUE,
-    GeneratedTasks,
     QueuedGenerations,
     SampleSources,
     SamplesWorker,
     ScenarioStores,
     StoredSampleSources,
     TaskGeneration,
-    TaskWork,
-    selection_triggers,
 )
 from reef.samples.service.making import class_reference
 from reef.storage.sql.coordination.store import memory_coordination

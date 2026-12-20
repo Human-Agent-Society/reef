@@ -21,10 +21,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from reef.core.values import require_text
-from reef.core.work.catalog import QUEUES
 from reef.core.work.queue import QueueContract
 from reef.execution.workers import SERVICE_NAMES
+from reef.protocol.base import require_text
 
 
 @dataclass(frozen=True)
@@ -227,4 +226,4 @@ SERVICES: tuple[ServiceContract, ...] = (
     ),
 )
 
-__all__ = ["QUEUES", "SERVICES", "ServiceContract"]
+__all__ = ["SERVICES", "ServiceContract"]

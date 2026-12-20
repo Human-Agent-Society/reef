@@ -36,7 +36,7 @@ from urllib.parse import quote
 
 import aiohttp
 
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.storage.data.local_tasks import task_directory_digest
 from reef.storage.data.tasks import TaskStoreError
 

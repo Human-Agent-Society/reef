@@ -225,7 +225,7 @@ def package_names(directory: Path) -> set[str]:
 
 @pytest.mark.unit
 def test_each_service_declares_its_queues_in_the_designated_contract_module() -> None:
-    from reef.deploy.server.service_contracts import QUEUES
+    from reef.core.work.catalog import QUEUES
 
     for service, path in QUEUE_CONTRACT_MODULES.items():
         tree = ast.parse((REPO_ROOT / path).read_text(encoding="utf-8"))

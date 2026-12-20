@@ -13,13 +13,13 @@ import pytest
 import yaml
 
 from reef.config.layout import component_config_arguments, normalize_component_config
-from reef.config.loading import DeployConfigError, interpolate_environment
+from reef.config.loading import interpolate_environment
 from reef.config.parsing import normalize_service_config, recipe_settings_from_mapping
 from reef.control.recipe import Recipe, RecipeConfigError, WeightTrainingRecipe, config_field
 from reef.control.recipe.config_fields import resolve_config_field_values
 from reef.control.recipe.loading import load_recipe
 from reef.core.config import config_arguments, config_option, parse_config_values
-from reef.core.errors import RuntimeConfigError
+from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
 from reef.deploy.stack import _Stack

@@ -26,8 +26,8 @@ from typing import Any
 from aiohttp import ClientSession
 
 from reef.core.http.scenarios import BUCKET_COUNT
-from reef.core.values import JsonValue
-from reef.inference.api.service import RECORD_HEADER
+from reef.core.http.wire import RECORD_HEADER
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
 
 #: The largest accepted difference between an engine's log probability and the Hugging Face float32 score.

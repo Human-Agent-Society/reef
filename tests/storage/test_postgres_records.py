@@ -11,13 +11,15 @@ from reef.config.layout import translate_layout
 from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings, recipe_owned_config
-from reef.core.errors import ReefError, ScenarioDeletedError
+from reef.core.errors import ScenarioDeletedError
 from reef.core.snapshot import SnapshotRef
 from reef.deploy.server.startup import build_dispatcher
+from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.sql.scenario.postgres import PostgresRecordDatabase, PostgresScenarioStorage, postgres_url
+from reef.storage.sql.scenario.postgres import PostgresRecordDatabase, PostgresScenarioStorage
+from reef.storage.sql.setup import postgres_url
 
 
 def record(record_id="first", scenario="math"):

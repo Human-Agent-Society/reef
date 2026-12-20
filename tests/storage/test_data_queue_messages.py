@@ -7,8 +7,6 @@ from typing import Any
 
 import pytest
 
-from reef.core.messages import MessageError
-from reef.core.work import data
 from reef.core.work.data import (
     ARTIFACT_COPY_KIND,
     DATA_CONTRACT,
@@ -16,16 +14,16 @@ from reef.core.work.data import (
     DATA_IMPORT_KIND,
     DATA_SYNC_CONTRACT,
     DATA_SYNC_KIND,
+    ITEM_KINDS,
+    MAX_QUERY_LIMIT,
     DataExportRequest,
     DataImportRequest,
     DataSyncRequest,
     ExportResult,
     ItemCount,
 )
-from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data import items
-from reef.storage.data.items import ITEM_KINDS
-from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.core.work.queue import WorkItem
+from reef.protocol.base import MessageError
 
 URI = "s3://bucket/prefix"
 
@@ -175,13 +173,6 @@ def test_a_data_sync_request_keeps_its_owner() -> None:
     for malformed in ({}, {"owner": ""}, {"owner": 5}):
         with pytest.raises(MessageError, match="owner must be a non-empty string"):
             DataSyncRequest.from_json(malformed)
-
-
-@pytest.mark.unit
-def test_storage_reexports_the_data_protocol() -> None:
-    assert items.ItemKind is data.ItemKind
-    assert ITEM_KINDS is data.ITEM_KINDS
-    assert MAX_QUERY_LIMIT == data.MAX_QUERY_LIMIT
 
 
 @pytest.mark.unit

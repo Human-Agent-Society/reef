@@ -21,9 +21,8 @@ from reef.control.operations.evaluation_progress import (
 )
 from reef.control.recipe.interface import Activate, ArtifactEvaluated
 from reef.control.scenario.scenario import Scenario
-from reef.core.errors import InternalError, ReefError
+from reef.core.errors import InternalError
 from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation, harness_item
-from reef.core.messages import MessageError
 from reef.core.work.evaluation import (
     EVALUATIONS_QUEUE,
     RETRY_WAIT_METADATA,
@@ -33,7 +32,9 @@ from reef.core.work.evaluation import (
     rollout_of,
 )
 from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
-from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
+from reef.core.work.queue import NewWork, WorkItem
+from reef.protocol.base import MessageError, ReefError
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 
 logger = logging.getLogger(__name__)
@@ -265,7 +266,9 @@ class EvaluationResultsFinisher:
                 # A score with a harness from an item says nothing of the harness that the deployment serves.
                 # A candidate's publishing commit keeps it out of automatic activation, even after a restart
                 # or a change to the scenario's activation rule. Explicit evaluations still keep their scores.
-                if harness_item(request.harness) is None and not current.isolated_artifact(request.artifact_id):
+                if harness_item(request.harness) is None and not current.artifact_catalog.isolated_artifact(
+                    request.artifact_id
+                ):
                     score_request = current_state.request if current_state is not None else request
                     mean_score = (
                         result.mean_score
@@ -281,8 +284,10 @@ class EvaluationResultsFinisher:
                         )
                         activates = False
                     if activates:
-                        commit_number = current.artifact_commit_number(request.artifact_id, request.component)
-                        active_commit = current.active_commit_number(request.component)
+                        commit_number = current.artifact_catalog.artifact_commit_number(
+                            request.artifact_id, request.component
+                        )
+                        active_commit = current.artifact_catalog.active_commit_number(request.component)
                         if commit_number is not None and active_commit is not None and commit_number < active_commit:
                             activates = False
                 # Persist the end and the pending-activation marker in one transaction so a crash cannot lose it.

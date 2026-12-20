@@ -27,14 +27,14 @@ from threading import Lock
 from typing import Any, Literal
 
 from reef.artifact.artifact import Artifact
-from reef.core.errors import InferenceUnavailableError, InternalError, ReefError
+from reef.core.errors import InferenceUnavailableError, InternalError
 from reef.core.evaluation import ArtifactKind, PolicyModel
 from reef.core.plugins import Plugin
 from reef.core.serving import ServedArtifact
-from reef.core.values import JsonValue
 from reef.core.weight_layout import WeightFiles
 from reef.inference.connections import ProviderConnections
 from reef.inference.replicas import EngineReplicas, StartupSteps
+from reef.protocol.base import JsonValue, ReefError
 
 # -- Identities and errors ----------------------------------------------------
 

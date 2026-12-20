@@ -22,8 +22,8 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
-from reef.control.trainers.trainer_data import TrainerDataMixin
-from reef.control.trainers.trainer_jobs import TrainerJobsMixin
+from reef.control.trainers.trainer_data import TrainerData, TrainerDataHost
+from reef.control.trainers.trainer_jobs import TrainerJobs, TrainerJobsBase
 from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult
 from reef.core.errors import TrainingStartRefusedError
 from reef.core.plugins import PluginConfigError
@@ -31,7 +31,8 @@ from reef.core.training_request import TrainingRequest
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.protocol.reports import Report
-from reef.protocol.training.job_data import SAMPLE_KINDS, SampleKind
+from reef.protocol.samples import SAMPLE_KINDS, SampleKind
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service.records import TrainerRecords
 from reef.storage.data.job_data import JobDataRef, StoredJobData
@@ -41,7 +42,7 @@ from reef.storage.scenario.record_items import used_records
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleListing, TrainerSamples, memory_samples
 from reef.train.component import ScenarioRoot
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types import TrainingCommit
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,7 @@ class ComponentTrainer:
             raise TypeError("trainer must be a Trainer")
 
 
-class Trainer(TrainerJobsMixin, TrainerDataMixin):
+class Trainer(TrainerJobsBase, TrainerDataHost):
     """Turn a scenario's records into job data, and each training job's progress into commits.
 
     A trainer that trains submits jobs through its ``JobLoop``. A trainer without one trains nothing: it reads
@@ -262,6 +263,14 @@ class Trainer(TrainerJobsMixin, TrainerDataMixin):
         self.recorded_result: TrainingCommit | None = None
         self._lock = Lock()
         self.operations = OperationMetrics(("execution",))
+        #: Job polling, submission, cancellation, reconciliation, and commit preparation.
+        self.jobs = TrainerJobs(self)
+        #: Record paging, sample production, start import, and close lifecycle.
+        self.data = TrainerData(self)
+
+    def close(self) -> None:
+        """Close the trainer's pipeline and memory store through ``data``."""
+        self.data.close()
 
     def operational_metrics(self) -> dict[str, float | int]:
         """Sample backlog and execution separately; a job of reserved data can be running.

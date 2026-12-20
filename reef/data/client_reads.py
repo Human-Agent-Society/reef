@@ -13,10 +13,10 @@ from itertools import pairwise
 from typing import ClassVar, Literal
 
 from reef.core.http.resources import Resource
-from reef.core.values import JsonValue, require_integer
+from reef.core.work.queue import WorkItem
 from reef.core.work.training import JOBS_QUEUE
+from reef.protocol.base import JsonValue, require_integer
 from reef.storage.coordination.work_queue import (
-    WorkItem,
     WorkQueue,
     check_id_prefix,
     check_page,

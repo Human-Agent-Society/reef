@@ -24,7 +24,7 @@ from tests.support.runtime_stubs import (
 from tests.support.serving import Engines
 
 from reef.artifact import InMemoryRepositoryBackend
-from reef.artifact.artifact import Artifact, SnapshotRef
+from reef.artifact.artifact import Artifact
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
@@ -35,8 +35,9 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers import serving
 from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ScenarioDeletedError
-from reef.core.messages import MessageError
+from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
+from reef.core.snapshot import SnapshotRef
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, candidate_item_id, rollout_item_id
 from reef.core.work.inference import (
     INFERENCE_OWNER_QUEUE,
@@ -49,8 +50,8 @@ from reef.core.work.inference import (
     ScenarioModel,
     ScheduledStop,
 )
+from reef.core.work.queue import NewWork
 from reef.inference.api.app import build_inference_app
-from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER
 from reef.inference.contracts import (
     FixedEngineClients,
     InferenceHandler,
@@ -63,7 +64,8 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.serving import FullWeightServingRuntime, OpenedEngines
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, report_startup, stopping
-from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
+from reef.protocol.base import MessageError
+from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

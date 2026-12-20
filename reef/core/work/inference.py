@@ -24,8 +24,8 @@ from typing import Self
 
 from reef.core.artifact_selection import ArtifactSelection, validate_component_name
 from reef.core.messages import (
+    EmptyMessage,
     Message,
-    MessageError,
     read_int,
     read_number,
     read_object,
@@ -37,8 +37,8 @@ from reef.core.messages import (
     stored_object,
 )
 from reef.core.serving import PHASES, ServedArtifact, StartupPhase
-from reef.core.work.queue import EmptyMessage, QueueContract, WorkItem, WorkKind
-from reef.protocol.base import JsonValue, ReefError, require_text
+from reef.core.work.queue import QueueContract, WorkItem, WorkKind
+from reef.protocol.base import JsonValue, MessageError, ReefError, require_text
 
 #: The name of a scenario's active artifact in ``ScenarioModel``.
 ACTIVE = "active"

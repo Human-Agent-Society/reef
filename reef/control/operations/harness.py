@@ -25,7 +25,6 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
 from reef.control.trainers.job_loop import TRAINING_JOB_KEY, JobLoopState
 from reef.control.trainers.trainer import Trainer
-from reef.core.errors import ReefError
 from reef.core.requirements import required_by
 from reef.core.training_request import TrainingRequest
 from reef.core.work.harness import HarnessImportAnswer
@@ -34,6 +33,7 @@ from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.sync import HarnessFiles, import_files, layer_install, merge_trees
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_value
+from reef.protocol.base import ReefError
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.records import read_job_records
 from reef.train.service.job_queue import job_records_content
@@ -185,7 +185,7 @@ def harness_import(
     tree.write(directory)
     artifact = Artifact.local(directory)
     try:
-        published = dispatcher.sync_artifact(
+        published = dispatcher.manager.sync_artifact(
             scenario.name,
             artifact,
             component=component,
@@ -212,7 +212,7 @@ def harness_artifacts(dispatcher: Dispatcher, scenario_name: str) -> dict[str, A
     each one, so an update is a decision over numbers. A scenario with several components lists the artifacts of
     its harness component. Same read-only rules as ``harness_manifest``."""
     scenario = file_scenario(dispatcher, scenario_name)
-    return {"scenario": scenario.name, "artifacts": list(reversed(scenario.harness_rows()))}
+    return {"scenario": scenario.name, "artifacts": list(reversed(scenario.artifact_catalog.harness_rows()))}
 
 
 def harness_step_records(
@@ -220,7 +220,7 @@ def harness_step_records(
 ) -> dict[str, Any]:
     """Raw retained files for a catalog row; presentation belongs to the caller."""
     scenario = file_scenario(dispatcher, scenario_name)
-    rows = list(reversed(scenario.harness_rows()))
+    rows = list(reversed(scenario.artifact_catalog.harness_rows()))
     if not 0 <= step < len(rows):
         raise ArtifactNotFoundError(f"scenario {scenario.name!r} has no step {step}")
     metrics = rows[step].get("metrics") or {}
@@ -250,7 +250,7 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
     ArtifactNotFoundError naming it.
     """
     scenario = file_scenario(dispatcher, scenario_name)
-    rows = list(reversed(scenario.harness_rows()))
+    rows = list(reversed(scenario.artifact_catalog.harness_rows()))
     view = request_view(scenario, record_id, rows)
     step = settled_step(rows, record_id)
     if step is not None:

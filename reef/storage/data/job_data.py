@@ -44,8 +44,9 @@ from threading import Condition
 from typing import IO, Any, get_args
 
 from reef.core.training_request import TrainingRequest
+from reef.protocol.samples import Sample, TaskFiles, TaskSample, sample_from_dict, sample_to_dict
 from reef.protocol.training import JobDataKind
-from reef.protocol.training.job_data import JobData, Sample, TaskFiles, TaskSample, sample_from_dict, sample_to_dict
+from reef.protocol.training.job_data import JobData
 
 JOB_DATA_FORMAT = 2
 JOB_FILE = "job.json"
@@ -543,7 +544,6 @@ __all__ = [
     "JOB_DATA_PREFIX",
     "JOB_FILE",
     "SAMPLES_FILE",
-    "JobDataKind",
     "JobDataReader",
     "JobDataRef",
     "LocalJobData",

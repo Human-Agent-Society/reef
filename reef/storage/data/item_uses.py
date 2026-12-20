@@ -11,8 +11,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
+from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.storage.data.items import ItemUse
-from reef.storage.data.queries import MAX_QUERY_LIMIT
 
 
 class ItemUses(ABC):

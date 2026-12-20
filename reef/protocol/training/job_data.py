@@ -12,18 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from reef.protocol.samples import (
-    FILES_DIGEST_PATTERN,
-    SAMPLE_KINDS,
-    Sample,
-    SampleKind,
-    TaskFiles,
-    TaskSample,
-    TrajectorySample,
-    check_record_ids,
-    sample_from_dict,
-    sample_to_dict,
-)
+from reef.protocol.samples import Sample, SampleKind, TaskSample, TrajectorySample, sample_from_dict, sample_to_dict
 from reef.protocol.training.requests import TrainingRequest
 
 
@@ -217,19 +206,4 @@ class JobOutcome:
         return cls(value["job_id"], value["backend"], value["event"], value["metrics"], value.get("error"))
 
 
-__all__ = [
-    "FILES_DIGEST_PATTERN",
-    "SAMPLE_KINDS",
-    "JobData",
-    "JobOutcome",
-    "Sample",
-    "SampleKind",
-    "TaskFiles",
-    "TaskSample",
-    "TrajectorySample",
-    "check_record_ids",
-    "sample_from_dict",
-    "sample_to_dict",
-    "trajectories",
-    "trajectory_groups",
-]
+__all__ = ["JobData", "JobOutcome", "trajectories", "trajectory_groups"]

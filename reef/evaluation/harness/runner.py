@@ -20,7 +20,6 @@ from io import BytesIO
 from pathlib import Path
 from threading import Lock
 
-from reef.core.evaluation import RolloutScore
 from reef.evaluation.harness.scoring import FailureObservation, ScoredRun, TaskScorer
 from reef.execution.executor import Executor, ExecutorLaunch, WorkerSpec
 from reef.execution.executor.config import (
@@ -46,6 +45,7 @@ from reef.harness.runs.trajectory import (
     stage_path,
 )
 from reef.harness.tree.checks import clip_record_text
+from reef.protocol.evaluation.scores import RolloutScore
 
 #: The record file beside one evaluation run's kept trajectory.
 RECORD_RUN_FILE = "run.json"

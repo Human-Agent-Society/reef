@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 
 from reef.control.dispatcher import Dispatcher
+from reef.core.work.queue import HELD_STATES, WorkItem
 from reef.core.work.samples import (
     RECORD_SELECTION_KIND,
     RECORD_SELECTION_KIND_CONTRACT,
@@ -14,7 +15,7 @@ from reef.core.work.samples import (
     running_progress,
     selection_triggers,
 )
-from reef.storage.coordination.work_queue import HELD_STATES, JsonValue, WorkItem
+from reef.protocol.base import JsonValue
 from reef.storage.scenario.records import RecordStore
 
 #: The most tasks that one page with ``changed=True`` reads to fill the page.

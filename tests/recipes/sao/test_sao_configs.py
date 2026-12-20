@@ -113,7 +113,7 @@ def _set_test_endpoints(config: dict) -> None:
 
 def _resolved_strings(config: dict, value):
     """Yield every string after applying the orchestrator's config pass."""
-    from reef.config.loading import interpolate_config
+    from reef.core.config import interpolate_config
 
     if isinstance(value, dict):
         for item in value.values():

@@ -48,7 +48,7 @@ from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
 
-from reef.artifact import Artifact, ArtifactNotFoundError, SnapshotRef
+from reef.artifact import Artifact, ArtifactNotFoundError
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.repository import Repository
 from reef.control.api.app import create_app
@@ -65,31 +65,33 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.components import RECORDS_COMPONENT
-from reef.core.errors import ReefError
 from reef.core.requirements import required_by
-from reef.core.snapshot import RootSource
+from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
+from reef.core.training_jobs import JobStatus
+from reef.core.work.samples import SAMPLES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.execution.jobs import SupportsReceipt
 from reef.execution.listener import bind_listener
 from reef.execution.workers import SERVICE_NAMES
+from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobData
 from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
-from reef.samples.service import SAMPLES_QUEUE
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import (
-    SCENARIO_METADATA_KEY,
     CommitHistoryError,
     CommitRecord,
     parse_scenario_metadata,
     scenario_metadata_for,
 )
 from reef.storage.scenario.samples import consumed_sample_id, record_samples_set, stage_item_id
-from reef.train.component import JobStatus, SnapshotStart, TrainingJob
+from reef.train.component import SnapshotStart
 from reef.train.jobs.traces import TraceJobData
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, job_records_content
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
-from reef.train.types import JobData, Sample
 
 
 class _HeldJobData(ThresholdJobData):
@@ -140,7 +142,7 @@ def held_recipe(component: str) -> CompositeRecipe:
 
 def listed_revisions(scenario: Scenario) -> list[str]:
     """The storage revision of each harness catalog row, oldest first."""
-    return [row["artifact_snapshot"].revision for row in reversed(scenario.harness_snapshot_rows())]
+    return [row["artifact_snapshot"].revision for row in reversed(scenario.artifact_catalog.harness_snapshot_rows())]
 
 
 agent_report = partial(report, scenario="agent", score=0.5)

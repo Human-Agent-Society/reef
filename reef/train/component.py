@@ -34,20 +34,15 @@ from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import base_root_of
 from reef.artifact.components import ArtifactLayout, ComponentSpec
 from reef.artifact.files import ArtifactFiles
-from reef.core import training_jobs
 from reef.core.config import ConfiguredFactory
-from reef.core.errors import InternalError, ReefError, RuntimeConfigError
+from reef.core.errors import InternalError, RuntimeConfigError
 from reef.core.snapshot import RootSource
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
-from reef.core.values import JsonValue
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
-from reef.core.work import jobs as work_jobs
+from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.training import JobDataKind
 from reef.storage.data.training_job import TrainingJob
 
-# Keep the original component imports for training backends.
-JobState = training_jobs.JobState
-job_id_for = work_jobs.job_id_for
 
 #: The first characters of a start that names a snapshot (``SnapshotStart.to_text``). No component's own start
 #: begins with them.

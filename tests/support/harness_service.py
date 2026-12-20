@@ -39,12 +39,13 @@ from reef.core.snapshot import RootSource
 from reef.evaluation.harness import ComparePolicy
 from reef.inference.contracts import InferenceHandler
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.manager import TrainingManager
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types import TrainingCommit
 
 #: The repository of each test directory, so that a dispatcher that a test opens again finds its snapshots, as a
 #: restarted service finds its artifact store.
@@ -209,13 +210,13 @@ def drive_trainer_job(trainer: Trainer, *, seconds: float = 30.0) -> TrainingCom
     step: TrainingCommit | None = None
     submitted = False
     while time.monotonic() < deadline:
-        result = trainer.advance_job()
+        result = trainer.jobs.advance_job()
         if result is None:
             if not submitted:
                 return None
             time.sleep(0.02)
             continue
-        trainer.settle_commit(trainer.prepare_commit(result))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(result))
         event = result.metrics["training_job"]["event"]
         if event == "submitted":
             submitted = True
@@ -248,7 +249,7 @@ def run_step(scenario: Scenario, suffix: str) -> TrainingCommit:
 def catalog(scenario: Scenario) -> list[dict[str, Any]]:
     """The catalog rows of ``scenario``, newest first, as ``GET /reef/harness/artifacts`` lists them."""
     rows = []
-    for row in scenario.harness_snapshot_rows():
+    for row in scenario.artifact_catalog.harness_snapshot_rows():
         rows.append({key: value for key, value in row.items() if key not in SNAPSHOT_ROW_KEYS})
     return rows
 

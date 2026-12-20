@@ -96,10 +96,11 @@ from recipes.beta.autoenvscaling.sources import SessionSource, load_sources
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.core.values import require_integer
 from reef.execution.sandbox.config import remote_executor
 from reef.execution.sandbox.process import SandboxUnavailableError
 from reef.execution.sandbox.remote import RemoteExecutor
+from reef.protocol.base import require_integer
+from reef.protocol.samples.generator import OracleResult, TaskGenerationRequest
 from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
@@ -117,8 +118,7 @@ from reef.samples.generator.client import (
     TaskNameConflictError,
 )
 from reef.samples.generator.designer import parse_harbor_reply
-from reef.samples.generator.harbor import GeneratedHarborTask, OracleResult, dockerfile_logical_lines, harbor_task
-from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.samples.generator.harbor import GeneratedHarborTask, dockerfile_logical_lines, harbor_task
 
 logger = logging.getLogger(__name__)
 

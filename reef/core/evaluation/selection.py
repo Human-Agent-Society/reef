@@ -5,7 +5,6 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
-from reef.protocol.evaluation.selection import EVALUATION_SIDES, Evaluation, VersionScores
 
 
 @dataclass(frozen=True)
@@ -117,13 +116,10 @@ class CandidateEvaluationPlugin(CandidateEvaluator, CandidateSelector):
 
 
 __all__ = [
-    "EVALUATION_SIDES",
     "CandidateEvaluationPlugin",
     "CandidateEvaluator",
     "CandidateSelector",
-    "Evaluation",
     "EvaluationResult",
     "SelectionDecision",
     "UpdateCandidate",
-    "VersionScores",
 ]

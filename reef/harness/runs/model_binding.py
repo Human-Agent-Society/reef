@@ -33,11 +33,11 @@ from typing import Any
 
 from reef_client.provider_protocol import fold_stream, provider_headers, stream_events, usage_of
 
-from reef.core.errors import ReefError
 from reef.core.model_metadata import ModelMetadata
-from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV, token_limits
+from reef.core.work.harness import token_limits
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.inference.contracts import InferenceRuntime
+from reef.protocol.base import ReefError
 
 #: The API dialects a binding can speak. ``openai`` is Chat Completions,
 #: ``responses`` is OpenAI Responses, and ``anthropic`` is Messages.
@@ -525,13 +525,10 @@ def _substitute(value: Any, values: Mapping[str, Any], models: Sequence[str] = (
 
 
 __all__ = [
-    "CONTEXT_WINDOW_ENV",
     "DEFAULT_CONTEXT_WINDOW",
-    "MAX_OUTPUT_TOKENS_ENV",
     "MODEL_APIS",
     "ModelBinding",
     "ModelBindingError",
     "ModelBindings",
-    "token_limits",
     "writes_model_metadata",
 ]

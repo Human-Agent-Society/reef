@@ -18,8 +18,8 @@ from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any, Generic, Literal, TypeVar
 
-from reef.core.messages import EmptyMessage, Message, MessageError
-from reef.protocol.base import JsonValue, require_text
+from reef.core.messages import Message
+from reef.protocol.base import JsonValue, MessageError, require_text
 
 #: The state of a work item. ``finished`` and ``failed`` are final.
 WorkState = Literal["queued", "assigned", "running", "finished", "failed"]
@@ -374,7 +374,6 @@ __all__ = [
     "RUN_SCOPE",
     "WORK_STATES",
     "AnyWorkKind",
-    "EmptyMessage",
     "NewWork",
     "QueueContract",
     "WorkItem",

@@ -18,12 +18,14 @@ from reef.inference.engines.process import (
     EngineStartup,
     PortConflictError,
     check_server_owner,
+    node_address_and_port,
     ports_in_use,
+    wait_ready,
 )
 from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.engine import ReefSGLangEngine
 from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
-from reef.inference.engines.sglang.process import launch_router, node_address_and_port, wait_ready
+from reef.inference.engines.sglang.process import launch_router
 
 logger = logging.getLogger(__name__)
 

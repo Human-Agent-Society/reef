@@ -185,14 +185,6 @@ def test_the_training_mode_follows_each_mount_and_an_update_cannot_set_it(tmp_pa
     asyncio.run(run())
 
 
-#: A procedure that takes no step: it finishes at once.
-NO_STEPS = {
-    "protocol": "reef.recipe/v1",
-    "entrypoint": "tests.support.procedures:ListedSteps.run",
-    "config": {"steps": []},
-}
-
-
 #: The recipes that control's checks refuse before it stores anything.
 CHECKED_REFUSALS = [
     # Named recipes and their run policy were removed: a mount that still names them is refused.
@@ -540,7 +532,9 @@ def test_a_scenario_mounts_a_recipe_of_a_source_that_control_keeps_and_never_imp
 
 
 @pytest.mark.integration
-def test_read_job_end_and_commit_replay_samples_are_counted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_read_job_end_and_commit_replay_samples_are_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from reef.samples.service import SamplesWorker
 
     monkeypatch.setattr(SamplesWorker, "start", lambda self: None)
@@ -557,8 +551,8 @@ def test_read_job_end_and_commit_replay_samples_are_counted(tmp_path: Path, monk
         def store_in_job_end(_state: Any) -> None:
             pipeline.stored_sample_count += 1
 
-        monkeypatch.setattr(current.trainer, "read_commits", store_in_replay)
-        monkeypatch.setattr(current.trainer, "read_job_end", store_in_job_end)
+        monkeypatch.setattr(current.trainer.data, "read_commits", store_in_replay)
+        monkeypatch.setattr(current.trainer.data, "read_job_end", store_in_job_end)
         produced = current.produce_samples()
         assert produced.changed is True
         assert produced.samples_created == 2

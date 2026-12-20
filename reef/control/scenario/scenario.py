@@ -4,41 +4,46 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
+from reef.artifact.artifact import Artifact
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
+from reef.artifact.snapshot_chain import ArtifactSnapshotChain
+from reef.artifact.sources import SourceFiles
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.committer import ScenarioCommitter
+from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.live_objects import root_model
-from reef.control.scenario.scenario_artifacts import ScenarioArtifactsMixin
+from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.trainers.trainer_types import committed_jobs
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.activation import ActivationRule
+from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT
-from reef.core.errors import ReefError
 from reef.core.serving_config import ServingConfig
-from reef.core.snapshot import RootSource
-from reef.core.values import JsonValue
-from reef.core.work.inference import ScenarioModel
+from reef.core.snapshot import ItemIdentity, RootSource, SnapshotRef
+from reef.core.work.inference import ScenarioModel, ServedBesideArtifact
 from reef.core.work.samples import ProducedSamples
 from reef.inference.contracts import InferenceRuntime
 from reef.observability.commits import CommitExperimentObserver
 from reef.observability.operations import OperationMetrics
+from reef.protocol.base import JsonValue, ReefError
+from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
-from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord
+from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.store import ScenarioStore, recipe_sha256
 from reef.train.component import TrainingComponent
 from reef.train.types import TrainingCommit
 
 
-class Scenario(ScenarioArtifactsMixin):
+class Scenario:
     """Scenario aggregate owning one runtime binding, one snapshot chain, and one trainer per component.
 
     ``store`` is one session that a ``ScenarioStorage`` opened. Each trainer of ``trainers`` must use its ``records``.
@@ -111,6 +116,15 @@ class Scenario(ScenarioArtifactsMixin):
         )
         #: Read-only queries of committed snapshots and their content. They take only the publication lock.
         self.snapshot_queries = self._committer.snapshot_queries
+        #: Artifact catalog, harness history, and snapshot selection queries.
+        self.artifact_catalog = ScenarioArtifactCatalog(
+            store=store,
+            components=self._components,
+            repository=repository,
+            artifact_chain=self._artifact_chain,
+            committer=self._committer,
+            snapshot_queries=self.snapshot_queries,
+        )
 
     @property
     def name(self) -> str:
@@ -267,9 +281,9 @@ class Scenario(ScenarioArtifactsMixin):
         call from the artifact that the call names (``InferenceRuntime.serves_any_artifact``).
         """
         kinds = {name: declared.kind for name, declared in self._components.components.items()}
-        if kinds[component] == "harness_plugin":
+        if kinds[component] == "harness":
             return "Reef does not evaluate a harness artifact yet (RFC #959, step 2)"
-        if "harness_plugin" in kinds.values():
+        if "harness" in kinds.values():
             return "Reef evaluates a model artifact only in a scenario whose artifacts hold no harness"
         runtime = self.runtime
         if runtime is None or not runtime.serves_any_artifact:
@@ -302,11 +316,11 @@ class Scenario(ScenarioArtifactsMixin):
         own = [record for record in records if self._committer.artifact_ops.own_record(record, name)]
         new = [record for record in own if record.commit_number > read_commit_number]
         before_replay_samples = trainer.pipeline.stored_sample_count
-        trainer.read_commits(new, committed_jobs(own))
+        trainer.data.read_commits(new, committed_jobs(own))
         replay_samples = trainer.pipeline.stored_sample_count - before_replay_samples
         if new:
             self.job_ends_read_commit_number[component_trainer.component] = new[-1].commit_number
-        produced = trainer.produce_samples(selection, self.served_artifacts())
+        produced = trainer.data.produce_samples(selection, self.served_artifacts())
         if replay_samples > 0:
             return replace(produced, changed=True, samples_created=(produced.samples_created or 0) + replay_samples)
         return produced
@@ -344,7 +358,7 @@ class Scenario(ScenarioArtifactsMixin):
         # training does not wait, also when the selected artifact does not start.
         if trainer.pipeline.training_mode == "auto" and automatic_jobs and not self.selection_serves():
             return None
-        result = trainer.pending_result() or trainer.poll_jobs()
+        result = trainer.jobs.pending_result() or trainer.jobs.poll_jobs()
         if result is not None:
             return result
         # The next request decides whether the trainer takes one more job beside the running ones.
@@ -367,7 +381,7 @@ class Scenario(ScenarioArtifactsMixin):
         component_trainer = self._committer.artifact_ops.component_trainer(component)
         trainer = component_trainer.trainer
         judged = trainer.pipeline.judged(self.served_artifacts())
-        data = trainer.reserve_job(automatic_jobs=automatic_jobs and judged)
+        data = trainer.jobs.reserve_job(automatic_jobs=automatic_jobs and judged)
         if data is None:
             return None
         component = component_trainer.component
@@ -375,9 +389,11 @@ class Scenario(ScenarioArtifactsMixin):
         # A failed request submits no job, so it takes no start: an import that failed must not fail again.
         if request is None or request.train_from is None or trainer.pipeline.request_failure(request.id) is not None:
             # The job listing names the artifact of the training start, which the commit history holds.
-            return trainer.submit_job(data, train_from_artifact_id=self.artifact_status()[component]["training_start"])
+            return trainer.jobs.submit_job(
+                data, train_from_artifact_id=self.artifact_status()[component]["training_start"]
+            )
         artifact_id = request.train_from
-        return trainer.submit_job(
+        return trainer.jobs.submit_job(
             data, start=self._committer.request_start(artifact_id, component), train_from_artifact_id=artifact_id
         )
 
@@ -493,6 +509,105 @@ class Scenario(ScenarioArtifactsMixin):
         served = routes.read(ScenarioModel(self.name))
         return None if served is None else served.artifact_id
 
+    @property
+    def commit_status(self) -> Mapping[str, Any]:
+        """The non-blocking commit number, training outcome, and artifact-head sync status."""
+        return self._committer.commit_status
+
+    def last_commit_for(self, component: str | None) -> CommitRecord | None:
+        """The newest durable commit made by ``component``'s trainer, read from the commit history without waiting on a commit."""
+        return self._committer.artifact_ops.last_record_for(component)
+
+    def artifacts(self) -> tuple[dict[str, Any], ...]:
+        """Public artifact catalog, with opaque artifact identities and component-specific parent links."""
+        return self.artifact_catalog.artifacts()
+
+    def current_snapshot(self) -> SnapshotRef:
+        """The private storage or local-view locator of the current component selection."""
+        return self.artifact_catalog.current_snapshot()
+
+    def artifact_selection(self, ref: SnapshotRef | None = None) -> ArtifactSelection:
+        """Return the complete component-to-artifact-ID mapping for independent serving workers."""
+        return self.artifact_catalog.artifact_selection(ref)
+
+    def resume_training_starts(self) -> None:
+        """Give each trainer the training start of a ``train_from`` record that its own training commits do not hold yet."""
+        with self._committer.lock:
+            self._committer.resume_training_starts()
+
+    def activate(self, artifact_id: str, component: str | None = None) -> ComponentArtifact:
+        """Make ``artifact_id`` serve as ``component``; see :meth:`ScenarioCommitter.activate`."""
+        return self._committer.activate(artifact_id, component)
+
+    def restore(self, commit_number: int) -> Mapping[str, str]:
+        """Restore the full component selection after ``commit_number`` without changing training starts."""
+        return self._committer.restore(commit_number)
+
+    def serve(self, artifact_id: str, component: str | None = None) -> ComponentArtifact:
+        """Serve ``artifact_id`` beside the active selection; see :meth:`ScenarioCommitter.serve`."""
+        return self._committer.serve(artifact_id, component)
+
+    def stop_serving(self, artifact_id: str) -> ServedBesideArtifact:
+        """Stop serving ``artifact_id`` beside the active selection; see :meth:`ScenarioCommitter.stop_serving`."""
+        return self._committer.stop_serving(artifact_id)
+
+    def served_beside(self) -> Mapping[str, ServedBesideArtifact]:
+        """The artifacts that the scenario serves beside its active selection, by ``artifact_id``."""
+        return self.artifact_catalog.served_beside()
+
+    def train_from(self, artifact_id: str, component: str | None = None) -> ComponentArtifact:
+        """Start ``component``'s trainer from ``artifact_id``; see :meth:`ScenarioCommitter.train_from`."""
+        return self._committer.train_from(artifact_id, component)
+
+    def import_target(self, component: str | None) -> str:
+        """The component an import into ``component`` lands in; see :meth:`CommitterArtifacts.import_target`."""
+        return self._committer.artifact_ops.import_target(component)[0]
+
+    def import_artifact(
+        self,
+        files: SourceFiles,
+        component: str | None,
+        *,
+        source: Mapping[str, str],
+        directory: Path,
+        item: ItemIdentity | None = None,
+    ) -> ComponentArtifact:
+        """Publish ``files`` as an artifact of ``component``; see :meth:`ScenarioCommitter.import_artifact`."""
+        return self._committer.import_artifact(files, component, source=source, directory=directory, item=item)
+
+    def used_record(self, record_id: str) -> AgentRecord | None:
+        """The record item of another scenario that this scenario uses, read as its record, or None."""
+        return self.stepping_trainers()[0].trainer.data.used_record(record_id)
+
+    def artifact_status(self) -> dict[str, dict[str, str | None]]:
+        """Each component's active artifact and training start; see :meth:`CommitterArtifacts.artifact_status`."""
+        with self.snapshot_queries.publication_lock:
+            return self._committer.artifact_ops.artifact_status()
+
+    def artifact_snapshot(self, artifact_id: str, component: str | None = None) -> tuple[str, SnapshotRef]:
+        """The component that ``artifact_id`` names and the ref of the snapshot that minted it, without materializing
+        the snapshot; see :meth:`CommitterArtifacts.artifact_snapshot`."""
+        with self.snapshot_queries.publication_lock:
+            return self._committer.artifact_ops.artifact_snapshot(artifact_id, component)
+
+    def resolve_artifact(self, artifact_id: str, component: str | None = None) -> tuple[ComponentArtifact, Artifact]:
+        """The artifact ``artifact_id`` names and a snapshot that binds it; see :meth:`CommitterArtifacts.resolve_artifact`."""
+        with self.snapshot_queries.publication_lock:
+            return self._committer.artifact_ops.resolve_artifact(artifact_id, component)
+
+    def sync_artifact(
+        self, artifact: Artifact, *, component: str, expected_selection: ArtifactSelection, metrics: Mapping[str, Any]
+    ) -> ComponentArtifact:
+        """Make a person's merged ``component`` tree active and the training start; see
+        :meth:`ScenarioCommitter.sync_artifact`."""
+        return self._committer.sync_artifact(
+            artifact, component=component, expected_selection=expected_selection, metrics=metrics
+        )
+
+    def commit(self, result: TrainingCommit, *, component: str | None = None) -> Any:
+        """Commit ``component``'s pending result as one atomic version record."""
+        return self._committer.commit_ops.commit(result, component=component)
+
     def close(self) -> None:
         """Tear down what this scenario instance owns: trainers, then its storage session.
 
@@ -536,9 +651,4 @@ def validate_component_trainers(
     return trainers
 
 
-__all__ = [
-    "SCENARIO_METADATA_KEY",
-    "Scenario",
-    "SnapshotNotRestorableError",
-    "validate_component_trainers",
-]
+__all__ = ["Scenario", "validate_component_trainers"]

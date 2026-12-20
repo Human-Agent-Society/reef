@@ -29,24 +29,27 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.artifact import InMemoryRepositoryBackend, SnapshotRef
+from reef.artifact import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import Scenario
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.workers import training as training_workers
-from reef.core.errors import ReefError
+from reef.core.snapshot import SnapshotRef
+from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.atif import source_record_id
+from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario import commits
-from reef.storage.scenario.commit_history import CommitHistoryError, CommitHistoryScenarioStore
-from reef.storage.scenario.commits import CommitRecord, active_snapshot, encode_commit
+from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
+from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, active_snapshot, encode_commit
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 from reef.train import TrainingCommit
-from reef.train.component import SavedCheckpoint, SnapshotStart, TrainingJob
+from reef.train.component import SnapshotStart
 
 
 def sample_record(
@@ -1231,7 +1234,6 @@ def test_no_artifact_commit_appends_a_record_and_survives_a_restart(tmp_path) ->
 def test_durable_commit_and_registration_formats() -> None:
     from reef.core.snapshot import RootSource
 
-    assert CommitHistoryError is commits.CommitHistoryError
     encoded = (
         '{"algorithm_state":{"steps":1},"checkpoint":false,"commit_number":1,'
         '"record":"reef-commit/9","record_progress":{"consumed_ids":["i1"],'

@@ -21,7 +21,7 @@ from typing import Literal
 
 from reef.core.errors import ResourceConflictError
 from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 
 #: The state of an evaluation: it waits for its turn, it runs, it finished with a result, or it failed with an error.
 EvaluationState = Literal["queued", "running", "finished", "failed"]

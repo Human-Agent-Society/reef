@@ -41,7 +41,8 @@ from reef.core.model_calls import CallSummary
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.atif import TrajectoryBuilder
 from reef.core.trajectory.index import RecordLink, RequestValues, TrajectoryIndex, declared_parent, trajectory_calls
-from reef.core.values import JsonValue
+from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.item_kinds import (
     copied_record,
@@ -55,7 +56,6 @@ from reef.storage.data.item_kinds import (
 )
 from reef.storage.data.items import ItemConflictError, NewItem, ScenarioArchivedError, StoredItem
 from reef.storage.data.metadata import group_value, record_source
-from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 

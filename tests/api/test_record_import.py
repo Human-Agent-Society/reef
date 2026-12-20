@@ -11,9 +11,9 @@ from tests.support.record_import import LearningRecipe, dispatcher_for, imported
 from tests.support.runtime_stubs import StubInferenceRuntime
 
 from reef.control.api.app import create_app
-from reef.control.api.routes.records import MAX_RECORD_IMPORT_BYTES
 from reef.control.recipe import Recipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.core.http.records import MAX_RECORD_IMPORT_BYTES
 from reef.inference.contracts import InferenceHandler
 from reef.train.service.worker import TrainingJobWorker
 

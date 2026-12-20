@@ -8,7 +8,7 @@ import pytest
 
 from reef.core import serving as runtime
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.messages import EmptyMessage, MessageError
+from reef.core.messages import EmptyMessage
 from reef.core.serving import ServedArtifact
 from reef.core.work import inference
 from reef.core.work.inference import (
@@ -32,9 +32,10 @@ from reef.core.work.inference import (
     ServeResult,
     StartupReport,
 )
+from reef.core.work.queue import WorkItem
 from reef.execution.workers import SERVICE_NAMES
+from reef.protocol.base import MessageError
 from reef.storage.coordination import served_models
-from reef.storage.coordination.work_queue import WorkItem
 
 SERVED = ServedArtifact("artifact-1", "http://engine:8000", "math-v1")
 SELECTION = ArtifactSelection({"weights": "artifact-1", "records": "records-1"})

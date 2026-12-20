@@ -1,6 +1,7 @@
 """Allow ``python -m reef.deploy`` as an alias for ``reef serve``."""
 
-from reef.deploy import DeployConfigError, main
+from reef.core.errors import DeployConfigError
+from reef.deploy import main
 
 if __name__ == "__main__":
     try:

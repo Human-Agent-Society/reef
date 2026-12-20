@@ -27,7 +27,6 @@ from tests.support.serving import wait_for_serving
 from tests.support.stored_checkpoints import store_checkpoints
 
 from reef.artifact import ArtifactBackend, InMemoryRepositoryBackend
-from reef.artifact.artifact import SnapshotRef
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import WeightTrainingRecipe
@@ -41,17 +40,19 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
+from reef.core.snapshot import SnapshotRef
+from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.deploy.scenario_cli import recipe_object
 from reef.deploy.server.startup_recipes import DeploymentRecipes
 from reef.protocol.records import AgentRecord, RequestType
+from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import PipelineContext
-from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.jobs import DistillJobData
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
@@ -486,9 +487,9 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     consumed: set[str] = set()
     # Submission, the checkpoint decision and the job's end are one commit each.
     for step in range(1, 4):
-        result = first.advance_job()
+        result = first.jobs.advance_job()
         assert result is not None
-        prepared = first.prepare_commit(result)
+        prepared = first.jobs.prepare_commit(result)
         first_session.append_commit(
             expected_commit_number=step - 1,
             commit=CommitRecord(
@@ -502,7 +503,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
                 consumed_ids=prepared.consumed_ids,
             ),
         )
-        first.settle_commit(prepared)
+        first.jobs.settle_commit(prepared)
         consumed |= prepared.consumed_ids
     assert JobLoopState.from_dict(first.state).finished_jobs == 1
     assert first_session.records.count("math") == 4
@@ -513,10 +514,10 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     second_session = second_storage.open("math")
     try:
         second = _trainer(second_storage, second_session, prepared.algorithm_state)
-        second.restore_consumed_records(frozenset(consumed))
+        second.data.restore_consumed_records(frozenset(consumed))
         make_samples(second)
         assert JobLoopState.from_dict(second.state).finished_jobs == 1
-        assert second.advance_job() is not None
+        assert second.jobs.advance_job() is not None
         assert [source_record_id(job.read_data().samples[0]) for job in component.submitted] == [
             "i1",
             "i2",

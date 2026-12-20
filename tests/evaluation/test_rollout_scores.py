@@ -6,8 +6,9 @@ import math
 
 import pytest
 
-from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutScore, RolloutScores, mean_score
+from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest
 from reef.evaluation.harness.policy import FloorCheck, ScoreComparison, check_floor, compare_scores
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores, mean_score
 
 SCORED = RolloutScore.scored
 FAILED = RolloutScore.failed()
@@ -81,7 +82,7 @@ def test_check_floor_passes_a_task_whose_rollouts_that_did_not_fail_reach_the_fl
 @pytest.mark.unit
 def test_a_policy_is_a_harness_with_at_most_one_plugin_and_a_model_with_at_most_one_adapter() -> None:
     assert PolicyHarness("terminus-2").kind == "harness"
-    assert PolicyHarness("pi", {"pi-agent/AGENTS.md": "hint"}).kind == "harness_plugin"
+    assert PolicyHarness("pi", {"pi-agent/AGENTS.md": "hint"}).kind == "harness"
     assert PolicyModel("qwen").kind == "model" and PolicyModel("qwen", "tinker://run/sampler").kind == "model_adapter"
     for build, message in (
         (lambda: PolicyHarness(""), "base harness"),

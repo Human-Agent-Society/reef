@@ -11,7 +11,6 @@ from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
     ArtifactNotFoundError,
-    SnapshotRef,
     training_starts_of,
     with_training_starts,
 )
@@ -21,17 +20,12 @@ from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotResto
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
-from reef.core.artifact_selection import ArtifactSelection
-from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, validate_component_name
-from reef.core.errors import CommitPendingError, ReefError
-from reef.core.snapshot import RootSource
-from reef.storage.scenario.commits import (
-    SCENARIO_METADATA_KEY,
-    CommitRecord,
-    RecordProgress,
-    active_record,
-    scenario_metadata_for,
-)
+from reef.core.artifact_selection import ArtifactSelection, validate_component_name
+from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
+from reef.core.errors import CommitPendingError
+from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
+from reef.protocol.base import ReefError
+from reef.storage.scenario.commits import CommitRecord, RecordProgress, active_record, scenario_metadata_for
 from reef.storage.scenario.store import ScenarioStore
 from reef.train.types import PreparedCommit, SavedArtifactPublication
 

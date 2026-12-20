@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from threading import Lock
 
-from reef.core.errors import ReefError
 from reef.inference.contracts import InferenceRuntime
+from reef.protocol.base import ReefError
 from reef.train.component import TrainingComponent
 
 

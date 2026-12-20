@@ -18,7 +18,7 @@ from recipes.minimal import MinimalRecipe, PassedRuns, RunReport
 from reef.cli import main as cli_main
 from reef.deploy import orchestrator
 from reef.protocol.reports import ReportValidationError
-from reef.protocol.training.job_data import TrajectorySample
+from reef.protocol.samples import TrajectorySample
 from reef.train.jobs import DistillJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
