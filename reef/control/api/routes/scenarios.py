@@ -1,6 +1,10 @@
+"""HTTP routes of the scenarios: the reads of what each scenario stores, and the changes that control makes to a
+scenario, its recipe and its training work."""
+
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from aiohttp import web
 
@@ -55,24 +59,22 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
         )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
-    async def commit_list(request: web.Request) -> web.Response:
-        result = await asyncio.to_thread(
+    async def read_commits(request: web.Request) -> dict[str, Any]:
+        """The page of commits that ``request`` asks for, under the key ``commits``."""
+        return await asyncio.to_thread(
             request_handling.dispatcher.read_commits,
             request.match_info["scenario"],
             after_commit_number=int(request.query.get("after_commit_number", "0")),
             limit=int(request.query.get("limit", "50")),
             record_ids=tuple(request.query.getall("record_id", [])),
         )
-        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def commit_list(request: web.Request) -> web.Response:
+        return web.json_response(await read_commits(request), headers={"Cache-Control": "no-store"})
 
     async def operation_list(request: web.Request) -> web.Response:
-        result = await asyncio.to_thread(
-            request_handling.dispatcher.read_commits,
-            request.match_info["scenario"],
-            after_commit_number=int(request.query.get("after_commit_number", "0")),
-            limit=int(request.query.get("limit", "50")),
-            record_ids=tuple(request.query.getall("record_id", [])),
-        )
+        # The same page as ``commit_list``, under the key ``operations``.
+        result = await read_commits(request)
         result["operations"] = result.pop("commits")
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
@@ -113,7 +115,21 @@ def register_scenario_writes(
     imports: ArtifactImports,
 ) -> None:
     """The changes of scenarios, which only control makes: create (from the default start, or from an artifact item
-    through ``imports``), update, delete, activate, serve, train from an artifact, and cancel a job.
+    through ``imports``), update, delete, activate, serve, train from an artifact, the recipe routes, and cancel a
+    training job or request."""
+    register_scenario_changes(app, request_handling=request_handling, evaluations=evaluations, imports=imports)
+    register_recipe_routes(app, request_handling=request_handling)
+    register_training_cancels(app, request_handling=request_handling)
+
+
+def register_scenario_changes(
+    app: web.Application,
+    *,
+    request_handling: RequestHandling,
+    evaluations: ArtifactEvaluations,
+    imports: ArtifactImports,
+) -> None:
+    """The routes that create, update, delete, restore and redeploy a scenario, and train it from an artifact.
 
     The create route takes ``serves``, a boolean that is true by default. With false, the new scenario serves
     nothing: no artifact answers its inference requests until an update sets ``served`` to one or more artifacts
@@ -231,6 +247,26 @@ def register_scenario_writes(
         await asyncio.to_thread(request_handling.dispatcher.serving.redeploy, scenario)
         return web.json_response({"scenario": scenario})
 
+    async def train_from_artifact(request: web.Request) -> web.Response:
+        scenario = request.match_info["scenario"]
+        artifact_id, component = artifact_selection(await read_object(request))
+        start = await asyncio.to_thread(request_handling.dispatcher.train_from, scenario, artifact_id, component)
+        return web.json_response(
+            {"scenario": scenario, "component": start.component, "artifact_id": start.artifact_id}
+        )
+
+    add_public_route(app, "scenarios.post_create_scenario", create_scenario)
+    add_public_route(app, "scenarios.post_update_scenario", update_scenario)
+    add_public_route(app, "scenarios.delete_scenario", delete_scenario)
+    add_public_route(app, "scenarios.post_restore_selection", restore_selection)
+    add_public_route(app, "scenarios.post_train_from_artifact", train_from_artifact)
+    add_public_route(app, "scenarios.post_redeploy_scenario", redeploy_scenario)
+
+
+def register_recipe_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
+    """The routes of a scenario's recipe: give it a command and read its runs. Also the routes of the recipe sources,
+    which only a request with the service token uses."""
+
     async def give_recipe_command(request: web.Request) -> web.Response:
         command = DirectCommand.from_json(await read_object(request))
         answer = await asyncio.to_thread(
@@ -257,31 +293,6 @@ def register_scenario_writes(
         if summary is None:
             return web.json_response({"error": "Unknown recipe run."}, status=404, headers=headers)
         return web.json_response(summary, headers=headers)
-
-    async def cancel_job(request: web.Request) -> web.Response:
-        scenario, job_id = request.match_info["scenario"], request.match_info["job_id"]
-        dispatcher = request_handling.dispatcher
-        if not await asyncio.to_thread(dispatcher.has_scenario, scenario):
-            raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-        job = await asyncio.to_thread(cancel_scenario_job, dispatcher.queue, scenario, job_id)
-        if job is None:
-            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no training job {job_id!r}")
-        return web.json_response({"scenario": scenario, "job": job})
-
-    async def cancel_request(request: web.Request) -> web.Response:
-        scenario, request_id = request.match_info["scenario"], request.match_info["request_id"]
-        cancelled = await asyncio.to_thread(request_handling.dispatcher.cancel_request, scenario, request_id)
-        if cancelled is None:
-            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no training request {request_id!r}")
-        return web.json_response(cancelled.to_json(scenario, request_id))
-
-    async def train_from_artifact(request: web.Request) -> web.Response:
-        scenario = request.match_info["scenario"]
-        artifact_id, component = artifact_selection(await read_object(request))
-        start = await asyncio.to_thread(request_handling.dispatcher.train_from, scenario, artifact_id, component)
-        return web.json_response(
-            {"scenario": scenario, "component": start.component, "artifact_id": start.artifact_id}
-        )
 
     def kept_sources(digest: str) -> tuple[str, RecipeSources]:
         try:
@@ -312,17 +323,33 @@ def register_scenario_writes(
             raise web.HTTPNotFound(text=f"no recipe source {digest}")
         return web.json_response({"sha256": digest})
 
-    add_public_route(app, "scenarios.put_recipe_source", put_recipe_source)
-    add_public_route(app, "scenarios.get_recipe_source", read_recipe_source)
-    add_public_route(app, "scenarios.post_create_scenario", create_scenario)
-    add_public_route(app, "scenarios.post_update_scenario", update_scenario)
-    add_public_route(app, "scenarios.delete_scenario", delete_scenario)
-    add_public_route(app, "scenarios.post_restore_selection", restore_selection)
-    add_public_route(app, "scenarios.post_train_from_artifact", train_from_artifact)
-    add_public_route(app, "scenarios.post_redeploy_scenario", redeploy_scenario)
     add_public_route(app, "scenarios.post_give_recipe_command", give_recipe_command)
     add_public_route(app, "scenarios.get_recipe_runs", read_recipe_run)
     add_public_route(app, "scenarios.get_recipe_run", read_recipe_run)
+    add_public_route(app, "scenarios.put_recipe_source", put_recipe_source)
+    add_public_route(app, "scenarios.get_recipe_source", read_recipe_source)
+
+
+def register_training_cancels(app: web.Application, *, request_handling: RequestHandling) -> None:
+    """The routes that cancel a scenario's training job or training request."""
+
+    async def cancel_job(request: web.Request) -> web.Response:
+        scenario, job_id = request.match_info["scenario"], request.match_info["job_id"]
+        dispatcher = request_handling.dispatcher
+        if not await asyncio.to_thread(dispatcher.has_scenario, scenario):
+            raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+        job = await asyncio.to_thread(cancel_scenario_job, dispatcher.queue, scenario, job_id)
+        if job is None:
+            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no training job {job_id!r}")
+        return web.json_response({"scenario": scenario, "job": job})
+
+    async def cancel_request(request: web.Request) -> web.Response:
+        scenario, request_id = request.match_info["scenario"], request.match_info["request_id"]
+        cancelled = await asyncio.to_thread(request_handling.dispatcher.cancel_request, scenario, request_id)
+        if cancelled is None:
+            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no training request {request_id!r}")
+        return web.json_response(cancelled.to_json(scenario, request_id))
+
     add_public_route(app, "scenarios.post_cancel_job", cancel_job)
     add_public_route(app, "scenarios.post_cancel_request", cancel_request)
 
