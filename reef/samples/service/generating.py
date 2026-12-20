@@ -44,7 +44,8 @@ from reef.samples.generated_tasks.generation import (
     GenerationRunner,
     generation_receipt,
 )
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GenerationSettings, generation_runner_of
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.settings import GenerationSettings, generation_runner_of
 from reef.samples.generated_tasks.training import TASK_STORE_NAME, published_train_tasks, readable_task_item
 from reef.samples.service.making import (
     SampleSources,

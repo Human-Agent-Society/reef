@@ -103,7 +103,8 @@ from reef.samples.generated_tasks.generation import (
     job_from_json,
     outcome_to_json,
 )
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples, generation_runner_of
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.settings import generation_runner_of
 from reef.samples.generated_tasks.training import TASK_STORE_NAME, readable_task_item, sample_name
 from reef.samples.service import QueuedSampleSets, Selection
 from reef.samples.staleness import ServedArtifacts

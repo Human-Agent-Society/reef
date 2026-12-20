@@ -14,7 +14,7 @@ from pathlib import Path
 from reef.core.records_types import AgentRecord
 from reef.samples.generated_tasks.generation import GenerationJob, GenerationOutcome, GenerationRunner
 from reef.samples.generated_tasks.generator import GeneratorState, TaskGenerator
-from reef.samples.generated_tasks.samples import DEFAULT_GENERATION_FAILURE_LIMIT, StoredGeneratorState
+from reef.samples.generated_tasks.settings import DEFAULT_GENERATION_FAILURE_LIMIT, StoredGeneratorState
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.storage.data.tasks import TaskStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

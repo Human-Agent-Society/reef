@@ -71,7 +71,7 @@ from reef.core.trajectory.index import RecordLink
 from reef.observability.base import ExperimentLogger
 from reef.samples.base import ReadyUnit, SampleRequests, Samples, SampleStage, SetResult
 from reef.samples.context import PipelineContext, RecordReader
-from reef.samples.generated_tasks.samples import GenerationSettings
+from reef.samples.generated_tasks.settings import GenerationSettings
 from reef.samples.sets import RecordSet, RecordSetUnit
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.tasks import (

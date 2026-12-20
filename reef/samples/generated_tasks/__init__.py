@@ -42,12 +42,8 @@ from reef.samples.generated_tasks.generator import (
     TaskGenerator,
     TaskValidationResult,
 )
-from reef.samples.generated_tasks.samples import (
-    GeneratedTaskSamples,
-    GeneratedTaskSettings,
-    GeneratedTaskStage,
-    StoredGeneratorState,
-)
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
+from reef.samples.generated_tasks.settings import GeneratedTaskSettings, StoredGeneratorState
 
 __all__ = [
     "FailedTask",

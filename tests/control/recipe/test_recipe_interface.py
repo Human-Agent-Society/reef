@@ -62,7 +62,7 @@ from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.samples.generated_tasks.results import TaskRolloutResult
-from reef.samples.generated_tasks.samples import GenerationSettings
+from reef.samples.generated_tasks.settings import GenerationSettings
 from reef.samples.generated_tasks.training import TaskToStore
 from reef.samples.service.making import MadeSet, SetToMake
 from reef.samples.staleness import ServedArtifacts

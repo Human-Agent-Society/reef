@@ -67,7 +67,8 @@ from reef.samples.generated_tasks.generator import (
     TaskValidationResult,
 )
 from reef.samples.generated_tasks.results import TaskRolloutResult, delivered_generations, rollout_results
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples, StoredGeneratorState
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.settings import StoredGeneratorState
 from reef.samples.generated_tasks.training import train_task_names
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.store import DataStore
