@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import contextvars
 import math
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Hashable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -52,6 +52,10 @@ class AsyncRolloutScheduler:
 
     Sandbox slots and model-call slots use separate semaphores so slow sandboxes never starve model calls and
     model-call backpressure never blocks sandbox cleanup. All model calls share one ``aiohttp.ClientSession`` pool.
+
+    When ``sandbox_semaphore`` is supplied, each sandbox operation acquires both the local ``max_sandboxes``
+    semaphore and ``sandbox_semaphore``, so at most ``min(max_sandboxes, external_permits)`` sandboxes run
+    concurrently in this scheduler.
     """
 
     def __init__(
@@ -60,14 +64,21 @@ class AsyncRolloutScheduler:
         max_sandboxes: int,
         max_model_calls: int,
         request_timeout_seconds: float = 60.0,
+        sandbox_semaphore: asyncio.Semaphore | None = None,
     ) -> None:
         self.max_sandboxes = _require_positive_int(max_sandboxes, "max_sandboxes")
         self.max_model_calls = _require_positive_int(max_model_calls, "max_model_calls")
         self.request_timeout_seconds = _require_positive_finite(request_timeout_seconds, "request_timeout_seconds")
+        if sandbox_semaphore is not None and not isinstance(sandbox_semaphore, asyncio.Semaphore):
+            raise TypeError(
+                f"sandbox_semaphore must be an asyncio.Semaphore or None, got {type(sandbox_semaphore).__name__}"
+            )
         self._sandbox_semaphore = asyncio.Semaphore(self.max_sandboxes)
+        self.external_sandbox_semaphore = sandbox_semaphore
         self._model_call_semaphore = asyncio.Semaphore(self.max_model_calls)
         self._session: aiohttp.ClientSession | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
+        self.once_tasks: dict[Hashable, asyncio.Task[Any]] = {}
         self._counted_cancels: set[asyncio.Task[Any]] = set()
         self._admitted: contextvars.ContextVar[bool] = contextvars.ContextVar("reef_scheduler_admitted", default=False)
         self._draining = False
@@ -183,6 +194,25 @@ class AsyncRolloutScheduler:
             raise RuntimeError("scheduler is draining")
         return self.submit(self._run_sandbox(fn))
 
+    async def run_sandbox_once(self, key: Hashable, fn: Callable[[], Awaitable[T]]) -> T:
+        """Run ``fn`` under ``max_sandboxes`` once per ``key`` and share its task among callers.
+
+        Cancelling a caller does not cancel the shared task. If the shared task itself is cancelled
+        (for example during ``drain``), it is removed from the cache so it does not poison future calls.
+        """
+        existing = self.once_tasks.get(key)
+        if existing is None or existing.cancelled():
+            task = self.submit_sandbox(fn)
+
+            def _evict_if_cancelled(done_task: asyncio.Task[Any]) -> None:
+                if done_task.cancelled() and self.once_tasks.get(key) is done_task:
+                    self.once_tasks.pop(key, None)
+
+            task.add_done_callback(_evict_if_cancelled)
+            self.once_tasks[key] = task
+            existing = task
+        return await asyncio.shield(existing)
+
     def submit_model_call(self, fn: Callable[[aiohttp.ClientSession], Awaitable[T]]) -> asyncio.Task[T]:
         """Admit and schedule one model call immediately; refuse once draining."""
         if self._closed:
@@ -214,7 +244,10 @@ class AsyncRolloutScheduler:
         self._queued_sandboxes += 1
         acquired = False
         try:
-            async with self._sandbox_semaphore:
+            async with contextlib.AsyncExitStack() as stack:
+                await stack.enter_async_context(self._sandbox_semaphore)
+                if self.external_sandbox_semaphore is not None:
+                    await stack.enter_async_context(self.external_sandbox_semaphore)
                 self._queued_sandboxes -= 1
                 acquired = True
                 self._active_sandboxes += 1

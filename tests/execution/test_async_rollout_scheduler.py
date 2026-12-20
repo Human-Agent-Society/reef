@@ -359,3 +359,131 @@ def test_drain_does_not_recancel_cleanup_handles_reentrant_child_and_concurrent_
         assert t_short.done()
 
     asyncio.run(run())
+
+
+def test_external_sandbox_semaphore_and_run_sandbox_once() -> None:
+    async def run() -> None:
+        shared = asyncio.Semaphore(1)
+        scheduler = AsyncRolloutScheduler(max_sandboxes=4, max_model_calls=2, sandbox_semaphore=shared)
+        active = 0
+        peak = 0
+
+        async def work() -> int:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return 1
+
+        results = await asyncio.gather(
+            scheduler.run_sandbox(work),
+            scheduler.run_sandbox(work),
+            scheduler.run_sandbox(work),
+        )
+        assert results == [1, 1, 1]
+        assert peak == 1
+        assert scheduler.stats().completed == 3
+
+        calls: dict[str, int] = {"a": 0, "b": 0}
+
+        async def build(key: str) -> str:
+            calls[key] += 1
+            await asyncio.sleep(0.01)
+            return f"built-{key}"
+
+        once_results = await asyncio.gather(
+            scheduler.run_sandbox_once("a", lambda: build("a")),
+            scheduler.run_sandbox_once("a", lambda: build("a")),
+            scheduler.run_sandbox_once("b", lambda: build("b")),
+        )
+        assert once_results == ["built-a", "built-a", "built-b"]
+        assert calls == {"a": 1, "b": 1}
+        assert await scheduler.drain(1.0) is True
+
+        with pytest.raises(TypeError, match=r"asyncio\.Semaphore"):
+            AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1, sandbox_semaphore="bad")  # type: ignore[arg-type]
+
+    asyncio.run(run())
+
+
+def test_external_sandbox_semaphore_preserves_max_sandboxes_bound() -> None:
+    async def run() -> None:
+        shared = asyncio.Semaphore(3)
+        scheduler = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=2, sandbox_semaphore=shared)
+        active = 0
+        peak = 0
+
+        async def work() -> int:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return 1
+
+        results = await asyncio.gather(
+            scheduler.run_sandbox(work),
+            scheduler.run_sandbox(work),
+            scheduler.run_sandbox(work),
+        )
+        assert results == [1, 1, 1]
+        assert peak == 1
+        assert scheduler.stats().completed == 3
+        assert await scheduler.drain(1.0) is True
+
+    asyncio.run(run())
+
+
+def test_run_sandbox_once_shields_from_waiter_cancellation() -> None:
+    async def run() -> None:
+        scheduler = AsyncRolloutScheduler(max_sandboxes=2, max_model_calls=1)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        async def build() -> str:
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release.wait()
+            return "ok"
+
+        first = asyncio.create_task(scheduler.run_sandbox_once("k", build))
+        second = asyncio.create_task(scheduler.run_sandbox_once("k", build))
+        await started.wait()
+
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        release.set()
+        assert await second == "ok"
+        assert await scheduler.run_sandbox_once("k", build) == "ok"
+        assert calls == 1
+        assert await scheduler.drain(1.0) is True
+
+    asyncio.run(run())
+
+
+def test_run_sandbox_once_evicts_cancelled_shared_task() -> None:
+    async def run() -> None:
+        scheduler = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1)
+        started = asyncio.Event()
+        never = asyncio.Event()
+
+        async def stuck() -> str:
+            started.set()
+            await never.wait()
+            return "never"
+
+        waiter = asyncio.create_task(scheduler.run_sandbox_once("k", stuck))
+        await started.wait()
+        drained = await scheduler.drain(0.0, cancel_timeout_seconds=1.0)
+        assert drained is False
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        with pytest.raises(RuntimeError, match="closed"):
+            await scheduler.run_sandbox_once("k", stuck)
+
+    asyncio.run(run())
