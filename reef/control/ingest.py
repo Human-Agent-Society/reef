@@ -214,7 +214,7 @@ def task_members(samples: SampleStore, sets: tuple[TrainingSource, ...]) -> dict
     """Read train uses once. A task held for evaluation by another benchmark must not join that selection."""
     groups: dict[TrainingSource, dict[str, None]] = {source: {} for source in sets}
     after = 0
-    while page := samples.data.scenario_items(
+    while page := samples.data.uses.page(
         samples.owner,
         samples.scenario,
         kinds=("task",),

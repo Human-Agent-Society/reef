@@ -365,7 +365,7 @@ def test_changes_to_returned_content_and_metadata_do_not_edit_the_stored_item(st
     (summary,) = store.read_many("owner", ["t"], content=False)
     assert summary.content is None and summary.metadata["scenarios"] == {"coding": "train"}
     summary.metadata["scenarios"].clear()
-    (use,) = store.scenario_items("owner", "coding", kinds=["trajectory"])
+    (use,) = store.uses.page("owner", "coding", kinds=["trajectory"])
     assert use.item.metadata["scenarios"] == {"coding": "train"}
     assert json_digest(use.item.content) == created.digest
 
@@ -390,14 +390,14 @@ def test_a_scenario_reads_its_items_in_the_order_that_their_uses_began(store, tm
             (item.item_id, sequence)
             for sequence, item in (
                 (use.sequence, use.item)
-                for use in store.scenario_items("acme", "coding", kinds=("trajectory", "task"), after=after)
+                for use in store.uses.page("acme", "coding", kinds=("trajectory", "task"), after=after)
             )
         ]
 
     first = used()
     assert [item_id for item_id, _ in first] == ["t1", "t3"]
-    assert store.scenario_items("acme", "coding", kinds=("task",)) == ()
-    assert store.scenario_items("acme", "coding", kinds=("trajectory",))[0].item.content == ATIF
+    assert store.uses.page("acme", "coding", kinds=("task",)) == ()
+    assert store.uses.page("acme", "coding", kinds=("trajectory",))[0].item.content == ATIF
     # An older item that joins later is read after the others; a metadata change keeps a use's sequence.
     store.update("acme", ["t2"], {"scenarios": {"coding": "train"}})
     store.update("acme", ["t1"], {"label": "week 43"})
@@ -452,7 +452,7 @@ def test_a_task_items_files_are_replaced_in_place_and_its_uses_are_read_again(st
         (directory / "instruction.md").write_text(text)
     (item,) = store.create("acme", [NewItem("fix-bug", first, {"kind": "task", "scenarios": {"coding": "train"}})])
     old_path = store.task_path(store.read("acme", "fix-bug"))
-    used_before = store.scenario_items("acme", "coding", kinds=("task",))[0].sequence
+    used_before = store.uses.page("acme", "coding", kinds=("task",))[0].sequence
 
     replaced = store.replace_task("acme", "fix-bug", second)
     assert (replaced.sequence, replaced.metadata, replaced.digest) == (
@@ -463,13 +463,13 @@ def test_a_task_items_files_are_replaced_in_place_and_its_uses_are_read_again(st
     assert (store.task_path(store.read("acme", "fix-bug")) / "instruction.md").read_text() == "Fix the bug in parse.\n"
     # A reader that opened the old files can go on, and a trainer reads the task again after its cursor.
     assert (old_path / "instruction.md").read_text() == "Fix the bug.\n"
-    assert [
-        use.item.item_id for use in store.scenario_items("acme", "coding", kinds=("task",), after=used_before)
-    ] == ["fix-bug"]
+    assert [use.item.item_id for use in store.uses.page("acme", "coding", kinds=("task",), after=used_before)] == [
+        "fix-bug"
+    ]
     # The same files again change nothing, not even the use.
-    (used_after,) = [use.sequence for use in store.scenario_items("acme", "coding", kinds=("task",))]
+    (used_after,) = [use.sequence for use in store.uses.page("acme", "coding", kinds=("task",))]
     assert store.replace_task("acme", "fix-bug", second) == replaced
-    assert store.scenario_items("acme", "coding", kinds=("task",))[0].sequence == used_after
+    assert store.uses.page("acme", "coding", kinds=("task",))[0].sequence == used_after
 
     with pytest.raises(ItemNotFoundError):
         store.replace_task("acme", "missing", second)
@@ -528,7 +528,7 @@ def test_a_task_item_is_created_and_replaced_by_a_reference_to_files_in_the_owne
 def test_a_trajectory_items_content_is_replaced_in_place_and_its_uses_are_read_again(store, tmp_path):
     (item,) = store.create("acme", [trajectory("t1", "a long copy", scenarios={"coding": "train"})])
     store.create("acme", [trajectory("t2", "after")])
-    used_before = store.scenario_items("acme", "coding", kinds=("trajectory",))[0].sequence
+    used_before = store.uses.page("acme", "coding", kinds=("trajectory",))[0].sequence
     smaller = {**ATIF, "steps": [{"step_id": 1, "message": "short"}]}
 
     replaced = store.replace_trajectory("acme", "t1", smaller)
@@ -542,12 +542,12 @@ def test_a_trajectory_items_content_is_replaced_in_place_and_its_uses_are_read_a
     # The item keeps its place in the arrival order, and a trainer reads it again after its cursor.
     assert [found.item_id for found in store.query("acme", kind="trajectory")] == ["t1", "t2"]
     assert [
-        use.item.item_id for use in store.scenario_items("acme", "coding", kinds=("trajectory",), after=used_before)
+        use.item.item_id for use in store.uses.page("acme", "coding", kinds=("trajectory",), after=used_before)
     ] == ["t1"]
     # The same content again changes nothing, not even the use.
-    (used_after,) = [use.sequence for use in store.scenario_items("acme", "coding", kinds=("trajectory",))]
+    (used_after,) = [use.sequence for use in store.uses.page("acme", "coding", kinds=("trajectory",))]
     assert store.replace_trajectory("acme", "t1", smaller) == replaced
-    assert store.scenario_items("acme", "coding", kinds=("trajectory",))[0].sequence == used_after
+    assert store.uses.page("acme", "coding", kinds=("trajectory",))[0].sequence == used_after
 
     with pytest.raises(ItemNotFoundError):
         store.replace_trajectory("acme", "missing", smaller)
@@ -1040,12 +1040,12 @@ def test_removing_a_scenario_drops_all_its_uses_and_keeps_the_items(store):
 
     assert store.delete_scenario("acme", "coding") == 2
     assert store.query("acme", scenario="coding") == ()
-    assert store.scenario_items("acme", "coding", kinds=("record", "trajectory")) == ()
+    assert store.uses.page("acme", "coding", kinds=("record", "trajectory")) == ()
     assert [(item.item_id, dict(item.scenarios)) for item in store.query("acme")] == [
         (made.item_id, {"review": "train"}),
         ("t1", {"review": "train"}),
     ]
-    assert tuple(store.record_watermarks("acme")) == ("review",)
+    assert tuple(store.uses.record_watermarks("acme")) == ("review",)
     assert store.delete_scenario("acme", "coding") == 0
     assert store.delete_scenario("globex", "review") == 0
 
@@ -1056,7 +1056,7 @@ def test_a_deleted_item_leaves_every_read_until_a_restore_brings_it_back(store):
         "acme", [trajectory("t1", "one", trajectory_sets=["week-1"], scenarios={"coding": "train"})]
     )
     store.holds.hold("acme", "review", "trajectory_set", "week-1", "train")
-    last_use = store.last_use_sequence("acme", "coding")
+    last_use = store.uses.last_sequence("acme", "coding")
     started = time.time()
 
     assert store.delete("acme", "t1") is True
@@ -1215,19 +1215,19 @@ def test_pruning_deletes_the_oldest_record_items_and_counts_the_loss(store):
 
 
 def test_the_record_watermarks_are_the_last_record_sequence_of_each_scenario(store):
-    assert store.record_watermarks("acme") == {}
+    assert store.uses.record_watermarks("acme") == {}
     first, second = store.create("acme", calls(1, 2))
     store.create("acme", [NewItem("t", ATIF, {"kind": "trajectory", "scenarios": {"coding": "train"}})])
-    assert store.record_watermarks("acme") == {"coding": second.sequence}
+    assert store.uses.record_watermarks("acme") == {"coding": second.sequence}
     # A new use of an older item moves no watermark past the item: ``query`` pages by item sequence.
     store.update("acme", ["coding/call-1"], {"scenarios": {"reader": "train"}})
-    watermarks = store.record_watermarks("acme")
+    watermarks = store.uses.record_watermarks("acme")
     assert watermarks == {"coding": second.sequence, "reader": first.sequence}
     assert watermarks == {
         scenario: store.last_sequence("acme", kind="record", scenario=scenario) for scenario in watermarks
     }
     assert store.query("acme", kind="record", scenario="reader", after=watermarks["reader"]) == ()
-    assert store.record_watermarks("globex") == {}
+    assert store.uses.record_watermarks("globex") == {}
 
 
 def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
@@ -1953,7 +1953,7 @@ def test_an_evaluation_call_links_only_within_its_attempt_and_is_no_scenarios_da
     assert [item.item_id for item in found] == ids
     assert all(item.scenarios == {} for item in found)
     assert [item.item_id for item in store.query("acme", scenario="coding")] == ["coding/call-1", "coding/call-2"]
-    assert [use.item.item_id for use in store.scenario_items("acme", "coding", kinds=("record",))] == [
+    assert [use.item.item_id for use in store.uses.page("acme", "coding", kinds=("record",))] == [
         "coding/call-1",
         "coding/call-2",
     ]
@@ -2205,7 +2205,7 @@ def benchmark_task(tmp_path, name: str, *benchmarks: str, **metadata) -> NewItem
 
 def uses_of(store, scenario: str, after: int = 0, kind: str = "task") -> list[tuple[str, str, str | None]]:
     """Each use by ``scenario`` of an item of ``kind`` of acme after ``after``, in use order: item, split, held set."""
-    uses = store.scenario_items("acme", scenario, kinds=(kind,), after=after, content=False)
+    uses = store.uses.page("acme", scenario, kinds=(kind,), after=after, content=False)
     assert [use.sequence for use in uses] == sorted({use.sequence for use in uses}), "each use has its own sequence"
     return [(use.item.item_id, use.split, use.held_set) for use in uses]
 
@@ -2221,15 +2221,15 @@ def test_a_scenario_that_holds_a_benchmark_uses_its_tasks_without_a_write_to_the
     assert uses_of(store, "coding") == [("add", "train", "math"), ("sub", "train", "math")]
     assert {item.item_id: item.metadata for item in store.query("acme", kind="task")} == before
     assert [item.item_id for item in store.query("acme", scenario="coding")] == ["add", "sub"]
-    assert store.item_splits("acme", "coding", ["add", "sort", "none"]) == {"add": frozenset({"train"})}
+    assert store.uses.splits("acme", "coding", ["add", "sort", "none"]) == {"add": frozenset({"train"})}
     assert store.holds.of_scenario("acme", "coding") == (held,)
     assert store.holds.of_scenario("acme", "other") == () and uses_of(store, "other") == []
     assert store.holds.holders("acme", "benchmark", ["math", "lists"]) == ("coding",)
     assert store.holds.holders("acme", "trajectory_set", ["math"]) == ()
     # The same hold again changes nothing, and another owner's scenario holds nothing of acme.
-    last = store.last_use_sequence("acme", "coding")
+    last = store.uses.last_sequence("acme", "coding")
     store.holds.hold("acme", "coding", "benchmark", "math", "train")
-    assert store.last_use_sequence("acme", "coding") == last
+    assert store.uses.last_sequence("acme", "coding") == last
     assert store.holds.hold("other", "coding", "benchmark", "math", "train").item_count == 0
     for arguments in (
         ("coding", "benchmark", "", "train"),
@@ -2248,11 +2248,11 @@ def test_a_task_has_one_use_for_its_own_mark_and_one_for_each_held_benchmark_of_
     store.holds.hold("acme", "coding", "benchmark", "easy", "train")
     # A task in two held benchmarks is there twice, and it can train and be evaluated at the same time.
     assert uses_of(store, "coding") == [("add", "eval", None), ("add", "train", "math"), ("add", "train", "easy")]
-    assert store.item_splits("acme", "coding", ["add"]) == {"add": frozenset({"train", "eval"})}
+    assert store.uses.splits("acme", "coding", ["add"]) == {"add": frozenset({"train", "eval"})}
     assert [item.item_id for item in store.query("acme", scenario="coding")] == ["add"]
 
     # A scenario can hold one benchmark in both splits: the holds are apart, and each gives its own use.
-    last = store.last_use_sequence("acme", "coding")
+    last = store.uses.last_sequence("acme", "coding")
     assert store.holds.hold("acme", "coding", "benchmark", "easy", "eval").split == "eval"
     assert uses_of(store, "coding", after=last) == [("add", "eval", "easy")]
     assert [(hold.name, hold.split) for hold in store.holds.of_scenario("acme", "coding")] == [
@@ -2276,7 +2276,7 @@ def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenar
     store.create("acme", [benchmark_task(tmp_path, "add", "math"), benchmark_task(tmp_path, "sort")])
     store.holds.hold("acme", "coding", "benchmark", "math", "train")
     store.holds.hold("acme", "review", "benchmark", "math", "eval")
-    last = store.last_use_sequence("acme", "coding")
+    last = store.uses.last_sequence("acme", "coding")
 
     # A patch of the benchmarks and a new item both give the holding scenarios a use, after the earlier uses.
     store.update("acme", ["sort"], {"benchmarks": ["math", "lists"]})
@@ -2298,9 +2298,9 @@ def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenar
     store.holds.release("acme", "coding", "benchmark", "empty", "train")
 
     # A patch that leaves the benchmarks keeps the uses of the holds and their sequences.
-    kept = store.scenario_items("acme", "coding", kinds=("task",), content=False)
+    kept = store.uses.page("acme", "coding", kinds=("task",), content=False)
     store.update("acme", ["add"], {"scenarios": {"coding": "eval"}, "note": "x"})
-    after = store.scenario_items("acme", "coding", kinds=("task",), content=False)
+    after = store.uses.page("acme", "coding", kinds=("task",), content=False)
     assert [(use.sequence, use.held_set) for use in after if use.held_set] == [
         (use.sequence, use.held_set) for use in kept
     ]
@@ -2310,7 +2310,7 @@ def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenar
     assert ("add", "train", "math") not in uses_of(store, "coding")
     assert [use[0] for use in uses_of(store, "review")] == ["sort", "mul"]
     # A deleted item and replaced files: the uses end, or begin again.
-    last = store.last_use_sequence("acme", "coding")
+    last = store.uses.last_sequence("acme", "coding")
     changed = tmp_path / "changed" / "mul"
     changed.mkdir(parents=True)
     (changed / "instruction.md").write_text("Multiply.\n")
@@ -2333,7 +2333,7 @@ def test_a_scenario_that_holds_a_trajectory_set_uses_its_trajectories(store, tmp
     assert uses_of(store, "coding") == [] and store.read("acme", "t1").scenarios == {}
 
     # A trajectory joins the set by a patch or by its create, and leaves it with another set.
-    last = store.last_use_sequence("acme", "coding")
+    last = store.uses.last_sequence("acme", "coding")
     store.update("acme", ["t3"], {"trajectory_sets": ["day-1"]})
     store.create("acme", [trajectory("t4", "four", trajectory_sets=["day-1"])])
     assert uses_of(store, "coding", after=last, kind="trajectory") == [

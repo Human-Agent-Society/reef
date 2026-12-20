@@ -356,8 +356,8 @@ def used_records(
     """The next record items of ``owner`` that another scenario made and that ``scenario`` uses, read as records of
     ``scenario`` (``copied_record``), with the cursor of the next call. The cursor is a use sequence. It moves past the
     scenario's own record items too, so a later call does not read them again."""
-    newest = data.last_use_sequence(owner, scenario)
-    uses = data.scenario_items(
+    newest = data.uses.last_sequence(owner, scenario)
+    uses = data.uses.page(
         owner, scenario, kinds=("record",), after=after_sequence, limit=limit, excluding_origin=scenario
     )
     records = tuple(read_as(use.item, scenario) for use in uses)

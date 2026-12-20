@@ -2,7 +2,7 @@
 
 Every training sample is an item of the deployment's data store: an uploaded trajectory, an imported Harbor task,
 or a trajectory or task that a trainer's stage made. A scenario trains on the items of its owner that it uses (their
-``scenarios`` metadata), in the order that the uses began (``DataStore.scenario_items``). An item that a stage of the
+``scenarios`` metadata), in the order that the uses began (``ItemUses.page``). An item that a stage of the
 scenario made names that stage's trainer in its ``origin``. Every other item is an upload or an imported task, which
 every trainer of the scenario reads.
 
@@ -83,7 +83,7 @@ def stage_item_id(scenario: str, name: str) -> str:
 class StoredSample:
     """One item that a scenario uses, as its trainers read it, with the train counts of each trainer.
 
-    Values: ``sequence`` is the positive sequence of the scenario's use of the item (``DataStore.scenario_items``),
+    Values: ``sequence`` is the positive sequence of the scenario's use of the item (``ItemUses.page``),
     or the item's sequence when ``SampleStore.read`` read it. ``sample_id`` is the item's ID. ``split`` is the
     split of that use: ``train``, or ``eval`` for an imported task that an evaluation runs. ``held_set`` is the
     name of the held set that gives the use (RFC #1420), a benchmark for a task or a trajectory set for a
@@ -287,7 +287,7 @@ class SampleStore(SampleListing):
         tasks. A page is empty only after the last such sample."""
         # The store filters by kind: a scenario can use many record items before its first sample.
         kinds = SAMPLE_KINDS if kind is None else (kind,)
-        while uses := self.data.scenario_items(
+        while uses := self.data.uses.page(
             self.owner, self.scenario, kinds=kinds, after=after_sequence, limit=min(limit, MAX_QUERY_LIMIT)
         ):
             found = tuple(
@@ -304,7 +304,7 @@ class SampleStore(SampleListing):
         """The samples whose use sequence is above ``after_sequence``, in use order, at most ``limit``, without their
         content: a scenario can hold more trajectories than a listing can read in time. Only ``kind``'s if given."""
         kinds = SAMPLE_KINDS if kind is None else (kind,)
-        uses = self.data.scenario_items(
+        uses = self.data.uses.page(
             self.owner, self.scenario, kinds=kinds, after=after_sequence, limit=limit, content=False
         )
         counts = self.state.train_counts([use.item.item_id for use in uses])
@@ -338,7 +338,7 @@ class SampleStore(SampleListing):
         hold the trainer's lock for minutes."""
         uses: list[ItemUse] = []
         for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT):
-            splits = self.data.item_splits(self.owner, self.scenario, batch)
+            splits = self.data.uses.splits(self.owner, self.scenario, batch)
             for item in self.data.read_many(self.owner, list(splits)):
                 split = "train" if "train" in splits[item.item_id] else "eval"
                 uses.append(ItemUse(item.sequence, item, split))
@@ -351,7 +351,7 @@ class SampleStore(SampleListing):
         Unlike ``read``, it gives no task directory. A task file store can wait before it gives a directory
         (``TaskFileStore.path``), so a caller that holds a lock reads the item here and the directory after the lock.
         """
-        splits = self.data.item_splits(self.owner, self.scenario, (task_name,))
+        splits = self.data.uses.splits(self.owner, self.scenario, (task_name,))
         items = self.data.read_many(self.owner, list(splits), content=False)
         return next((item for item in items if item.kind == "task"), None)
 
@@ -361,7 +361,7 @@ class SampleStore(SampleListing):
         request of tens of thousands of trajectories costs a query for each batch and holds no sample."""
         uses: list[ItemUse] = []
         for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT):
-            splits = self.data.item_splits(self.owner, self.scenario, batch)
+            splits = self.data.uses.splits(self.owner, self.scenario, batch)
             uses.extend(
                 ItemUse(item.sequence, item, "train" if "train" in splits[item.item_id] else "eval")
                 for item in self.data.read_many(self.owner, list(splits), content=False)
@@ -385,7 +385,7 @@ class SampleStore(SampleListing):
         """
         identities: list[tuple[int, str]] = []
         for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT):
-            splits = self.data.item_splits(self.owner, self.scenario, batch)
+            splits = self.data.uses.splits(self.owner, self.scenario, batch)
             for item in self.data.read_many(self.owner, list(splits), content=False):
                 split = "train" if "train" in splits[item.item_id] else "eval"
                 metadata = json.dumps(item.metadata, sort_keys=True, separators=(",", ":"), default=str)

@@ -18,7 +18,7 @@ from reef.storage.data.queries import MAX_QUERY_LIMIT, check_deleted_listing
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
-from reef.storage.sql.data.uses import ItemUses, scenarios_of
+from reef.storage.sql.data.uses import SQLItemUses, scenarios_of
 from reef.storage.sql.tables import batches
 
 
@@ -43,7 +43,7 @@ class ItemDeletes(DeletedItems):
     """
 
     def __init__(
-        self, database: SQLDataDatabase, item_uses: ItemUses, item_sets: ItemSets, call_totals: CallTotals
+        self, database: SQLDataDatabase, item_uses: SQLItemUses, item_sets: ItemSets, call_totals: CallTotals
     ) -> None:
         self.database = database
         self.item_uses = item_uses
