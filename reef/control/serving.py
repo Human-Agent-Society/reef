@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef.control.scenario.committer import ComponentArtifact
+from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.workers.served_models import ServedModelsPublisher

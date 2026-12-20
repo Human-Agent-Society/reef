@@ -23,7 +23,7 @@ from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
-from reef.control.scenario.committer import ComponentArtifact
+from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes, refuses_images
 from reef.control.scenario.registry import CommitFollower, InstanceState, ScenarioLifecycle, ScenarioRegistry
