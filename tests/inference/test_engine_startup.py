@@ -76,8 +76,8 @@ class Engines:
         monkeypatch.setattr(ray, "wait", lambda refs, num_returns=1: (refs[:1], refs[1:]))
         monkeypatch.setattr(process.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(process.time, "sleep", self.sleep)
-        monkeypatch.setattr(SGLangEngineGroup, "_launch_actor", lambda group, slot: self.actor(slot))
-        monkeypatch.setattr(VLLMEngineGroup, "_launch_actor", lambda group, slot: self.actor(slot))
+        monkeypatch.setattr(SGLangEngineGroup, "launch_actor", lambda group, slot: self.actor(slot))
+        monkeypatch.setattr(VLLMEngineGroup, "launch_actor", lambda group, slot: self.actor(slot))
 
     def hold(self, host, port, seconds=math.inf):
         self.held[(host, port)] = self.now + seconds

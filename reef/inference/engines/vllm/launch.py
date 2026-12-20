@@ -8,7 +8,7 @@ import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from reef.execution.executor.placement import GpuBundles
-from reef.inference.engines.process import EngineGroup, EngineStartup
+from reef.inference.engines.process import EngineGroup
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.engine import ReefVLLMEngine
 
@@ -48,18 +48,6 @@ class VLLMEngineGroup(EngineGroup):
             raise ValueError("inference placement is smaller than its vLLM engines")
         return tuple(int(device) for device in selected)
 
-    def start_engines(self, cursors: dict[str, int]) -> dict[int, Any]:
-        """Launch an actor for every empty slot; return each new slot's pending ``init`` call.
-
-        ``cursors`` tracks the next free port per host so engines of this
-        deployment never race for the same port; probing starts at the
-        configured ``engine_port_base``.
-        """
-        created = [index for index, engine in enumerate(self.all_engines) if engine is None]
-        for index in created:
-            self.all_engines[index] = self._launch_actor(index)
-        return self.init_engines(created, cursors)
-
     def init_engines(self, slots: list[int], cursors: dict[str, int]) -> dict[int, Any]:
         pending = {}
         for index in slots:
@@ -73,7 +61,7 @@ class VLLMEngineGroup(EngineGroup):
             pending[index] = actor.init.remote(host, port)
         return pending
 
-    def _launch_actor(self, index: int) -> Any:
+    def launch_actor(self, index: int) -> Any:
         strategy = PlacementGroupSchedulingStrategy(
             placement_group=self.placement.group,
             placement_group_bundle_index=self.placement.bundle_indices[index * self.config.gpus_per_engine],
@@ -89,9 +77,3 @@ class VLLMEngineGroup(EngineGroup):
             )
             .remote(self.config, rank=index, gpu_ids=self.gpu_ids(index))
         )
-
-    def recover(self) -> None:
-        """Relaunch dead engines."""
-        startup = EngineStartup()
-        startup.start(self)
-        startup.wait()
