@@ -28,7 +28,8 @@ from tests.support.harness_service import job_backend
 
 from reef.core.evaluation import EvaluationResult, UpdateCandidate
 from reef.harness.adapters import get_adapter
-from reef.harness.adapters.descriptor import DescriptorError, load_descriptor
+from reef.harness.adapters.descriptor import DescriptorError
+from reef.harness.adapters.descriptor_parser import load_descriptor
 from reef.harness.tree import HarnessTree, TreePatch, render_tree
 
 TREE_V1 = HarnessTree(changed_rules("marker rules\n"))
