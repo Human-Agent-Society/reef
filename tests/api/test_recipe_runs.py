@@ -86,18 +86,26 @@ async def command(client: TestClient, verb: str, **arguments: Any) -> dict[str, 
     return (await response.json())["status"]["procedure"]
 
 
+from tests.support.polling import async_wait_for_value
+
+
 async def settled(client: TestClient) -> dict[str, Any]:
     """Wait until the procedure has read its state and finished dispatching its steps."""
-    async with asyncio.timeout(20):
-        while True:
-            response = await client.get("/reef/status", headers=HEADERS)
-            assert response.status == 200, await response.text()
-            # A restarted service preloads stored scenarios in the background.
-            scenario = (await response.json())["scenarios"].get("s")
-            state = scenario and scenario["pipeline"]["procedure"]
-            if state and state["status"] != "running":
-                return state
-            await asyncio.sleep(0.05)
+
+    async def read_state() -> dict[str, Any] | None:
+        response = await client.get("/reef/status", headers=HEADERS)
+        assert response.status == 200, await response.text()
+        # A restarted service preloads stored scenarios in the background.
+        scenario = (await response.json())["scenarios"].get("s")
+        state = scenario and scenario["pipeline"]["procedure"]
+        return state if state and state["status"] != "running" else None
+
+    return await async_wait_for_value(
+        read_state,
+        timeout_seconds=20.0,
+        interval_seconds=0.05,
+        message="the procedure did not settle",
+    )
 
 
 @pytest.mark.integration
@@ -199,13 +207,18 @@ def test_a_child_retries_after_a_service_restart_without_repeating_the_first_job
             assert weights["active"] == second_id and weights["training_start"] == start
             response = await client.post("/reef/train", headers=HEADERS, json=live)
             assert response.status == 200, await response.text()
-            async with asyncio.timeout(20):
-                while True:
-                    status = await (await client.get("/reef/status", headers=HEADERS)).json()
-                    weights = status["scenarios"]["s"]["artifacts"]["weights"]
-                    if weights["active"] not in by_id:
-                        break
-                    await asyncio.sleep(0.05)
+
+            async def moved_weights() -> dict[str, Any] | None:
+                status = await (await client.get("/reef/status", headers=HEADERS)).json()
+                weights = status["scenarios"]["s"]["artifacts"]["weights"]
+                return weights if weights["active"] not in by_id else None
+
+            weights = await async_wait_for_value(
+                moved_weights,
+                timeout_seconds=20.0,
+                interval_seconds=0.05,
+                message="the active weights did not change",
+            )
             assert weights["active"] == weights["training_start"] and weights["active"] not in by_id
             assert restored.submitted[-1].train_from_artifact_id == start
             assert "learning_rate" not in restored.submitted[-1].parameters

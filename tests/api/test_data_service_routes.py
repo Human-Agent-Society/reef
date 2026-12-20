@@ -67,14 +67,20 @@ def served(dispatcher: Dispatcher, check) -> None:
         dispatcher.close()
 
 
+from tests.support.polling import async_wait_for_value
+
+
 async def finished(client: TestClient, location: str) -> dict[str, Any]:
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
+    async def read_status() -> dict[str, Any] | None:
         status = await (await client.get(location, headers=AUTH)).json()
-        if status["state"] in ("finished", "failed"):
-            return status
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"{location} did not end")
+        return status if status["state"] in ("finished", "failed") else None
+
+    return await async_wait_for_value(
+        read_status,
+        timeout_seconds=10.0,
+        interval_seconds=0.05,
+        message=f"{location} did not end",
+    )
 
 
 def test_an_import_from_a_uri_stores_tasks_and_trajectories_and_an_export_writes_them_back(tmp_path: Path) -> None:

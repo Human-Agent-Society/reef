@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -88,16 +87,25 @@ def client_of(dispatcher: Dispatcher, tmp_path: Path) -> TestClient:
     return TestClient(TestServer(create_app(dispatcher, artifact_imports=imports)))
 
 
+from tests.support.polling import async_wait_for_value
+
+
 async def library_item(client: TestClient, item_id: str) -> dict[str, Any]:
     """The artifact item ``item_id`` once the data service copied it."""
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
+
+    async def read_item() -> dict[str, Any] | None:
         listing = await (await client.get(f"{DATA}?kind=artifact")).json()
         found = [item for item in listing["items"] if item["id"] == item_id]
         if found:
             return await (await client.get(f"{DATA}/{item_id}")).json()
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"the data service did not copy {item_id}")
+        return None
+
+    return await async_wait_for_value(
+        read_item,
+        timeout_seconds=10.0,
+        interval_seconds=0.05,
+        message=f"the data service did not copy {item_id}",
+    )
 
 
 @pytest.mark.integration

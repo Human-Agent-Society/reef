@@ -136,10 +136,14 @@ def test_requests_beyond_eight_are_accepted_and_pending_status_tracks_consumptio
                 ids.append((await response.json())["agent_record_id"])
             assert await asyncio.to_thread(entered.wait, 5)
             # One runs as a job, whose submission commit consumed it; the queue holds the nine others.
-            for _ in range(200):
-                if scenario.pending_requests() == 9:
-                    break
-                await asyncio.sleep(0.05)
+            from tests.support.polling import async_wait_until
+
+            await async_wait_until(
+                lambda: scenario.pending_requests() == 9,
+                timeout_seconds=10.0,
+                interval_seconds=0.05,
+                message="the scenario did not hold nine pending requests",
+            )
             assert scenario.pending_requests() == 9
             status = await client.get("/reef/status")
             assert status.status == 200, await status.text()
@@ -157,10 +161,12 @@ def test_requests_beyond_eight_are_accepted_and_pending_status_tracks_consumptio
 
             assert scenario.pending_requests() == 9
             release.set()
-            for _ in range(600):
-                if scenario.pending_requests() == 0:
-                    break
-                await asyncio.sleep(0.05)
+            await async_wait_until(
+                lambda: scenario.pending_requests() == 0,
+                timeout_seconds=30.0,
+                interval_seconds=0.05,
+                message="the pending requests did not drain",
+            )
             assert scenario.pending_requests() == 0
             status = await client.get("/reef/status")
             assert status.status == 200, await status.text()

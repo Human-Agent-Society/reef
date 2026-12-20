@@ -47,9 +47,14 @@ async def wait_for_training(scenario, recipe, count):
             for record in scenario.store.history()
         )
 
-    async with asyncio.timeout(20):
-        while trained() < count or ended() < len(recipe.batches):
-            await asyncio.sleep(0.01)
+    from tests.support.polling import async_wait_until
+
+    await async_wait_until(
+        lambda: trained() >= count and ended() >= len(recipe.batches),
+        timeout_seconds=20.0,
+        interval_seconds=0.01,
+        message="imported records did not finish training",
+    )
     assert trained() == count
 
 

@@ -132,13 +132,16 @@ def test_failed_method_records_remain_linked_after_reload_and_retry(tmp_path: Pa
             for step, text in enumerate(("fail", "retry"), 1):
                 response = await client.post("/reef/train", json=train_request(text), headers=headers)
                 assert response.status == 200
-                for _ in range(200):
-                    scenario = dispatcher.get_or_create_scenario(SCENARIO)
-                    if len(catalog(scenario)) > step:
-                        break
-                    await asyncio.sleep(0.05)
-                else:
-                    raise AssertionError("the training request did not commit")
+                from tests.support.polling import async_wait_until
+
+                expected = step + 1
+                await async_wait_until(
+                    lambda expected=expected: len(catalog(dispatcher.get_or_create_scenario(SCENARIO))) >= expected,
+                    timeout_seconds=10.0,
+                    interval_seconds=0.05,
+                    message="the training request did not commit",
+                )
+                scenario = dispatcher.get_or_create_scenario(SCENARIO)
                 row = catalog(scenario)[0]
                 metrics = row["metrics"]
                 assert metrics["training_request"]["text"] == text
