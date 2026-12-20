@@ -28,7 +28,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import build_recipe, load_recipe_config
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.values import JsonValue
-from reef.deploy.server.startup import DeploymentRecipes
+from reef.deploy.server.startup_recipes import DeploymentRecipes
 from reef.harness.capture import CaptureProxy
 from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceStream
 from reef.storage.sql.coordination.store import memory_coordination

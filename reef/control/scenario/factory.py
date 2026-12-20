@@ -283,7 +283,7 @@ def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
         if live.harness_component is None:
             raise RecipeConfigError(
                 "harness evolution has no training component to run its jobs: the service builds one with "
-                "reef.deploy.server.startup.with_harness_components"
+                "reef.deploy.server.startup_recipes.with_harness_components"
             )
         job_component = live.harness_component
         job_parameters = recipe.parameters_by_kind()
@@ -378,7 +378,7 @@ class RecipeLoader(ABC):
     scenario that mounts none.
 
     Purpose: the service assembly makes one from the deployment's settings
-    (``reef.deploy.server.startup.DeploymentRecipes``), which loads a mounted recipe with the deployment's other
+    (``reef.deploy.server.startup_recipes.DeploymentRecipes``), which loads a mounted recipe with the deployment's other
     settings, such as its model path, so equal recipe objects give equal recipes. The scenario factory asks it for
     the recipe of each scenario (``ScenarioFactory.scenario_recipe``).
     """

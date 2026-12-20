@@ -856,8 +856,8 @@ def test_only_the_training_service_builds_a_training_component() -> None:
                 and called.value.id == "HarnessTrainingComponent"
             ):
                 built.setdefault(str(path.relative_to(REPO_ROOT)), []).append(called.attr)
-    assert built == {"reef/deploy/server/startup.py": list(builders)}
-    assembly = ast.parse((REPO_ROOT / "reef/deploy/server/startup.py").read_text(encoding="utf-8"))
+    assert built == {"reef/deploy/server/startup_recipes.py": list(builders)}
+    assembly = ast.parse((REPO_ROOT / "reef/deploy/server/startup_recipes.py").read_text(encoding="utf-8"))
     guarded = [
         ast.unparse(node.test)
         for node in ast.walk(assembly)

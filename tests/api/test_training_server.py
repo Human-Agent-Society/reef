@@ -34,7 +34,7 @@ from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
-from reef.deploy.server.startup import recipe_of
+from reef.deploy.server.startup_recipes import recipe_of
 from reef.evaluation.activation import NeverActivate
 from reef.samples.context import PipelineContext
 from reef.storage.sql.coordination.store import memory_coordination

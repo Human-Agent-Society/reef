@@ -577,11 +577,13 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
     training = {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state"), "lora-rank": 16}}
     inference = {"backend": "sglang", "num-gpus": 2, "remote": {"url": "https://gpu.example"}}
     deployment = weight_settings(tmp_path, training, inference)
-    live = assembly.deployment_objects(deployment, {}, runs_training=False)
+    from reef.deploy.server import startup_recipes
+
+    live = startup_recipes.deployment_objects(deployment, {}, runs_training=False)
     try:
         # A recipe whose algorithm has a Slime class only cannot train on Tinker, nor can a recipe that names an
         # algorithm that only Slime has. TTTD's built-in algorithm can, and so can a class that a job names.
-        recipes = assembly.DeploymentRecipes(deployment, {})
+        recipes = startup_recipes.DeploymentRecipes(deployment, {})
         with pytest.raises(RecipeConfigError, match=r"SlimeOnlyRecipe cannot train on the tinker training backend"):
             check_recipe_objects(recipes.load({"implementation": "tests.support.grouped_pg:SlimeOnlyRecipe"}), live)
         unknown = (

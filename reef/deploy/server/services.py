@@ -46,13 +46,15 @@ from reef.deploy.server.startup import (
     build_data_store,
     build_dispatcher,
     build_task_files,
-    composes_components,
     default_served_url,
+    open_scenario_storage,
+    open_service_coordination,
+)
+from reef.deploy.server.startup_recipes import (
+    composes_components,
     deployment_adapter,
     deployment_objects,
     harness_components,
-    open_scenario_storage,
-    open_service_coordination,
 )
 from reef.execution.workers import SERVICE_NAMES, ServiceWorkers
 from reef.inference.api.routed import ReplicaRecords, add_replica_routing

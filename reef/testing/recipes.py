@@ -9,7 +9,7 @@ from pathlib import Path
 from reef.config.settings import ServiceSettings
 from reef.control.recipe import Recipe
 from reef.deploy.scenario_cli import recipe_object
-from reef.deploy.server.startup import DeploymentRecipes
+from reef.deploy.server.startup_recipes import DeploymentRecipes
 
 
 def mounted_recipe(

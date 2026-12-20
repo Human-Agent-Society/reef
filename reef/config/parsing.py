@@ -150,7 +150,7 @@ def mounted_recipe_settings(recipe: Mapping[str, Any]) -> RecipeSettings:
     The loader translates this layout (``translate_layout`` with ``recipe``), checks the recipe's values and names
     its stage classes, report type and activation rule (``name_recipe_classes``). It expands no references or
     environment variables.
-    ``reef.deploy.server.startup.recipe_of`` builds the recipe of the result with the deployment's settings, such as
+    ``reef.deploy.server.startup_recipes.recipe_of`` builds the recipe of the result with the deployment's settings, such as
     the model path. Raise ``ValueError`` for a section that the translation or the checks refuse, and for a null
     value of a setting that takes none.
     """

@@ -552,9 +552,11 @@ def test_a_composite_runs_named_recipes_only_on_the_configured_trainer(
 def test_a_mounted_recipe_loads_the_same_in_each_deployment_of_its_backend(
     tmp_path: Path, section: dict[str, Any]
 ) -> None:
-    own = assembly.DeploymentRecipes(deployment(tmp_path / "own"), {}).load(section)
+    from reef.deploy.server.startup_recipes import DeploymentRecipes
+
+    own = DeploymentRecipes(deployment(tmp_path / "own"), {}).load(section)
     # Another deployment's settings load the mounted recipe: only the stores differ.
-    mounted = assembly.DeploymentRecipes(deployment(tmp_path / "other"), {}).load(section)
+    mounted = DeploymentRecipes(deployment(tmp_path / "other"), {}).load(section)
 
     assert type(mounted) is type(own) and mounted == own
     assert mounted.stages() == own.stages()

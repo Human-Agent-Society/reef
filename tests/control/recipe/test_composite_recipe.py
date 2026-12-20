@@ -50,7 +50,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginReference
 from reef.core.reports import ReportValidationError, ScoredRolloutReport, TeacherContextReport
 from reef.core.snapshot import RootSource
-from reef.deploy.server.startup import with_harness_components
+from reef.deploy.server.startup_recipes import with_harness_components
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.workers import ServiceSet
@@ -438,7 +438,7 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
 
     from reef.config.parsing import service_config_from_mapping
     from reef.core.errors import DeployConfigError
-    from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
+    from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 
     settings = service_config_from_mapping({"reef": {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING}})
     recipes = DeploymentRecipes(settings, {})
@@ -470,7 +470,7 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
 @pytest.mark.unit
 def test_the_recipes_algorithm_options_reach_the_recipe_that_trains_weights() -> None:
     from reef.config.parsing import service_config_from_mapping
-    from reef.deploy.server.startup import DeploymentRecipes
+    from reef.deploy.server.startup_recipes import DeploymentRecipes
 
     options = {"lambda-alpha": 1.5, "length-adaptive-lambda": True}
     settings = service_config_from_mapping({"reef": {"model_path": "demo-model", "training_backend": _LOCAL_TRAINING}})

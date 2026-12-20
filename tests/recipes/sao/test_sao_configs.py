@@ -510,7 +510,7 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
     from reef.deploy.execution import validate_processes
     from reef.deploy.scenario_cli import recipe_object
     from reef.deploy.server.serving import inference_handler_factory_for
-    from reef.deploy.server.startup import DeploymentRecipes
+    from reef.deploy.server.startup_recipes import DeploymentRecipes
 
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
         config = load_deployment(config_path)
