@@ -87,11 +87,13 @@ def response_metrics(response: Mapping[str, Any]) -> dict[str, Any] | None:
     usage = response.get("usage")
     if isinstance(usage, Mapping):
         details = usage.get("prompt_tokens_details")
+        details_cached = details.get("cached_tokens") if isinstance(details, Mapping) else None
+        prompt_tokens = usage.get("prompt_tokens")
+        completion_tokens = usage.get("completion_tokens")
         counts = {
-            "prompt_tokens": usage.get("prompt_tokens", usage.get("input_tokens")),
-            "completion_tokens": usage.get("completion_tokens", usage.get("output_tokens")),
-            "cached_tokens": (details.get("cached_tokens") if isinstance(details, Mapping) else None)
-            or usage.get("cache_read_input_tokens"),
+            "prompt_tokens": prompt_tokens if prompt_tokens is not None else usage.get("input_tokens"),
+            "completion_tokens": (completion_tokens if completion_tokens is not None else usage.get("output_tokens")),
+            "cached_tokens": (details_cached if details_cached is not None else usage.get("cache_read_input_tokens")),
         }
         metrics.update((key, value) for key, value in counts.items() if _integer(value))
     choices = response.get("choices")
