@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -38,6 +39,7 @@ from reef.observability.base import (
 )
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
 from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.sql.coordination import work_queue as sql_work_queue
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import (
@@ -997,12 +999,15 @@ class FailingBackends(TestArtifactBackend):
 
 
 @pytest.mark.unit
-def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_sweep_of_the_others(tmp_path):
+def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_sweep_of_the_others(
+    tmp_path, monkeypatch
+):
     queue = memory_coordination(lease_seconds=30).work_queue
     stores = registered_backends(tmp_path / "artifacts")
     backends = FailingBackends(stores)
     files = tmp_path / "files"
     files.mkdir()
+    monkeypatch.setattr(sql_work_queue, "time", SimpleNamespace(time=lambda: 1000.0))
     for scenario, job_id in (("down", "a"), ("up", "b")):
         stores(scenario).store_content(f"{job_id}:1", files)
         queue.append(
@@ -1012,7 +1017,12 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
         queue.cancel(JOBS_QUEUE, job_id, "cancelled")
     queue.append(NewWork(CHECKS_QUEUE, "other", "up", "training_check:steps", {"check": "archive"}), now=0)
     queue.cancel(CHECKS_QUEUE, "other", "cancelled")
-    ended_at = queue.read(JOBS_QUEUE, "a").ended_at
+    ended_times = [
+        item.ended_at
+        for item in (queue.read(JOBS_QUEUE, "a"), queue.read(JOBS_QUEUE, "b"), queue.read(CHECKS_QUEUE, "other"))
+    ]
+    assert all(ended is not None for ended in ended_times)
+    ended_at = max(ended for ended in ended_times if ended is not None)
     sweeper = EndedWorkSweeper(queue, backends, retention_seconds=100.0)
 
     def sweep(now: float) -> int:
