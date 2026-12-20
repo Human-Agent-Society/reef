@@ -21,6 +21,7 @@ import threading
 import time
 import weakref
 from collections.abc import Mapping
+from dataclasses import dataclass
 from http.client import IncompleteRead
 from typing import Any, Self
 
@@ -163,6 +164,79 @@ class ProviderCooldowns:
                 self.until[key] = (weakref.ref(handler), until)
 
 
+@dataclass
+class CallTries:
+    """The state of the tries of one call that ``ArtifactEndpoint.answer`` sends.
+
+    Values: ``rate_latest_start``, ``transient_latest_start`` and ``deadline`` are the ``time.monotonic()`` times at
+    which the call arrived plus ``RATE_LIMIT_SECONDS``, ``TRANSIENT_RETRY_SECONDS`` and the runtime's
+    ``inference_timeout_s``; they do not change. ``refusal`` is the handler's last refusal and ``limit`` its limit
+    (``call_limit``), or ``transport_error`` the last transport error of ``TRANSIENT_TRANSPORT_ERRORS``: at most one of
+    ``refusal`` and ``transport_error`` is set, and ``limit`` is None without ``refusal``. ``refused_at`` is the time
+    of that failure, and ``own_resume_at`` the time before which the next try does not start; both are the arrival
+    before the first failure. ``rate_tries`` and ``transient_tries`` count the tries that a rate limit and a
+    transient failure refused, and ``rate_wait_seconds`` and ``transient_wait_seconds`` are their next backoffs before
+    jitter. ``sent_tries`` counts the tries sent, ``waited`` is True after any wait, and ``waiting_on_rate_limit`` is
+    True when the last failure was a rate limit. Purpose: ``answer`` makes one for each call (``arriving``);
+    ``wait_for_route``, ``send_try`` and ``plan_next_try`` read and change it, and ``answer`` builds the final error
+    from it.
+    """
+
+    rate_latest_start: float
+    transient_latest_start: float
+    deadline: float
+    refusal: UpstreamStatusError | None
+    limit: UpstreamLimit | None
+    transport_error: Exception | None
+    refused_at: float
+    own_resume_at: float
+    rate_tries: int
+    rate_wait_seconds: float
+    transient_tries: int
+    transient_wait_seconds: float
+    sent_tries: int
+    waited: bool
+    waiting_on_rate_limit: bool
+
+    @classmethod
+    def arriving(cls, arrived: float, inference_timeout_s: float) -> CallTries:
+        """The state of a call that arrived at the ``time.monotonic()`` time ``arrived`` and has sent no try. It reads
+        the module's limits now, not at import."""
+        return cls(
+            rate_latest_start=arrived + RATE_LIMIT_SECONDS,
+            transient_latest_start=arrived + TRANSIENT_RETRY_SECONDS,
+            deadline=arrived + inference_timeout_s,
+            refusal=None,
+            limit=None,
+            transport_error=None,
+            refused_at=arrived,
+            own_resume_at=arrived,
+            rate_tries=0,
+            rate_wait_seconds=RATE_LIMIT_FIRST_WAIT_SECONDS,
+            transient_tries=0,
+            transient_wait_seconds=TRANSIENT_FIRST_WAIT_SECONDS,
+            sent_tries=0,
+            waited=False,
+            waiting_on_rate_limit=False,
+        )
+
+    @property
+    def plain_first_try(self) -> bool:
+        """True for the first try when it did not wait: it keeps the handler's own timeout and has no bounds."""
+        return self.sent_tries == 0 and not self.waited
+
+    def may_start(self, start: float, latest_start: float, *, rate_bounded: bool) -> bool:
+        """True when a try may start at the ``time.monotonic()`` time ``start``: not after ``latest_start``, before
+        ``deadline`` and, unless ``rate_bounded``, at least ``TRANSIENT_MIN_RETRY_WINDOW_SECONDS`` before
+        ``deadline``. The last condition skips a transient retry that would time out and hide the previous
+        failure."""
+        return (
+            start <= latest_start
+            and start < self.deadline
+            and (rate_bounded or self.deadline - start >= TRANSIENT_MIN_RETRY_WINDOW_SECONDS)
+        )
+
+
 class ArtifactEndpoint(ArtifactCallResponder):
     """An OpenAI endpoint on loopback that answers every call from ``artifact`` with ``runtime``'s handler.
 
@@ -235,6 +309,9 @@ class ArtifactEndpoint(ArtifactCallResponder):
         other failure again. The error body of a refusal names the limit as its ``code`` (``call_limit``). No try
         starts once ``closed`` is set: the call then gets its last refusal, or 503 with ``CLOSED_ERROR`` when the
         provider refused none.
+
+        Each try has three steps, and ``CallTries`` holds the state between them: wait for the route
+        (``wait_for_route``), send the try (``send_try``), then plan the next try from its failure (``plan_next_try``).
         """
         if self.log_probs:
             payload = log_prob_request(path, payload)
@@ -244,126 +321,159 @@ class ArtifactEndpoint(ArtifactCallResponder):
         except ValueError as exc:
             return 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
         model = str(sent.get("model", ""))
-        arrived = time.monotonic()
-        latest_start = arrived + RATE_LIMIT_SECONDS
-        transient_latest_start = arrived + TRANSIENT_RETRY_SECONDS
-        deadline = arrived + self.runtime.inference_timeout_s
-        refusal: UpstreamStatusError | None = None
-        limit: UpstreamLimit | None = None
-        transport_error: Exception | None = None
-        refused_at = own_resume_at = arrived
-        rate_tries, rate_wait_seconds = 0, RATE_LIMIT_FIRST_WAIT_SECONDS
-        transient_tries, transient_wait_seconds = 0, TRANSIENT_FIRST_WAIT_SECONDS
-        total_tries, waited, waiting_on_rate_limit = 0, False, False
+        tries = CallTries.arriving(time.monotonic(), self.runtime.inference_timeout_s)
         while True:
-            route_resume_at = self.cooldowns.resume_at(handler, model)
-            resume_at = max(own_resume_at, route_resume_at)
-            rate_bounded = waiting_on_rate_limit or route_resume_at > own_resume_at
-            start_limit = latest_start if rate_bounded else transient_latest_start
-            if resume_at > time.monotonic():
-                too_late = resume_at > start_limit or resume_at >= deadline
-                too_short = not rate_bounded and deadline - resume_at < TRANSIENT_MIN_RETRY_WINDOW_SECONDS
-                if too_late or too_short:
-                    break
-                waited = True
-                while not self.closed.is_set() and (left_seconds := resume_at - time.monotonic()) > 0:
-                    await asyncio.sleep(min(left_seconds, CLOSE_CHECK_SECONDS))
-                if self.closed.is_set():
-                    break
-                # Read the route again: another call can have made it wait longer.
-                continue
-            now = time.monotonic()
-            plain_first_try = total_tries == 0 and not waited
-            # The rollout can have ended, and the loop can wake late: check both just before each try.
-            if self.closed.is_set() or (
-                not plain_first_try
-                and (
-                    now > start_limit
-                    or now >= deadline
-                    or (not rate_bounded and deadline - now < TRANSIENT_MIN_RETRY_WINDOW_SECONDS)
-                )
-            ):
+            latest_start = await self.wait_for_route(tries, handler, model)
+            if latest_start is None:
                 break
-            total_tries += 1
-            bounds = None if plain_first_try else (start_limit, deadline)
-            try:
-                reply = await self.call_handler(handler, path, sent, bounds, streams=streams)
-            except InferenceUnavailableError as exc:
-                return 503, {"error": {"message": str(exc)}}
-            except UpstreamStatusError as exc:
-                refusal, limit, transport_error, refused_at = exc, call_limit(exc), None, time.monotonic()
-            except TRANSIENT_TRANSPORT_ERRORS as exc:
-                transport_error, refusal, limit, refused_at = exc, None, None, time.monotonic()
-            except TimeoutError as exc:
-                if transient_tries > 0 and not waiting_on_rate_limit:
-                    break
-                return 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
-            except (ValueError, OSError, aiohttp.ClientError) as exc:
-                return 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
-            else:
-                if reply is None:
-                    # The try sent nothing: the rollout ended, or its time ran out while it waited for its admission.
-                    break
-                return 200, reply
-            if limit is UpstreamLimit.RATE:
-                rate_refusal = refusal
-                if rate_refusal is None:
-                    break
-                rate_tries += 1
-                waiting_on_rate_limit = True
-                # The route waits for the later of the jittered backoff and the provider's Retry-After, also after the
-                # last try, so that no peer call reaches the provider before it.
-                backoff_seconds = rate_wait_seconds * random.uniform(0.5, 1.0)
-                own_resume_at = refused_at + max(rate_refusal.retry_after_seconds or 0.0, backoff_seconds)
-                self.cooldowns.hold(handler, model, own_resume_at)
-                rate_wait_seconds = min(2 * rate_wait_seconds, RATE_LIMIT_MAX_WAIT_SECONDS)
-                logger.info(
-                    "a rate limit refused try %d of a call to artifact %s", rate_tries, self.artifact.artifact_id
-                )
-                if rate_tries >= RATE_LIMIT_TRIES:
-                    break
-                continue
-            is_transient_status = (
-                refusal is not None and not refusal.is_unusable_answer and refusal.status in TRANSIENT_HTTP_STATUSES
-            )
-            if is_transient_status or transport_error is not None:
-                transient_tries += 1
-                waiting_on_rate_limit = False
-                if transient_tries >= TRANSIENT_ERROR_TRIES:
-                    break
-                backoff_seconds = transient_wait_seconds * random.uniform(0.5, 1.0)
-                provider_wait = 0.0 if refusal is None else (refusal.retry_after_seconds or 0.0)
-                wait_seconds = max(provider_wait, backoff_seconds)
-                own_resume_at = refused_at + wait_seconds
-                transient_wait_seconds = min(2 * transient_wait_seconds, TRANSIENT_MAX_WAIT_SECONDS)
-                if (
-                    own_resume_at > transient_latest_start
-                    or own_resume_at >= deadline
-                    or deadline - own_resume_at < TRANSIENT_MIN_RETRY_WINDOW_SECONDS
-                ):
-                    break
-                logger.warning(
-                    "transient error on try %d/%d of a call to artifact %s (%s); retrying in %.2f s",
-                    transient_tries,
-                    TRANSIENT_ERROR_TRIES,
-                    self.artifact.artifact_id,
-                    transport_error if transport_error is not None else refusal,
-                    wait_seconds,
-                )
-                continue
-            break
-        if refusal is None and transport_error is None and self.closed.is_set():
+            bounds = None if tries.plain_first_try else (latest_start, tries.deadline)
+            tries.sent_tries += 1
+            outcome = await self.send_try(tries, handler, path, sent, bounds, streams=streams)
+            if isinstance(outcome, tuple):
+                return outcome
+            if outcome is None or not self.plan_next_try(tries, outcome, handler, model):
+                break
+        if tries.refusal is None and tries.transport_error is None and self.closed.is_set():
             return 503, {"error": {"message": CLOSED_ERROR}}
-        if transport_error is not None:
+        if tries.transport_error is not None:
             return 502, {
                 "error": {
                     "message": (
-                        f"the runtime could not answer from the artifact after {transient_tries} attempts: "
-                        f"{transport_error}"
+                        f"the runtime could not answer from the artifact after {tries.transient_tries} attempts: "
+                        f"{tries.transport_error}"
                     )
                 }
             }
-        return self.refused(refusal, limit, refused_at, handler, model, transient_tries=transient_tries)
+        return self.refused(
+            tries.refusal, tries.limit, tries.refused_at, handler, model, transient_tries=tries.transient_tries
+        )
+
+    async def wait_for_route(self, tries: CallTries, handler: InferenceHandler, model: str) -> float | None:
+        """Wait until the next try of ``tries`` may start, and give the latest start of that try, a
+        ``time.monotonic()`` time.
+
+        The try waits for the later of its own wait (``CallTries.own_resume_at``) and the wait of the route
+        ``(handler, model)`` (``ProviderCooldowns``). It reads the route again after each wait, because another call can
+        have made it wait longer. A try is bounded by the rate limit (``CallTries.rate_latest_start``) when the last
+        refusal was a rate limit or when the route waits longer than the call itself; else by the transient-error
+        limits (``CallTries.transient_latest_start`` and ``TRANSIENT_MIN_RETRY_WINDOW_SECONDS``). Set
+        ``CallTries.waited`` when it waits. None, at once, when the wait would end after those bounds
+        (``CallTries.may_start``), and None when ``closed`` is set. A try other than a plain first try also gets None
+        when its bounds passed before it could start: the loop can wake late. Raise nothing."""
+        while True:
+            route_resume_at = self.cooldowns.resume_at(handler, model)
+            resume_at = max(tries.own_resume_at, route_resume_at)
+            rate_bounded = tries.waiting_on_rate_limit or route_resume_at > tries.own_resume_at
+            latest_start = tries.rate_latest_start if rate_bounded else tries.transient_latest_start
+            if resume_at <= time.monotonic():
+                break
+            if not tries.may_start(resume_at, latest_start, rate_bounded=rate_bounded):
+                return None
+            tries.waited = True
+            while not self.closed.is_set() and (left_seconds := resume_at - time.monotonic()) > 0:
+                await asyncio.sleep(min(left_seconds, CLOSE_CHECK_SECONDS))
+            if self.closed.is_set():
+                return None
+        now = time.monotonic()
+        # The rollout can have ended, and the loop can wake late: check both just before each try.
+        if self.closed.is_set() or (
+            not tries.plain_first_try and not tries.may_start(now, latest_start, rate_bounded=rate_bounded)
+        ):
+            return None
+        return latest_start
+
+    async def send_try(
+        self,
+        tries: CallTries,
+        handler: InferenceHandler,
+        path: str,
+        payload: dict[str, Any],
+        bounds: tuple[float, float] | None,
+        *,
+        streams: bool,
+    ) -> tuple[int, Mapping[str, Any] | OpenedStream] | Exception | None:
+        """Send one try of the call ``payload`` to ``path`` with ``handler`` (``call_handler`` with ``bounds`` and
+        ``streams``), and sort its result.
+
+        The result is one of three. A status and a body that answer the call: 200 with the handler's answer, 503
+        when the runtime admits no call (``InferenceUnavailableError``), or 502 with the reason for a ``ValueError``,
+        ``OSError`` or ``aiohttp.ClientError``. A failure that a later try can correct: the handler's refusal
+        (``UpstreamStatusError``) or a transport error of ``TRANSIENT_TRANSPORT_ERRORS``. None when the call must stop
+        and give its last failure: the try sent nothing, or a try after a transient error (and not after a rate limit,
+        ``tries``) timed out. Any other timeout is a 502. Raise what ``call_handler`` raises outside these types."""
+        try:
+            reply = await self.call_handler(handler, path, payload, bounds, streams=streams)
+        except InferenceUnavailableError as exc:
+            return 503, {"error": {"message": str(exc)}}
+        except UpstreamStatusError as exc:
+            return exc
+        except TRANSIENT_TRANSPORT_ERRORS as exc:
+            return exc
+        except TimeoutError as exc:
+            if tries.transient_tries > 0 and not tries.waiting_on_rate_limit:
+                return None
+            return 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
+        except (ValueError, OSError, aiohttp.ClientError) as exc:
+            return 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
+        if reply is None:
+            # The try sent nothing: the rollout ended, or its time ran out while it waited for its admission.
+            return None
+        return 200, reply
+
+    def plan_next_try(self, tries: CallTries, failure: Exception, handler: InferenceHandler, model: str) -> bool:
+        """Record ``failure``, the refusal or the transport error of the last try (``send_try``), in ``tries``, and
+        plan the next try: True when the call tries again, False when it gives this failure.
+
+        A rate limit's refusal (``UpstreamLimit.RATE``, ``call_limit``) sets the try's wait to the later of a jittered
+        backoff and the provider's ``Retry-After``. That wait also holds the route ``(handler, model)``, also after
+        the last try, so that no peer call reaches the provider before it. The call tries again until
+        ``RATE_LIMIT_TRIES`` tries were refused. A transient failure (a status of ``TRANSIENT_HTTP_STATUSES`` that is
+        not ``is_unusable_answer``, or a transport error) sets the same kind of wait from its own backoff, without
+        holding the route. The call tries again while it made fewer than ``TRANSIENT_ERROR_TRIES`` tries and the wait
+        ends within the transient bounds (``CallTries.may_start``). Any other refusal gives False. Each backoff
+        doubles after it is used. Raise nothing."""
+        if isinstance(failure, UpstreamStatusError):
+            tries.refusal, tries.limit, tries.transport_error = failure, call_limit(failure), None
+        else:
+            tries.transport_error, tries.refusal, tries.limit = failure, None, None
+        tries.refused_at = time.monotonic()
+        if isinstance(failure, UpstreamStatusError) and tries.limit is UpstreamLimit.RATE:
+            tries.rate_tries += 1
+            tries.waiting_on_rate_limit = True
+            backoff_seconds = tries.rate_wait_seconds * random.uniform(0.5, 1.0)
+            tries.own_resume_at = tries.refused_at + max(failure.retry_after_seconds or 0.0, backoff_seconds)
+            self.cooldowns.hold(handler, model, tries.own_resume_at)
+            tries.rate_wait_seconds = min(2 * tries.rate_wait_seconds, RATE_LIMIT_MAX_WAIT_SECONDS)
+            logger.info(
+                "a rate limit refused try %d of a call to artifact %s", tries.rate_tries, self.artifact.artifact_id
+            )
+            return tries.rate_tries < RATE_LIMIT_TRIES
+        if isinstance(failure, UpstreamStatusError) and (
+            failure.is_unusable_answer or failure.status not in TRANSIENT_HTTP_STATUSES
+        ):
+            return False
+        tries.transient_tries += 1
+        tries.waiting_on_rate_limit = False
+        if tries.transient_tries >= TRANSIENT_ERROR_TRIES:
+            return False
+        backoff_seconds = tries.transient_wait_seconds * random.uniform(0.5, 1.0)
+        provider_wait_seconds = (
+            (failure.retry_after_seconds or 0.0) if isinstance(failure, UpstreamStatusError) else 0.0
+        )
+        wait_seconds = max(provider_wait_seconds, backoff_seconds)
+        tries.own_resume_at = tries.refused_at + wait_seconds
+        tries.transient_wait_seconds = min(2 * tries.transient_wait_seconds, TRANSIENT_MAX_WAIT_SECONDS)
+        if not tries.may_start(tries.own_resume_at, tries.transient_latest_start, rate_bounded=False):
+            return False
+        logger.warning(
+            "transient error on try %d/%d of a call to artifact %s (%s); retrying in %.2f s",
+            tries.transient_tries,
+            TRANSIENT_ERROR_TRIES,
+            self.artifact.artifact_id,
+            failure,
+            wait_seconds,
+        )
+        return True
 
     def route(self, payload: dict[str, Any]) -> tuple[InferenceHandler, dict[str, Any]]:
         """The handler that answers the call ``payload``, and the payload that it sends: the runtime's own handler and
