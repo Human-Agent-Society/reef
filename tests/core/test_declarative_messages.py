@@ -155,8 +155,16 @@ def test_message_field_spec_invariants_checked_at_construction() -> None:
             default_mode="factory",
             omit_none=True,
         )
-    with pytest.raises(ValueError, match="omit_default requires a default or default_factory"):
+    with pytest.raises(ValueError, match="static default value"):
         MessageFieldSpec(attr="x", json_key="x", kind="text", omit_default=True)
+    with pytest.raises(ValueError, match="static default value"):
+        MessageFieldSpec(
+            attr="x",
+            json_key="x",
+            kind="int",
+            default_mode="factory",
+            omit_default=True,
+        )
     with pytest.raises(ValueError, match="default must be None unless default_mode is 'value'"):
         MessageFieldSpec(attr="x", json_key="x", kind="text", default_mode="none", default="a")
     with pytest.raises(ValueError, match="default must be None unless default_mode is 'value'"):

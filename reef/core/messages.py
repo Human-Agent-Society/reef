@@ -210,10 +210,9 @@ class MessageFieldSpec:
     - ``omit_none`` may be true only for optional kinds (``optional_*``) when ``default_mode`` is ``"none"`` or
       ``default_mode`` is ``"value"`` with ``default is None``.
     - ``default_mode`` is ``"none"``, ``"value"``, or ``"factory"``.
-    - ``omit_default`` may be true only when ``default_mode`` is not ``"none"``.
+    - ``omit_default`` may be true only when ``default_mode`` is ``"value"``.
     - When ``default_mode`` is ``"none"`` or ``"factory"``, ``default`` must be ``None`` (a factory lives on the
-      dataclass field's ``default_factory`` and runs when a missing key is decoded or ``to_json()`` evaluates
-      ``omit_default``).
+      dataclass field's ``default_factory`` and runs only when a missing key is constructed or decoded).
     - When ``default_mode`` is ``"value"``, ``default`` must satisfy ``kind`` and ``minimum`` (using the same encoding
       and validation as ``DeclarativeMessage``).
     - ``doc_type`` and ``description`` are strings; both must be non-empty to feed the service reference generator.
@@ -258,8 +257,8 @@ class MessageFieldSpec:
             self.default_mode == "factory" or (self.default_mode == "value" and self.default is not None)
         ):
             raise ValueError("omit_none cannot be combined with a non-None default or default_factory")
-        if self.omit_default and self.default_mode == "none":
-            raise ValueError("omit_default requires a default or default_factory")
+        if self.omit_default and self.default_mode != "value":
+            raise ValueError("omit_default requires a static default value (default_mode='value')")
         if self.default_mode != "value":
             if self.default is not None:
                 raise ValueError("default must be None unless default_mode is 'value'")
@@ -420,11 +419,11 @@ class DeclarativeMessage(Message):
 
     def to_json(self) -> dict[str, JsonValue]:
         payload: dict[str, JsonValue] = {}
-        for item, spec in declared_message_fields(type(self)):
+        for _, spec in declared_message_fields(type(self)):
             raw = getattr(self, spec.attr)
             if spec.omit_none and raw is None:
                 continue
-            if spec.omit_default and spec.has_default and raw == resolve_field_default(item, spec):
+            if spec.omit_default and raw == spec.default_value():
                 continue
             payload[spec.json_key] = encode_declared_value(raw, spec.json_key, spec.kind)
         return payload
