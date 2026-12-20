@@ -1,4 +1,5 @@
 """The training service runs the jobs and checks declared in reef.core.work.training.
 
-``worker`` holds the component that Control submits jobs to and the workers that execute jobs and checks.
+``job_queue`` holds the queue view that Control submits jobs through, job query and cancellation helpers, and
+``JobExperimentRecorder``. ``worker`` holds the workers that execute jobs and checks.
 """

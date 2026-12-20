@@ -28,7 +28,7 @@ from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, TrainingJob
-from reef.train.service.worker import JobQueueComponent
+from reef.train.service.job_queue import JobQueueComponent
 
 _ASYNC_WAIT_TIMEOUT_S = 10.0
 _ASYNC_WAIT_POLL_S = 0.01

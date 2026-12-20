@@ -16,7 +16,7 @@ from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import add_signed_download, signed_download_url
 from reef.core.http.public import ROUTES
 from reef.core.http.web import add_public_route
-from reef.train.service.worker import scenario_jobs, scenario_requests
+from reef.train.service.job_queue import scenario_jobs, scenario_requests
 
 
 def register_scenario_file_routes(app: web.Application, *, request_handling: RequestHandling) -> None:

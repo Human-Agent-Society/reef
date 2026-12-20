@@ -61,6 +61,7 @@ from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
+from reef.core.work.training import JOBS_QUEUE
 from reef.data.app import create_data_app
 from reef.data.worker import DataJob, DataWorker
 from reef.deploy.cli import build_serve_parser
@@ -77,7 +78,8 @@ from reef.storage.sql.coordination.store import memory_coordination, open_coordi
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout, TrainingJob
 from reef.train.harness_backend.component import HarnessTrainingComponent
-from reef.train.service.worker import JOBS_QUEUE, JobQueueComponent, TrainingJobWorker
+from reef.train.service.job_queue import JobQueueComponent
+from reef.train.service.worker import TrainingJobWorker
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerComponentFactory
 from reef.train.training_requests import TrainingRequestQueue

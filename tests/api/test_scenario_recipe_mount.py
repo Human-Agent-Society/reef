@@ -1386,7 +1386,7 @@ def test_a_stale_selection_on_a_deleted_scenario_fails_as_deleted(
     from reef.control.workers.samples import LocalSampleProducers
     from reef.execution.workers import ItemFailedError
     from reef.samples.service import SamplesWorker, Selection
-    from reef.train.service.worker import SCENARIO_DELETED_ERROR
+    from reef.train.service.job_queue import SCENARIO_DELETED_ERROR
 
     monkeypatch.setattr(SamplesWorker, "start", lambda self: None)
     recipe = {
