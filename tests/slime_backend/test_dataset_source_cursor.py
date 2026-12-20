@@ -439,3 +439,102 @@ def test_dataset_source_load_state_dict_rejects_invalid_state_without_mutation(
         assert reader.cursor_state.to_record() == prior_cursor
         assert reader.epoch_id == prior_epoch
         assert reader.sample_offset == prior_offset
+
+        # A failed base load on an uninitialized source rolls back the refresh binding.
+        uninit = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        with pytest.raises(KeyError, match="sample_offset"):
+            uninit.load_state_dict({"metadata": {}})
+        assert uninit.token is None
+        assert uninit.dataset is None
+        assert uninit.cursor_state is None
+
+
+@pytest.mark.unit
+def test_dataset_source_load_state_dict_before_refresh_preserves_cursor_until_token_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with load_dataset_source_module(monkeypatch) as dataset_source:
+        root = tmp_path / "save"
+        root.mkdir()
+        record_path = root / DATASET_FILE
+        source_record = make_task_source(tmp_path, token="tok-1", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(source_record.to_record()))
+
+        reader = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        reader.get_samples(2)
+        reader.finish_prompt("e0-c0", status="completed")
+        reader.advance_prompt_turns("e0-c1", 3)
+        saved = reader.state_dict()
+
+        # Fresh source loads checkpoint before any refresh() while the record on disk still holds an older cursor.
+        restored = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        assert restored.token is None
+        restored.load_state_dict(json.loads(json.dumps(saved)))
+        assert restored.token == "tok-1"
+        assert restored.cursor_state is not None
+        assert restored.cursor_state.pending["e0-c1"].completed_turns == 3
+
+        batch = restored.get_samples(2)
+        assert [[s.metadata["prompt_id"] for s in group] for group in batch] == [
+            ["e0-c1", "e0-c1"],
+            ["e0-c2", "e0-c2"],
+        ]
+        assert [[s.group_index for s in group] for group in batch] == [[2, 2], [3, 3]]
+        assert [[s.index for s in group] for group in batch] == [[4, 5], [6, 7]]
+        assert restored.cursor_state.pending["e0-c1"].completed_turns == 3
+
+        # A real job token change still resets to the new job's cursor.
+        new_job = make_task_source(tmp_path, token="tok-2", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(new_job.to_record()))
+        next_batch = restored.get_samples(1)
+        assert [[s.metadata["prompt_id"] for s in group] for group in next_batch] == [["e0-c0", "e0-c0"]]
+        assert restored.token == "tok-2"
+
+
+@pytest.mark.unit
+def test_dataset_source_load_state_dict_legacy_omission_preserves_active_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with load_dataset_source_module(monkeypatch) as dataset_source:
+        root = tmp_path / "save"
+        root.mkdir()
+        record_path = root / DATASET_FILE
+        active_cursor = RolloutCursorState()
+        active_cursor.begin("e0-c0", dataset_cursor=0, epoch=0)
+        active_cursor.begin("e0-c1", dataset_cursor=1, epoch=0)
+        active_cursor.finish("e0-c0", status="completed")
+        active_cursor.advance_turns("e0-c1", 3)
+        source_record = make_task_source(tmp_path, token="tok-1", cursor_state=active_cursor)
+        record_path.write_text(json.dumps(source_record.to_record()))
+
+        reader = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        reader.refresh()
+        legacy_state = {
+            "sample_offset": 9,
+            "epoch_id": 9,
+            "sample_group_index": 2,
+            "sample_index": 4,
+            "metadata": {"existing": "value"},
+            "buffer": [],
+        }
+        reader.load_state_dict(legacy_state)
+        assert reader.metadata == {"existing": "value"}
+        assert reader.cursor_state is not None
+        assert tuple(reader.cursor_state.pending) == ("e0-c1",)
+        assert reader.cursor_state.pending["e0-c1"].completed_turns == 3
+        assert reader.epoch_id == 0
+        assert reader.sample_offset == 2
+
+        batch = reader.get_samples(1)
+        assert [[s.metadata["prompt_id"] for s in group] for group in batch] == [["e0-c1", "e0-c1"]]
+        finished = reader.finish_prompt("e0-c1", status="completed")
+        assert finished is not None
+        assert finished.status == "completed"
+
+        # Explicit None still clears the cursor.
+        explicit_clear = dict(legacy_state)
+        explicit_clear["metadata"] = {dataset_source.CURSOR_STATE_METADATA_KEY: None}
+        reader.load_state_dict(explicit_clear)
+        assert reader.cursor_state is None
+        assert reader.epoch_id == 9
+        assert reader.sample_offset == 9

@@ -222,15 +222,21 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         return state
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        """Restore Slime's data-source checkpoint and validate ``cursor_state`` before mutating live state."""
+        """Restore Slime's data-source checkpoint and validate ``cursor_state`` before mutating live state.
+
+        Bind the current job record before applying checkpoint state when ``token`` is still None so the first
+        ``refresh()`` does not overwrite the restored cursor. Keep an active cursor when a legacy checkpoint omits
+        ``reef_cursor_state``; clear it only when the key is explicitly None.
+        """
         if not isinstance(state, Mapping):
             raise ValueError("state must be a mapping")
         metadata_raw = state.get("metadata")
         if metadata_raw is not None and not isinstance(metadata_raw, Mapping):
             raise ValueError("state metadata must be a mapping or None")
         metadata = dict(metadata_raw) if isinstance(metadata_raw, Mapping) else {}
+        has_cursor_key = CURSOR_STATE_METADATA_KEY in metadata
         parsed_cursor: RolloutCursorState | None = None
-        if CURSOR_STATE_METADATA_KEY in metadata:
+        if has_cursor_key:
             raw_cursor = metadata.pop(CURSOR_STATE_METADATA_KEY)
             if raw_cursor is not None:
                 if not isinstance(raw_cursor, Mapping):
@@ -241,11 +247,38 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
                     raise ValueError(f"invalid reef_cursor_state: {exc}") from exc
         clean_state = dict(state)
         clean_state["metadata"] = metadata
-        super().load_state_dict(clean_state)
-        self.cursor_state = parsed_cursor
-        if parsed_cursor is not None:
-            self.epoch_id = parsed_cursor.epoch
-            self.sample_offset = parsed_cursor.dataset_cursor
+        was_uninitialized = self.token is None
+        prior_state = (
+            self.token,
+            self.dataset,
+            self.buffer,
+            self.cursor_state,
+            self.epoch_id,
+            self.sample_offset,
+        )
+        try:
+            if was_uninitialized:
+                self.refresh()
+            refreshed_epoch = self.epoch_id
+            super().load_state_dict(clean_state)
+        except Exception:
+            if was_uninitialized:
+                (
+                    self.token,
+                    self.dataset,
+                    self.buffer,
+                    self.cursor_state,
+                    self.epoch_id,
+                    self.sample_offset,
+                ) = prior_state
+            raise
+        if has_cursor_key:
+            self.cursor_state = parsed_cursor
+        if self.cursor_state is not None:
+            self.epoch_id = self.cursor_state.epoch
+            self.sample_offset = self.cursor_state.dataset_cursor
+        if self.args.rollout_shuffle and self.dataset is not None and self.epoch_id != refreshed_epoch:
+            self.dataset.shuffle(self.epoch_id)
 
     def __len__(self) -> int:
         """Refresh the job and return its prompt count, independent of the cursor and buffer.
