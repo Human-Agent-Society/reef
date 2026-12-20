@@ -17,8 +17,9 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.core import AgentRecord, RequestType
 from reef.deploy.server import startup as assembly
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
+from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.record_items import record_item
 from reef.storage.scenario.records import RecordRetention
 from reef.storage.sql.coordination.store import memory_coordination

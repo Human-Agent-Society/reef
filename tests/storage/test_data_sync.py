@@ -12,8 +12,8 @@ from tests.support.samples import sample_store
 from reef.core.errors import ScenarioDeletedError
 from reef.core.work.data import DATA_SYNC_KIND, DATA_SYNC_KIND_CONTRACT, DATA_SYNC_QUEUE, DataSyncRequest
 from reef.storage.data.items import NewItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.sync import data_sync_key, request_data_sync
-from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue

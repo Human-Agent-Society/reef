@@ -35,6 +35,15 @@ from reef.storage.data.items import (
 )
 from reef.storage.data.job_data import JobDataReader, JobDataRef, LocalJobData, SampleBatches
 from reef.storage.data.job_directories import JobDirectories, JobDirectoryUses
+from reef.storage.data.local_tasks import (
+    FilesDigest,
+    LocalTaskFileStore,
+    TaskDirectoryDigest,
+    files_digest,
+    task_directory_digest,
+    task_file_order,
+    task_limit_errors,
+)
 from reef.storage.data.metadata import created_metadata, patched_metadata
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.record_retention import RecordRetentionStore
@@ -53,17 +62,10 @@ from reef.storage.data.task_collections import CollectionNotFoundError, TaskColl
 from reef.storage.data.tasks import (
     MAX_TASK_FILE_BYTES,
     MAX_TASK_FILES,
-    FilesDigest,
-    LocalTaskFileStore,
     TaskConflictError,
-    TaskDirectoryDigest,
     TaskFilesNotFoundError,
     TaskFileStore,
     TaskStoreError,
-    files_digest,
-    task_directory_digest,
-    task_file_order,
-    task_limit_errors,
 )
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.data_service import DataServiceCredentials

@@ -22,8 +22,9 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.samples import NoSamples
 from reef.samples.context import PipelineContext
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore, TaskStorage
+from reef.storage.data.tasks import TaskFileStore, TaskStorage
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.records import RecordRetention, RecordStore

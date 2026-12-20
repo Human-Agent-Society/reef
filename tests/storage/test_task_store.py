@@ -21,22 +21,24 @@ from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
 from reef.deploy.server.startup import build_dispatcher
 from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.data.local_tasks import (
+    FilesDigest,
+    LocalTaskFileStore,
+    TaskDirectoryDigest,
+    TaskLimitError,
+    files_digest,
+    task_file_order,
+    task_limit_errors,
+)
 from reef.storage.data.tasks import (
     MAX_TASK_DIRECTORY_ENTRIES,
     MAX_TASK_FILE_BYTES,
     MAX_TASK_FILES,
-    FilesDigest,
     GenerationState,
-    LocalTaskFileStore,
     StoredTask,
     TaskCandidate,
     TaskConflictError,
-    TaskDirectoryDigest,
-    TaskLimitError,
     TaskStoreError,
-    files_digest,
-    task_file_order,
-    task_limit_errors,
 )
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
@@ -425,7 +427,7 @@ def test_files_digest_includes_executable_flags_in_file_order(tmp_path, monkeypa
     expected = "d0be57194fac620ae1c4f405668251a2e8bd410ee3a7aa02a27f05e28af7fcd3"
     legacy = "3ddb08ecfba184b01aaa63d827e7f315bcac4236af0eabc84774ef597b1b099a"
     assert files_digest(source) == expected
-    monkeypatch.setattr("reef.storage.data.tasks.DIGEST_CHUNK_BYTES", 5)
+    monkeypatch.setattr("reef.storage.data.local_tasks.DIGEST_CHUNK_BYTES", 5)
     assert files_digest(source) == expected
     # The order of rglob is the order of the path parts: "a/b" comes before "a-b".
     files = sorted(

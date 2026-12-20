@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import event
 
 from reef.storage.data.items import ItemConflictError, NewItem
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 
 _SKIPPED_COLUMNS = ("content_json", "segment_id", "segment_offset", "segment_length", "message_field")

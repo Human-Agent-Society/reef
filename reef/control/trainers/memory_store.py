@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import LocalTaskFileStore
 
 
 def memory_data_store(beside: DataStore | None = None) -> DataStore:

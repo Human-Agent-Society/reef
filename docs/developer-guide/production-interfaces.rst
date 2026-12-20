@@ -1229,7 +1229,7 @@ hosts must all reach the same ones.
    * - ``storage.task-file-backend``
      - ``TaskFileStore`` (`tasks.py <../../reef/storage/data/tasks.py>`__)
      - ``config`` and ``directory``, the value of ``storage.task-file-dir``
-     - ``LocalTaskFileStore``, in the same file
+     - ``LocalTaskFileStore`` (`local_tasks.py <../../reef/storage/data/local_tasks.py>`__)
 
 Reef keeps the records, commits and settings of the scenarios (``storage.record-backend``) and the data items
 (``storage.data-store``) in its own SQLite or PostgreSQL storage; no class of a deployment takes their place.

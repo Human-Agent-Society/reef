@@ -41,7 +41,7 @@ from reef.observability.base import (
     TrainingExperimentEvent,
 )
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.coordination import work_queue as sql_work_queue
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore

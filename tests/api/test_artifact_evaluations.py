@@ -94,7 +94,7 @@ from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.startup import serving_evaluation
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
 from reef.storage.data.items import NewItem
-from reef.storage.data.tasks import files_digest
+from reef.storage.data.local_tasks import files_digest
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore, StoredEvaluation
 from reef.storage.scenario.record_items import evaluation_call_item

@@ -48,7 +48,7 @@ from reef.core.trajectory.rendering import rendered_job_data
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.samples.service import ProducedSamples
 from reef.samples.trajectories import TrajectorySamples
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import ItemRecordStore

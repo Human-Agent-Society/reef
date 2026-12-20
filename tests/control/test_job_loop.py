@@ -31,7 +31,7 @@ from reef.core.training_request import TrainingRequest
 from reef.samples import ReportStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.data.items import NewItem
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import JobStatus, SavedCheckpoint, ScenarioRoot, TrainingComponent, TrainingJob

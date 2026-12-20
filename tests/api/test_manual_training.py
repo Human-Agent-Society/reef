@@ -70,7 +70,7 @@ from reef.core.trajectory.atif import source_record_id
 from reef.harness.tree import TreePatch
 from reef.samples.context import PipelineContext
 from reef.samples.traces import InferenceSamples
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
