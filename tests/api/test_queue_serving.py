@@ -15,8 +15,9 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation import PolicyModel
 from reef.core.served_models import ScenarioModel, ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout, candidate_work
+from reef.core.work.inference import WITHDRAWAL, ServePayload, ServeRequest
 from reef.data.serving_client import RemoteServedModels
-from reef.storage.coordination.served_models import WITHDRAWAL, ControlLeaseConflictError, ServePayload, ServeRequest
+from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.served_models import SQLServedModels

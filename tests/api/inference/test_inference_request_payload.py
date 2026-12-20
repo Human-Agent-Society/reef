@@ -23,6 +23,7 @@ from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import trained_turns
 from reef.core.values import JsonValue
+from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE
 from reef.inference.api.service import (
     ATTEMPT_HEADER,
     BINDING_HEADER,
@@ -32,7 +33,6 @@ from reef.inference.api.service import (
     add_inference_routes,
 )
 from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
-from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

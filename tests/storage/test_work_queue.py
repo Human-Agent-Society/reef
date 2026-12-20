@@ -16,6 +16,14 @@ from tests.support.serving import serve_payload
 from reef.core.errors import ReefError, RuntimeConfigError
 from reef.core.plugins import PluginConfigError
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
+from reef.core.work.inference import (
+    AUTOMATIC_RETRIES,
+    INFERENCE_OWNER_QUEUE,
+    SERVING_KIND,
+    SERVING_QUEUE,
+    STOP_SERVING_KIND,
+    WITHDRAWAL,
+)
 from reef.execution import workers
 from reef.execution.workers import (
     ItemAttemptFailedError,
@@ -25,16 +33,7 @@ from reef.execution.workers import (
     WorkerStoppedError,
 )
 from reef.storage.coordination.control_lease import ControlLease
-from reef.storage.coordination.served_models import (
-    AUTOMATIC_RETRIES,
-    INFERENCE_OWNER_QUEUE,
-    SERVING_KIND,
-    SERVING_QUEUE,
-    STOP_SERVING_KIND,
-    WITHDRAWAL,
-    ControlLeaseConflictError,
-    ServedModelsWriter,
-)
+from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter
 from reef.storage.coordination.work_queue import (
     DEFERRED_ATTEMPTS,
     LEASE_RETRY_MAX_SECONDS,

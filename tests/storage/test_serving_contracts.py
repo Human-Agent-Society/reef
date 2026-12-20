@@ -11,8 +11,7 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.messages import EmptyMessage, MessageError
 from reef.core.served_models import ScheduledStop, ServedArtifact, ServedBesideArtifact
 from reef.core.work import inference
-from reef.execution.workers import SERVICE_NAMES
-from reef.storage.coordination.served_models import (
+from reef.core.work.inference import (
     INFERENCE_OWNER_CONTRACT,
     INFERENCE_OWNER_QUEUE,
     SERVE_ARTIFACT_KIND,
@@ -31,6 +30,7 @@ from reef.storage.coordination.served_models import (
     ServeResult,
     StartupReport,
 )
+from reef.execution.workers import SERVICE_NAMES
 from reef.storage.coordination.work_queue import WorkItem
 
 SERVED = ServedArtifact("artifact-1", "http://engine:8000", "math-v1")
