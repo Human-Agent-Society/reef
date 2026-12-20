@@ -57,10 +57,6 @@ class ItemReads:
             ItemGroup(value, int(count), int(low), int(high), metadata[int(low)]) for value, count, low, high in found
         )
 
-    def read(self, owner: str, item_id: str) -> StoredItem | None:
-        found = self.read_many(owner, [item_id])
-        return found[0] if found else None
-
     def read_many(self, owner: str, item_ids: Sequence[str], *, content: bool = True) -> tuple[StoredItem, ...]:
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))

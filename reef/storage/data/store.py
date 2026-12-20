@@ -6,7 +6,7 @@ use it. The store has create, read, query, update and delete, and each operation
 one owner only. Training state, such as train counts, is not data and stays in the scenario
 storage.
 
-This module defines the ``DataStore`` plugin base and an in-memory store. ``items`` and ``sets`` define the values,
+This module defines the ``DataStore`` plugin base. ``items`` and ``sets`` define the values,
 ``metadata`` the metadata rules, and ``queries`` the checks of a read's arguments.
 ``reef.storage.sql.data.store`` implements the store in a SQL database.
 """
@@ -65,7 +65,7 @@ class DataStore(ABC):
       ``TaskFilesReference`` that the partition does not hold is a ``TaskFilesNotFoundError``.
       It returns the stored items in the order given, without their content; ``inserted`` marks those that this
       call stored.
-    * ``read(owner, item_id)`` returns the item, or None.
+    * ``read(owner, item_id)`` returns the item, or None: the item of ``read_many`` with this one ID.
     * ``query(owner, kind, scenario, origin, request_type, after, limit, content, group, benchmark, trajectory_set,
       id_prefix, before)`` returns the
       items of ``owner`` with ``sequence > after``, in sequence order, at most ``limit``, of ``kind`` and used by ``scenario``
@@ -131,7 +131,8 @@ class DataStore(ABC):
       gives it to ``create``. ``create(owner, items, generation=...)`` stores record items of one origin scenario
       only while that generation is current; else it raises ``ScenarioArchivedError`` and stores nothing.
     * ``record_retention`` prunes the oldest record items and keeps their losses (``RecordRetentionStore``).
-    * ``task_path(item)`` returns a local directory with the files of a task item.
+    * ``task_path(item)`` returns a local directory with the files of a task item, from ``task_files``. An item of
+      another kind is a ``ValueError``.
     * ``call_totals`` keeps the call totals of evaluation rollouts (``EvaluationCallTotalStore``, RFC #1770).
     * ``record_links(owner, item_ids)`` maps each ID of ``item_ids`` that names a stored record item of ``owner``
       with a message list to its ``RecordLink``. The store links such an item into a trajectory when it creates
@@ -177,8 +178,10 @@ class DataStore(ABC):
     @abstractmethod
     def scenario_generation(self, owner: str, scenario: str) -> str: ...
 
-    @abstractmethod
-    def read(self, owner: str, item_id: str) -> StoredItem | None: ...
+    def read(self, owner: str, item_id: str) -> StoredItem | None:
+        """The item ``item_id`` of ``owner`` with its content, or None. It is one ``read_many`` of this ID."""
+        found = self.read_many(owner, [item_id])
+        return found[0] if found else None
 
     @abstractmethod
     def read_many(self, owner: str, item_ids: Sequence[str], *, content: bool = True) -> tuple[StoredItem, ...]:
@@ -244,8 +247,12 @@ class DataStore(ABC):
     @abstractmethod
     def delete_scenario(self, owner: str, scenario: str) -> int: ...
 
-    @abstractmethod
-    def task_path(self, item: StoredItem) -> Path: ...
+    def task_path(self, item: StoredItem) -> Path:
+        """The local directory of the files of the task item ``item`` (``TaskFileStore.path``). Raise
+        ``ValueError`` when ``item`` is not a task item."""
+        if item.kind != "task":
+            raise ValueError(f"item {item.item_id!r} is a {item.kind}, not a task")
+        return self.task_files.path(task_partition(item.owner), item.digest)
 
     def derive_task(
         self,
