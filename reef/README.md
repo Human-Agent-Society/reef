@@ -75,8 +75,8 @@ The features: samples, training, evaluation, serving and agents.
   - `harness/`: scores harness candidates and keeps their scores.
 - **`inference/`**: serves model requests with the published weights.
   - `api/`: Entry layer for model routes, routed inference, streaming responses and receipts.
-  - `engines/`: runs serving engines on this machine: `sglang/` and `vllm/`, on a shared engine control, worker
-    and process launch.
+  - `engines/`: runs serving engines on this machine: `sglang/` and `vllm/`, on a shared engine control, worker,
+    process launch and failure recovery (`recovery.py`).
   - `remote/`: controls engines on another machine with `core/http/remote.py`.
 - **`routing/`**: sends each request to the model that Semantic Router picks.
   - `managed/`: starts, watches and stops the Semantic Router of a managed deployment.

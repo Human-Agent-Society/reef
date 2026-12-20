@@ -1,7 +1,6 @@
 """Outbound HTTP connection pool and per-call trace state for inference handlers.
 
-Split out from ``reef.inference.contracts`` so connection pooling stays separate from runtime and
-backend contracts.
+The runtime and backend contracts are in ``reef.inference.contracts``; this module holds only the connections.
 """
 
 from __future__ import annotations

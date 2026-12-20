@@ -1,7 +1,6 @@
 """Task job source, rollout cursor, sample field assembly, and metrics for Slime rollouts.
 
-Split out from ``reef.train.slime_backend.rollouts`` so state and data helpers stay separate from
-the Harbor rollout session runner.
+The Harbor rollout session runner that uses them is ``reef.train.slime_backend.rollouts``.
 """
 
 from __future__ import annotations
