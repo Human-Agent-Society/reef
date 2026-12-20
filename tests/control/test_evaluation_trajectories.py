@@ -193,13 +193,9 @@ def test_an_attempt_is_stitched_with_one_call_at_a_time_and_can_leave_out_the_ra
 
 
 class CountedReads(SQLiteDataStore):
-    """A memory data store that counts its reads of items."""
+    """A memory data store that counts its reads of items: ``read`` is one ``read_many``."""
 
     reads = 0
-
-    def read(self, owner, item_id):
-        self.reads += 1
-        return super().read(owner, item_id)
 
     def read_many(self, owner, item_ids, *, content=True):
         self.reads += 1

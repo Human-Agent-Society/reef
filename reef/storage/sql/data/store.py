@@ -48,7 +48,7 @@ from sqlalchemy.schema import CreateSchema
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.errors import ReefError
-from reef.storage.data.item_kinds import TaskFilesReference, task_partition
+from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import ItemGroup, ItemKind, NewItem, StoredItem
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
 from reef.storage.data.queries import MAX_QUERY_LIMIT
@@ -178,9 +178,6 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def replace_trajectories(self, owner: str, items: Iterable[NewItem], previous_ids: Sequence[str]) -> None:
         return self.item_writes.replace_trajectories(owner, items, previous_ids)
 
-    def read(self, owner: str, item_id: str) -> StoredItem | None:
-        return self.item_reads.read(owner, item_id)
-
     def read_many(self, owner: str, item_ids: Sequence[str], *, content: bool = True) -> tuple[StoredItem, ...]:
         return self.item_reads.read_many(owner, item_ids, content=content)
 
@@ -269,11 +266,6 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         super().maintain()
         self.call_totals.fill_call_totals(CALL_TOTAL_FILL_SECONDS)
         self.segment_compaction.maintain()
-
-    def task_path(self, item: StoredItem) -> Path:
-        if item.kind != "task":
-            raise ValueError(f"item {item.item_id!r} is a {item.kind}, not a task")
-        return self.task_files.path(task_partition(item.owner), item.digest)
 
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]:
         return self.item_reads.record_links(owner, item_ids)
