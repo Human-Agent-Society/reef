@@ -76,13 +76,13 @@ from reef.core.work.evaluation import (
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
+from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.worker import (
     AGENT_CALLS_METADATA,
     EVALUATIONS_QUEUE,
     FAILURE_CAUSE_METADATA,
     RETRY_WAIT_METADATA,
     EvaluationRolloutWorker,
-    TaskTemplateWorker,
     rollout_of,
 )
 from reef.execution.sandbox.task_environment import HARBOR_MODAL_ENVIRONMENT

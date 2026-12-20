@@ -72,6 +72,7 @@ from reef.evaluation.service.harnesses import (
     agent_timeout_seconds,
 )
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
+from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.evaluation.service.worker import (
     AGENT_CALLS_METADATA,
@@ -85,7 +86,6 @@ from reef.evaluation.service.worker import (
     TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRolloutWorker,
     MovableAttempt,
-    TaskTemplateWorker,
     agent_calls_kept,
     check_finish_timeout,
     failed_attempt,
@@ -1805,7 +1805,7 @@ def test_a_template_item_builds_from_the_stored_files_not_the_trials_view(monkey
 )
 def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monkeypatch, tmp_path, outcome, message):
     pytest.importorskip("e2b")
-    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
+    monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", 0.02)
     monkeypatch.setattr("reef.execution.sandbox.e2b.build_task_template", TemplateBuilds(outcome))
     queue = memory_coordination().work_queue
     value = e2b_rollout()
@@ -1867,7 +1867,7 @@ class DeadlineBuilder(TaskTemplateBuilder):
 @pytest.mark.unit
 @pytest.mark.parametrize("behavior", DEADLINE_BEHAVIORS)
 def test_a_template_attempt_stops_at_its_deadline(monkeypatch, tmp_path, behavior):
-    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
+    monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", 0.02)
     builder = DeadlineBuilder(behavior)
     queue = memory_coordination().work_queue
     value = e2b_rollout()
@@ -1895,7 +1895,7 @@ class RecordedBuilder(TaskTemplateBuilder):
 
 @pytest.mark.unit
 def test_an_expired_task_lookup_starts_no_template_build(tmp_path, monkeypatch):
-    monkeypatch.setattr("reef.evaluation.service.worker.TEMPLATE_WAIT_S", 0.02)
+    monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", 0.02)
     endpoints = OpenEndpoints(tmp_path)
     resolve = endpoints.task_version
 
