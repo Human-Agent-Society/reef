@@ -3326,14 +3326,27 @@ def test_retention_after_read_preserves_legacy_rollout_names_and_scores(tmp_path
             queue.start(EVALUATIONS_QUEUE, item.id, "w")
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(float(index)).to_json()})
         items = queue.items
+        caller_thread = threading.get_ident()
+        expired = False
 
         def expire_after_read(*args, **kwargs):
+            nonlocal expired
             rows = items(*args, **kwargs)
-            queue.maintenance.delete_final(finished_before=time.time() + 1)
+            queue_name = args[0] if args else kwargs.get("queue")
+            if (
+                not expired
+                and threading.get_ident() == caller_thread
+                and queue_name == EVALUATIONS_QUEUE
+                and kwargs.get("kind") == EVALUATION_ROLLOUT_KIND
+                and rows
+            ):
+                expired = True
+                queue.maintenance.delete_final(finished_before=time.time() + 1)
             return rows
 
         monkeypatch.setattr(queue, "items", expire_after_read)
         results.settle("s", "eval")
+        assert expired is True
         with dispatcher.locked_scenario("s") as current:
             result = current.store.evaluations.read("eval").result
             assert result.scores.to_json() == [{"task": "add", "scores": [0.0]}, {"task": "sort", "scores": [1.0]}]
