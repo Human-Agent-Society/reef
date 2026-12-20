@@ -43,17 +43,15 @@ from reef.train.component import ScenarioRoot, TrainingJob
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE
 from reef.train.slime_backend import component as slime_component
-from reef.train.slime_backend.checkpoints import PUBLISHED_START, published_start, write_published_start
-from reef.train.slime_backend.component import (
-    ROLLOUT_FILE,
+from reef.train.slime_backend import runner as slime_runner
+from reef.train.slime_backend.checkpoints import (
+    PUBLISHED_START,
     START_STATE,
-    SlimeJobRunner,
     SlimeRound,
-    SlimeSettings,
-    SlimeStart,
-    continued_rollout_id,
-    start_slime_runner,
+    published_start,
+    write_published_start,
 )
+from reef.train.slime_backend.component import ROLLOUT_FILE, SlimeSettings, SlimeStart, continued_rollout_id
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -76,6 +74,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     retention_options,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
+from reef.train.slime_backend.runner import SlimeJobRunner, start_slime_runner
 from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData, trajectories
@@ -1313,10 +1312,11 @@ def build_calls(tmp_path, monkeypatch):
         lambda received, execution, arguments: calls.update(execution=execution),
     )
     monkeypatch.setattr(startup, "slime_executor_class", lambda backend: None)
-    monkeypatch.setattr(slime_component, "SlimeDeploymentResources", Resources)
+    monkeypatch.setattr(slime_runner, "SlimeDeploymentResources", Resources)
     calls["resources_class"] = Resources
-    monkeypatch.setattr(slime_component, "create_train_groups", create_groups)
+    monkeypatch.setattr(slime_runner, "create_train_groups", create_groups)
     monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", storage)
+    monkeypatch.setattr(slime_runner, "prepare_checkpoint_storage", storage)
     monkeypatch.setattr(slime_arguments, "configure_reef_loss_args", lambda received: None)
     # The worker class loads torch, Megatron and Slime's Ray actor; the fake groups never start it.
     worker_module = types.ModuleType("reef.train.slime_backend.reef_adapters.megatron.train_actor")
@@ -1487,8 +1487,8 @@ def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
         assert root == tmp_path
         return "session-lease"
 
-    monkeypatch.setattr(slime_component, "SlimeRolloutGroup", RolloutGroup)
-    monkeypatch.setattr(slime_component, "serving_record", record)
+    monkeypatch.setattr(slime_runner, "SlimeRolloutGroup", RolloutGroup)
+    monkeypatch.setattr(slime_runner, "serving_record", record)
     # The arguments give Slime's rollout engines GPUs.
     build_calls["args"].rollout_num_gpus = 2
     component = start_slime_runner(settings(), *first_job(tmp_path), serving=True)
@@ -1517,17 +1517,17 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
     running: set[str] = set()
     disposed: list[str] = []
     retired: list[str] = []
-    monkeypatch.setattr(slime_component, "serving_session", lambda args: f"rollout:{args.save}")
-    monkeypatch.setattr(slime_component, "serving_exists", lambda session: session in running)
-    monkeypatch.setattr(slime_component, "dispose_serving", lambda session, timeout_s: disposed.append(session))
-    monkeypatch.setattr(slime_component, "retire_lease", lambda lease, processes: retired.append(lease))
+    monkeypatch.setattr(slime_runner, "serving_session", lambda args: f"rollout:{args.save}")
+    monkeypatch.setattr(slime_runner, "serving_exists", lambda session: session in running)
+    monkeypatch.setattr(slime_runner, "dispose_serving", lambda session, timeout_s: disposed.append(session))
+    monkeypatch.setattr(slime_runner, "retire_lease", lambda lease, processes: retired.append(lease))
     math, code = SimpleNamespace(save="/roots/math/megatron"), SimpleNamespace(save="/roots/code/megatron")
-    lease = slime_component.serving_record(math, tmp_path)
+    lease = slime_runner.serving_record(math, tmp_path)
     running.add("rollout:/roots/math/megatron")
     # The scenario's own session that still runs keeps its lease.
-    assert slime_component.serving_record(math, tmp_path) == lease and disposed == []
+    assert slime_runner.serving_record(math, tmp_path) == lease and disposed == []
     # Another scenario's job disposes the running session first: one session holds the rollout GPUs at a time.
-    other = slime_component.serving_record(code, tmp_path)
+    other = slime_runner.serving_record(code, tmp_path)
     assert other != lease and (disposed, retired) == (["rollout:/roots/math/megatron"], [lease])
     assert read_json(tmp_path / SERVING_FILE) == {"session": "rollout:/roots/code/megatron", "lease": other}
 
@@ -1536,7 +1536,7 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
 def test_a_job_without_the_serving_session_places_itself_and_starts_no_engines(
     tmp_path, build_calls, monkeypatch
 ) -> None:
-    monkeypatch.setattr(slime_component, "SlimeRolloutGroup", None)
+    monkeypatch.setattr(slime_runner, "SlimeRolloutGroup", None)
     build_calls["args"].rollout_num_gpus = 2
     component = start_slime_runner(settings(), *first_job(tmp_path))
     try:

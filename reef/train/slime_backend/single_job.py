@@ -125,7 +125,8 @@ def start_single_job(
     runner starts the rollout engines that the arguments give GPUs. Without it the job trains samples, and the
     runner starts no engine. The caller drives the runner with ``start_jobs``, ``submit``, ``status`` and ``close``.
     """
-    from reef.train.slime_backend.component import NO_ROLLOUT_ENGINES, SlimeSettings, start_slime_runner
+    from reef.train.slime_backend.component import NO_ROLLOUT_ENGINES, SlimeSettings
+    from reef.train.slime_backend.runner import start_slime_runner
 
     settings = SlimeSettings(
         arguments=tuple(arguments) if rolls_out else (*arguments, NO_ROLLOUT_ENGINES),
