@@ -31,7 +31,8 @@ from reef.core.work.jobs import JobPayload, JobRequestSummary
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
 from reef.core.work.samples import SampleWork, SetToMake
 from reef.data.worker import DataWorker
-from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
+from reef.evaluation.service.template_worker import TaskTemplateWorker
+from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import (
     ItemAttemptFailedError,
     ItemDeferredError,

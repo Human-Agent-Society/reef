@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
+
 from aiohttp import web
 
 from reef.artifact.backend import ArtifactBackend, RepositoryBackendContext
@@ -49,8 +50,9 @@ from reef.deploy.server.startup_recipes import (
 )
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
+from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.trials import TrialObserver
-from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
+from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceSet
 from reef.inference.api.routed_inference import InferenceRetryPolicy
 from reef.inference.contracts import InferenceHandler
@@ -72,7 +74,6 @@ from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.manager import TrainingManager
-
 
 #: The factory that ``storage.artifact_backend: git_lfs`` selects, over ``storage.artifact_repository``.
 GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSArtifactBackend"

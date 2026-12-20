@@ -69,7 +69,8 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server import services as service_apps
 from reef.deploy.server import startup as assembly
 from reef.deploy.server.services import build_service_app
-from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
+from reef.evaluation.service.template_worker import TaskTemplateWorker
+from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE, SamplesWorker, request_selection
