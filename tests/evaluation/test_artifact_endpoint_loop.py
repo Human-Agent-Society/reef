@@ -165,7 +165,7 @@ def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler(
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    from reef.inference.contracts import ProviderConnections
+    from reef.inference.connections import ProviderConnections
     from reef.inference.http import HttpInferenceHandler
 
     accepted_connections: list[object] = []

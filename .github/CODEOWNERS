@@ -46,6 +46,8 @@
 /reef/train/ @hanfeiyu @MikeZheng777
 /reef/execution/executor/ @hanfeiyu @MikeZheng777
 /reef/inference/contracts.py @hanfeiyu @MikeZheng777
+/reef/inference/connections.py @hanfeiyu @MikeZheng777
+/reef/inference/replicas.py @hanfeiyu @MikeZheng777
 /reef/inference/registry.py @hanfeiyu @MikeZheng777
 /reef/inference/serving.py @hanfeiyu @MikeZheng777
 /reef/inference/residency.py @hanfeiyu @MikeZheng777

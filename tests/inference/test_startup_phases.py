@@ -1,7 +1,7 @@
 import pytest
 
 from reef.core.work.inference import StartupReport
-from reef.inference.contracts import StartupStep, StartupSteps
+from reef.inference.replicas import StartupStep, StartupSteps
 from reef.inference.startup import report_startup, reported_steps
 
 

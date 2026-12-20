@@ -39,11 +39,9 @@ from reef.core.weight_layout import WeightFiles
 from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV
 from reef.core.work.inference import StartupReport
 from reef.inference.api.streaming import sse_failure
+from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import (
     REQUEST_SESSION_KEY,
-    EngineReplica,
-    EngineReplicaLoad,
-    EngineReplicas,
     EngineState,
     FixedEngineClients,
     InferenceAdmissionController,
@@ -53,12 +51,9 @@ from reef.inference.contracts import (
     InferenceOwnerLostError,
     InferenceRuntime,
     InferenceStream,
-    ProviderConnections,
     RuntimeContractError,
     RuntimeLoadId,
     RuntimeLoadMismatchError,
-    StartupStep,
-    StartupSteps,
     new_runtime_load_id_incarnation,
 )
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
@@ -71,6 +66,7 @@ from reef.inference.http import (
     upstream_limit,
 )
 from reef.inference.registry import RuntimeFactory
+from reef.inference.replicas import EngineReplica, EngineReplicaLoad, EngineReplicas, StartupStep, StartupSteps
 from reef.inference.startup import (
     StartupFailedError,
     StartupReporter,

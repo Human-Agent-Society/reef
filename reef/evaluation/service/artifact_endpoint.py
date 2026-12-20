@@ -38,15 +38,14 @@ from reef.artifact.artifact import Artifact
 from reef.core.errors import InferenceUnavailableError, ReefError, UpstreamLimit, UpstreamStatusError
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
 from reef.core.serving import ServedArtifact
+from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ProviderConnections
 from reef.inference.contracts import (
-    REQUEST_PROVIDER_CONNECTIONS,
     REQUEST_SESSION_KEY,
     InferenceAdmissionHandle,
     InferenceArtifact,
     InferenceHandler,
     InferenceRuntime,
     InferenceStream,
-    ProviderConnections,
 )
 from reef.inference.http import upstream_limit
 

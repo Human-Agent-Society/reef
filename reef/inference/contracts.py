@@ -15,7 +15,6 @@ admission, request handling, runtime contracts, native backend contracts.
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import uuid
@@ -25,18 +24,17 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
-from types import SimpleNamespace
 from typing import Any, Literal
-
-import aiohttp
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import InferenceUnavailableError, InternalError, ReefError
 from reef.core.evaluation import ArtifactKind, PolicyModel
 from reef.core.plugins import Plugin
-from reef.core.serving import PHASES, ServedArtifact, StartupPhase
+from reef.core.serving import ServedArtifact
 from reef.core.values import JsonValue
 from reef.core.weight_layout import WeightFiles
+from reef.inference.connections import ProviderConnections
+from reef.inference.replicas import EngineReplicas, StartupSteps
 
 # -- Identities and errors ----------------------------------------------------
 
@@ -276,288 +274,11 @@ class InferenceArtifact:
 EngineState = Literal["warm", "starting", "idle"]
 
 
-#: The state of one replica behind a route: ``serving`` answers now, ``starting`` runs but does not answer yet.
-EngineReplicaState = Literal["serving", "starting"]
-
-
-@dataclass(frozen=True)
-class EngineReplicaLoad:
-    """The work of one serving replica, as the replica measured it last.
-
-    Values: ``running_requests`` and ``waiting_requests`` are integers of at least 0: the requests that the engine
-    runs now, and those that wait in its queue. ``output_tokens_per_second`` is a number of at least 0: the output
-    tokens that it generated each second over its last interval. ``measured_at`` is when it measured them, in epoch
-    seconds of at least 0."""
-
-    running_requests: int
-    waiting_requests: int
-    output_tokens_per_second: float
-    measured_at: float
-
-    def __post_init__(self) -> None:
-        for count in (self.running_requests, self.waiting_requests):
-            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                raise ValueError("an engine replica's request counts are integers of at least 0")
-        for value in (self.output_tokens_per_second, self.measured_at):
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < float("inf"):
-                raise ValueError("an engine replica's token rate and measure time are finite numbers of at least 0")
-
-    def to_json(self) -> dict[str, Any]:
-        return {
-            "running_requests": self.running_requests,
-            "waiting_requests": self.waiting_requests,
-            "output_tokens_per_second": self.output_tokens_per_second,
-            "measured_at": self.measured_at,
-        }
-
-
-@dataclass(frozen=True)
-class EngineReplica:
-    """One replica behind a route, such as one container of a server that scales.
-
-    Values: ``id`` is the replica's non-empty name, such as its container ID. ``state`` is an ``EngineReplicaState``.
-    ``started_at`` is when the replica started, in epoch seconds, or None. ``startup`` is its own ``start`` and
-    ``load`` phases while it starts (``StartupSteps``), or None. ``load`` is the work of a ``serving`` replica
-    (``EngineReplicaLoad``), or None when the handler cannot tell. A ``starting`` replica has no ``load``."""
-
-    id: str
-    state: EngineReplicaState
-    started_at: float | None = None
-    startup: StartupSteps | None = None
-    load: EngineReplicaLoad | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.id, str) or not self.id:
-            raise ValueError("an engine replica has a non-empty id")
-        if self.state not in ("serving", "starting"):
-            raise ValueError("an engine replica is serving or starting")
-        started = self.started_at
-        if started is not None and (isinstance(started, bool) or not isinstance(started, (int, float)) or started < 0):
-            raise ValueError("an engine replica's start time is epoch seconds of at least 0, or None")
-        if self.startup is not None and not isinstance(self.startup, StartupSteps):
-            raise ValueError("an engine replica's startup is StartupSteps, or None")
-        if self.load is not None and (not isinstance(self.load, EngineReplicaLoad) or self.state != "serving"):
-            raise ValueError("an engine replica's load is EngineReplicaLoad of a serving replica, or None")
-
-    def to_json(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "state": self.state,
-            "started_at": self.started_at,
-            "startup": None if self.startup is None else self.startup.to_json(),
-            "load": None if self.load is None else self.load.to_json(),
-        }
-
-
-@dataclass(frozen=True)
-class EngineReplicas:
-    """The engine replicas behind a route, such as the containers of a server that scales: ``serving`` answer now,
-    and ``starting`` run but do not answer yet. Both are integers of at least 0. ``replicas`` names each one
-    (``EngineReplica``), as many as the two counts and in any order, or is empty when the handler gives only the
-    counts. ``InferenceHandler.engine_replicas`` gives them, and the inference status shows them (``to_json``)."""
-
-    serving: int
-    starting: int
-    replicas: tuple[EngineReplica, ...] = ()
-
-    def __post_init__(self) -> None:
-        for value in (self.serving, self.starting):
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError("engine replicas are integers of at least 0")
-        if not all(isinstance(replica, EngineReplica) for replica in self.replicas):
-            raise ValueError("engine replicas name each replica with an EngineReplica")
-        states = [replica.state for replica in self.replicas]
-        if states and (states.count("serving"), states.count("starting")) != (self.serving, self.starting):
-            raise ValueError("the named engine replicas must match the serving and starting counts")
-
-    def to_json(self) -> dict[str, Any]:
-        return {
-            "serving": self.serving,
-            "starting": self.starting,
-            "replicas": [replica.to_json() for replica in self.replicas],
-        }
-
-
-@dataclass(frozen=True)
-class StartupStep:
-    """One phase of an artifact's startup.
-
-    Values: ``phase`` is one of ``PHASES``. ``started_at`` is when it began, and ``ended_at`` when it ended, in epoch
-    seconds, at least ``started_at``; None while it runs. ``detail`` is a short note of what it does, such as
-    "Quantizing to NVFP4", or None.
-
-    Purpose: ``reported_steps`` and ``InferenceHandler.engine_steps`` make it, and the startup status gives it as JSON.
-    """
-
-    phase: StartupPhase
-    started_at: float
-    ended_at: float | None = None
-    detail: str | None = None
-
-    def __post_init__(self) -> None:
-        if self.phase not in PHASES:
-            raise ValueError(f"a startup phase is one of {PHASES}, not {self.phase!r}")
-        if self.ended_at is not None and self.ended_at < self.started_at:
-            raise ValueError("a startup step ends at or after its start")
-        if self.detail is not None and not isinstance(self.detail, str):
-            raise ValueError("a startup step's detail is text or None")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"phase": self.phase, "started_at": self.started_at, "ended_at": self.ended_at, "detail": self.detail}
-
-
-@dataclass(frozen=True)
-class StartupSteps:
-    """The phases of an artifact's startup so far, and how long it may still take.
-
-    Values: ``steps`` have distinct phases in the order of ``PHASES``, and start in that order; every step but the
-    last has ``ended_at``. ``estimate_seconds`` is a guess of the seconds until the engine is warm, at least 0, or None.
-
-    Purpose: the startup status gives it as its ``startup`` field (``to_json``).
-    """
-
-    steps: tuple[StartupStep, ...]
-    estimate_seconds: float | None = None
-
-    def __post_init__(self) -> None:
-        order = [PHASES.index(step.phase) for step in self.steps]
-        if order != sorted(set(order)):
-            raise ValueError("startup steps have distinct phases, in the order of a startup")
-        starts = [step.started_at for step in self.steps]
-        if starts != sorted(starts):
-            raise ValueError("startup steps start in the order of their phases")
-        if any(step.ended_at is None for step in self.steps[:-1]):
-            raise ValueError("only the last startup step can run")
-        if self.estimate_seconds is not None and self.estimate_seconds < 0:
-            raise ValueError("a startup's estimate is at least 0 seconds")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"steps": [step.to_json() for step in self.steps], "estimate_seconds": self.estimate_seconds}
-
-
 #: The session key of the model call that runs in this context, or None. All calls of one conversation have the same
 #: key, and calls of other conversations have other keys. A handler can send the calls of one key to the same engine
 #: replica, so that each turn reuses the prefix cache of the turns before it. An evaluation's ``ArtifactEndpoint`` sets
 #: it to its rollout. A service can set it from the ``x-reef-session-key`` header of a request.
 REQUEST_SESSION_KEY: ContextVar[str | None] = ContextVar("REQUEST_SESSION_KEY", default=None)
-
-#: The outbound HTTP session pool of the call running in this context, or None. ``ArtifactEndpoint`` sets it on its
-#: shared event loop so concurrent calls reuse connections without mutating a shared handler's ``connections`` field.
-REQUEST_PROVIDER_CONNECTIONS: ContextVar[ProviderConnections | None] = ContextVar(
-    "REQUEST_PROVIDER_CONNECTIONS", default=None
-)
-
-#: How long an idle provider connection stays open for reuse. Many HTTP servers close an idle connection after 5
-#: seconds (Node.js and uvicorn by default), so Reef closes it first; sgl-router waits 3 seconds too. A server that
-#: closes sooner can still close a connection as a call starts: ``HttpInferenceHandler`` sends that call again.
-PROVIDER_KEEPALIVE_SECONDS = 3.0
-
-
-class ConnectionUse:
-    """Whether one call through a ``ProviderConnections`` session took an idle connection from its pool, and whether
-    it followed a redirect.
-
-    Values: ``reused`` and ``redirected`` are bools, false until the session takes a pooled connection for the call
-    or follows a redirect of it.
-    Purpose: ``HttpInferenceHandler.send`` makes one per POST and gives it as the call's ``trace_request_ctx``; the
-    session's trace sets the flags, and ``send`` reads them to decide whether a closed connection had read the call.
-    A redirected call had response headers, so ``send`` never sends it again.
-    """
-
-    def __init__(self) -> None:
-        self.reused = False
-        self.redirected = False
-
-
-async def mark_connection_reused(
-    session: aiohttp.ClientSession,
-    context: SimpleNamespace,
-    params: aiohttp.TraceConnectionReuseconnParams,
-) -> None:
-    """aiohttp's ``on_connection_reuseconn`` signal of a ``ProviderConnections`` session: set ``reused`` of the
-    call's ``ConnectionUse``, which aiohttp keeps as ``trace_request_ctx`` of ``context``. A call that gave none is
-    left alone."""
-    use = context.trace_request_ctx
-    if isinstance(use, ConnectionUse):
-        use.reused = True
-
-
-async def mark_request_redirected(
-    session: aiohttp.ClientSession,
-    context: SimpleNamespace,
-    params: aiohttp.TraceRequestRedirectParams,
-) -> None:
-    """aiohttp's ``on_request_redirect`` signal of a ``ProviderConnections`` session: set ``redirected`` of the
-    call's ``ConnectionUse``. A call that gave none is left alone."""
-    use = context.trace_request_ctx
-    if isinstance(use, ConnectionUse):
-        use.redirected = True
-
-
-class ProviderConnections:
-    """The outbound HTTP session that one inference service shares among the calls of its handlers.
-
-    Values: ``connection_limit`` is None or a positive int. ``session`` is None, or an open ``aiohttp.ClientSession``
-    on the event loop ``loop``; ``loop`` is None exactly when ``session`` is None. The session's connector opens at
-    most ``connection_limit`` connections at once, or any number when it is None (``limit=0``): with no limit a call
-    never waits for a free connection, and with one a call waits for one within its own timeout. It keeps an idle
-    connection for ``PROVIDER_KEEPALIVE_SECONDS``. The session keeps no cookies, so a provider cannot carry state from
-    one call to another, and it sets no timeout: each call sets its own. It marks the ``ConnectionUse`` of a call that
-    takes an idle connection from the pool.
-
-    Purpose: an inference service (``InferenceReplica``) makes one, opens it on its event loop at startup and closes
-    it at shutdown. It gives it to each handler before a call (``InferenceHandler.use_connections``). An HTTP handler
-    sends the call through ``session_on_running_loop``, or through a session of its own for that call when this is
-    None, such as outside the service or on another event loop.
-
-    Operations: ``open`` makes the session on the running loop, and raises ``RuntimeError`` when it is open.
-    ``close`` closes the session and its connections and sets both values to None; it does nothing when the session is
-    not open. ``while_app_runs`` is an aiohttp cleanup context (``app.cleanup_ctx``): it opens the session when the app
-    starts and closes it after the app's requests end. ``session_on_running_loop`` is the session when it is open and
-    the running loop is ``loop``, else None.
-    """
-
-    def __init__(self, connection_limit: int | None = None) -> None:
-        if connection_limit is not None and (
-            isinstance(connection_limit, bool) or not isinstance(connection_limit, int) or connection_limit < 1
-        ):
-            raise ValueError("connection_limit must be None or a positive integer")
-        self.connection_limit = connection_limit
-        self.session: aiohttp.ClientSession | None = None
-        self.loop: asyncio.AbstractEventLoop | None = None
-
-    async def open(self) -> None:
-        if self.session is not None:
-            raise RuntimeError("the provider connections are open")
-        self.loop = asyncio.get_running_loop()
-        trace = aiohttp.TraceConfig()
-        trace.on_connection_reuseconn.append(mark_connection_reused)
-        trace.on_request_redirect.append(mark_request_redirected)
-        self.session = aiohttp.ClientSession(
-            trace_configs=[trace],
-            connector=aiohttp.TCPConnector(
-                limit=self.connection_limit or 0, keepalive_timeout=PROVIDER_KEEPALIVE_SECONDS
-            ),
-            cookie_jar=aiohttp.DummyCookieJar(),
-            timeout=aiohttp.ClientTimeout(),
-        )
-
-    async def close(self) -> None:
-        session, self.session, self.loop = self.session, None, None
-        if session is not None:
-            await session.close()
-
-    async def while_app_runs(self, app: object) -> AsyncIterator[None]:
-        await self.open()
-        try:
-            yield
-        finally:
-            await self.close()
-
-    def session_on_running_loop(self) -> aiohttp.ClientSession | None:
-        if self.session is None or self.loop is not asyncio.get_running_loop():
-            return None
-        return self.session
 
 
 class InferenceHandler(Plugin, ABC):
