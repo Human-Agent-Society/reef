@@ -166,7 +166,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
         training start stay. Inference loads the snapshot after the commit.
         The ``"activate"`` record lands at the next commit number, then the active selection moves.
         A crash before the record leaves the active selection that the log names. Activating the active artifact
-        changes nothing. Raise as :meth:`resolve_artifact` does, and
+        changes nothing. Raise as :meth:`CommitterArtifacts.resolve_artifact` does, and
         ``CommitPendingError`` while a training result waits for its commit.
         """
         with self._lock, self._publication_lock:
@@ -233,13 +233,13 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
         """Serve ``artifact_id`` as ``component`` beside the active selection; return it with the snapshot that serves it.
 
         The snapshot that serves it is the active selection with the artifact in
-        its component (:meth:`snapshot_with`).
+        its component (:meth:`CommitterArtifacts.snapshot_with`).
         Then the ``"serve"`` record lands at the next commit number. The active
         selection, the chain tip and every training start stay. Serving a
         served artifact changes nothing. An artifact of the active selection can
         be served too, so that it keeps serving after another activation.
 
-        Raise as :meth:`resolve_artifact` does, and ``CommitPendingError`` while a
+        Raise as :meth:`CommitterArtifacts.resolve_artifact` does, and ``CommitPendingError`` while a
         training result waits for its commit. Raise ``ReefError`` when the
         scenario keeps no durable commit history. Raise it also when the
         scenario has a loaded component and its runtime cannot answer for the
@@ -343,7 +343,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
         The trainer takes the start first, then the ``"train_from"`` record
         lands at the next commit number; a restart before the trainer's next training
         commit takes the start again from that record. Raise as
-        :meth:`resolve_artifact` does, ``TrainingStartRefusedError`` when the
+        :meth:`CommitterArtifacts.resolve_artifact` does, ``TrainingStartRefusedError`` when the
         trainer cannot start from the artifact, and ``CommitPendingError`` while
         a training result waits for its commit.
         """
@@ -542,7 +542,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
 
     def request_start(self, artifact_id: str, component: str) -> str:
         """The start of a job of ``component``'s trainer that trains from ``artifact_id`` (``training_start``). Raise
-        as :meth:`resolve_artifact` does, and ``TrainingStartRefusedError``."""
+        as :meth:`CommitterArtifacts.resolve_artifact` does, and ``TrainingStartRefusedError``."""
         selected, snapshot = self.artifact_ops.resolve_artifact(artifact_id, component)
         return self.training_start(self.artifact_ops.component_trainer(selected.component), snapshot)
 

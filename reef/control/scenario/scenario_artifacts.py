@@ -237,7 +237,7 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
         return self._committer.train_from(artifact_id, component)
 
     def import_target(self, component: str | None) -> str:
-        """The component an import into ``component`` lands in; see :meth:`ScenarioCommitter.import_target`."""
+        """The component an import into ``component`` lands in; see :meth:`CommitterArtifacts.import_target`."""
         return self._committer.artifact_ops.import_target(component)[0]
 
     def import_artifact(
@@ -257,18 +257,18 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
         return self.stepping_trainers()[0].trainer.used_record(record_id)
 
     def artifact_status(self) -> dict[str, dict[str, str | None]]:
-        """Each component's active artifact and training start; see :meth:`ScenarioCommitter.artifact_status`."""
+        """Each component's active artifact and training start; see :meth:`CommitterArtifacts.artifact_status`."""
         with self.snapshot_queries.publication_lock:
             return self._committer.artifact_ops.artifact_status()
 
     def artifact_snapshot(self, artifact_id: str, component: str | None = None) -> tuple[str, SnapshotRef]:
         """The component that ``artifact_id`` names and the ref of the snapshot that minted it, without materializing
-        the snapshot; see :meth:`ScenarioCommitter.artifact_snapshot`."""
+        the snapshot; see :meth:`CommitterArtifacts.artifact_snapshot`."""
         with self.snapshot_queries.publication_lock:
             return self._committer.artifact_ops.artifact_snapshot(artifact_id, component)
 
     def resolve_artifact(self, artifact_id: str, component: str | None = None) -> tuple[ComponentArtifact, Artifact]:
-        """The artifact ``artifact_id`` names and a snapshot that binds it; see :meth:`ScenarioCommitter.resolve_artifact`."""
+        """The artifact ``artifact_id`` names and a snapshot that binds it; see :meth:`CommitterArtifacts.resolve_artifact`."""
         with self.snapshot_queries.publication_lock:
             return self._committer.artifact_ops.resolve_artifact(artifact_id, component)
 

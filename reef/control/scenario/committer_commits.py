@@ -1,4 +1,4 @@
-"""Commit execution, retry settlement, and checkpoint synchronization mixin for ``ScenarioCommitter``.
+"""Commit execution, retry settlement, and checkpoint synchronization collaborator for ``ScenarioCommitter``.
 
 Split out from ``reef.control.scenario.committer`` with zero back-references.
 """
