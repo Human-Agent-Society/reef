@@ -131,7 +131,7 @@ Import from ``reef.plugins.data_store``.
 - ``SegmentStore``: Keeps segments, each an immutable byte string in one partition, and directories of files (``DirectoryStore``).
   Abstract: ``delete``, ``delete_directory``, ``from_config``, ``open_directory``, ``read``, ``read_directory_uri``, ``write``, ``write_directory``.
 - ``TaskFileStore``: Keeps the directory of each saved candidate, published task and imported task, addressed by the digest of its files.
-  Abstract: ``archive``, ``close``, ``contains``, ``from_config``, ``path``, ``write``.
+  Abstract: ``archive``, ``contains``, ``from_config``, ``path``, ``write``.
 - ``DataServiceCredentials``: Where a data service read of recipe code takes its bearer token.
   Abstract: ``credential``, ``from_config``.
 

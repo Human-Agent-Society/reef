@@ -429,14 +429,12 @@ class TaskFileStore(Plugin, ABC):
     """Keeps the directory of each saved candidate, published task and imported task, addressed by the digest of its files.
 
     The store also keeps each directory that ``TaskStore.write_files`` saved.
-    It keeps the files of each scenario apart, so that ``archive`` retires
-    them with the scenario. The scenario storage owns the store and closes
-    it.
+    The scenario storage owns the store and closes it.
 
     The store keeps its files in partitions: one for each scenario, under the scenario's name, and
     ``data/<owner>`` (``reef.storage.data.item_kinds.task_partition``) for the task items of each data owner.
-    The ``partition`` argument of ``write``, ``path``, ``stored_path`` and ``contains`` names a partition of either
-    kind.
+    The ``partition`` argument of each method names a partition of either kind. The partitions are apart, so that
+    ``archive`` retires the files of one scenario with the scenario.
     """
 
     @classmethod
@@ -497,12 +495,16 @@ class TaskFileStore(Plugin, ABC):
         """
 
     @abstractmethod
-    def archive(self, scenario: str) -> tuple[str, ...]:
-        """Retire the files of a scenario and return the archive locations."""
+    def archive(self, partition: str) -> tuple[str, ...]:
+        """Retire the files of ``partition`` and return the locations of the archive.
 
-    @abstractmethod
+        The store moves the files out of ``partition`` into an archive. A partition without files gives ``()``. The
+        scenario storage calls it with the name of a scenario when it archives that scenario.
+        """
+
     def close(self) -> None:
-        """Release the resources of the store. A second call does nothing."""
+        """Release the resources of the store. A second call does nothing. The default holds none."""
+        return
 
 
 def task_file_order(relative_path: str) -> tuple[str, ...]:
@@ -780,8 +782,8 @@ class LocalTaskFileStore(TaskFileStore):
         # ``write`` renames a complete copy into place, so a directory in place is complete.
         return target.is_dir() and [entry.name for entry in target.iterdir()] == [name] and (target / name).is_dir()
 
-    def archive(self, scenario: str) -> tuple[str, ...]:
-        source = self.partition_directory(scenario)
+    def archive(self, partition: str) -> tuple[str, ...]:
+        source = self.partition_directory(partition)
         if not source.exists():
             return ()
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
