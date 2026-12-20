@@ -33,7 +33,7 @@ TAG_HEADER_PREFIX = "x-reef-tag-"
 #: The receipt of the earlier call of the same scenario that a model call follows (RFC #1964). The service keeps it in
 #: the record as ``metadata.parent``; the store links the call to that call when the content continues it.
 PARENT_HEADER = "x-reef-parent"
-_CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
+CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
 
 
 def parse_content_length(headers: Mapping[str, str] | Message) -> int:
@@ -41,21 +41,17 @@ def parse_content_length(headers: Mapping[str, str] | Message) -> int:
 
     Refuses empty, negative, non-ASCII-digit, or repeated ``Content-Length`` headers with ``ValueError``.
     """
-    get_all = getattr(headers, "get_all", None)
-    if callable(get_all):
-        values = get_all("Content-Length")
-        if not values:
-            return 0
-        if len(values) != 1:
-            raise ValueError("multiple Content-Length headers are not allowed")
-        raw = values[0]
+    if isinstance(headers, Message):
+        values = headers.get_all("Content-Length") or []
     else:
-        found = next((value for key, value in headers.items() if key.lower() == "content-length"), None)
-        if found is None:
-            return 0
-        raw = found
-    stripped = str(raw).strip()
-    if not _CONTENT_LENGTH_DIGITS.fullmatch(stripped):
+        values = [value for key, value in headers.items() if key.lower() == "content-length"]
+    if not values:
+        return 0
+    if len(values) != 1:
+        raise ValueError("multiple Content-Length headers are not allowed")
+    raw = values[0]
+    stripped = raw.strip()
+    if not CONTENT_LENGTH_DIGITS.fullmatch(stripped):
         raise ValueError(f"invalid Content-Length: {raw!r}")
     return int(stripped)
 

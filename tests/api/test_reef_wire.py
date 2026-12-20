@@ -158,3 +158,5 @@ def test_parse_content_length_rejects_duplicate_headers(parser) -> None:
     message["Content-Length"] = "2"
     with pytest.raises(ValueError, match="multiple Content-Length"):
         parser(message)
+    with pytest.raises(ValueError, match="multiple Content-Length"):
+        parser({"Content-Length": "2", "content-length": "2"})
