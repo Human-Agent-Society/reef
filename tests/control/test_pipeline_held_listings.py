@@ -13,7 +13,7 @@ from reef.control.trainers.pipeline import PipelineQueries, TrainingPipeline
 from reef.protocol.samples import TrajectorySample
 from reef.storage.scenario.samples import ListedSample
 
-_VALID_SPLITS = frozenset({"train", "eval"})
+VALID_SPLITS = frozenset({"train", "eval"})
 
 
 @dataclass(frozen=True)
@@ -41,8 +41,8 @@ class FakeStored:
             raise ValueError(f"sequence must be an int >= 1, got {self.sequence!r}")
         if not self.sample_id:
             raise ValueError("sample_id must be non-empty")
-        if self.split not in _VALID_SPLITS:
-            raise ValueError(f"split must be one of {sorted(_VALID_SPLITS)}, got {self.split!r}")
+        if self.split not in VALID_SPLITS:
+            raise ValueError(f"split must be one of {sorted(VALID_SPLITS)}, got {self.split!r}")
         if self.sample is None:
             raise ValueError("sample must not be None")
         if self.component is not None and not self.component:
@@ -56,37 +56,37 @@ class FakeStored:
 class RecordingStore:
     """In-memory ``TrainerSamples`` double that records metadata and content calls.
 
-    Values: ``trainer`` is ``"model"``. ``_listings`` is a sequence (possibly empty) of ``ListedSample`` rows in
+    Values: ``trainer`` is ``"model"``. ``listings`` is a sequence (possibly empty) of ``ListedSample`` rows in
     strictly increasing ``sequence`` order with unique ``sample_id`` values (this double models one current listing per
-    item). ``_contents`` maps a subset of ``sample_id`` keys to ``FakeStored`` values; when a key appears in both
-    ``_contents`` and ``_listings``, their ``sample_id``, ``sequence``, ``split``, ``component``, ``group``, and
+    item). ``contents`` maps a subset of ``sample_id`` keys to ``FakeStored`` values; when a key appears in both
+    ``contents`` and ``listings``, their ``sample_id``, ``sequence``, ``split``, ``component``, ``group``, and
     ``stale`` fields must match.
     Operations:
     - ``page(...)`` increments ``page_calls`` and raises ``AssertionError`` because auto-mode reads must use listings.
     - ``listing(after_sequence, limit, kind)`` appends ``(after_sequence, limit)`` to ``listing_calls`` and returns up
       to ``limit`` rows with ``row.sequence > after_sequence`` (and matching ``kind`` when given), in ``sequence`` order.
-    - ``read(sample_ids)`` appends ``list(sample_ids)`` to ``read_calls`` and returns ``_contents[sid]`` for each ID
-      present in ``_contents``, preserving input order and duplicates.
+    - ``read(sample_ids)`` appends ``list(sample_ids)`` to ``read_calls`` and returns ``contents[sid]`` for each ID
+      present in ``contents``, preserving input order and duplicates.
     - ``listed(sample_ids)`` appends ``list(sample_ids)`` to ``listed_calls`` and returns the matching listing row for
-      each ID present in ``_listings``, preserving input order and duplicates.
-    - ``replace_listings(listings)`` replaces ``_listings`` after validating the listing invariants (without checking
-      old ``_contents`` rows unless a key is still present).
+      each ID present in ``listings``, preserving input order and duplicates.
+    - ``replace_listings(listings)`` replaces ``listings`` after validating the listing invariants (without checking
+      old ``contents`` rows unless a key is still present).
     Purpose: tests in this module construct it to assert which store operations ``TrainingPipeline`` calls.
     """
 
     def __init__(self, listings: Sequence[ListedSample], contents: Mapping[str, FakeStored]) -> None:
         self.trainer = "model"
-        validated_listings = self._validate_listings(listings)
-        self._validate_contents(validated_listings, contents)
-        self._listings: list[ListedSample] = validated_listings
-        self._contents: dict[str, FakeStored] = dict(contents)
+        validated_listings = self.validate_listings(listings)
+        self.validate_contents(validated_listings, contents)
+        self.listings: list[ListedSample] = validated_listings
+        self.contents: dict[str, FakeStored] = dict(contents)
         self.page_calls = 0
         self.listing_calls: list[tuple[int, int]] = []
         self.read_calls: list[list[str]] = []
         self.listed_calls: list[list[str]] = []
 
     @staticmethod
-    def _validate_listings(listings: Sequence[ListedSample]) -> list[ListedSample]:
+    def validate_listings(listings: Sequence[ListedSample]) -> list[ListedSample]:
         rows = list(listings)
         seen_ids: set[str] = set()
         previous_sequence = 0
@@ -100,7 +100,7 @@ class RecordingStore:
         return rows
 
     @staticmethod
-    def _validate_contents(listings: Sequence[ListedSample], contents: Mapping[str, FakeStored]) -> None:
+    def validate_contents(listings: Sequence[ListedSample], contents: Mapping[str, FakeStored]) -> None:
         by_id = {row.sample_id: row for row in listings}
         for key, stored in contents.items():
             if stored.sample_id != key:
@@ -117,9 +117,9 @@ class RecordingStore:
 
     def replace_listings(self, listings: Sequence[ListedSample]) -> None:
         """Replace the current listing rows after validating sequence order and uniqueness."""
-        validated = self._validate_listings(listings)
-        self._validate_contents(validated, self._contents)
-        self._listings = validated
+        validated = self.validate_listings(listings)
+        self.validate_contents(validated, self.contents)
+        self.listings = validated
 
     def page(self, *, after_sequence: int = 0, limit: int = 256, kind: str | None = None) -> tuple[FakeStored, ...]:
         self.page_calls += 1
@@ -129,22 +129,22 @@ class RecordingStore:
         self, *, after_sequence: int = 0, limit: int = 256, kind: str | None = None
     ) -> tuple[ListedSample, ...]:
         self.listing_calls.append((after_sequence, limit))
-        rows = [row for row in self._listings if row.sequence > after_sequence and (kind is None or row.kind == kind)]
+        rows = [row for row in self.listings if row.sequence > after_sequence and (kind is None or row.kind == kind)]
         return tuple(rows[:limit])
 
     def read(self, sample_ids: Sequence[str]) -> tuple[FakeStored, ...]:
         ids = list(sample_ids)
         self.read_calls.append(ids)
-        return tuple(self._contents[sid] for sid in ids if sid in self._contents)
+        return tuple(self.contents[sid] for sid in ids if sid in self.contents)
 
     def listed(self, sample_ids: Sequence[str]) -> tuple[ListedSample, ...]:
         ids = list(sample_ids)
         self.listed_calls.append(ids)
-        by_id = {row.sample_id: row for row in self._listings}
+        by_id = {row.sample_id: row for row in self.listings}
         return tuple(by_id[sid] for sid in ids if sid in by_id)
 
 
-def _pipeline(store: RecordingStore, *, trains_upload=None, auto_ids: list[str] | None = None) -> TrainingPipeline:
+def make_pipeline(store: RecordingStore, *, trains_upload=None, auto_ids: list[str] | None = None) -> TrainingPipeline:
     pipeline = TrainingPipeline.__new__(TrainingPipeline)
     pipeline.context = SimpleNamespace(training_mode="auto")  # type: ignore[assignment]
     pipeline.trainer_samples = store  # type: ignore[assignment]
@@ -154,8 +154,8 @@ def _pipeline(store: RecordingStore, *, trains_upload=None, auto_ids: list[str] 
     pipeline.reserved_sample_ids = ()
     pipeline.facts = SimpleNamespace(accepts_trajectories=True, accepts_imported_tasks=True, buffer_size=None)  # type: ignore[assignment]
     pipeline.recipe = SimpleNamespace(
-        trains_upload=trains_upload or (lambda _sid, _sample: True),
-        automatic_job_samples=lambda _queries: list(auto_ids or []),
+        trains_upload=trains_upload or (lambda sample_id, sample: True),
+        automatic_job_samples=lambda queries: list(auto_ids or []),
         status=dict,
     )
     pipeline.queries = PipelineQueries(pipeline)
@@ -173,7 +173,7 @@ def test_read_store_and_has_unread_samples_hold_listings_without_reading_content
         "t1": FakeStored(2, "t1", "train", {"body": "big-2"}, component=None, group=None),
     }
     store = RecordingStore(listings, contents)
-    pipeline = _pipeline(store, auto_ids=["s1"])
+    pipeline = make_pipeline(store, auto_ids=["s1"])
 
     assert pipeline.has_unread_samples() is True
     assert store.page_calls == 0
@@ -216,7 +216,7 @@ def test_read_store_filters_uploads_and_keeps_only_listings_in_store_order() -> 
         "own-2": FakeStored(4, "own-2", "train", "own-content-2"),
     }
     store = RecordingStore(listings, contents)
-    pipeline = _pipeline(store, trains_upload=lambda _sid, sample: sample.trajectory.get("label") == "ok")
+    pipeline = make_pipeline(store, trains_upload=lambda sample_id, sample: sample.trajectory.get("label") == "ok")
 
     pipeline.read_store()
     assert store.read_calls == [["up-ok", "up-no"]]
@@ -229,7 +229,7 @@ def test_untrainable_recheck_uses_listed_without_reading_content() -> None:
     first = ListedSample(1, "t1", "task", "d1", "train", {}, None, None, None, False)
     eval_use = ListedSample(2, "t1", "task", "d1", "eval", {}, None, None, None, False)
     store = RecordingStore([first], {})
-    pipeline = _pipeline(store)
+    pipeline = make_pipeline(store)
     pipeline.read_store()
     assert list(pipeline.held) == ["t1"]
 
