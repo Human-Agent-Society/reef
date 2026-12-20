@@ -11,7 +11,8 @@ import pytest
 
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.interface import JobSlotFree, SampleSummary, StartJob
-from reef.control.trainers.pipeline import PipelineQueries, TrainingPipeline
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_queries import PipelineQueries
 from reef.protocol.samples import TrajectorySample
 from reef.storage.scenario.samples import ListedSample
 
