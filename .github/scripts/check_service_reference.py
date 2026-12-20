@@ -3,7 +3,7 @@
 
 The page says, for each service, what it does, its HTTP routes, its stores, the queues it takes work from and adds
 work to, what a recipe adds to it, and how it scales. For each work queue it lists the kinds of items and the fields
-of their payload, result and progress messages. It uses ``reef.data.contracts.SERVICES``, ``reef.core.work.catalog.QUEUES``
+of their payload, result and progress messages. It uses ``reef.deploy.server.service_contracts.SERVICES``, ``reef.core.work.catalog.QUEUES``
 and the docstrings of the message types.
 
 Run ``python .github/scripts/check_service_reference.py --write`` after you change a service or a queue contract.
@@ -23,7 +23,7 @@ from reef.core.http.public import ROUTES
 from reef.core.messages import Message, message_field_specs
 from reef.core.work.catalog import QUEUES
 from reef.core.work.queue import AnyWorkKind, EmptyMessage, QueueContract
-from reef.data.contracts import SERVICES, ServiceContract
+from reef.deploy.server.service_contracts import SERVICES, ServiceContract
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "reference" / "services.rst"
@@ -141,7 +141,7 @@ def render() -> str:
         "``reef serve`` also starts processes that are not services: a local inference engine, the processes of a "
         "training backend, and the generator of a ``generator`` section. They have no contract here.",
         "",
-        "This page is generated from ``reef/data/contracts.py`` and ``reef/core/work/catalog.py`` (``"
+        "This page is generated from ``reef/deploy/server/service_contracts.py`` and ``reef/core/work/catalog.py`` (``"
         + COMMAND
         + "``). Each queue's messages are "
         "typed in the code (``reef.core.messages``), so a producer and a reader of a queue use the same fields.",

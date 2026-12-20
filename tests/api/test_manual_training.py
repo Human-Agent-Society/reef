@@ -76,7 +76,7 @@ from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.backend import ArtifactTextFiles, ComponentArtifacts
+from reef.train.harness_backend.job_values import ArtifactTextFiles, ComponentArtifacts
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs import Jobs
 from reef.train.manager import MANAGER_REQUEST_PREFIX, MANAGER_SESSION, Train, TrainFrom, TrainingManager

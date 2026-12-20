@@ -16,7 +16,7 @@ processes on several hosts, SQLite for processes on one host. The services are:
   import (``reef.control.operations.harness_imports``). It needs no control lease.
 
 A service that only takes work from a queue answers ``/healthz`` alone. ``reef serve`` without ``--service`` runs
-all of them in one process, on the same interfaces. ``reef.data.contracts`` describes each service and each work
+all of them in one process, on the same interfaces. ``reef.deploy.server.service_contracts`` describes each service and each work
 queue between them.
 """
 

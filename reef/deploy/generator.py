@@ -8,7 +8,7 @@ Its executor is the ``generator`` role of ``execution:``, so a deployment can pl
 with no Docker on the host) while the rest stays local. It runs under the same interpreter as the other processes
 (``REEF_PYTHON``, otherwise the launcher's).
 
-The generator is not a service (``reef.data.contracts``): it uses no shared store and no work queue, and the
+The generator is not a service (``reef.deploy.server.service_contracts``): it uses no shared store and no work queue, and the
 recipe's task generator calls its HTTP API directly (``reef.samples.generator``).
 """
 

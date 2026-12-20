@@ -1,7 +1,6 @@
 """Engine replica load and startup-phase status contracts.
 
-Split out from ``reef.inference.contracts`` so replica status models stay separate from runtime
-and backend contracts.
+The runtime and backend contracts are in ``reef.inference.contracts``; this module holds only the replica status.
 """
 
 from __future__ import annotations

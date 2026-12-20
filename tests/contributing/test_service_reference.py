@@ -19,8 +19,8 @@ from reef.core.messages import EmptyMessage, Message
 from reef.core.recipe_commands import RecipeCommand, RecipeCommandResult
 from reef.core.training_request import TrainingRequest
 from reef.core.work import catalog
-from reef.data.contracts import QUEUES, SERVICES
 from reef.data.routes import register_internal_routes
+from reef.deploy.server.service_contracts import QUEUES, SERVICES
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue

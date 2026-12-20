@@ -56,8 +56,8 @@ from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness import ComparePolicy
 from reef.harness.tree import HarnessTree
 from reef.samples.reports import ReportSamples
-from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend.backend import HarnessBackend
+from reef.train.harness_backend.job_values import ComponentArtifacts
 from reef.train.harness_backend.methods.meta_harness import MetaHarness, MetaHarnessSettings
 from reef.train.harness_backend.methods.meta_harness.proposal import parse_proposal
 from reef.train.harness_backend.state import HarnessState

@@ -29,7 +29,7 @@ from reef.harness import TaskResult
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree import HarnessTree
-from reef.train.backend import ComponentArtifacts
+from reef.train.harness_backend.job_values import ComponentArtifacts
 
 
 def run_requests(evaluator, *pairings):

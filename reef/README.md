@@ -29,6 +29,7 @@ protocol definitions within Reef.
 - **`deploy/`**: runs `reef serve`, which reads the config and starts the processes.
   - `routing/`: commands for a deployment that uses Semantic Router.
   - `server/`: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
+    `service_contracts.py` describes each service and its queues; the services reference is generated from it.
 - **`data/`**: the Data Service. Start at `app.py` for the HTTP application and `routes.py`
   for internal REST endpoints. Data registers the collections in `core/http/resources.py`. `worker.py` executes transfers.
   Data also serves recipe snapshots and queues commands for Control.
@@ -74,8 +75,8 @@ The features: samples, training, evaluation, serving and agents.
   - `harness/`: scores harness candidates and keeps their scores.
 - **`inference/`**: serves model requests with the published weights.
   - `api/`: Entry layer for model routes, routed inference, streaming responses and receipts.
-  - `engines/`: runs serving engines on this machine: `sglang/` and `vllm/`, on a shared engine control, worker
-    and process launch.
+  - `engines/`: runs serving engines on this machine: `sglang/` and `vllm/`, on a shared engine control, worker,
+    process launch and failure recovery (`recovery.py`).
   - `remote/`: controls engines on another machine with `core/http/remote.py`.
 - **`routing/`**: sends each request to the model that Semantic Router picks.
   - `managed/`: starts, watches and stops the Semantic Router of a managed deployment.
