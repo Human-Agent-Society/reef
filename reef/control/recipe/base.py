@@ -11,9 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Self, cast
 
-from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.backend import DefaultStart
-from reef.artifact.components import AcceptAnyArtifact
 from reef.control.recipe.config_fields import ConfigReader, config_field, reader_field
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec, check_max_artifact_lag
@@ -27,25 +25,6 @@ from reef.protocol.samples import SAMPLE_KINDS, SampleKind
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import DistillJobData, Jobs, NoJobData
 from reef.train.objectives import AlgorithmDeclaration, declared_classes, declared_max_artifact_lag, job_objective
-
-
-@dataclass(frozen=True)
-class EveryCheck(ArtifactValidator):
-    """Admit an artifact only when every check admits it, in order."""
-
-    checks: tuple[ArtifactValidator, ...]
-
-    def validate(self, artifact: Artifact) -> None:
-        for check in self.checks:
-            check.validate(artifact)
-
-
-def every_check(*checks: ArtifactValidator) -> ArtifactValidator:
-    """One check that admits an artifact only when each of ``checks`` does; a check that admits anything is left out."""
-    kept = tuple(check for check in checks if not isinstance(check, AcceptAnyArtifact))
-    if not kept:
-        return AcceptAnyArtifact()
-    return kept[0] if len(kept) == 1 else EveryCheck(kept)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -78,10 +57,10 @@ class Recipe(Plugin):
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         """Read a named recipe's config with the same field rules as a mounted recipe."""
         from reef.control.recipe.config import recipe_fields
-        from reef.control.recipe.loading import load_declared_recipe
+        from reef.control.recipe.loading import load_recipe
 
         fields = recipe_fields(config, cls.config_sections, cls.__name__)
-        return cast(Self, load_declared_recipe(cls, fields, {}))
+        return cast(Self, load_recipe(cls, fields, {}))
 
     trained_component: ClassVar[str | None] = None
     """The name of the scenario component that the recipe's jobs train: ``weights`` for a weight recipe,

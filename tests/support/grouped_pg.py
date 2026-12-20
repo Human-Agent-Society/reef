@@ -18,7 +18,7 @@ from __future__ import annotations
 from argparse import Namespace
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any, Self
+from typing import Any
 
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -26,10 +26,10 @@ from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectory_groups
-from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
+from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.context import PipelineContext
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.train.jobs import Jobs, JobsSettings
+from reef.train.jobs import Jobs
 from reef.train.objectives import TrainingSignal, next_steps
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 
@@ -99,18 +99,6 @@ class ComparisonSetSamples(ReportSamples):
 
 
 class GroupedPolicyJobData(Jobs):
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        samples: Samples,
-        environ: Mapping[str, str],
-    ) -> Self:
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         return JobData(data_id, samples)
 

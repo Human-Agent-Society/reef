@@ -57,7 +57,7 @@ def test_configured_handler_rejects_a_function() -> None:
     from reef.deploy.server.serving import inference_handler_factory_for
 
     with pytest.raises(ValueError, match="must name a class that inherits InferenceHandler"):
-        inference_handler_factory_for("reef.inference.http:provider_request_headers")
+        inference_handler_factory_for("reef.inference.http:artifact_identity_headers")
     with pytest.raises(ValueError, match=r"must be 'package\.module:ClassName'"):
         inference_handler_factory_for("reef.inference.engines.sglang.chat.SGLangInferenceHandler")
 

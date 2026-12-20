@@ -28,7 +28,7 @@ from reef.control.operations.evaluation_progress import (
 )
 from reef.control.operations.evaluation_reads_calls import EvaluationCallReads, EvaluationLookup
 from reef.control.operations.evaluation_results import EvaluationResults
-from reef.core.evaluation import Caller, EvaluationCall, EvaluationCallTotals
+from reef.core.evaluation import Caller, EvaluationCallTotals
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
@@ -41,7 +41,6 @@ from reef.protocol.base import JsonValue
 from reef.protocol.evaluation.scores import RolloutScore, mean_benchmark_score, mean_score
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
-from reef.storage.data.store import DataStore
 from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
 from reef.storage.scenario.record_items import evaluation_call_items
 
@@ -165,28 +164,8 @@ class EvaluationReads(EvaluationLookup):
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()
 
-    def call_store(self, scenario: str) -> tuple[DataStore, str] | None:
-        return self.calls.call_store(scenario)
-
     def rollout_calls_kept(self, scenario: str, evaluation_id: str, item: WorkItem, now: float) -> bool:
         return self.calls.rollout_calls_kept(scenario, evaluation_id, item, now)
-
-    def rollout_items(
-        self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller
-    ) -> list[StoredItem]:
-        return self.calls.rollout_items(scenario, evaluation_id, task_index, repeat, caller)
-
-    def rollout_calls(
-        self,
-        scenario: str,
-        evaluation_id: str,
-        task_index: int,
-        repeat: int,
-        caller: Caller = "agent",
-        *,
-        attempt: int | None = None,
-    ) -> Sequence[EvaluationCall]:
-        return self.calls.rollout_calls(scenario, evaluation_id, task_index, repeat, caller, attempt=attempt)
 
     def calls_json(
         self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller = "agent"
@@ -453,7 +432,7 @@ class EvaluationReads(EvaluationLookup):
             return listed
         evaluation_id = stored.evaluation_id
         by_position = {item_position(item.id)[1:]: item for item in items}
-        place = self.call_store(scenario)
+        place = self.calls.call_store(scenario)
         wanted = None if positions is None else [(view["task_index"], view["repeat"]) for view in listed]
         kept = None if place is None else place[0].call_totals.read(place[1], scenario, evaluation_id, wanted)
         if kept is None:
@@ -509,7 +488,7 @@ class EvaluationReads(EvaluationLookup):
         store does not know the call totals yet. A rollout that no worker took has no call, so it is not read. With
         ``every_rollout`` and more than ``SINGLE_ROLLOUT_READS`` rollouts to read, one pass reads all the calls of
         the evaluation."""
-        place = self.call_store(scenario)
+        place = self.calls.call_store(scenario)
         unread: list[tuple[int, int]] = []
         for view in listed:
             position = (view["task_index"], view["repeat"])

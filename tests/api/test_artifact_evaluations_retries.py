@@ -719,9 +719,11 @@ def test_settlement_reads_scores_only_after_the_failure_check_can_stop_the_run(
         bulk_reads: list[tuple[int, bool]] = []
         items = queue.items
 
-        def read_items(*args, **kwargs):
-            rows = items(*args, **kwargs)
-            bulk_reads.append((len(rows), kwargs.get("payload", True)))
+        def read_items(name, *args, **kwargs):
+            rows = items(name, *args, **kwargs)
+            # The service's background threads read the queues at any time.
+            if threading.current_thread() is threading.main_thread():
+                bulk_reads.append((len(rows), kwargs.get("payload", True)))
             return rows
 
         monkeypatch.setattr(queue, "items", read_items)

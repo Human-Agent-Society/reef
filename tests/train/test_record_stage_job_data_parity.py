@@ -45,8 +45,7 @@ from reef.execution.jobs import SupportsReceipt
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report
 from reef.protocol.samples import Sample, TaskSample, TrajectorySample
-from reef.protocol.training.job_data import JobData
-from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
+from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamples
 from reef.samples.grid import GridSamples
@@ -54,7 +53,7 @@ from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
-from reef.train.jobs import DistillJobData, Jobs, JobsSettings
+from reef.train.jobs import DistillJobData
 from reef.train.jobs.grid import SiblingDemonstrationJobData
 from reef.train.jobs.traces import TraceJobData
 
@@ -294,28 +293,11 @@ class OrderedMixSamples(AssembledSamples):
         return cls(context, AnyGroupReady())
 
 
-class SlotJobData(Jobs):
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        samples: Samples,
-        environ: Mapping[str, str],
-    ) -> Self:
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
-    def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
-        return JobData(data_id, samples)
-
-
 # Each recipe builds its two stages. These specs name the same stages, as the recipe would.
 
 THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
-SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=SlotJobData)
-ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=SlotJobData)
+SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=ThresholdJobData)
+ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=ThresholdJobData)
 DISTILL_STAGES = PipelineSpec(samples=DistillSamples, jobs=DistillJobData)
 GRID_STAGES = PipelineSpec(samples=GridSamples, jobs=SiblingDemonstrationJobData)
 #: The harness-evolution pipeline of reported traces.
@@ -367,25 +349,8 @@ class ToySamples(JudgedTurns):
         )
 
 
-class ToyJobData(Jobs):
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        samples: Samples,
-        environ: Mapping[str, str],
-    ) -> Self:
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
-    def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
-        return JobData(data_id, samples)
-
-
 #: Trains the judged records of ``ToyJudging``.
-TOY_COMPUTED_STAGES = PipelineSpec(samples=ToySamples, jobs=ToyJobData)
+TOY_COMPUTED_STAGES = PipelineSpec(samples=ToySamples, jobs=ThresholdJobData)
 
 
 def turn(record_id: str, *, version: str, completes: str | None = None, track: bool = True) -> AgentRecord:

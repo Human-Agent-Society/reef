@@ -10,14 +10,20 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient
 from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
 from tests.support.task_service_stubs import task_for
-from tests.support.trajectory_uploads import TOKEN, UploadComponent, UploadRecipe, dispatcher_for, upload_trajectories
+from tests.support.trajectory_uploads import (
+    TOKEN,
+    UploadComponent,
+    UploadRecipe,
+    dispatcher_for,
+    served,
+    upload_trajectories,
+)
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
-from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.core.tasks import write_harbor_task
@@ -35,17 +41,6 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
-
-
-def served(dispatcher: Dispatcher, check) -> None:
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            await check(client)
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
 
 
 def test_a_scenario_created_with_an_owner_uses_that_owners_items_only(tmp_path: Path) -> None:

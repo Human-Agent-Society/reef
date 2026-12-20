@@ -3,7 +3,6 @@ and control's cancel of a job and the contract's capabilities."""
 
 from __future__ import annotations
 
-import asyncio
 import gzip
 import io
 import json
@@ -13,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient
 from tests.support.job_data import job_data_ref
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import (
@@ -21,6 +20,7 @@ from tests.support.trajectory_uploads import (
     UploadRecipe,
     atif,
     dispatcher_for,
+    served,
     trajectory_lines,
     upload_trajectories,
 )
@@ -30,8 +30,6 @@ from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
-from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher
 from reef.control.operations import data_transfer
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import write_harbor_task
@@ -54,17 +52,6 @@ def queued_job(job_id: str, scenario: str) -> NewWork:
         job_id, "tinker", "tinker:base", job_data_ref(JobData(f"{scenario}:data:1")), {"lr": 1e-5}, scenario=scenario
     )
     return NewWork(JOBS_QUEUE, job_id, scenario, job_kind("tinker"), JobPayload.of(job).to_json(), serial_key=scenario)
-
-
-def served(dispatcher: Dispatcher, check) -> None:
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            await check(client)
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
 
 
 from tests.support.polling import async_wait_for_value

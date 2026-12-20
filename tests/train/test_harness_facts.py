@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from tests.support.harness_jobs import PI_SEED
 
+from tests.support.scenario_roots import refusal
 from reef.artifact.artifact import Artifact
 from reef.core.errors import ConfigError
 from reef.core.snapshot import RootSource
@@ -35,15 +36,6 @@ def tree_root(directory: Path, files: dict[str, str]) -> ScenarioRoot:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
     return ScenarioRoot(Artifact.local(directory), ITEM)
-
-
-def refusal(check, root: ScenarioRoot) -> str | None:
-    """The message with which ``check`` refuses ``root``, or None when it accepts it."""
-    try:
-        check(root)
-    except ValueError as exc:
-        return str(exc)
-    return None
 
 
 @pytest.mark.unit

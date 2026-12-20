@@ -27,7 +27,7 @@ from reef.samples.generated_tasks.generation import (
 )
 from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
 from reef.samples.generated_tasks.settings import RoundResult, SourceSession, TaskGenerationRound
-from reef.samples.generated_tasks.training import TaskItem, TaskToStore, sample_name
+from reef.samples.generated_tasks.training import TaskItem, TaskToStore, TaskTraining, sample_name
 from reef.storage.data.tasks import TaskStoreError, TaskStoreReads
 from reef.storage.scenario.samples import SampleListing
 
@@ -62,7 +62,7 @@ class GeneratedTaskStageRoundsHost(ABC):
     scenario: str
     started: bool
     task_store: TaskStoreReads | None
-    task_training: Any
+    task_training: TaskTraining
     trainer: str
     unfinished: set[str]
     waiting_job_ends: list[JobOutcome]
@@ -122,13 +122,6 @@ class GeneratedTaskStageRounds:
         """
         made, self._host.made = self._host.made, []
         return tuple((sample_name(task), task) for task in made)
-
-    def unfinished_task_count(self) -> int:
-        """The number of published train tasks without a result: each waits for a job, or for its job's end. A stage
-        that has not started tries to start first (``start``)."""
-        if not self._host.started:
-            self._host.start()
-        return len(self._host.unfinished)
 
     def start_round(self, generation_round: TaskGenerationRound) -> bool:
         """Submit the round's generation (``generations``).

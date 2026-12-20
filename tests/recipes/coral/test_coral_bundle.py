@@ -99,6 +99,27 @@ def test_bundle_filters_by_run_and_tolerates_unscored(tmp_path):
     assert bundle["attempts"][0]["inference_calls"] == 1  # run-OTHER excluded
 
 
+async def send_chat_call(mw: ReefGatewayMiddleware) -> None:
+    """Send one chat completions call of agent ``a1`` through ``mw``."""
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(message):
+        pass
+
+    await mw(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"x-coral-agent-id", b"a1"), (b"x-coral-session-id", b"c1")],
+        },
+        receive,
+        send,
+    )
+
+
 def test_middleware_captures_artifact_id_and_usage(tmp_path):
     class Downstream:
         async def __call__(self, scope, receive, send):
@@ -125,25 +146,7 @@ def test_middleware_captures_artifact_id_and_usage(tmp_path):
     journal = CallJournal(tmp_path / "journal.jsonl")
     mw = ReefGatewayMiddleware(Downstream(), scenario="s", journal=journal)
 
-    async def run():
-        async def receive():
-            return {"type": "http.request", "body": b"{}", "more_body": False}
-
-        async def send(message):
-            pass
-
-        await mw(
-            {
-                "type": "http",
-                "method": "POST",
-                "path": "/v1/chat/completions",
-                "headers": [(b"x-coral-agent-id", b"a1"), (b"x-coral-session-id", b"c1")],
-            },
-            receive,
-            send,
-        )
-
-    asyncio.run(run())
+    asyncio.run(send_chat_call(mw))
     (record,) = journal.records()
     assert record.artifact_id == "rel-42"
     assert record.prompt_tokens == 7
@@ -171,25 +174,7 @@ def test_middleware_usage_from_final_sse_chunk(tmp_path):
     journal = CallJournal(tmp_path / "journal.jsonl")
     mw = ReefGatewayMiddleware(Downstream(), scenario="s", journal=journal)
 
-    async def run():
-        async def receive():
-            return {"type": "http.request", "body": b"{}", "more_body": False}
-
-        async def send(message):
-            pass
-
-        await mw(
-            {
-                "type": "http",
-                "method": "POST",
-                "path": "/v1/chat/completions",
-                "headers": [(b"x-coral-agent-id", b"a1"), (b"x-coral-session-id", b"c1")],
-            },
-            receive,
-            send,
-        )
-
-    asyncio.run(run())
+    asyncio.run(send_chat_call(mw))
     (record,) = journal.records()
     assert record.agent_record_id == "rec-s"
     assert record.prompt_tokens == 11

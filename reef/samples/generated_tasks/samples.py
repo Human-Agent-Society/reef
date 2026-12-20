@@ -245,8 +245,8 @@ class GeneratedTaskStage(ReportStage, GeneratedTaskStageRoundsHost):
 
     At the limit, the stage stops the rounds and holds no more source sessions.
 
-    **Source sessions.** A source session is a report that ``SourceSessionGrouping.is_source_report`` accepts, with
-    its inference records. The stage holds source sessions in arrival order, and each round takes at most
+    **Source sessions.** A source session is a report with its inference records, each of which
+    ``SourceSessionGrouping.is_source_call`` accepts. The stage holds source sessions in arrival order, and each round takes at most
     ``source_records_per_round`` of them. The sessions of a round whose generation is incomplete wait again, for the
     round that finishes it. The stage holds the records of a round's sources until the round ends. The stage notes
     which calls carry the source tag when it reads them, and a session keeps only the IDs of its calls
@@ -516,7 +516,7 @@ class GeneratedTaskStage(ReportStage, GeneratedTaskStageRoundsHost):
         if any(reference not in self.inferences for reference in report.references):
             return
         calls = self.report_calls(report)
-        # A session is a source when each of its calls carries the source tag (is_source_report). It waits with the
+        # A session is a source when each of its calls carries the source tag (is_source_call). It waits with the
         # IDs of its calls only; its round reads the calls that it needs (start_round).
         if calls is not None and all(call in self.source_calls for call in calls):
             self.waiting_sources.append(SourceSession(report, calls))
