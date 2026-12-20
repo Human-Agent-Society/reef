@@ -4,16 +4,20 @@ action files them, and the trainer makes a job of the samples that each request 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
+from tests.support.runtime_stubs import DeclaredFacts, RecordedJob, StubInferenceRuntime, live_objects
 from tests.support.trajectory_uploads import TOKEN, UploadComponent, dispatcher_for, upload_trajectories
 
 from reef.artifact import DefaultStart, InMemoryRepositoryBackend
+from reef.artifact.components import ScenarioComponents
 from reef.control.api.app import create_app
 from reef.control.recipe import Recipe
-from reef.control.scenario.factory import trains_requests_only
+from reef.control.scenario.factory import trains_requests_only, with_samples_configs
+from reef.harness.adapters import get_adapter
+from reef.train.harness_backend.facts import HarnessFacts
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
@@ -131,8 +135,11 @@ def test_a_scenario_that_trained_binds_the_training_again_when_it_loads_after_a_
             assert (
                 await client.post("/reef/train", headers={**AUTH, "x-reef-scenario": "s"}, json=body)
             ).status == 200
+            # The test's queue is in memory, so wait until the job's start is in the scenario's durable commits:
+            # the job reached the training component, and no commit waits.
             async with asyncio.timeout(20):
-                while not dispatcher.get_or_create_scenario("s").trainer.has_trained:
+                trainer = dispatcher.get_or_create_scenario("s").trainer
+                while not (batches and trainer.has_trained and not trainer.has_pending_commit):
                     await asyncio.sleep(0.02)
 
     async def other_after_restart(dispatcher) -> None:
@@ -158,3 +165,30 @@ def test_a_samples_overlay_keeps_a_scenario_that_trains_on_requests_alone() -> N
     live = live_objects(UploadComponent([], DefaultStart()), StubInferenceRuntime())
     assert trains_requests_only(Recipe(), live)
     assert trains_requests_only(Recipe().with_samples_config({"max_artifact_lag": 3}), live)
+
+
+@pytest.mark.unit
+def test_the_samples_overlay_of_a_weights_trainer_is_the_one_under_weights() -> None:
+    components = ScenarioComponents(
+        {"weights": DeclaredFacts().component_spec(), "harness": HarnessFacts(get_adapter("pi")).component_spec()}
+    )
+    configs = {"weights": {"max_artifact_lag": 3}}
+    # The record-only recipe trains no component: its keys would be those of the records component.
+    assert with_samples_configs(Recipe(), components, configs).stages().max_artifact_lag is None
+    # A scenario that trains on requests alone trains weights, and takes the keys under weights.
+    assert with_samples_configs(Recipe(), components, configs, "weights").stages().max_artifact_lag == 3
+
+
+@pytest.mark.integration
+def test_an_explicitly_mounted_record_only_recipe_keeps_its_own_trainer(tmp_path) -> None:
+    batches: list[RecordedJob] = []
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
+    dispatcher = dispatcher_for(
+        tmp_path, Recipe(), live=live_objects(UploadComponent(batches, DefaultStart()), runtime)
+    )
+    with dispatcher.registry.lock_for("s"):
+        dispatcher.get_or_create_scenario("s")
+    settings = dispatcher.storage.read_settings("s")
+    factory = dispatcher.registry._scenario_factory
+    assert factory.requests_only("s", settings)
+    assert not factory.requests_only("s", replace(settings, recipe={"implementation": "recipe", "pipeline": {}}))

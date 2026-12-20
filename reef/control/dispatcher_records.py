@@ -125,8 +125,8 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
             # The first training request of a scenario that trains on requests alone binds the deployment's training,
             # and a request that is refused before it queues leaves it unbound.
             claimed = self.registry.claim_training(current)
-            samples = self.storage.sample_store(scenario, current.store)
             try:
+                samples = self.storage.sample_store(scenario, current.store)
                 item = ingest.file_request(current, request_id or uuid.uuid4().hex, payload, samples)
             except BaseException:
                 if claimed:

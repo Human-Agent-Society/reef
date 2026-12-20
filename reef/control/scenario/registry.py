@@ -27,7 +27,7 @@ from typing import Any
 
 from reef.artifact.backend import ArtifactBackend
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
-from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory, trains_requests_only
+from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.control.scenario.registry_settings import ScenarioRegistrySettingsMixin
 from reef.control.scenario.scenario import Scenario
@@ -93,9 +93,10 @@ class InstanceState(Enum):
 
 
 def has_training_work(current: Scenario) -> bool:
-    """Whether ``current`` holds training work: a queued training request, or a trainer that has trained or trains
-    (``Trainer.has_trained``)."""
-    if current.training_requests is not None and current.training_requests.queued():
+    """Whether ``current`` has started to train: the queue holds a training request of it in any state
+    (``ScenarioTrainingRequests.any_filed``), or a trainer has trained or trains (``Trainer.has_trained``). A request
+    that a commit consumed counts too: its job can still be in the data store, before the job loop records it."""
+    if current.training_requests is not None and current.training_requests.any_filed():
         return True
     return any(component_trainer.trainer.has_trained for component_trainer in current.trainers)
 
@@ -261,6 +262,17 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
             self._training_scenarios.append(current.name)
             return True
 
+    def claim_loaded_training(self, current: Scenario) -> None:
+        """Bind the deployment's training to ``current``, which just loaded, when it trains now.
+
+        A scenario that trains on training requests alone binds it at its first request (``claim_training``), so a
+        process can hold any number of scenarios that train none; it binds it at load only when it recovers training
+        work (``has_training_work``), before its workers resume that work. A scenario whose recipe trains by itself
+        binds it at load. ``ReefError`` when another scenario holds it."""
+        settings = self._storage.read_settings(current.name)
+        if not self._scenario_factory.requests_only(current.name, settings) or has_training_work(current):
+            self.claim_training(current)
+
     def release_training(self, scenario: str) -> None:
         """Undo the binding of ``claim_training`` that just bound ``scenario``, such as when its first training
         request is refused before it queues: the scenario never trained. The call is safe from any thread."""
@@ -378,6 +390,12 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         """
         with self.lock_for(scenario):
             recovered = self._scenario_factory.load_or_create(scenario)
+            try:
+                # The same rule as a first load: a refused claim keeps the instance that serves.
+                self.claim_loaded_training(recovered)
+            except BaseException:
+                recovered.close()
+                raise
             with self.procedure_lock(scenario):
                 self.apply_stored_settings(recovered)
                 with self._lock:
@@ -558,18 +576,11 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         finally:
             with self._lock:
                 self.loading.discard(scenario)
-        # A scenario that trains on training requests alone binds the deployment's training at its first request
-        # (``claim_training``), so a process can hold any number of scenarios that train none. One whose recipe
-        # trains by itself binds it now.
-        loaded_recipe = self._scenario_factory.scenario_recipe(scenario, self._storage.read_settings(scenario))
-        # A scenario that trains on requests alone and recovers training work (a queued request, a job, a pending
-        # commit, or a job that ended) binds it now too, before its workers resume that work.
-        if not trains_requests_only(loaded_recipe, self._scenario_factory.live) or has_training_work(current):
-            try:
-                self.claim_training(current)
-            except ReefError:
-                current.close()
-                raise
+        try:
+            self.claim_loaded_training(current)
+        except BaseException:
+            current.close()
+            raise
         with self._lock:
             self._scenarios[scenario] = current
             self.last_used_at[scenario] = time.monotonic()
