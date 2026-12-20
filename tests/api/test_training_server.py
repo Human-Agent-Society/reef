@@ -20,7 +20,10 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef.artifact import Artifact, GitLFSArtifactBackend, InMemoryRepositoryBackend, RepositoryBackendContext
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import RepositoryBackendContext
+from reef.artifact.git_lfs import GitLFSArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.loading import PROJECT_ROOT
 from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping, service_config_from_mapping
 from reef.config.recipe_settings import RecipeSettings
@@ -54,7 +57,7 @@ def test_configured_handler_rejects_a_function() -> None:
     from reef.deploy.server.serving import inference_handler_factory_for
 
     with pytest.raises(ValueError, match="must name a class that inherits InferenceHandler"):
-        inference_handler_factory_for("reef.inference.http:provider_request_headers")
+        inference_handler_factory_for("reef.inference.http:artifact_identity_headers")
     with pytest.raises(ValueError, match=r"must be 'package\.module:ClassName'"):
         inference_handler_factory_for("reef.inference.engines.sglang.chat.SGLangInferenceHandler")
 

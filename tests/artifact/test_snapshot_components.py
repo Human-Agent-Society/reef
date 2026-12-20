@@ -14,18 +14,12 @@ import pytest
 from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime
 from tests.support.serving import wait_for_serving
 
-from reef.artifact import (
-    Artifact,
-    ArtifactNotFoundError,
-    ArtifactPublicationError,
-    DefaultStart,
-    InMemoryRepositoryBackend,
-    Repository,
-)
-from reef.artifact.artifact import ArtifactValidator
-from reef.artifact.backend import StoredFiles
+from reef.artifact.artifact import Artifact, ArtifactNotFoundError, ArtifactPublicationError, ArtifactValidator
+from reef.artifact.backend import DefaultStart, StoredFiles
 from reef.artifact.components import AcceptAnyArtifact, ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.composite import compose_snapshot
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.repository import Repository
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.recipe.base import Recipe

@@ -2,7 +2,7 @@
 
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe, RecipeConfigError
-from reef.control.scenario import Scenario
+from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.activation import ActivationRule, MadeArtifact
@@ -23,8 +23,8 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report, ReportValidationError
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.records import RecordStore
-from reef.train import Jobs
 from reef.train.component import TrainingComponent
+from reef.train.jobs import Jobs
 
 __all__ = [
     "SCENARIO_METADATA_KEY",

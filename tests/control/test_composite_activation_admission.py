@@ -28,7 +28,7 @@ from reef.artifact.files import ArtifactFiles
 from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRevision
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import CompositeRecipe
-from reef.control.scenario import Scenario
+from reef.control.scenario.scenario import Scenario
 from reef.control.training_errors import local_error_source
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.protocol.base import ReefError

@@ -34,8 +34,3 @@ The boundary is directional: core imports nothing above it. In particular
 so storage locators can be shared without pulling in backend implementations. This boundary is checked by
 ``tests/contributing/test_dependency_boundaries.py``.
 """
-
-from reef.core.errors import ScenarioNotFoundError
-from reef.core.snapshot import SnapshotRef
-
-__all__ = ["ScenarioNotFoundError", "SnapshotRef"]

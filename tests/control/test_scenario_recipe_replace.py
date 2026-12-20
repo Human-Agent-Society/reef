@@ -14,7 +14,7 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.errors import RecipeConfigError

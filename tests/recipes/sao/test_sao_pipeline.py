@@ -20,13 +20,15 @@ from tests.support.chat_templates import CharTemplate
 from tests.support.config_helpers import example_sections, load_deployment, recipe_file_of
 from tests.support.conversations import conversation
 from tests.support.polling import became_true
+from tests.support.records import report
 from tests.support.runtime_stubs import STUB_ROOT, StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.samples import data_storage, sample_store
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.stored_checkpoints import store_checkpoints
 
-from reef.artifact import ArtifactBackend, InMemoryRepositoryBackend
+from reef.artifact.backend import ArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import WeightTrainingRecipe
@@ -104,16 +106,6 @@ def _sao_inference(agent_record_id: str, *, artifact_id: str | None = "artifact-
         agent_record_id=agent_record_id,
         artifact_id=artifact_id,
         created_at=record.created_at,
-    )
-
-
-def _sao_report(agent_record_id: str, reference: str, score: float) -> AgentRecord:
-    return AgentRecord.create(
-        scenario="math",
-        request_type=RequestType.REPORT,
-        payload={"score": score, "references": [reference]},
-        agent_record_id=agent_record_id,
-        references=(reference,),
     )
 
 
@@ -288,7 +280,7 @@ def _rollout(dispatcher: Dispatcher, index: int, score: float) -> None:
     """Accept rollout ``i<index>`` as served by the scenario's served artifact, and its report."""
     served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
     dispatcher.records.accept_record(_sao_inference(f"i{index}", artifact_id=served))
-    dispatcher.records.accept_record(_sao_report(f"r{index}", f"i{index}", score))
+    dispatcher.records.accept_record(report(f"r{index}", f"i{index}", score=score))
 
 
 def _wait_for_finished_jobs(dispatcher: Dispatcher, count: int) -> None:
@@ -477,9 +469,9 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     first_session = first_storage.open("math")
     for item in (
         _sao_inference("i1"),
-        _sao_report("r1", "i1", 1.0),
+        report("r1", "i1", score=1.0),
         _sao_inference("i2"),
-        _sao_report("r2", "i2", 0.5),
+        report("r2", "i2", score=0.5),
     ):
         first_session.records.append(item)
     first = _trainer(first_storage, first_session)

@@ -18,6 +18,7 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 from tests.support.recipe_files import SDFT_MOUNT, mounted_recipe
 
+from tests.support.records import teacher_context_report
 from reef.config.training import training_recipe_config
 from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
@@ -72,19 +73,6 @@ def inference_record(
     )
 
 
-def report_record(
-    agent_record_id: str, references: tuple[str, ...], teacher_context: str = "100 degrees Celsius."
-) -> AgentRecord:
-    body = TeacherContextReport(teacher_context=teacher_context).to_dict(references=references)
-    return AgentRecord.create(
-        scenario="science",
-        request_type=RequestType.REPORT,
-        payload=body,
-        agent_record_id=agent_record_id,
-        references=references,
-    )
-
-
 def sdft_pipeline(**config: Any) -> TrainingPipeline:
     context = PipelineContext("science", TeacherContextReport)
     return TrainingPipeline(
@@ -96,7 +84,7 @@ def sdft_pipeline(**config: Any) -> TrainingPipeline:
 
 def one_job_data(processor: TrainingPipeline, inference: AgentRecord, teacher_context: str) -> JobData:
     processor.push(inference)
-    processor.push(report_record("r1", (inference.agent_record_id,), teacher_context))
+    processor.push(teacher_context_report("r1", (inference.agent_record_id,), teacher_context))
     return processor.build_job_data(1)
 
 

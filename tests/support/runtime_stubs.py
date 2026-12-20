@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.artifact import Artifact, DefaultStart
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects

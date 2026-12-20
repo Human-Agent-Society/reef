@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from reef.core.http.wire import SCENARIO_HEADER
-from reef.inference.http import HttpInferenceHandler, provider_request_headers
+from reef.inference.http import HttpInferenceHandler, ProviderRequestHeaders
 from reef.routing.manifest import (
     DEFAULT_RULE,
     MAX_READINESS_TIMEOUT_SECONDS,
@@ -199,7 +199,7 @@ class RoutingAdapter:
                 api_keys[target.target_id] = key
             handlers[target.target_id] = HttpInferenceHandler(
                 target.url,
-                request_headers=provider_request_headers(key) if key is not None else None,
+                request_headers=ProviderRequestHeaders(key) if key is not None else None,
                 timeout_s=timeout_s,
             )
         return cls(

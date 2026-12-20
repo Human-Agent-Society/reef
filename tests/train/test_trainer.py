@@ -27,8 +27,8 @@ from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipeline
 
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
-from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.components import ComponentSpec, ScenarioComponents
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec

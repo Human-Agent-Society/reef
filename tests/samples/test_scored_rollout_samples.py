@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from tests.support.conversations import conversation
 
+from tests.support.records import report
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.protocol.records import AgentRecord, RequestType
@@ -37,21 +38,11 @@ def rollout_inference(agent_record_id: str) -> AgentRecord:
     )
 
 
-def rollout_report(agent_record_id: str, reference: str, score: float) -> AgentRecord:
-    return AgentRecord.create(
-        scenario="math",
-        request_type=RequestType.REPORT,
-        payload={"score": score, "references": [reference]},
-        agent_record_id=agent_record_id,
-        references=(reference,),
-    )
-
-
 @pytest.mark.unit
 def test_processor_emits_one_independently_scheduled_sample_per_rollout() -> None:
     processor = rollout_pipeline(PipelineContext("math"))
     processor.push(rollout_inference("i1"))
-    processor.push(rollout_report("r1", "i1", 0.75))
+    processor.push(report("r1", "i1", score=0.75))
 
     batch = processor.build_job_data(1)
 
@@ -82,7 +73,7 @@ def test_processor_reads_the_producing_artifact_from_the_payload_of_a_record_wit
     )
     processor = rollout_pipeline(PipelineContext("math"))
     processor.push(inference)
-    processor.push(rollout_report("r1", "i1", 0.5))
+    processor.push(report("r1", "i1", score=0.5))
 
     batch = processor.build_job_data(1)
 
@@ -94,7 +85,7 @@ def test_processor_rejects_non_finite_report_scores() -> None:
     processor = rollout_pipeline(PipelineContext("math"))
     processor.push(rollout_inference("i1"))
     with pytest.raises(ReportValidationError, match="finite"):
-        processor.push(rollout_report("r1", "i1", float("nan")))
+        processor.push(report("r1", "i1", score=float("nan")))
     assert not processor.ready(1)
     assert processor.stage.releasable_record_ids().isdisjoint({"i1"})
 
@@ -113,7 +104,7 @@ def test_invalid_eligibility_report_does_not_block_valid_feedback(dead_report_fi
         agent_record_id="dead",
         references=("i1",),
     )
-    retry = rollout_report("retry", "i1", 0.5)
+    retry = report("retry", "i1", score=0.5)
     for item in (dead, retry) if dead_report_first else (retry, dead):
         if item is dead:
             with pytest.raises(ReportValidationError, match="eligible"):

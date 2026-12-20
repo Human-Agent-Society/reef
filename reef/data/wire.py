@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import re
 
-from reef.core.http.data import CLAIM_FIELDS, closed_fields, integer_value, object_value, task_incarnation, text_value
+from reef.core.http.data import CLAIM_FIELDS, closed_fields, integer_value, object_value, task_incarnation
 from reef.core.work.queue import HELD_STATES, WorkItem
 from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.storage.coordination.work_queue import WorkLeaseLostError
@@ -43,9 +43,9 @@ def verify_log_claim(item: WorkItem, claim: object, secret: str) -> tuple[str, i
     try:
         value = object_value(claim, "claim")
         closed_fields(value, set(CLAIM_FIELDS))
-        worker = text_value(value["worker_id"], "claim.worker_id")
+        worker = require_text(value["worker_id"], "claim.worker_id")
         attempt = integer_value(value["attempt"], "claim.attempt", minimum=1)
-        token = text_value(value["token"], "claim.token")
+        token = require_text(value["token"], "claim.token")
         valid = (
             value["incarnation"] == task_incarnation(item)
             and attempt <= item.attempt_count

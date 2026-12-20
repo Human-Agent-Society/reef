@@ -13,15 +13,11 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
 from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
 
-from reef.artifact import (
-    Artifact,
-    ArtifactError,
-    ArtifactPublicationError,
-    DefaultStart,
-    InMemoryRepositoryBackend,
-    Repository,
-)
+from reef.artifact.artifact import Artifact, ArtifactError, ArtifactPublicationError
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec, ScenarioComponents
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.repository import Repository
 from reef.control.api.app import create_app
 from reef.control.api.request_handling import RequestHandling
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
@@ -40,7 +36,7 @@ from reef.protocol.records import RequestType
 from reef.samples import NoSamples
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import TrainingCommit
+from reef.train.types import TrainingCommit
 
 #: The longest wait for a part of a proxied stream. It only ends a test that would hang: the order in which the
 #: upstream writes and the test reads proves when the proxy forwards. On a busy machine one frame can take more

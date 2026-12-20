@@ -17,7 +17,7 @@ from tests.support.harness_jobs import evolution_config
 from tests.support.recipe_files import SFT_MOUNT, WEIGHT_TRAINING_RECIPE
 from tests.support.recipe_sources import tar_gz
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher

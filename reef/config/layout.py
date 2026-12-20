@@ -430,17 +430,6 @@ def name_recipe_classes(config: Mapping[str, Any]) -> dict[str, Any]:
     return named
 
 
-def selected_weight_training(
-    recipe_type: type[Recipe], config: Mapping[str, Any]
-) -> type[WeightTrainingRecipe] | None:
-    """The class a deployment of ``recipe_type`` trains weights with: itself, or a component it names."""
-    reef = config.get("reef", {})
-    if not isinstance(reef, Mapping):
-        return None
-    selected = weight_training_selection(recipe_type, reef)
-    return None if selected is None else selected[0]
-
-
 def _recipe_definition(config: Mapping[str, Any]) -> tuple[type[Recipe] | None, tuple[str, ...]]:
     reference = config_value(config, "reef", "recipe", expand=False)
     if isinstance(reference, str) and (":" in reference or reference == "recipe"):

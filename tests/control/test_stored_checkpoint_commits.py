@@ -20,20 +20,16 @@ from tests.support.component_trainers import (
     two_trainer_recipe,
 )
 
-from reef.artifact import (
-    Artifact,
-    ArtifactBackend,
-    ArtifactNotFoundError,
-    GitLFSRepositoryBackend,
-    InMemoryRepositoryBackend,
-)
-from reef.artifact.artifact import ArtifactValidator
+from reef.artifact.artifact import Artifact, ArtifactNotFoundError, ArtifactValidator
+from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
 from reef.control.recipe import Recipe
-from reef.control.scenario import Scenario
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.scenario.scenario import Scenario
 from reef.train.types import TrainingCommit
 
 MODEL = "model.safetensors"

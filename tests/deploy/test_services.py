@@ -31,8 +31,9 @@ from tests.support.runtime_stubs import (
 from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
 from tests.support.trajectories import policy_trajectory
 
-from reef.artifact import Artifact, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
 from reef.artifact.files import DirectoryFiles
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources, DirectorySource
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings

@@ -48,7 +48,7 @@ from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
 
-from reef.artifact import Artifact, ArtifactNotFoundError
+from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.repository import Repository
 from reef.control.api.app import create_app
@@ -57,9 +57,8 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.recipe import CompositeRecipe, Recipe
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario import Scenario
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
-from reef.control.scenario.scenario import validate_component_trainers
+from reef.control.scenario.scenario import Scenario, validate_component_trainers
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, Trainer

@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from aiohttp import ClientSession, ClientTimeout, web
 
-from reef.artifact import Artifact
+from reef.artifact.artifact import Artifact
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel

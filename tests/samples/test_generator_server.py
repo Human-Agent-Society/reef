@@ -55,24 +55,24 @@ from reef.protocol.samples.generator import (
     TaskRollout,
 )
 from reef.samples.generated_tasks.results import TaskRolloutResult
-from reef.samples.generator import (
-    Designer,
-    DesignerAnswer,
-    DesignerError,
+from reef.samples.generator.client import (
     DuplicateTaskError,
     GeneratorError,
+    HttpGenerator,
+    TaskNameConflictError,
+    WrittenTask,
+)
+from reef.samples.generator.designer import Designer, DesignerAnswer, DesignerError
+from reef.samples.generator.harbor import OracleUnavailableError
+from reef.samples.generator.server import (
     GeneratorRollouts,
     GeneratorServer,
     HarborChecks,
-    HttpGenerator,
-    OracleUnavailableError,
+    HarborProbe,
     ReefGeneratorRollouts,
     TaskChecks,
-    TaskNameConflictError,
-    WrittenTask,
     readiness_probes,
 )
-from reef.samples.generator.server import HarborProbe
 from reef.samples.generator.wire import task_document, task_from_document
 
 pytestmark = pytest.mark.unit

@@ -4,34 +4,18 @@ call in the middle of a run."""
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 from tests.support.harness_jobs import PI_SEED
 
+from tests.support.records import recorded_call
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.trajectory.atif import make_trajectory, source_record_id
 from reef.harness.adapters import get_adapter
-from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.train.harness_backend import Workspace
 from reef.train.harness_backend.methods.reasoning_bank import ReasoningBank
-
-
-def recorded_call(record: str, task: str | None, *, calls_tool: bool = False, scenario: str = "s") -> AgentRecord:
-    """One recorded model call of ``scenario``: it answers the user prompt ``task``, or a request without a user
-    message for None, and it ends with a reply, or with a tool call when ``calls_tool``."""
-    message: dict[str, Any] = {"role": "assistant", "content": "my answer"}
-    if calls_tool:
-        message["tool_calls"] = [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
-    messages = [{"role": "system", "content": "rules"}]
-    if task is not None:
-        messages.append({"role": "user", "content": task})
-    payload = {"messages": messages, "response": {"choices": [{"message": message}]}}
-    return AgentRecord.create(
-        scenario=scenario, request_type=RequestType.INFERENCE, payload=payload, agent_record_id=record, created_at=0.0
-    )
 
 
 def test_each_call_that_ends_a_run_is_one_sample_and_one_job_as_the_method_reads_a_run(tmp_path: Path) -> None:

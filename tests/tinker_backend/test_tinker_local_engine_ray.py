@@ -431,7 +431,7 @@ def refusal_status(inference: AdapterGroupsRuntime, served: ServedArtifact) -> i
 
 @pytest.mark.integration
 def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component(tmp_path, monkeypatch):
-    from reef.artifact import InMemoryRepositoryBackend
+    from reef.artifact.memory import InMemoryRepositoryBackend
 
     pytest.importorskip("ray")  # the component process starts its own Ray session
     # The default start is a base root, which control writes from the backend's facts: the engines serve the base

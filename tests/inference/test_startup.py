@@ -23,9 +23,9 @@ from tests.support.runtime_stubs import (
 )
 from tests.support.serving import Engines
 
-from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact
 from reef.artifact.components import ComponentSpec, TextFileTree
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe

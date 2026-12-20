@@ -7,7 +7,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
 
-from reef.artifact import Artifact, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher

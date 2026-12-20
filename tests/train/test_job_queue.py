@@ -20,10 +20,12 @@ from tests.support.polling import wait_for_value
 from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
-from reef.artifact import Artifact, ArtifactBackend, ArtifactError, GitLFSRepositoryBackend, InMemoryRepositoryBackend
-from reef.artifact.backend import StoredFiles
+from reef.artifact.artifact import Artifact, ArtifactError
+from reef.artifact.backend import ArtifactBackend, StoredFiles
 from reef.artifact.components import ComponentChecks, ScenarioComponents
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import GitLFSContents
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_requests import ScenarioTrainingRequests

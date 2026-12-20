@@ -13,15 +13,10 @@ from tests.support.job_data import job_data_ref
 from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
 from tests.support.tinker_client import SameSampler
 
-from reef.artifact import (
-    BASE_FILE,
-    REFERENCE_FILE,
-    Artifact,
-    BaseRoot,
-    DirectoryFiles,
-    HuggingFaceRevision,
-    read_reference,
-)
+from reef.artifact.artifact import Artifact
+from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.files import DirectoryFiles
+from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, read_reference
 from reef.config.training import training_deployment_for
 from reef.core.errors import DeployConfigError
 from reef.core.evaluation import PolicyModel

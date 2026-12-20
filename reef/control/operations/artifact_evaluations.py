@@ -38,7 +38,7 @@ from typing import cast
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.automatic_evaluations import AutomaticEvaluations, AutomaticEvaluationsHost, NewArtifacts
-from reef.control.operations.evaluation_admission import EvaluationAdmission, EvaluationAdmissionHost
+from reef.control.operations.evaluation_admission import EvaluationAdmission
 from reef.control.operations.evaluation_progress import (
     CANCELLED_ERROR,
     DECIDED_ERROR,
@@ -101,17 +101,14 @@ class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
     """
 
 
-class ArtifactEvaluations(EvaluationAdmissionHost, AutomaticEvaluationsHost):
+class ArtifactEvaluations(AutomaticEvaluationsHost):
     """Accepts and queues the artifact evaluations of a service's scenarios, and changes them.
 
     Values: ``dispatcher`` holds the scenarios. ``queue`` is the dispatcher's work queue, which carries the rollouts
-    to the evaluation service's workers. ``sources`` reads the harness tree of an artifact item. ``new_artifacts``
-    reports the new artifacts that Reef evaluates with each scenario's settings, or is None for no automatic evaluation.
-    ``task_sandbox_provider`` is the deployment's ``sandbox.tasks.provider``: the sandbox of each evaluation whose
-    settings name none.
-    ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
-    on e2b runs a trial only from its task's prepared templates (``EvaluationRollout.requires_prepared_templates``).
-    If ``pin_task_files`` is true, Reef stores the task files digests when it accepts an evaluation.
+    to the evaluation service's workers. ``new_artifacts`` reports the new artifacts that Reef evaluates with each
+    scenario's settings, or is None for no automatic evaluation.
+    ``admission`` checks and queues each new evaluation. It holds the deployment's settings for them:
+    ``task_sandbox_provider``, ``sources``, ``requires_prepared_templates`` and ``pin_task_files``.
     ``results`` ends each evaluation as its rollouts end. ``reader`` is the thread that reads ``new_artifacts`` while
     the object is open, else None.
 
@@ -138,15 +135,18 @@ class ArtifactEvaluations(EvaluationAdmissionHost, AutomaticEvaluationsHost):
         if not isinstance(pin_task_files, bool):
             raise TypeError("pin_task_files is a bool")
         self.dispatcher = dispatcher
-        self.task_sandbox_provider = task_sandbox_provider
-        self.sources = ArtifactSources.from_setting(()) if sources is None else sources
         self.new_artifacts = new_artifacts
-        self.requires_prepared_templates = requires_prepared_templates
-        self.pin_task_files = pin_task_files
         self.queue = dispatcher.queue
         self.results = EvaluationResults(dispatcher)
         self.reader: threading.Thread | None = None
-        self.admission = EvaluationAdmission(self)
+        self.admission = EvaluationAdmission(
+            dispatcher,
+            self.results,
+            task_sandbox_provider=task_sandbox_provider,
+            sources=ArtifactSources.from_setting(()) if sources is None else sources,
+            requires_prepared_templates=requires_prepared_templates,
+            pin_task_files=pin_task_files,
+        )
         self.automatic = AutomaticEvaluations(self, self.admission)
 
     def open(self) -> None:

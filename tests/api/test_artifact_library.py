@@ -15,8 +15,8 @@ from tests.support.polling import wait_until
 from tests.support.runtime_stubs import live_objects
 from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
 
-from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.files import directory_checksum
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher

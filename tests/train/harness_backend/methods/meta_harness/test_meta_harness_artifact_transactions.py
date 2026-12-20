@@ -8,8 +8,9 @@ from tests.support.harness_jobs import rebuilt_recipe
 from tests.support.harness_methods import IMPROVED, SEED, QueueChat, meta_harness_recipe, proposal_reply
 from tests.support.harness_service import checkpoint_result, report_once
 
-from reef.artifact import GitLFSRepositoryBackend, InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore

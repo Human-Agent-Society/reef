@@ -10,8 +10,10 @@ from reef.control.recipe import RecipeConfigError, WeightTrainingRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel
-from reef.evaluation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.evaluation.activation import (
+    AlwaysActivate,
+    EvaluatedActivation,
+    NeverActivate,
     activation_reference,
     activation_setting,
     build_activation_rule,

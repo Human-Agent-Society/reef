@@ -301,9 +301,9 @@ def _build_slime_parser() -> argparse.ArgumentParser:
 def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     """The Slime arguments the Reef server builds, the recipe reference, and the name or reference of its loss
     family (``loss_family_reference``)."""
-    from reef.config.layout import selected_weight_training
     from reef.config.parsing import recipe_settings_from_mapping, service_config_from_mapping
     from reef.control.recipe.base import job_algorithm_options
+    from reef.control.recipe.loading import weight_training_selection
     from reef.control.recipe.registry import recipe_class_for
     from reef.execution.executor.arguments import native_arguments
     from reef.train.slime_backend.arguments import slime_arguments
@@ -313,8 +313,9 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
 
     recipe = config["reef"]["recipe"]
     recipe_type = recipe_class_for(recipe)
-    weight_type = None if recipe_type is None else selected_weight_training(recipe_type, config)
-    assert weight_type is not None, f"reef.recipe {recipe!r} must train weights"
+    selected = None if recipe_type is None else weight_training_selection(recipe_type, config["reef"])
+    assert selected is not None, f"reef.recipe {recipe!r} must train weights"
+    weight_type = selected[0]
     settings = service_config_from_mapping(config)
     runtime = SlimeDeployment().component_config(asdict(settings))
     # The example's jobs name the recipe's default objective, with the deployment's job_parameters over it.

@@ -43,28 +43,6 @@ def test_node_address_honors_deployment_override(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.unit
-def test_rollout_ray_environment_preserves_host_and_local_proxy_bypass() -> None:
-    values = worker_hooks.reef_rollout_env_vars(
-        {
-            "SLIME_HOST_IP": "[2001:db8::1]",
-            "NO_PROXY": "metadata.internal,localhost",
-            "no_proxy": "metadata.internal",
-        }
-    )
-
-    assert values["SLIME_HOST_IP"] == "[2001:db8::1]"
-    assert values["NO_PROXY"].split(",") == [
-        "metadata.internal",
-        "localhost",
-        "127.0.0.1",
-        "::1",
-        "2001:db8::1",
-    ]
-    assert values["no_proxy"] == values["NO_PROXY"]
-    assert worker_hooks.reef_rollout_env_vars({}) == {}
-
-
-@pytest.mark.unit
 def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[object] = []
 

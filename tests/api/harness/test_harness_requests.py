@@ -26,8 +26,8 @@ from tests.support.trainers import recipe_trainer
 
 from reef.control.api.app import create_app
 from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.scenario import Scenario
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.scenario.scenario import Scenario
 from reef.core.plugins import PluginReference
 from reef.core.requirements import merge_requires, required_by
 from reef.core.training_request import TrainingRequest

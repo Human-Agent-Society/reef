@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from harness import benchmark
-from reef.artifact import GitLFSRepositoryBackend
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.config.loading import load_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.config import recipe_config_from_file_layout

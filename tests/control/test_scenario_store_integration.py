@@ -10,7 +10,7 @@ from typing import Any, Self
 
 import pytest
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.stages import PipelineSpec

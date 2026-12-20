@@ -61,13 +61,13 @@ from reef.control.trainers.job_loop import JobLoopState
 from reef.core.http.wire import SCENARIO_HEADER
 from reef.evaluation.harness import History, evaluation_selection
 from reef.execution.executor.config import role_executor_settings
-from reef.harness import run_task
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.run import run_task
 from reef.harness.sync import HARNESS_COMPONENT
 from reef.harness.tree import HarnessTree, TreePatch, render_tree
-from reef.inference.http import HttpInferenceHandler, InferenceProxyRuntime, provider_request_headers
+from reef.inference.http import HttpInferenceHandler, InferenceProxyRuntime, ProviderRequestHeaders
 from reef.protocol.records import RequestType
 from reef.storage.scenario.records import RecordStore
 from reef.storage.sql.coordination.store import memory_coordination
@@ -265,7 +265,7 @@ class RunService:
             inference_handler=inference_handler
             or HttpInferenceHandler(
                 upstream_url,
-                request_headers=provider_request_headers(upstream_key),
+                request_headers=ProviderRequestHeaders(upstream_key),
                 timeout_s=RUN_TIMEOUT_S,
             ),
         )

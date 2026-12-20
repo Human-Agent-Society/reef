@@ -14,17 +14,12 @@ from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.artifact import (
-    ArtifactNotFoundError,
-    ArtifactPublicationError,
-    GitLFSArtifactBackend,
-    GitLFSRepositoryBackend,
-    InMemoryRepositoryBackend,
-)
+from reef.artifact.artifact import ArtifactNotFoundError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ScenarioComponents
-from reef.artifact.memory import InMemoryContents
+from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
+from reef.artifact.memory import InMemoryContents, InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe
@@ -34,8 +29,7 @@ from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
-from reef.core import ScenarioNotFoundError
-from reef.core.errors import ScenarioDeletedError
+from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.reports import ScoredRolloutReport
 from reef.core.work.queue import NewWork
 from reef.core.work.samples import SAMPLES_QUEUE
