@@ -49,6 +49,7 @@ from reef.control.scenario.live_objects import (
     LiveObjects,
     check_recipe_components,
     check_recipe_objects,
+    close_runtimes,
     scenario_components,
 )
 from reef.control.trainers.job_loop import JobLoopState
@@ -136,6 +137,64 @@ def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> 
         service_names({"control", "router"})
     with pytest.raises(ValueError, match="one or more"):
         service_names(frozenset())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failing_step", ["data_credentials"])
+def test_a_refused_service_connection_closes_the_coordination_store_and_the_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_step: str
+) -> None:
+    class ClosingRuntime(StubInferenceRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shut_down = False
+
+        def shutdown(self) -> None:
+            self.shut_down = True
+            super().shutdown()
+
+    coordination = memory_coordination()
+    closed: list[str] = []
+    close_coordination = coordination.close
+
+    def record_close() -> None:
+        closed.append("coordination")
+        close_coordination()
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise ValueError("the setting is refused")
+
+    deployment_runtime = ClosingRuntime()
+    monkeypatch.setattr(coordination, "close", record_close)
+    monkeypatch.setattr(assembly, "open_service_coordination", lambda settings: coordination)
+    monkeypatch.setattr(
+        assembly, "deployment_objects", lambda settings, env, *, runs_training: LiveObjects(runtime=deployment_runtime)
+    )
+    monkeypatch.setattr(assembly, failing_step, refuse)
+
+    with pytest.raises(ValueError, match="the setting is refused"):
+        assembly.build_dispatcher(replace(settings(tmp_path), data_url="http://data"), environ={})
+    assert closed == ["coordination"]
+    assert deployment_runtime.shut_down
+
+
+def test_a_failed_admission_close_still_shuts_the_runtime_down() -> None:
+    class FailingAdmission(StubInferenceRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shut_down = False
+
+        def close_admission(self) -> None:
+            raise RuntimeError("admission close failed")
+
+        def shutdown(self) -> None:
+            self.shut_down = True
+            super().shutdown()
+
+    runtime = FailingAdmission()
+    errors = close_runtimes((), runtime)
+    assert [str(error) for error in errors] == ["admission close failed"]
+    assert runtime.shut_down
 
 
 def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(

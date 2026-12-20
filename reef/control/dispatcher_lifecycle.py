@@ -251,9 +251,13 @@ class DispatcherLifecycleMixin(_DispatcherLifecycleBase):
                 self.unload_if_idle(name)
 
     def preload_scenarios(self, scenarios: tuple[str, ...]) -> None:
-        # Preload failures go to their own training-status field. A scenario
-        # that does not load at start is a different failure from a training
-        # step that does not commit.
+        """Load each of ``scenarios`` and wake its workers, on the preload thread of a control process.
+
+        A scenario that finds no free load slot loads on its first request. Any other failure is logged and
+        stored as the scenario's preload error (``ScenarioRegistry.record_preload_error``). The training status
+        shows it in its own field, because a scenario that does not load at start is a different failure from a
+        training step that does not commit.
+        """
         for scenario in scenarios:
             try:
                 current = self.get_or_create_scenario(scenario)

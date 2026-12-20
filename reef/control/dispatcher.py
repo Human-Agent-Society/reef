@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -63,27 +63,38 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class BackgroundThreads:
-    """The dispatcher's own threads besides the local workers."""
+    """The dispatcher's own threads besides the local workers.
+
+    Values: each field is None until :meth:`Dispatcher.start` starts that thread, and then the started daemon
+    thread. ``preload_thread`` runs only in a control process, ``metrics_thread`` only when the experiment tracker
+    records operational metrics, and ``idle_unload_thread`` only with ``scenario_idle_unload_seconds``. Purpose:
+    ``Dispatcher.start`` fills it and ``Dispatcher.close_resources`` joins the threads that started.
+    """
 
     preload_thread: Thread | None = None
     metrics_thread: Thread | None = None
     idle_unload_thread: Thread | None = None
 
 
-class _ScenarioProcedureGuard(ProcedureCommitGuard):
-    """Serializes one scenario instance's procedure commits with registry replacement."""
+class ScenarioProcedureGuard(ProcedureCommitGuard):
+    """Serializes the procedure commits of one scenario instance with the registry's replacement of it.
+
+    Values: ``lock`` is the registry's procedure lock of the scenario's name; ``is_current`` is true while the
+    registry holds ``scenario`` as the current instance of its name. Purpose: ``Dispatcher.bind_procedures`` gives
+    one to each trainer's ``ProcedureTransitions``.
+    """
 
     def __init__(self, registry: ScenarioRegistry, scenario: Scenario) -> None:
-        self._lock = registry.procedure_lock(scenario.name)
-        self._registry = registry
-        self._scenario = scenario
+        self.procedure_lock = registry.procedure_lock(scenario.name)
+        self.registry = registry
+        self.scenario = scenario
 
     @property
     def lock(self) -> Lock:
-        return self._lock
+        return self.procedure_lock
 
     def is_current(self) -> bool:
-        return self._registry.instance_state(self._scenario) is InstanceState.CURRENT
+        return self.registry.instance_state(self.scenario) is InstanceState.CURRENT
 
 
 class Dispatcher(
@@ -112,6 +123,18 @@ class Dispatcher(
     It unloads an idle scenario (see :meth:`scenario_is_idle`) after
     ``scenario_idle_unload_seconds``. It also unloads one when scenario
     admission needs a load slot.
+
+    The dispatcher holds these parts. ``__init__`` builds them in this order:
+
+    - The process and its shared stores: ``services``, ``coordination``, ``queue``, ``workers``.
+    - Storage: ``storage``, ``record_storage``, ``record_access``, ``data_store``, ``job_directory_store``.
+    - Training: ``job_components`` and their training workers, ``live`` (the trainers' view of the live objects),
+      ``experiment_tracker``.
+    - Scenarios: ``registry``, ``commit_follower``, ``access``, ``candidates``, ``errors``, ``local_workers``.
+    - Control's workers: ``publisher``, ``command_worker``, ``sweeper``, and the samples service's
+      ``sample_workers``. Each is None in a process that does not run its service.
+    - Reads: ``serving``, ``training_status``, ``operational_metrics``.
+    - Lifecycle: ``lease_lost``, ``background_threads``, ``started``, ``closed``, ``close_done``.
     """
 
     # The longest time between two checks for scenarios that are idle for long enough to unload.
@@ -141,90 +164,95 @@ class Dispatcher(
         recipes: RecipeLoader | None = None,
         start: bool = True,
     ) -> None:
-        """``recipes`` gives each scenario its recipe: the recipe that it mounts (``ScenarioRegistry.set_recipe``),
-        or the recipe of a scenario that mounts none (``RecipeLoader.unmounted``); None loads no mounted recipe, so
-        each scenario runs the record-only ``Recipe``.
+        """Build the parts of the dispatcher in the order that the class docstring lists them.
 
-        ``live``: the runtime, the job components, the data store and the served endpoint that this process built
-        (``LiveObjects``); None is a process with none of them, which fits a recipe that only reads records. The
-        dispatcher owns them.
-
-        ``hold_local_cycles``: run no local cycle until :meth:`open_local_cycles`.
-        Use it when the recipe calls this same service. The service does not
-        answer while the dispatcher starts.
-
-        ``scenario_idle_unload_seconds``: unload a scenario that is idle for
-        this time. With ``None``, every scenario stays loaded.
-
-        ``scenario_admission``: decides whether a scenario is created or
-        loaded. The default admits all scenarios.
-
-        ``record_storage``: the scenario storage that the work outside a loaded scenario uses, such as the inference
-        path that appends records and the data service that copies them. It is ``scenario_storage`` without what a
-        scenario's session does when it opens (the data sync); None means ``scenario_storage``.
-
-        ``record_access``: when supplied, persists accepted records and serves their audit reads. Scenario
-        creation and consumer wakeup remain in this dispatcher. None uses each loaded scenario's record store.
-
-        ``control_lease``: the control lease of this instance, when it runs control. A standby waits for it before
-        it builds the dispatcher (``wait_for_control_lease``); None takes the lease now, and raises ``ReefError``
-        when another instance holds it. When another instance takes the lease, the local cycles stop and
-        ``lease_lost`` is set: the process that owns the dispatcher ends, so that its supervisor starts it again as a
-        standby.
-
-        ``coordination`` and ``workers``: the coordination store and the background workers of the services
-        that this process runs. A process that runs every service and keeps no state across restarts, such as an
-        embedded dispatcher, gives it ``reef.storage.sql.coordination.store.memory_coordination()``.
-
-        The data store keeps the data directory of each training job (``reef.storage.data.job_data``): control writes
-        it, and the training service opens it. Without a data store, ``memory_data_store`` keeps them.
-        When ``start`` is true, the constructor calls :meth:`start` to start the workers; with ``start=False``, the
-        constructor still acquires the control lease (when ``control_lease`` is None and ``control`` runs), but
-        starts no background threads or service workers (including ``ServedModelsPublisher``) until the caller calls
-        :meth:`start`. Call :meth:`start` promptly or close the dispatcher so an acquired lease does not expire.
-        ``close`` stops the workers first and closes the store last. Control deletes
-        the work items that ended more than ``work_retention_seconds`` ago, and cleans up the deleted scenarios
-        (``EndedWorkSweeper``).
-
-        Each training backend whose facts ``live`` holds gets its jobs through the jobs queue: the dispatcher gives
-        the trainers a ``JobQueueComponent`` of the facts. ``live`` holds a backend's component only in a process
-        that runs ``training``; the dispatcher then runs a ``TrainingJobWorker`` and a ``TrainingCheckWorker`` on
-        it, and nothing else reads the component. ``self.live`` is the value that the trainers see: the jobs
-        queue's views, and the store of the job data directories. A process that runs every service takes the same
-        path as control of a split deployment.
-
-        ``components``: the services that this process runs (``SERVICE_NAMES``). With ``control``, the
-        constructor first waits for the control lease, while another control instance holds it; then the
-        dispatcher queues serving requests, watches the shared store, and runs the trainers' local workers, which
-        add the training jobs. With ``samples``, it runs the samples worker; without ``control``, that worker loads
-        each scenario on demand and leaves the jobs to control.
-
-        ``live.data_store``: the deployment's data store (RFC #1028). Each scenario's records are record items in it
-        (``ItemRecordStore``). Control runs the ``data_sync`` items that the data service adds after its writes
-        (``DataSyncWorker``). The dispatcher closes it before the scenario storage,
-        which owns the task file store that the data store shares.
+        Args:
+            backend_factory: opens the artifact store of each scenario.
+            live: the runtime, the job components, the data store and the served endpoint that this process built
+                (``LiveObjects``). The dispatcher owns them. None is a process with none of them, which fits a
+                recipe that only reads records. Each training backend whose facts ``live`` holds gets its jobs
+                through the jobs queue: the trainers see a ``JobQueueComponent`` of the facts (``self.live``).
+                ``live`` holds a backend's component only in a process that runs ``training``. The dispatcher then
+                runs a ``TrainingJobWorker`` and a ``TrainingCheckWorker`` on it, and nothing else reads the
+                component. A process that runs every service takes the same path as control of a split
+                deployment.
+            local_artifact_dir: the directory where this process stages artifact files; None uses a temporary
+                directory.
+            allow_implicit_creation: create a scenario that does not exist on its first record
+                (``get_or_create_scenario``).
+            experiment_tracker: receives the experiment events; None records none. In a process with job
+                components, control's tracker also writes each training job's run into the job's item, for the job
+                listing (``JobExperimentRecorder``).
+            scenario_storage: the records, commits and settings of the scenarios. The dispatcher closes it after the
+                data store.
+            record_storage: the scenario storage that the work outside a loaded scenario uses, such as the
+                inference path that appends records and the data service that copies them. It is
+                ``scenario_storage`` without what a scenario's session does when it opens (the data sync). None
+                means ``scenario_storage``.
+            record_access: when supplied, persists accepted records and serves their audit reads. Scenario creation
+                and consumer wakeup remain in this dispatcher. None uses each loaded scenario's record store.
+            hold_local_cycles: run no local cycle until :meth:`open_local_cycles`. Use it when the recipe calls this
+                same service. The service does not answer while the dispatcher starts.
+            scenario_idle_unload_seconds: unload a scenario that is idle for this time. With None, every scenario
+                stays loaded. Raise ``ValueError`` for a value that is not positive.
+            scenario_admission: decides whether a scenario is created or loaded. The default admits all scenarios.
+            coordination: the deployment's coordination store: ``served_models``, the work queues and the control
+                lease. A process that runs every service and keeps no state across restarts, such as an embedded
+                dispatcher, gives it ``reef.storage.sql.coordination.store.memory_coordination()``.
+            control_lease: the control lease of this instance, when it runs control. A standby waits for it before
+                it builds the dispatcher (``wait_for_control_lease``). None takes the lease now, and raises
+                ``ReefError`` when another instance holds it. When another instance takes the lease, the local
+                cycles stop and ``lease_lost`` is set: the process that owns the dispatcher ends, so that its
+                supervisor starts it again as a standby.
+            workers: the background workers of the services that this process runs; None starts with none. The
+                dispatcher adds its own workers to them and stops them first.
+            components: the services that this process runs (``SERVICE_NAMES``). With ``control``, the dispatcher
+                queues serving requests, watches the shared store, and runs the trainers' local workers, which add
+                the training jobs. With ``samples``, it runs the samples worker; without ``control``, that worker
+                loads each scenario on demand and leaves the jobs to control.
+            work_retention_seconds: control deletes the work items that ended more than this time ago, and cleans up
+                the deleted scenarios (``EndedWorkSweeper``).
+            training_max_jobs: the training jobs that each ``TrainingJobWorker`` of this process runs at once.
+            training_manager: decides the jobs of the trainers in ``auto`` mode. With one, a trainer starts no job
+                by Reef's own rule.
+            recipes: gives each scenario its recipe: the recipe that it mounts (``ScenarioRegistry.set_recipe``), or
+                the recipe of a scenario that mounts none (``RecipeLoader.unmounted``). None loads no mounted
+                recipe, so each scenario runs the record-only ``Recipe``.
+            start: call :meth:`start` at the end. With False, the constructor still takes the control lease (when
+                ``control_lease`` is None and ``control`` runs), but starts no background threads or service
+                workers (including ``ServedModelsPublisher``) until the caller calls :meth:`start`. Call
+                :meth:`start` promptly or close the dispatcher, so that a taken lease does not expire.
         """
         if scenario_idle_unload_seconds is not None and scenario_idle_unload_seconds <= 0:
             raise ValueError("scenario_idle_unload_seconds must be positive")
-        #: The deployment's coordination store: ``served_models``, the work queues and the control lease.
-        self.coordination = coordination
-        self.record_access = record_access
-        #: The background workers of the services that this process runs; the dispatcher stops them first.
-        self.workers = workers if workers is not None else ServiceWorkers()
-        #: The sample workers of this process's samples service, when its recipes run out of control's process.
-        self.sample_workers: HostedSampleWorkers | None = None
+
+        # The process and its shared stores.
         #: The services that this process runs. Control runs the trainers' local workers, ``served_models`` and
         #: the store watcher.
         self.services = ServiceSet.of(components)
+        #: The deployment's coordination store: ``served_models``, the work queues and the control lease.
+        self.coordination = coordination
         #: The work queue of the samples, jobs and evaluations queues.
         self.queue = coordination.work_queue
+        #: The background workers of the services that this process runs; the dispatcher stops them first.
+        self.workers = workers if workers is not None else ServiceWorkers()
         self.work_retention_seconds = work_retention_seconds
-        # Every job component's jobs go through the jobs queue: the weight trainer's and a harness's alike. The
-        # training service runs one worker for each of them.
-        #: The store of the job data directories of the training jobs.
+        #: Opens the artifact store of a scenario.
+        self.backend_factory = backend_factory
+
+        # Storage.
         live = LiveObjects() if live is None else live
-        data_store = live.data_store
-        self.job_directory_store: DataStore = memory_data_store() if data_store is None else data_store
+        self.storage = scenario_storage
+        self.record_storage = scenario_storage if record_storage is None else record_storage
+        self.record_access = record_access
+        self.data_store = live.data_store
+        #: Keeps record retention from racing scenario file moves (``prune_record_archives``).
+        self.record_retention_lock = Lock()
+        #: The store of the job data directories of the training jobs: the data store, or one in memory.
+        self.job_directory_store: DataStore = memory_data_store() if self.data_store is None else self.data_store
+
+        # Training. Every job component's jobs go through the jobs queue: the weight trainer's and a harness's
+        # alike. The training service runs one worker for each of them.
         #: The components that the process built. Its training workers run their jobs and close them; a process
         #: that runs no training service should hold none, and the dispatcher closes those that it holds.
         self.job_components = live.job_components()
@@ -251,17 +279,12 @@ class Dispatcher(
             harness=None if live.harness_facts is None else JobQueueComponent(live.harness_facts, self.queue),
             data_store=self.job_directory_store,
         )
-        self.storage = scenario_storage
-        self.record_storage = scenario_storage if record_storage is None else record_storage
-        self.data_store = data_store
-        self.record_retention_lock = Lock()
         tracker = experiment_tracker if experiment_tracker is not None else NullExperimentTracker()
         if self.live.job_components() and not isinstance(tracker, NullExperimentTracker):
-            # Control's tracker also writes each training job's run into the job's item, for the job listing.
             tracker = JobExperimentRecorder(tracker, self.queue)
         self.experiment_tracker = tracker
-        #: Opens the artifact store of a scenario.
-        self.backend_factory = backend_factory
+
+        # Scenarios.
         self.registry = ScenarioRegistry(
             backend_factory,
             live=self.live,
@@ -280,20 +303,24 @@ class Dispatcher(
         #: Holds each loaded scenario under its lock at its newest commit (``locked_scenario``).
         self.access = ScenarioAccess(self.registry, self.commit_follower, runs_control=self.services.runs_control)
         #: The evaluation service's reads of the scenarios, and the evaluation data of their rollouts.
-        self.candidates = ScenarioCandidates(self.access, scenario_storage, data_store)
+        self.candidates = ScenarioCandidates(self.access, scenario_storage, self.data_store)
         self.errors = TrainingErrors()
-        self.background_threads = BackgroundThreads()
         # With a training manager, a trainer in ``auto`` mode starts no job by Reef's own rule.
         self.local_workers = LocalTrainingWorkers(
             self.registry, self.errors, held=hold_local_cycles, automatic_jobs=training_manager is None
         )
+
+        # Control's workers. They are None before the build: the publisher takes the control lease while it is
+        # built, and a lease loss calls ``control_lease_lost``, which reads ``lease_lost`` and ``command_worker``.
+        #: Set when another control instance took the lease (``control_lease_lost``).
+        self.lease_lost = Event()
         #: The writer of serving requests, when this process runs control.
         self.publisher: ServedModelsPublisher | None = None
         self.command_worker: RecipeCommandWorker | None = None
         #: The sweep of ended work and deleted scenarios, when this process runs control.
         self.sweeper: EndedWorkSweeper | None = None
-        #: Set when another control instance took the lease (``control_lease_lost``).
-        self.lease_lost = Event()
+        #: The sample workers of this process's samples service, when its recipes run out of control's process.
+        self.sample_workers: HostedSampleWorkers | None = None
         self.publisher = assemble_control_publisher(
             self.workers,
             services=self.services,
@@ -320,7 +347,7 @@ class Dispatcher(
             publisher=self.publisher,
             work_retention_seconds=work_retention_seconds,
             training_manager=training_manager,
-            data_store=data_store,
+            data_store=self.data_store,
             recipes=recipes,
             command_target=self,
             store_changes=self,
@@ -330,14 +357,19 @@ class Dispatcher(
         self.command_worker = assembled.command_worker
         self.sweeper = assembled.sweeper
         self.sample_workers = assembled.sample_workers
-        # Close the window where lease loss fires after command_worker is built but before self.command_worker is set.
+        # The lease can be lost after the command worker is built and before ``self.command_worker`` is set.
         if self.lease_lost.is_set() and self.command_worker is not None:
             self.command_worker.begin_stop()
+
+        # Reads.
         #: What each scenario serves, and the changes to it.
         self.serving = ScenarioServing(self.registry, coordination, self.publisher, self)
         self.training_status = TrainingStatus(self.live, self.registry, self.errors)
         self.operational_metrics = OperationalMetrics(self.registry, self.errors, self.local_workers.closed)
+
+        # Lifecycle (see ``start``).
         self.scenario_idle_unload_seconds = scenario_idle_unload_seconds
+        self.background_threads = BackgroundThreads()
         self.lifecycle_lock = Lock()
         self.started = False
         self.closed = False
@@ -346,7 +378,7 @@ class Dispatcher(
             self.start()
 
     def start(self) -> Self:
-        """Start background threads and service workers.
+        """Start background threads and service workers (``start_threads_and_workers``).
 
         Lifecycle states of ``(started, closed)``:
         - ``(False, False)``: created and not started; ``start()`` transitions to ``(True, False)``, or to
@@ -360,40 +392,7 @@ class Dispatcher(
             if self.started:
                 return self
             try:
-                if self.services.runs_control:
-                    # Start lease renewal before registration discovery so slow Git lookups cannot expire it.
-                    if self.publisher is not None:
-                        self.publisher.start()
-                    registrations = self.backend_factory.list_registrations()
-                    preload = Thread(
-                        target=self.preload_scenarios,
-                        args=(registrations,),
-                        name="reef-preload",
-                        daemon=True,
-                    )
-                    preload.start()
-                    self.background_threads.preload_thread = preload
-                if self.experiment_tracker.operational_metrics_enabled:
-                    metrics = Thread(
-                        target=self.operational_metrics.run,
-                        name="reef-operational-metrics",
-                        daemon=True,
-                    )
-                    metrics.start()
-                    self.background_threads.metrics_thread = metrics
-                if self.scenario_idle_unload_seconds is not None:
-                    idle_unload = Thread(
-                        target=self.run_idle_unload,
-                        args=(self.scenario_idle_unload_seconds,),
-                        name="reef-idle-unload",
-                        daemon=True,
-                    )
-                    idle_unload.start()
-                    self.background_threads.idle_unload_thread = idle_unload
-                self.workers.start()
-                # QueueWorker.start() clears stopped; stop the command worker again if lease loss ran before start().
-                if self.lease_lost.is_set() and self.command_worker is not None:
-                    self.command_worker.begin_stop()
+                self.start_threads_and_workers()
             except BaseException as exc:
                 self.closed = True
                 start_error: BaseException | None = exc
@@ -407,6 +406,34 @@ class Dispatcher(
                 logger.exception("dispatcher cleanup failed after start() error")
             raise start_error
         return self
+
+    def start_threads_and_workers(self) -> None:
+        """Start, in this order: control's lease renewal and preload thread, the metrics thread, the idle-unload
+        thread, and the service workers. Each thread starts only when the process needs it (``BackgroundThreads``).
+
+        ``start`` calls it once, under ``lifecycle_lock``. It raises what a start raises, such as an error of the
+        artifact store's registration list; what started before stays for ``close_resources``.
+        """
+        if self.services.runs_control:
+            # Start lease renewal before registration discovery so slow Git lookups cannot expire it.
+            if self.publisher is not None:
+                self.publisher.start()
+            registrations = self.backend_factory.list_registrations()
+            self.background_threads.preload_thread = start_daemon_thread(
+                "reef-preload", self.preload_scenarios, registrations
+            )
+        if self.experiment_tracker.operational_metrics_enabled:
+            self.background_threads.metrics_thread = start_daemon_thread(
+                "reef-operational-metrics", self.operational_metrics.run
+            )
+        if self.scenario_idle_unload_seconds is not None:
+            self.background_threads.idle_unload_thread = start_daemon_thread(
+                "reef-idle-unload", self.run_idle_unload, self.scenario_idle_unload_seconds
+            )
+        self.workers.start()
+        # QueueWorker.start() clears stopped; stop the command worker again if lease loss ran before start().
+        if self.lease_lost.is_set() and self.command_worker is not None:
+            self.command_worker.begin_stop()
 
     def __enter__(self) -> Self:
         return self
@@ -499,7 +526,7 @@ class Dispatcher(
                 publisher.instance_id,
                 publisher.lease_number,
                 scenario.recipe_sha256,
-                guard=_ScenarioProcedureGuard(self.registry, scenario),
+                guard=ScenarioProcedureGuard(self.registry, scenario),
             )
 
     def check_command_owner(self) -> None:
@@ -632,8 +659,6 @@ class Dispatcher(
             if component_trainer.trainer.trains:
                 request_selection(self.queue, current.name, component_trainer.component, trigger=trigger)
 
-    # -- Preload ---------------------------------------------------------
-
     # -- Background workers ---------------------------------------------
 
     def build_training_status(self) -> Mapping[str, Any]:
@@ -672,7 +697,32 @@ class Dispatcher(
         self.close_resources()
 
     def close_resources(self) -> None:
-        """Stop background threads and workers and close owned stores; called once per dispatcher."""
+        """Stop the threads and workers and close what the dispatcher owns; ``close`` or a failed ``start`` calls
+        it once. A second call returns at once.
+
+        The steps run in this order:
+
+        1. Stop the command worker and the local cycles, stop following commits, and join the preload, idle-unload
+           and local worker threads.
+        2. Stop the service workers and the hosted sample workers. They stop after the local cycles, so that the
+           publisher releases the control lease only when no cycle of this instance can commit any more.
+        3. Join the metrics thread and record the last metrics.
+        4. Close the replaced and the loaded scenarios.
+        5. Close the store of the job data directories, the scenario storage, the runtimes, the experiment reports
+           and tracker, and the coordination store.
+
+        An error of step 1 is raised at once. Each error of steps 2 to 5 is kept, the remaining steps run, and then
+        the first error is raised. An error of the experiment tracker is only logged. ``close_done`` is set at the
+        end, also after an error.
+        """
+        errors: list[BaseException] = []
+
+        def _keep_error(step: Callable[[], object]) -> None:
+            try:
+                step()
+            except BaseException as exc:
+                errors.append(exc)
+
         try:
             if self.local_workers.closed.is_set():
                 return
@@ -680,55 +730,24 @@ class Dispatcher(
                 self.command_worker.begin_stop()
             local_workers = self.local_workers.begin_close()
             self.commit_follower.close()
-            if (
-                self.background_threads.preload_thread is not None
-                and self.background_threads.preload_thread.ident is not None
-            ):
-                self.background_threads.preload_thread.join()
-            if (
-                self.background_threads.idle_unload_thread is not None
-                and self.background_threads.idle_unload_thread.ident is not None
-            ):
-                self.background_threads.idle_unload_thread.join()
+            join_started(self.background_threads.preload_thread)
+            join_started(self.background_threads.idle_unload_thread)
             for worker in local_workers:
-                if worker.thread.ident is not None:
-                    worker.thread.join()
-            errors: list[BaseException] = []
-            # The service workers stop after the local cycles, so that the publisher releases the control lease only
-            # when no cycle of this instance can commit any more.
-            try:
-                self.workers.stop()
-            except BaseException as exc:
-                errors.append(exc)
+                join_started(worker.thread)
+            _keep_error(self.workers.stop)
             if self.sample_workers is not None:
-                try:
-                    self.sample_workers.close()
-                except BaseException as exc:
-                    errors.append(exc)
-            if (
-                self.background_threads.metrics_thread is not None
-                and self.background_threads.metrics_thread.ident is not None
-            ):
-                self.background_threads.metrics_thread.join()
+                _keep_error(self.sample_workers.close)
+            if join_started(self.background_threads.metrics_thread):
                 self.operational_metrics.record()
             replaced = self.local_workers.take_replaced()
             for scenario in (*replaced, *self.registry.loaded_scenarios()):
                 # Use scenario.close(), not records.close(). The stages must
                 # stop before the store closes, or a stage's worker in flight
                 # finds a closed store.
-                try:
-                    scenario.close()
-                except BaseException as exc:
-                    errors.append(exc)
+                _keep_error(scenario.close)
             # The store of the job data directories is the data store, or one that the dispatcher made without one.
-            try:
-                self.job_directory_store.close()
-            except BaseException as exc:
-                errors.append(exc)
-            try:
-                self.storage.close()
-            except BaseException as exc:
-                errors.append(exc)
+            _keep_error(self.job_directory_store.close)
+            _keep_error(self.storage.close)
             errors.extend(
                 close_runtimes(() if self.services.runs_training else self.job_components, self.live.runtime)
             )
@@ -738,14 +757,26 @@ class Dispatcher(
                 self.experiment_tracker.close()
             except Exception:
                 logger.exception("experiment tracker failed to close")
-            try:
-                self.coordination.close()
-            except BaseException as exc:
-                errors.append(exc)
+            _keep_error(self.coordination.close)
             if errors:
                 raise errors[0]
         finally:
             self.close_done.set()
+
+
+def start_daemon_thread(name: str, target: Callable[..., object], *arguments: object) -> Thread:
+    """Start and return a daemon thread named ``name`` that calls ``target(*arguments)``."""
+    thread = Thread(target=target, args=arguments, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
+def join_started(thread: Thread | None) -> bool:
+    """Wait for ``thread`` to end when it is a thread that started; return whether it was one."""
+    if thread is None or thread.ident is None:
+        return False
+    thread.join()
+    return True
 
 
 def build_default_dispatcher(
