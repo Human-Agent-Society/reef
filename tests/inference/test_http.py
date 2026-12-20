@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
-import resource
 import sys
 import zlib
 from collections.abc import Awaitable, Callable
@@ -113,6 +112,8 @@ def test_shared_connections_open_as_many_connections_as_concurrent_streams_need(
     stream_count = 150
     saved_limit: tuple[int, int] | None = None
     if sys.platform != "win32":
+        import resource
+
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         needed = 512
         if soft < needed:
