@@ -1,6 +1,6 @@
 """The reports of an artifact's startup, in the three fixed phases of ``PHASES`` (RFC #1283).
 
-A report is a ``StartupReport``, a progress entry of a ``serve`` item (``reef.storage.coordination.served_models``).
+A report is a ``StartupReport``, a progress entry of a ``serve`` item (``reef.core.work.inference``).
 
 A runtime reports the phases while it serves an artifact (``report_startup``). The serving worker binds each report to
 a ``StartupReporter`` of its serving work item and to the artifact that it serves (``reporting_startup``); its reporter

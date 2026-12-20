@@ -16,6 +16,7 @@ from tests.support.tokenizers import FakeTokenizer
 from reef.core.records_types import RequestType
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
 from reef.core.snapshot import SnapshotRef
+from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE, WITHDRAWAL
 from reef.inference.api.service import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
@@ -35,7 +36,6 @@ from reef.inference.contracts import (
 )
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler
-from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE, WITHDRAWAL
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

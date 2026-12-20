@@ -12,38 +12,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Mapping
 
-from reef.core.serving import PHASES, ServedArtifact, StartupPhase
-from reef.core.work.inference import (
-    AUTOMATIC_RETRIES,
-    INFERENCE_OWNER_CONTRACT,
-    INFERENCE_OWNER_KIND_CONTRACT,
-    INFERENCE_OWNER_QUEUE,
-    RECOVERY,
-    REDEPLOY,
-    REPLACED,
-    SERVE_ARTIFACT_KIND,
-    SERVE_ARTIFACT_KIND_CONTRACT,
-    SERVE_KIND_CONTRACT,
-    SERVING_CONTRACT,
-    SERVING_KIND,
-    SERVING_QUEUE,
-    STARTUP_KEY,
-    STOP_SERVING_KIND,
-    STOP_SERVING_KIND_CONTRACT,
-    WITHDRAWAL,
-    ScenarioModel,
-    ScheduledStop,
-    ServeArtifactRequest,
-    ServeArtifactResult,
-    ServePayload,
-    ServeRequest,
-    ServeResult,
-    StartupReport,
-    automatic_retry_count,
-    is_recovery,
-    read_selection,
-    serving_serial_key,
-)
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import ScenarioModel, ScheduledStop, ServePayload
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue, ReefError
 
@@ -232,36 +202,7 @@ class ServedModelsWriter(ServedModels):
 
 
 __all__ = [
-    "AUTOMATIC_RETRIES",
-    "INFERENCE_OWNER_CONTRACT",
-    "INFERENCE_OWNER_KIND_CONTRACT",
-    "INFERENCE_OWNER_QUEUE",
-    "PHASES",
-    "RECOVERY",
-    "REDEPLOY",
-    "REPLACED",
-    "SERVE_ARTIFACT_KIND",
-    "SERVE_ARTIFACT_KIND_CONTRACT",
-    "SERVE_KIND_CONTRACT",
-    "SERVING_CONTRACT",
-    "SERVING_KIND",
-    "SERVING_QUEUE",
-    "STARTUP_KEY",
-    "STOP_SERVING_KIND",
-    "STOP_SERVING_KIND_CONTRACT",
-    "WITHDRAWAL",
     "ControlLeaseConflictError",
-    "ServeArtifactRequest",
-    "ServeArtifactResult",
-    "ServePayload",
-    "ServeRequest",
-    "ServeResult",
     "ServedModels",
     "ServedModelsWriter",
-    "StartupPhase",
-    "StartupReport",
-    "automatic_retry_count",
-    "is_recovery",
-    "read_selection",
-    "serving_serial_key",
 ]

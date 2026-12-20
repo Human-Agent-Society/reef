@@ -37,6 +37,15 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.messages import MessageError
 from reef.core.served_models import ScenarioModel, ScheduledStop, ServedArtifact
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, candidate_item_id, rollout_item_id
+from reef.core.work.inference import (
+    INFERENCE_OWNER_QUEUE,
+    REDEPLOY,
+    REPLACED,
+    SERVE_ARTIFACT_KIND,
+    SERVING_KIND,
+    SERVING_QUEUE,
+    STOP_SERVING_KIND,
+)
 from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.inference.contracts import (
     FixedEngineClients,
@@ -50,15 +59,6 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.serving import FullWeightServingRuntime, OpenedEngines
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, report_startup, stopping
-from reef.storage.coordination.served_models import (
-    INFERENCE_OWNER_QUEUE,
-    REDEPLOY,
-    REPLACED,
-    SERVE_ARTIFACT_KIND,
-    SERVING_KIND,
-    SERVING_QUEUE,
-    STOP_SERVING_KIND,
-)
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

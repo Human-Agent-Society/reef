@@ -17,9 +17,9 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.workers.serving import ServingWorker
 from reef.core.values import JsonValue
+from reef.core.work.inference import SERVE_KIND_CONTRACT, ServeArtifactRequest
 from reef.inference.api.service import build_inference_app
 from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler
-from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServeArtifactRequest
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

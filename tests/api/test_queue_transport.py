@@ -17,11 +17,11 @@ from tests.support.queue_transport import headers, queue_server, remote
 
 from reef.control.workers.serving import QueueStartupReporter
 from reef.core.values import JsonValue
+from reef.core.work.inference import StartupReport
 from reef.core.work.jobs import JobPayload, JobResult, StoredCheckpoint
 from reef.data.wire import task_incarnation, task_response
 from reef.execution.workers import QueueWorker
 from reef.observability.base import ExperimentRun
-from reef.storage.coordination.served_models import StartupReport
 from reef.storage.coordination.work_queue import (
     NewWork,
     WorkConflictError,
