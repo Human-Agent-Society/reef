@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -121,36 +122,38 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
     component = CountingComponent(tmp_path / "checkpoints")
     pairs_per_thread = 4
     thread_count = 4
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=live_objects(component),
-        local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=pairs_per_thread * thread_count)),
-    )
-    poll_jobs_quickly(dispatcher)
-    base_artifact_id = dispatcher.get_or_create_scenario("math").serving_artifact_id()
+    with closing(
+        Dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            live=live_objects(component),
+            local_artifact_dir=tmp_path / "staged",
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+            recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=pairs_per_thread * thread_count)),
+        )
+    ) as dispatcher:
+        poll_jobs_quickly(dispatcher)
+        base_artifact_id = dispatcher.get_or_create_scenario("math").serving_artifact_id()
 
-    def worker(seed: int) -> None:
-        for offset in range(pairs_per_thread):
-            index = seed * pairs_per_thread + offset
-            dispatcher.accept_record(sft_inference(f"i{index}", base_artifact_id))
-            dispatcher.accept_record(report(f"r{index}", f"i{index}"))
+        def worker(seed: int) -> None:
+            for offset in range(pairs_per_thread):
+                index = seed * pairs_per_thread + offset
+                dispatcher.accept_record(sft_inference(f"i{index}", base_artifact_id))
+                dispatcher.accept_record(report(f"r{index}", f"i{index}"))
 
-    errors = run_workers(thread_count, worker)
+        errors = run_workers(thread_count, worker)
 
-    assert errors == []
-    total = pairs_per_thread * thread_count
-    wait_for_jobs(dispatcher, total)
-    scenario = dispatcher.get_or_create_scenario("math")
-    assert component.train_calls == total
-    assert len({job.job_id for job in component.submitted}) == total
-    assert scenario.trainer.state["jobs"] == []
-    assert scenario.commit_number == COMMITS_PER_JOB * total
-    # Each job published one saved checkpoint; the head is the last one.
-    head = Path(dispatcher.current_artifact("math").materialize().local_path)
-    assert (head / "model.txt").read_text() == f"w{total}"
+        assert errors == []
+        total = pairs_per_thread * thread_count
+        wait_for_jobs(dispatcher, total)
+        scenario = dispatcher.get_or_create_scenario("math")
+        assert component.train_calls == total
+        assert len({job.job_id for job in component.submitted}) == total
+        assert scenario.trainer.state["jobs"] == []
+        assert scenario.commit_number == COMMITS_PER_JOB * total
+        # Each job published one saved checkpoint; the head is the last one.
+        head = Path(dispatcher.current_artifact("math").materialize().local_path)
+        assert (head / "model.txt").read_text() == f"w{total}"
 
 
 @pytest.mark.unit
@@ -163,74 +166,78 @@ def test_async_worker_serializes_slow_trainer_commits(tmp_path, monkeypatch) -> 
     """
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     component = CountingComponent(tmp_path / "checkpoints")
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=live_objects(component),
-        local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=4)),
-    )
-    poll_jobs_quickly(dispatcher)
-    scenario = dispatcher.get_or_create_scenario("math")
-    base_artifact_id = scenario.serving_artifact_id()
-    original_prepare_commit = scenario.trainer.prepare_commit
+    with closing(
+        Dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            live=live_objects(component),
+            local_artifact_dir=tmp_path / "staged",
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+            recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=4)),
+        )
+    ) as dispatcher:
+        poll_jobs_quickly(dispatcher)
+        scenario = dispatcher.get_or_create_scenario("math")
+        base_artifact_id = scenario.serving_artifact_id()
+        original_prepare_commit = scenario.trainer.prepare_commit
 
-    def slow_prepare_commit(result, correlation_metrics=None):
-        time.sleep(0.05)
-        return original_prepare_commit(result, correlation_metrics)
+        def slow_prepare_commit(result, correlation_metrics=None):
+            time.sleep(0.05)
+            return original_prepare_commit(result, correlation_metrics)
 
-    monkeypatch.setattr(scenario.trainer, "prepare_commit", slow_prepare_commit)
+        monkeypatch.setattr(scenario.trainer, "prepare_commit", slow_prepare_commit)
 
-    def worker(seed: int) -> None:
-        dispatcher.accept_record(sft_inference(f"i{seed}", base_artifact_id))
-        dispatcher.accept_record(report(f"r{seed}", f"i{seed}"))
+        def worker(seed: int) -> None:
+            dispatcher.accept_record(sft_inference(f"i{seed}", base_artifact_id))
+            dispatcher.accept_record(report(f"r{seed}", f"i{seed}"))
 
-    errors = run_workers(4, worker)
+        errors = run_workers(4, worker)
 
-    assert errors == []
-    wait_for_jobs(dispatcher, 4)
-    assert component.train_calls == 4
-    assert scenario.commit_number == COMMITS_PER_JOB * 4
+        assert errors == []
+        wait_for_jobs(dispatcher, 4)
+        assert component.train_calls == 4
+        assert scenario.commit_number == COMMITS_PER_JOB * 4
 
 
 @pytest.mark.unit
 def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
-    dispatcher = build_default_dispatcher(
-        backend_factory=InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-    )
-    dispatcher.get_or_create_scenario("chat")
-    commits_per_thread = 3
-    thread_count = 4
+    with closing(
+        build_default_dispatcher(
+            backend_factory=InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            local_artifact_dir=tmp_path / "staged",
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+        )
+    ) as dispatcher:
+        dispatcher.get_or_create_scenario("chat")
+        commits_per_thread = 3
+        thread_count = 4
 
-    def worker(seed: int) -> None:
-        for offset in range(commits_per_thread):
-            index = seed * commits_per_thread + offset
-            candidate = tmp_path / f"candidate-{index}"
-            candidate.mkdir()
-            (candidate / "model.txt").write_text(f"v{index}")
-            dispatcher.registry.get("chat").commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
+        def worker(seed: int) -> None:
+            for offset in range(commits_per_thread):
+                index = seed * commits_per_thread + offset
+                candidate = tmp_path / f"candidate-{index}"
+                candidate.mkdir()
+                (candidate / "model.txt").write_text(f"v{index}")
+                dispatcher.registry.get("chat").commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
 
-    errors = run_workers(thread_count, worker)
+        errors = run_workers(thread_count, worker)
 
-    assert errors == []
-    total = commits_per_thread * thread_count
-    scenario = dispatcher.get_or_create_scenario("chat")
-    assert scenario.commit_number == total
+        assert errors == []
+        total = commits_per_thread * thread_count
+        scenario = dispatcher.get_or_create_scenario("chat")
+        assert scenario.commit_number == total
 
-    backend = scenario.repository.backend
-    assert backend.current() == scenario.repository.current_artifact
-    # Walk the durable snapshot chain: every publish linked exactly one parent, so
-    # the chain from the tip reaches the root snapshot in total + 1 hops, with no
-    # forks or skipped links.
-    node = backend.current()
-    nodes = 0
-    while True:
-        nodes += 1
-        if node.parent_revision is None:
-            break
-        node = backend.resolve_snapshot(node.parent_revision)
-    assert nodes == total + 1
+        backend = scenario.repository.backend
+        assert backend.current() == scenario.repository.current_artifact
+        # Walk the durable snapshot chain: every publish linked exactly one parent, so
+        # the chain from the tip reaches the root snapshot in total + 1 hops, with no
+        # forks or skipped links.
+        node = backend.current()
+        nodes = 0
+        while True:
+            nodes += 1
+            if node.parent_revision is None:
+                break
+            node = backend.resolve_snapshot(node.parent_revision)
+        assert nodes == total + 1

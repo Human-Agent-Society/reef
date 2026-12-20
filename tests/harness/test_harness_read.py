@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import closing
+
 import pytest
 from tests.support.harness_jobs import configured_live, evolution_config
 from tests.support.runtime_stubs import DeclaredFacts
@@ -46,39 +48,43 @@ def _dispatcher(tmp_path, *, recipe, live: LiveObjects | None = None) -> Dispatc
 
 
 def test_the_manifest_serves_the_artifact_rendered_or_as_its_source_tree(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("rule"))
-    rendered = harness_manifest(dispatcher, "delivery")
-    assert rendered["files"] == PI_RULES_RENDER
-    assert rendered["artifact_id"]
-    assert not {"release_id", "parent_release_id", "content_id"} & rendered.keys()
-    source = harness_manifest(dispatcher, "delivery", form="source")
-    assert source["files"] == {"rules.md": "rule"} and source["artifact_id"] == rendered["artifact_id"]
-    with pytest.raises(ValueError, match="form must be 'rendered', 'source' or 'client'"):
-        harness_manifest(dispatcher, "delivery", form="tree")
+    with closing(_dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("rule"))) as dispatcher:
+        rendered = harness_manifest(dispatcher, "delivery")
+        assert rendered["files"] == PI_RULES_RENDER
+        assert rendered["artifact_id"]
+        assert not {"release_id", "parent_release_id", "content_id"} & rendered.keys()
+        source = harness_manifest(dispatcher, "delivery", form="source")
+        assert source["files"] == {"rules.md": "rule"} and source["artifact_id"] == rendered["artifact_id"]
+        with pytest.raises(ValueError, match="form must be 'rendered', 'source' or 'client'"):
+            harness_manifest(dispatcher, "delivery", form="tree")
 
 
 def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path, monkeypatch) -> None:
-    dispatcher = _dispatcher(tmp_path, recipe=Recipe())
+    with closing(_dispatcher(tmp_path, recipe=Recipe())) as dispatcher:
 
-    def fail_materialize(ref):
-        raise AssertionError("weights artifact must not be materialized for a files read")
+        def fail_materialize(ref):
+            raise AssertionError("weights artifact must not be materialized for a files read")
 
-    monkeypatch.setattr(dispatcher.get_or_create_scenario("delivery").repository, "materialize", fail_materialize)
-    with pytest.raises(ArtifactNotFoundError, match="its recipe trains no harness"):
-        harness_manifest(dispatcher, "delivery")
+        monkeypatch.setattr(dispatcher.get_or_create_scenario("delivery").repository, "materialize", fail_materialize)
+        with pytest.raises(ArtifactNotFoundError, match="its recipe trains no harness"):
+            harness_manifest(dispatcher, "delivery")
 
 
 def test_current_files_never_creates_a_scenario(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("x"))
-    with pytest.raises(ArtifactNotFoundError):
+    with (
+        closing(_dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("x"))) as dispatcher,
+        pytest.raises(ArtifactNotFoundError),
+    ):
         harness_manifest(dispatcher, "unknown")
 
 
 def test_manifest_error_distinguishes_a_scenario_without_a_published_tree(tmp_path) -> None:
     # A scenario exists and its recipe has a harness components, but its snapshot holds no tree yet. The message must
     # tell the operator that nothing has been published, not that the components is missing.
-    dispatcher = _dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery(None))
-    with pytest.raises(ArtifactNotFoundError, match="holds no harness tree"):
+    with (
+        closing(_dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery(None))) as dispatcher,
+        pytest.raises(ArtifactNotFoundError, match="holds no harness tree"),
+    ):
         harness_manifest(dispatcher, "delivery")
 
 
