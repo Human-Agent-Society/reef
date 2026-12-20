@@ -12,13 +12,10 @@ from aiohttp import web
 
 from reef.core.http.web import add_public_route, service_application
 from reef.core.http.wire import ROLLOUT_HEADER
-from reef.inference.api.service import (
-    ACTIVE,
-    INFERENCE_PATHS,
-    InferenceReplica,
-    ProviderConnections,
-    ServedModelsCache,
-)
+from reef.core.work.inference import ACTIVE
+from reef.inference.api.served_models import ServedModelsCache
+from reef.inference.api.service import INFERENCE_PATHS, InferenceReplica
+from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler, InferenceRuntime
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.storage.coordination.served_models import ServedModels
