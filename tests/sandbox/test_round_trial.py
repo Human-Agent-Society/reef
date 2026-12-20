@@ -15,7 +15,7 @@ from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, write_round_task
+from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTask, write_round_task
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrialError, run_round_trial
 
 FAKE_HARBOR = '''#!{python}
@@ -199,6 +199,46 @@ def test_a_round_refuses_wrong_secrets_and_reports_a_failed_harbor(tmp_path):
             TOKENS,
             tmp_path / "jobs",
             harbor=harbor,
+            timeout_seconds=30,
+            environment="docker",
+            secrets={"E2B_API_KEY": "k"},
+        )
+
+
+@pytest.mark.unit
+def test_a_round_reads_relative_paths_against_the_working_directory(tmp_path, monkeypatch):
+    task, manifest = round_task(tmp_path)
+    _, record_path = fake_harbor(tmp_path, result=trial_result(rewards={"reward": 1.0}))
+    monkeypatch.chdir(tmp_path)
+    relative_task = RoundTask(Path("round"), task.runs_tests)
+
+    trial = run_round_trial(
+        relative_task,
+        manifest,
+        TOKENS,
+        Path("jobs"),
+        harbor="bin/harbor",
+        timeout_seconds=30,
+        environment="docker",
+        secrets={"E2B_API_KEY": "k"},
+    )
+
+    arguments = json.loads(record_path.read_text())["arguments"]
+    assert arguments[arguments.index("-p") + 1] == str(tmp_path / "round")
+    assert arguments[arguments.index("-o") + 1] == str(tmp_path / "jobs")
+    assert trial.trial_directory == tmp_path / "jobs" / "job" / "trial"
+
+
+@pytest.mark.unit
+def test_a_harbor_that_cannot_start_is_a_round_trial_error(tmp_path):
+    task, manifest = round_task(tmp_path)
+    with pytest.raises(RoundTrialError, match="Harbor did not start"):
+        run_round_trial(
+            task,
+            manifest,
+            TOKENS,
+            tmp_path / "jobs",
+            harbor=str(tmp_path / "no-harbor"),
             timeout_seconds=30,
             environment="docker",
             secrets={"E2B_API_KEY": "k"},

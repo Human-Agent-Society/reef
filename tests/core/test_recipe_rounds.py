@@ -111,6 +111,7 @@ def test_a_manifest_reads_every_section(tmp_path):
         (("deadline: 2026-12-31T00:00:00Z", "deadline: 2026-12-31T00:00:00"), "time zone"),
         (("carry: [/workspace/notes]", "carry: [workspace/notes]"), "absolute container path"),
         (("  timeout_sec: 3600\n", ""), "src.timeout_sec is a number"),
+        (("secrets: [E2B_API_KEY]", "secrets: [REEF_RECIPE_TESTS_TOKEN]"), "names that start with REEF_ are Reef's"),
     ],
 )
 def test_a_manifest_refuses_a_value_out_of_format(tmp_path, change, message):

@@ -84,17 +84,22 @@ def run_round_trial(
     process's environment with the two tokens and the secrets added, so that the environment's credentials also
     reach Harbor. A task without tests runs with verification off. ``jobs_path`` must not exist; Harbor writes the
     job there. Raise ``ValueError`` for missing or unknown secrets, and ``RoundTrialError`` when Harbor exits with an
-    error, runs longer than ``timeout_seconds``, is stopped, or writes no trial result.
+    error, does not start, runs longer than ``timeout_seconds``, is stopped, or writes no readable trial result.
+    Relative paths, and a relative ``harbor`` path, are read against this process's working directory.
     """
     secrets = dict(secrets or {})
     if set(secrets) != set(manifest.src.secrets):
         raise ValueError(f"the round needs the secrets {sorted(manifest.src.secrets)}, and got {sorted(secrets)}")
+    # Harbor runs in the task directory, so every path it gets is absolute.
+    task_directory, jobs_path = round_task.directory.absolute(), jobs_path.absolute()
+    if "/" in harbor:
+        harbor = str(Path(harbor).absolute())
     if jobs_path.exists():
         raise ValueError(f"the jobs directory {jobs_path} already exists")
     options = ["--yes"] + ([] if round_task.runs_tests else ["--disable-verification"])
     command = harbor_command(
         harbor,
-        round_task.directory,
+        task_directory,
         "oracle",
         jobs_path,
         environment=environment,
@@ -109,7 +114,7 @@ def run_round_trial(
         run = scope.run(
             ProcessRequest(
                 argv=tuple(command),
-                cwd=round_task.directory,
+                cwd=task_directory,
                 env=child_environment,
                 timeout_seconds=timeout_seconds,
                 grace_seconds=STOP_GRACE_SECONDS,
@@ -118,6 +123,8 @@ def run_round_trial(
         )
     except ProcessScopeClosedError as exc:
         raise RoundTrialError("the process scope is closing; the round did not start") from exc
+    except OSError as exc:
+        raise RoundTrialError(f"Harbor did not start: {exc}") from exc
     if run.reason == "timed_out":
         raise RoundTrialError(f"the round's Harbor run did not finish within {timeout_seconds:g} s")
     if run.reason == "stopped":
@@ -131,8 +138,8 @@ def run_round_trial(
     trial_directory = results[0].parent
     try:
         trial = TrialResult.model_validate_json(results[0].read_text(encoding="utf-8"))
-    except ValidationError as exc:
-        raise RoundTrialError(f"{results[0]} is not a Harbor trial result") from exc
+    except (OSError, ValidationError) as exc:
+        raise RoundTrialError(f"{results[0]} is not a readable Harbor trial result") from exc
     src_error = None
     if trial.exception_info is not None:
         src_error = f"{trial.exception_info.exception_type}: {trial.exception_info.exception_message}"
