@@ -320,6 +320,11 @@ def message_field(
         doc_type=doc_type,
         description=description,
     )
+    if default_mode == "value":
+        return dataclasses.field(
+            default_factory=spec.default_value,
+            metadata={MESSAGE_FIELD_METADATA: spec},
+        )
     return dataclasses.field(
         default=default,
         default_factory=default_factory,

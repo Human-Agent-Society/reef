@@ -253,6 +253,26 @@ def test_default_factory_runs_per_decoded_instance() -> None:
 
 
 @pytest.mark.unit
+def test_static_mapping_default_is_isolated_per_instance() -> None:
+    class HashableDict(dict[str, Any]):
+        def __hash__(self) -> int:  # type: ignore[override]
+            return id(self)
+
+    original = HashableDict({"k": 1})
+
+    @dataclass(frozen=True)
+    class MappingDefaultMessage(DeclarativeMessage):
+        config: dict[str, Any] = message_field("config", kind="object", default=original)  # noqa: RUF009
+
+    original["k"] = 2
+    first = MappingDefaultMessage()
+    first.config["k"] = 3
+    second = MappingDefaultMessage()
+    assert second.config == {"k": 1}
+    assert MappingDefaultMessage.from_json({}).config == {"k": 1}
+
+
+@pytest.mark.unit
 def test_pilot_messages_preserve_wire_format_and_errors() -> None:
     count = ItemCount.from_json({"items": 7})
     assert count.items == 7
