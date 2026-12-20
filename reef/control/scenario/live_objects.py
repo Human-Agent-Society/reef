@@ -444,6 +444,19 @@ def scenario_components(live: LiveObjects) -> ScenarioComponents:
     return ScenarioComponents(specs)
 
 
+def component_objectives(live: LiveObjects) -> dict[str, frozenset[str] | None]:
+    """The components that every scenario of the deployment binds (``scenario_components``), each with the names of
+    the built-in objectives of the backend that trains it (``TrainingBackendFacts.builtin_algorithms``): the
+    training backend's for ``weights``, the harness backend's methods for ``harness``. Raise as
+    ``scenario_components`` raises."""
+    backends = {WEIGHTS_COMPONENT: live.training_facts, HARNESS_COMPONENT: live.harness_facts}
+    return {
+        name: facts.builtin_algorithms
+        for name in scenario_components(live).names
+        if (facts := backends.get(name)) is not None
+    }
+
+
 def component_facts(live: LiveObjects) -> dict[str, TrainingBackendFacts]:
     """The facts of the backend of each component that the deployment declares (``scenario_components``), by the
     component's name."""

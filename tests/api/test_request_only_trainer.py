@@ -16,7 +16,7 @@ from reef.artifact import DefaultStart, InMemoryRepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.control.api.app import create_app
 from reef.control.recipe import Recipe
-from reef.control.scenario.factory import trains_requests_only, with_samples_configs
+from reef.control.scenario.factory import request_component, with_samples_configs
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.errors import ReefError
 from reef.core.work.training_requests import request_failure
@@ -183,8 +183,8 @@ def test_a_scenario_that_trained_binds_the_training_again_when_it_loads_after_a_
 @pytest.mark.unit
 def test_a_samples_overlay_keeps_a_scenario_that_trains_on_requests_alone() -> None:
     live = live_objects(UploadComponent([], DefaultStart()), StubInferenceRuntime())
-    assert trains_requests_only(Recipe(), live)
-    assert trains_requests_only(Recipe().with_samples_config({"max_artifact_lag": 3}), live)
+    assert request_component(Recipe(), live) == "weights"
+    assert request_component(Recipe().with_samples_config({"max_artifact_lag": 3}), live) == "weights"
 
 
 @pytest.mark.unit
@@ -210,8 +210,9 @@ def test_an_explicitly_mounted_record_only_recipe_keeps_its_own_trainer(tmp_path
         dispatcher.get_or_create_scenario("s")
     settings = dispatcher.storage.read_settings("s")
     factory = dispatcher.registry._scenario_factory
-    assert factory.requests_only("s", settings)
-    assert not factory.requests_only("s", replace(settings, recipe={"implementation": "recipe", "pipeline": {}}))
+    assert factory.request_component("s", settings) == "weights"
+    explicit = replace(settings, recipe={"implementation": "recipe", "pipeline": {}})
+    assert factory.request_component("s", explicit) is None
 
 
 @pytest.mark.unit

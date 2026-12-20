@@ -13,10 +13,13 @@ from tests.support.recipe_sources import tar_gz
 
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
-from reef.control.recipe.sources import source_digest
+from reef.control.recipe.directory import read_recipe_directory
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.plugins import PluginConfigError
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server import startup as assembly
+from reef.train.harness_backend.facts import HarnessFacts
 
 TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -166,3 +169,20 @@ def test_recipe_sources_take_either_form_of_a_reference_and_a_bad_one_stops_star
         with pytest.raises(PluginConfigError, match="take path"):
             assembly.build_dispatcher(bad, environ={})
     assert opened == []
+
+
+@pytest.mark.unit
+def test_a_recipe_names_only_objectives_of_the_backend_that_trains_its_target(tmp_path: Path) -> None:
+    sources = DirectorySources(tmp_path / "sources")
+    manifest = MANIFEST.replace(b"version:", b"target: harness\nversion:").replace(
+        b"permissions: {actions: [train]}", b"permissions: {actions: [train], objectives: [gepa]}"
+    )
+    data = directory_source(manifest)
+    sources.put(source_digest(data), data)
+    components = {"weights": frozenset({"sft"}), "harness": HarnessFacts.builtin_algorithms}
+    # The harness methods are the harness target's objectives; the weights backend's names are not.
+    assert read_recipe_directory(source_digest(data), {}, sources, components).target == "harness"
+    with pytest.raises(RecipeConfigError, match=r"names \['gepa'\], which the harness backend does not have"):
+        read_recipe_directory(source_digest(data), {}, sources, {**components, "harness": frozenset({"ace"})})
+    # A backend that lists no names checks each job's objective itself.
+    assert read_recipe_directory(source_digest(data), {}, sources, {"harness": None}).target == "harness"

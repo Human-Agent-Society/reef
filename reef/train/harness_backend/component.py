@@ -86,7 +86,7 @@ from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
 from reef.train.harness_backend.job_values import ArtifactTextFiles
-from reef.train.harness_backend.methods import build_method
+from reef.train.harness_backend.methods import build_method, method_reference
 from reef.train.harness_backend.records import JobRecord
 from reef.train.harness_backend.settings import (
     HarnessDeploymentSettings,
@@ -241,7 +241,7 @@ class HarnessTrainingComponent(LocalJobComponent):
         """The objects that ``settings`` name, built at the first job that names them, then kept.
 
         Raise ``ValueError`` for a method, a scorer, a collector or an evaluation class that ``settings`` cannot
-        build, for a policy that ``build_policy`` cannot build with the settings, for a method that runs a coding
+        build, for a method whose own check (``HarnessAlgorithm.check_recipe``) refuses the evaluation or the adapter, for a policy that ``build_policy`` cannot build with the settings, for a method that runs a coding
         agent when the deployment has none, and for a job that needs a scorer and names none: a job with that
         ``harness`` parameter fails its check.
         """
@@ -251,6 +251,18 @@ class HarnessTrainingComponent(LocalJobComponent):
             return built
         evaluation = settings.evaluation
         try:
+            reference = method_reference(settings.method, setting="evolution.method")
+            # The method's own check of the evaluation and the adapter, which a recipe runs when it loads: a job that
+            # names its method by objective has no recipe that ran it.
+            method_class = HarnessAlgorithm.referenced_class(reference)
+            try:
+                method_class.check_recipe(reference.config, self.descriptor, evaluation)
+            except PluginConfigError as exc:
+                if evaluation.policy != "none":
+                    raise
+                raise PluginConfigError(
+                    f"{exc}. This job runs no evaluation (policy none), as every job without a harness recipe does"
+                ) from exc
             method = build_method(settings.method, setting="evolution.method")
             scorer = (
                 None
@@ -320,8 +332,9 @@ class HarnessTrainingComponent(LocalJobComponent):
         self.built_objects[objects.settings.key()] = objects
 
     def objects_of(self, job: TrainingJob) -> JobObjects:
-        """The objects of ``job``'s ``harness`` parameter (``job_objects``); ``ValueError`` without a usable one."""
-        return self.job_objects(HarnessJobSettings.from_json(job.parameters.get("harness")))
+        """The objects of the settings of ``job``'s parameters (``HarnessJobSettings.of_parameters``, ``job_objects``);
+        ``ValueError`` without usable settings."""
+        return self.job_objects(HarnessJobSettings.of_parameters(job.parameters))
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Accept: an offline job runs the head tree on its train tasks."""

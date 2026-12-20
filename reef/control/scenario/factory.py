@@ -74,8 +74,10 @@ from reef.storage.scenario.commits import (
 )
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
+from reef.train.harness_backend.facts import HARNESS_COMPONENT
 from reef.train.jobs import Jobs, NoJobData
 from reef.train.jobs.sft import SFTJobData
+from reef.train.jobs.traces import TraceJobData
 
 
 @dataclass(frozen=True)
@@ -124,17 +126,28 @@ class ModelStart:
             raise ValueError("a scenario's model is a non-empty string without surrounding white space")
 
 
-def trains_requests_only(recipe: Recipe, live: LiveObjects) -> bool:
-    """Whether a scenario of ``recipe`` trains on training requests alone: ``recipe`` is the record-only ``Recipe`` of a
-    scenario that runs no recipe of its own, whose stages run no named recipe or procedure and make no job
-    (``NoJobData``), and ``live`` has a training backend (``read_trainer_specs``). A samples overlay keeps it one. A
-    component of a composite is never one: the composite's recipe is not a ``Recipe``."""
-    if type(recipe) is not Recipe or live.training_component is None or live.training_facts is None:
-        return False
+def request_component(recipe: Recipe, live: LiveObjects) -> str | None:
+    """The component that a scenario of ``recipe`` trains on training requests alone, or None for a scenario that
+    trains by its recipe or trains nothing.
+
+    ``recipe`` must be the record-only ``Recipe`` of a scenario that runs no recipe of its own, whose stages run no
+    named recipe or procedure and make no job (``NoJobData``); a samples overlay keeps it one. A component of a
+    composite is never one: the composite's recipe is not a ``Recipe``. The component is ``weights`` when ``live``
+    has a weights training backend, else ``harness`` when it has a harness backend, else there is none
+    (``read_trainer_specs``).
+    """
+    if type(recipe) is not Recipe:
+        return None
     stages = recipe.stages()
     # A samples overlay keeps the recipe one that trains nothing; named recipes, a procedure or a jobs class do not.
     jobs = stages.jobs
-    return not stages.has_runs and isinstance(jobs, PluginReference) and Jobs.referenced_class(jobs) is NoJobData
+    if stages.has_runs or not isinstance(jobs, PluginReference) or Jobs.referenced_class(jobs) is not NoJobData:
+        return None
+    if live.training_component is not None and live.training_facts is not None:
+        return WEIGHTS_COMPONENT
+    if live.harness_component is not None:
+        return HARNESS_COMPONENT
+    return None
 
 
 def read_trainer_spec(recipe: Recipe, live: LiveObjects) -> TrainerSpec:
@@ -240,30 +253,36 @@ def with_samples_configs(
 
 
 def read_trainer_specs(
-    recipe: Recipe, live: LiveObjects, *, requests_only: bool = False
+    recipe: Recipe, live: LiveObjects, *, request_component: str | None = None
 ) -> TrainerSpec | ComponentTrainerSpecs:
     """The trainer specs of ``recipe`` on the objects of ``live``: one spec for each component of a
     ``CompositeRecipe``, with the scenario's report type (``scenario_report_type``), or the one spec of any other
-    recipe (``read_trainer_spec``). With ``requests_only`` (``ScenarioFactory.requests_only``), the scenario trains on
-    training requests alone: one weights trainer in ``manual`` mode, with the recipe's samples stage and
-    ``SFTJobData`` for its jobs.
+    recipe (``read_trainer_spec``). With a ``request_component`` (``ScenarioFactory.request_component``), the scenario
+    trains that component on training requests alone: one trainer in ``manual`` mode, with the recipe's samples stage.
+    Its jobs hold each request's samples: ``SFTJobData`` on the weights training component, ``TraceJobData`` on the
+    harness component, where each request names its method in ``parameters.objective``.
 
     A component of a composite whose trainer only reads records has no mode to run in: its spec has the mode
     ``auto``.
     """
-    if requests_only:
+    if request_component is not None:
         # A scenario that runs no recipe of its own trains on training requests alone: a recipe run's train action
         # files them (RFC #2370). A job holds the request's samples in order, uploaded trajectories and imported
         # train tasks among them.
+        jobs_class: type[Jobs]
+        if request_component == WEIGHTS_COMPONENT:
+            jobs_class, job_component = SFTJobData, live.training_component
+        else:
+            jobs_class, job_component = TraceJobData, live.harness_component
         stages = recipe.stages()
-        jobs = PipelineSettings.from_setting(None, spec=PipelineSpec(NoSamples, SFTJobData), environ={}).jobs
+        jobs = PipelineSettings.from_setting(None, spec=PipelineSpec(NoSamples, jobs_class), environ={}).jobs
         return replace(
             read_trainer_spec(recipe, live),
             # The recipe's own samples stage, with its overlay, and jobs that hold each request's samples.
             stages=replace(stages, jobs=jobs),
             training_mode="manual",
-            component=WEIGHTS_COMPONENT,
-            job_component=live.training_component,
+            component=request_component,
+            job_component=job_component,
         )
     if not isinstance(recipe, CompositeRecipe):
         return read_trainer_spec(recipe, live)
@@ -450,7 +469,9 @@ class ScenarioFactory:
         ``ReefError``. The registration metadata records the root's ``RootSource`` and, for several components, the
         manifest of the components that the root makes. An item that the component's layout or admission check
         refuses raises ``ValueError``, and so does an item root that the training component cannot
-        start from (``reef.control.scenario.live_objects.check_root_start``). Nothing is registered after a refusal.
+        start from (``reef.control.scenario.live_objects.check_root_start``), or the default root of a scenario that
+        evolves its harness on training requests (``request_component``) that the harness backend cannot start from.
+        Nothing is registered after a refusal.
         """
         if self._local_artifact_dir is not None:
             self._local_artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -458,6 +479,21 @@ class ScenarioFactory:
             root, source = self.root_snapshot(scenario, components, start, Path(work))
             if isinstance(start, ItemStart):
                 check_root_start(self.live, ScenarioRoot(root, source))
+            elif (
+                start is None
+                and self.request_component(scenario, self._storage.read_settings(scenario)) == HARNESS_COMPONENT
+            ):
+                # The scenario's harness trainer starts from the default root when it loads. The backend's default
+                # is the empty tree, which an adapter whose tree needs files refuses: refuse the scenario now, not at
+                # each later load.
+                try:
+                    check_root_start(self.live, ScenarioRoot(root, source))
+                except ValueError as exc:
+                    raise ValueError(
+                        f"scenario {scenario!r} evolves its harness on training requests from its root, and the "
+                        f"default root cannot start it: {exc}. Create the scenario from an artifact item that holds "
+                        "a valid tree"
+                    ) from exc
             registration_metadata: dict[str, object] = {
                 SCENARIO_METADATA_KEY: scenario_metadata_for(name=scenario, source=source)
             }
@@ -562,7 +598,7 @@ class ScenarioFactory:
         start_artifact = backend.resolve_snapshot(start_artifact.revision)
         settings = self._storage.read_settings(name)
         recipe = self.scenario_recipe(name, settings)
-        requests_only = self.requests_only(name, settings)
+        requested = self.request_component(name, settings)
         store = self._storage.open(name)
         store.use_snapshots(RepositoryCommitSnapshots(backend, start_artifact))
         scenario: Scenario | None = None
@@ -574,7 +610,7 @@ class ScenarioFactory:
             trainer_names = (
                 tuple(recipe.components)
                 if isinstance(recipe, CompositeRecipe)
-                else (trainer_component(WEIGHTS_COMPONENT if requests_only else recipe.trained_component, components),)
+                else (trainer_component(requested or recipe.trained_component, components),)
             )
             recovered_states = recovered_trainer_states(store, records, trainer_names)
             repository = self.recovered_repository(
@@ -604,7 +640,7 @@ class ScenarioFactory:
             if any(
                 component_trainer.trainer.trains
                 and component_trainer.trainer.pipeline.training_mode
-                != ("manual" if requests_only else recipe.training_mode)
+                != ("manual" if requested is not None else recipe.training_mode)
                 for component_trainer in trainers
             ):
                 # A trainer that runs no step keeps no mode; every stepping trainer runs the recipe's.
@@ -628,7 +664,7 @@ class ScenarioFactory:
                 store = experiment_observer.store
             scenario = Scenario(
                 name=name,
-                binding=self.scenario_binding(recipe, components, requests_only=requests_only),
+                binding=self.scenario_binding(recipe, components, request_component=requested),
                 repository=repository,
                 root_source=root_source,
                 trainers=trainers,
@@ -754,14 +790,12 @@ class ScenarioFactory:
         )
         # A stored samples config that does not load keeps its PluginConfigError, so callers can tell it from a
         # recipe error.
-        requests_only = self.requests_only(name, settings)
-        trainer_recipe = with_samples_configs(
-            recipe, components, settings.samples_config, WEIGHTS_COMPONENT if requests_only else None
-        )
+        requested = self.request_component(name, settings)
+        trainer_recipe = with_samples_configs(recipe, components, settings.samples_config, requested)
         data_service = self.live.data_service
         try:
             return build_trainers(
-                read_trainer_specs(trainer_recipe, self.live, requests_only=requests_only),
+                read_trainer_specs(trainer_recipe, self.live, request_component=requested),
                 name,
                 store.records,
                 components=components,
@@ -780,18 +814,20 @@ class ScenarioFactory:
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
 
-    def requests_only(self, name: str, settings: ScenarioSettings) -> bool:
-        """Whether the scenario ``name`` with ``settings`` trains on training requests alone: it mounts no recipe of
-        its own (``ScenarioSettings.recipe`` is None), and the recipe that it runs trains nothing by itself
-        (``trains_requests_only``). It is decided from the recipe before the scenario's samples overlay, which
+    def request_component(self, name: str, settings: ScenarioSettings) -> str | None:
+        """The component that the scenario ``name`` with ``settings`` trains on training requests alone, or None: it
+        mounts no recipe of its own (``ScenarioSettings.recipe`` is None), and the recipe that it runs trains nothing
+        by itself (``request_component``). It is decided from the recipe before the scenario's samples overlay, which
         never changes it; an explicitly mounted record-only recipe keeps its own trainer."""
-        return settings.recipe is None and trains_requests_only(self.scenario_recipe(name, settings), self.live)
+        if settings.recipe is not None:
+            return None
+        return request_component(self.scenario_recipe(name, settings), self.live)
 
     def scenario_binding(
-        self, recipe: Recipe, components: ScenarioComponents, *, requests_only: bool = False
+        self, recipe: Recipe, components: ScenarioComponents, *, request_component: str | None = None
     ) -> ScenarioBinding:
-        """What a scenario that runs ``recipe`` and serves ``components`` binds of the deployment; ``requests_only``
-        as ``requests_only`` gives it."""
+        """What a scenario that runs ``recipe`` and serves ``components`` binds of the deployment;
+        ``request_component`` is the component that it trains on requests alone (``request_component``), or None."""
         return ScenarioBinding(
             components=components,
             runtime=self.live.runtime,
@@ -799,7 +835,7 @@ class ScenarioFactory:
             # weights; a scenario whose recipe trains none binds no training of the deployment.
             training_component=(
                 self.live.training_component
-                if requests_only
+                if request_component == WEIGHTS_COMPONENT
                 or any(child.trained_component == WEIGHTS_COMPONENT for _, child in component_recipes(recipe))
                 else None
             ),

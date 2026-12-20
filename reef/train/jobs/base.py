@@ -33,6 +33,17 @@ def require_optional_positive(value: object, name: str) -> None:
         raise ValueError(f"{name} must be None or a positive int, got {value!r}")
 
 
+def request_over_recipe(recipe: Mapping[str, Any], request: Mapping[str, Any]) -> Mapping[str, Any]:
+    """A job's parameters: a request's ``request`` merged over the recipe's ``recipe`` (``deep_merge``). Nested
+    objects merge key by key, and every other value of the request wins. The recipe's ``algorithm_options`` belong
+    to the recipe's ``objective``: when the request names another objective, the result holds only the
+    ``algorithm_options`` that the request gives."""
+    objective = recipe.get("objective")
+    if request.get("objective", objective) != objective:
+        recipe = {key: value for key, value in recipe.items() if key != "algorithm_options"}
+    return deep_merge(recipe, request)
+
+
 @dataclass(frozen=True)
 class JobsSettings(PluginSettings):
     """The config of a jobs class: the most samples of one automatic job, and the fewest.
@@ -243,11 +254,7 @@ class Jobs(ABC, Plugin):
         overrides = {} if data.request is None else data.request.parameters
         if defaults is None and not overrides:
             raise ValueError(f"the recipe gives no job parameters for a job of {kind} samples")
-        defaults = defaults or {}
-        objective = defaults.get("objective")
-        if overrides.get("objective", objective) != objective:
-            defaults = {key: value for key, value in defaults.items() if key != "algorithm_options"}
-        return deep_merge(defaults, overrides)
+        return request_over_recipe(defaults or {}, overrides)
 
     def close(self) -> None:
         """Stop the stage's own work. Calling it more than one time is safe."""

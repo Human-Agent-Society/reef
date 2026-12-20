@@ -30,16 +30,17 @@ def read_recipe_directory(
     source: object,
     config: object,
     sources: RecipeSources | None,
-    components: frozenset[str],
-    builtin_objectives: frozenset[str] | None,
+    components: Mapping[str, frozenset[str] | None],
 ) -> RecipeManifest:
     """The checked manifest of the recipe directory in the recipe source ``source``, with ``config`` merged in.
 
     ``source`` is a recipe source's digest, and ``config`` an object merged into the manifest's ``config``, key by
     key. The checks: the deployment keeps the source in ``sources``; the source unpacks and holds a valid
-    ``recipe.yml`` at its top (``read_recipe_manifest``); ``components`` holds the manifest's ``target``; and each
-    objective of ``permissions.objectives`` is in ``builtin_objectives``, when the training backend lists its
-    built-ins (None: it checks each job's objective itself). Raise ``RecipeConfigError`` for a failed check.
+    ``recipe.yml`` at its top (``read_recipe_manifest``); ``components``, the components that the deployment declares,
+    holds the manifest's ``target``; and each objective of ``permissions.objectives`` is a built-in name of the
+    backend that trains the target: ``components`` maps each component to its backend's names
+    (``TrainingBackendFacts.builtin_algorithms``), or to None for a backend that checks each job's objective itself.
+    Raise ``RecipeConfigError`` for a failed check.
     """
     if not isinstance(config, Mapping):
         raise RecipeConfigError("the config of a recipe run is an object")
@@ -66,12 +67,13 @@ def read_recipe_directory(
             f"the recipe trains the {manifest.target} component, which the deployment does not declare: it declares "
             f"{sorted(components)}"
         )
+    builtin_objectives = components[manifest.target]
     if builtin_objectives is not None:
         missing = sorted(set(manifest.permissions.objectives) - builtin_objectives)
         if missing:
             raise RecipeConfigError(
-                f"permissions.objectives names {missing}, which the training backend does not have: it has "
-                f"{sorted(builtin_objectives)}"
+                f"permissions.objectives names {missing}, which the {manifest.target} backend does not have: it "
+                f"has {sorted(builtin_objectives)}"
             )
     try:
         merged: dict[str, JsonValue] = object_copy(deep_merge(manifest.config, config))

@@ -205,6 +205,16 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValueError, match=message):
             component.check_job(broken_job)
+    # A job of a scenario with no harness recipe names its method by its built-in name, and runs no evaluation. Each
+    # method runs its own check of the job: GEPA evaluates its candidates, so it needs a recipe's mean comparison.
+    for method in sorted((component.facts.builtin_algorithms or frozenset()) - {"gepa"}):
+        component.check_job(replace(valid, parameters={"objective": method}))
+    with pytest.raises(ValueError, match=r"policy must be compare.*every job without a harness recipe"):
+        component.check_job(replace(valid, parameters={"objective": "gepa"}))
+    scorer = {"module": "tests.support.harness_jobs:FixedScorer", "config": {"score": 0.5}}
+    evaluation = {"policy": "compare", "statistic": "mean", "scorer": scorer, "tasks": ["task"]}
+    compared = {**valid.parameters["harness"], "evaluation": evaluation}
+    component.check_job(replace(valid, parameters={"objective": "gepa", "harness": compared}))
     component.close()
 
 
