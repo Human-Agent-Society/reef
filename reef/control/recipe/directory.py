@@ -31,6 +31,7 @@ from reef.core.values import deep_merge
 from reef.protocol.base import object_copy
 from reef.storage.scenario.store import DIRECTORY_RECIPE_KEYS
 
+
 @dataclass(frozen=True, kw_only=True)
 class DirectoryRecipe(Recipe):
     """The recipe of a scenario that mounts a recipe directory.
@@ -79,7 +80,9 @@ def load_directory_recipe(
     except RecipeSourceError as exc:
         raise RecipeConfigError(str(exc)) from exc
     if sources is None:
-        raise RecipeConfigError("this deployment keeps no recipe sources: its recipe host (reef.recipe_host) sets them")
+        raise RecipeConfigError(
+            "this deployment keeps no recipe sources: its recipe host (reef.recipe_host) sets them"
+        )
     try:
         data = sources.get(digest)
     except RecipeSourceNotFoundError as exc:

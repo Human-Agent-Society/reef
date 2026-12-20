@@ -41,17 +41,23 @@ def deployment(tmp_path: Path) -> ServiceSettings:
         agent_record_dir=str(tmp_path / "records"),
         artifact_work_dir=str(tmp_path / "work"),
         artifact_cache_dir=str(tmp_path / "cache"),
-        artifact_backend={"module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend", "config": {"label": "memory"}},
+        artifact_backend={
+            "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+            "config": {"label": "memory"},
+        },
         tokens=(TOKEN,),
-        recipe_host={"module": "subprocess", "config": {"sources": {"module": "directory", "config": {
-            "path": str(tmp_path / "sources")
-        }}}},
+        recipe_host={
+            "module": "subprocess",
+            "config": {"sources": {"module": "directory", "config": {"path": str(tmp_path / "sources")}}},
+        },
     )
 
 
 def directory_source(manifest: bytes = MANIFEST) -> bytes:
     """A recipe directory with ``manifest`` as ``recipe.yml``, as the tar.gz of a recipe source."""
-    return tar_gz({"recipe.yml": manifest, "environment/Dockerfile": b"FROM python:3.12-slim\n", "src/run.sh": b"#!/bin/bash\n"})
+    return tar_gz(
+        {"recipe.yml": manifest, "environment/Dockerfile": b"FROM python:3.12-slim\n", "src/run.sh": b"#!/bin/bash\n"}
+    )
 
 
 @pytest.mark.unit

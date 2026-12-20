@@ -172,7 +172,9 @@ def checked_recipe(recipe: object) -> dict[str, Any]:
         # A recipe directory (RFC #2370): control checks the rest at the mount.
         unknown = sorted(set(recipe) - set(DIRECTORY_RECIPE_KEYS))
         if unknown:
-            raise ValueError(f"a recipe directory mount takes the keys {', '.join(DIRECTORY_RECIPE_KEYS)}, not {unknown}")
+            raise ValueError(
+                f"a recipe directory mount takes the keys {', '.join(DIRECTORY_RECIPE_KEYS)}, not {unknown}"
+            )
         if "config" in recipe and not isinstance(recipe["config"], Mapping):
             raise ValueError("scenario settings recipe.config must be an object")
         return json_object_copy(recipe)

@@ -26,8 +26,8 @@ from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRe
 from reef.control.recipe.composite import CompositeRecipe, component_recipes
 from reef.control.recipe.directory import is_directory_recipe, load_directory_recipe
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.host import ProcessHost
 from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.host import ProcessHost
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.live_objects import (
