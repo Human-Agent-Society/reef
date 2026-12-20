@@ -91,7 +91,7 @@ def test_nested_replay_dispatches_only_the_pending_step_and_keeps_the_parent_lin
     recipes["grandchild"] = sequence(EVALUATE)
     recipe = runner(recipes=recipes)
     control = StateOnly(stored={"procedure": {"old": "state of another procedure"}})
-    assert recipe.describe().commands == {"run", "stop", "retry", "restart"}
+    assert recipe.facts.commands == {"run", "stop", "retry", "restart"}
     [evaluation] = control.give(recipe, start())
     assert isinstance(evaluation, StartEvaluation)
     assert control.stored["procedure"] == {"old": "state of another procedure"}

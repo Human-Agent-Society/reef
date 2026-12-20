@@ -49,9 +49,7 @@ class NoRecipe(RecipeAlgorithm):
 
     def __init__(self) -> None:
         self.events: list[RecipeEvent] = []
-
-    def describe(self) -> RecipeFacts:
-        return RecipeFacts(
+        self.facts = RecipeFacts(
             training_modes=frozenset({"manual"}),
             request_types=frozenset({RequestType.INFERENCE}),
             accepts_trajectories=True,

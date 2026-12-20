@@ -145,8 +145,8 @@ def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, m
     )
     jobs = base.pipeline.jobs
     # Control reads the stage classes' facts from the recipe's answer, not from the classes.
-    assert recipe.describe() == base.pipeline.facts
-    assert (recipe.describe().job_samples, recipe.describe().buffer_size) == (jobs.job_samples, jobs.buffer_size)
+    assert recipe.facts == base.pipeline.facts
+    assert (recipe.facts.job_samples, recipe.facts.buffer_size) == (jobs.job_samples, jobs.buffer_size)
     control = MemoryControl(recipe, scenario=base.scenario)
     job_samples = base.pipeline.facts.job_samples
     for record in records:

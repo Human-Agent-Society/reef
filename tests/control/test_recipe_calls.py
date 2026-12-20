@@ -12,7 +12,6 @@ from reef.control.recipe.interface import (
     RecipeAlgorithm,
     RecipeDecision,
     RecipeEvent,
-    RecipeFacts,
     RecipeProgress,
     RequestTraining,
     StartEvaluation,
@@ -36,9 +35,7 @@ class EvaluatingRecipe(RecipeAlgorithm):
         self.inner = inner
         self.asked = False
         self.finished: list[CallFinished | JobEnded] = []
-
-    def describe(self) -> RecipeFacts:
-        return self.inner.describe()
+        self.facts = inner.facts
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         decisions = self.inner.handle(event, control)

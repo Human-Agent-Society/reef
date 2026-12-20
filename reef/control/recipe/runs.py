@@ -29,7 +29,6 @@ from reef.control.recipe.interface import (
     RecipeAlgorithm,
     RecipeDecision,
     RecipeEvent,
-    RecipeFacts,
     RecipeProgress,
     RequestTraining,
     StartEvaluation,
@@ -500,15 +499,12 @@ class StepRunner(RecipeAlgorithm):
             self.commands.add(RUN)
             if any(type(recipe).can_stop_early is not Recipe.can_stop_early for recipe in self.recipes.values()):
                 self.commands.add(EARLY_STOP)
+        self.facts = replace(inner.facts, commands=inner.facts.commands | {RETRY, STOP, RESTART} | self.commands)
         self.run: RunState | None = None
         self.timed = any(recipe.deadline is not None for recipe in self.recipes.values())
         self.now = 0.0
         self.ready = False
         self.history: list[JsonValue] = []
-
-    def describe(self) -> RecipeFacts:
-        facts = self.inner.describe()
-        return replace(facts, commands=facts.commands | {RETRY, STOP, RESTART} | self.commands)
 
     def tree(self, run: RunState) -> RunTree:
         """Expand an older, single-call state into the same invocation as a named call."""
@@ -753,7 +749,7 @@ class StepRunner(RecipeAlgorithm):
                     step_number=run.number,
                     algorithm_backend=self.algorithm_backend,
                     resources=self.resources,
-                    sample_kind="task" if self.inner.describe().task_jobs_only else None,
+                    sample_kind="task" if self.facts.task_jobs_only else None,
                 )
                 checkpoint = advance(self.recipes[current.name], ctx, current.history)
                 if not isinstance(checkpoint, Checkpoint) or not isinstance(checkpoint.action, Await):
@@ -805,7 +801,7 @@ class StepRunner(RecipeAlgorithm):
                     current.inputs,
                     algorithm_backend=self.algorithm_backend,
                     resources=self.resources,
-                    sample_kind="task" if self.inner.describe().task_jobs_only else None,
+                    sample_kind="task" if self.facts.task_jobs_only else None,
                     state=current.state,
                     completed=completed if current.compact else None,
                     result=result if current.compact else None,
@@ -979,7 +975,7 @@ class StepRunner(RecipeAlgorithm):
             step_number=run.following_number,
             algorithm_backend=self.algorithm_backend,
             resources=self.resources,
-            sample_kind="task" if self.inner.describe().task_jobs_only else None,
+            sample_kind="task" if self.facts.task_jobs_only else None,
         )
         checkpoint = advance(self.recipes[active.name], ctx, active.history)
         if not isinstance(checkpoint, Checkpoint) or not isinstance(checkpoint.action, Step):

@@ -110,7 +110,7 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("state", String(16), nullable=False),
         Column("cancelled", sqlalchemy.Boolean, nullable=False, server_default=sqlalchemy.false()),
         Column("submission_mode", String(8), nullable=False, server_default="append"),
-        Column("serial_key", Text, nullable=True, index=True),
+        Column("serial_key", Text, nullable=True),
         Column("available_at", Float, nullable=False),
         Column("created_at", Float, nullable=False),
         Column("changed_at", Float, nullable=False),
@@ -124,8 +124,8 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("result_json", Text, nullable=True),
         Column("error", Text, nullable=True),
         Column("metadata_json", Text, nullable=False, server_default="{}"),
-        Column("created_sequence", BigInteger, nullable=False, index=True),
-        Column("changed_sequence", BigInteger, nullable=False, index=True),
+        Column("created_sequence", BigInteger, nullable=False),
+        Column("changed_sequence", BigInteger, nullable=False),
         Column("queue_sequence", BigInteger, nullable=True),
         PrimaryKeyConstraint("queue", "item_id"),
         # Each idle worker looks for a queued item (``take``) and for an expired lease (``requeue_expired``) several
@@ -134,6 +134,10 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Index("work_item_by_lease", "state", "lease_expires_at"),
         # The items of one scenario of a queue, newest first (``page``), and their counts by state (``counts``).
         Index("work_item_by_scenario", "queue", "scenario", "created_sequence"),
+        # Explicit short names avoid SQLAlchemy's 63-char PostgreSQL auto-name MD5 truncation collisions.
+        Index("work_item_by_serial_key", "serial_key"),
+        Index("work_item_by_created_sequence", "created_sequence"),
+        Index("work_item_by_changed_sequence", "changed_sequence"),
     )
     active_serial = sqlalchemy.and_(
         work_item.c.state.in_(("queued", "assigned", "running")),
@@ -171,7 +175,8 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Column("request_id", String(64), primary_key=True),
         Column("fingerprint", String(64), nullable=False),
         Column("reply_json", Text, nullable=False),
-        Column("expires_at", Float, nullable=False, index=True),
+        Column("expires_at", Float, nullable=False),
+        Index("work_request_by_expires_at", "expires_at"),
     )
     work_signing_key = Table(
         "work_signing_key",
