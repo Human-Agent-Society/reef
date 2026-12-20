@@ -146,7 +146,16 @@ class LocalTrainingWorkers:
     def wait(self, scenario: str, component: str | None, ready: Event) -> bool:
         current = self.registry.get_optional(scenario)
         trainer = None if current is None else current.trainer_for(component)
-        polling = trainer is not None and trainer.needs_polling()
+        try:
+            polling = trainer is not None and trainer.needs_polling()
+        except RecipeHostError as exc:
+            logger.warning(
+                "local backend worker could not read polling state for scenario %r component %r: %s",
+                scenario,
+                component,
+                exc,
+            )
+            polling = True
         timeout = POLL_SECONDS if polling else None
         retry = self.retry_wait_seconds(scenario, component)
         if retry > 0:
@@ -188,12 +197,19 @@ class LocalTrainingWorkers:
     # -- Local cycles ----------------------------------------------------
 
     def run_worker(self, scenario: str, component: str | None, ready: Event) -> None:
+        key = (scenario, component)
         try:
             while self.wait(scenario, component, ready):
                 self.drain(scenario, component)
         except Exception as exc:
             logger.exception("local backend worker stopped unexpectedly for scenario %r", scenario)
             self.errors.record(scenario, error_text(exc), local_error_source(component))
+        finally:
+            # Remove a dead worker so a later start() launches a replacement instead of setting its Event.
+            with self.lock:
+                current = self.workers.get(key)
+                if current is not None and current.ready is ready:
+                    self.workers.pop(key, None)
 
     def drain(self, scenario: str, component: str | None) -> None:
         key = (scenario, component)
