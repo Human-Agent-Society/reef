@@ -327,7 +327,9 @@ def test_an_expired_or_altered_round_token_or_one_of_another_service_is_refused(
         expired = round_token(expires_at=int(time.time()) - 1)
         prefix, claims, signature = round_token().split(".")
         other_claims = round_token("other").split(".")[1]
-        foreign = round_token_for("another-secret", RoundCredential("mine", "run-1", 3, 1, "src", int(time.time()) + 600))
+        foreign = round_token_for(
+            "another-secret", RoundCredential("mine", "run-1", 3, 1, "src", int(time.time()) + 600)
+        )
         async with _make_client("secret") as client:
             for token in (expired, f"{prefix}.{other_claims}.{signature}", f"{prefix}.{claims}.{'0' * 64}", foreign):
                 response = await client.get(

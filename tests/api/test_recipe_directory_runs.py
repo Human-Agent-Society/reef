@@ -89,7 +89,10 @@ def test_a_scenario_starts_reads_and_stops_a_recipe_run(tmp_path: Path) -> None:
             assert (await stopped.json())["state"] == "stopped"
             assert (await client.post(f"{RUNS}/{first['run_id']}/stop", headers=AUTH)).status == 409
             second = await (await client.post(RUNS, headers=AUTH, json={"source": digest})).json()
-            assert second["run_id"] != first["run_id"] and second["config"] == {"agent": {"model": "glm5.3"}, "lr": 1e-5}
+            assert second["run_id"] != first["run_id"] and second["config"] == {
+                "agent": {"model": "glm5.3"},
+                "lr": 1e-5,
+            }
 
             listed = await (await client.get(RUNS, headers=AUTH)).json()
             assert sorted(item["run_id"] for item in listed["runs"]) == sorted([first["run_id"], second["run_id"]])

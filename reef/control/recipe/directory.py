@@ -48,7 +48,9 @@ def read_recipe_directory(
     except RecipeSourceError as exc:
         raise RecipeConfigError(str(exc)) from exc
     if sources is None:
-        raise RecipeConfigError("this deployment keeps no recipe sources: its recipe host (reef.recipe_host) sets them")
+        raise RecipeConfigError(
+            "this deployment keeps no recipe sources: its recipe host (reef.recipe_host) sets them"
+        )
     try:
         data = sources.get(digest)
     except RecipeSourceNotFoundError as exc:
