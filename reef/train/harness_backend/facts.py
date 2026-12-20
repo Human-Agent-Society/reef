@@ -23,6 +23,7 @@ from reef.harness.sync import HarnessFiles, HarnessLayout
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
+from reef.train.harness_backend.methods import BUILTIN_METHODS
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 #: The name of the harness training component, which its jobs carry.
@@ -37,8 +38,9 @@ class HarnessFacts(TrainingBackendFacts):
 
     The members are those of ``TrainingBackendFacts``. A snapshot is a tree, so ``artifact_format`` is None. The
     component keeps the state of each scenario component apart, so scenarios share it; the jobs of one scenario
-    run one at a time. The backend runs no weight algorithm, so ``builtin_algorithms`` is empty: its methods are
-    ``BUILTIN_METHODS``, which a harness recipe checks when it loads. The checks read the whole tree, which is
+    run one at a time. ``builtin_algorithms`` holds the names of the built-in methods (``BUILTIN_METHODS``): a job's
+    ``objective`` names its method by one of them, or by a ``package.module:Name`` reference
+    (``HarnessJobSettings.of_parameters``). The checks read the whole tree, which is
     text, so ``start_files`` is None. The backend declares no parameters schema. ``check_tree(tree)`` raises
     ``ValueError`` for a tree that fails the adapter's validation; ``tree_in(directory)`` is the checked tree of
     the snapshot in ``directory``, its text files without the repository's own files (``TextFileTree``).
@@ -57,7 +59,7 @@ class HarnessFacts(TrainingBackendFacts):
     artifact_format = None
     shares_scenarios = True
     concurrent_jobs = False
-    builtin_algorithms = frozenset()
+    builtin_algorithms = frozenset(BUILTIN_METHODS)
     start_files = None
 
     def __post_init__(self) -> None:

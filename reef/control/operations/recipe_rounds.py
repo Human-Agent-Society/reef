@@ -21,7 +21,7 @@ from typing import Literal, get_args
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.directory import read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.scenario.live_objects import scenario_components
+from reef.control.scenario.live_objects import component_objectives
 from reef.core.errors import MissingResourceError, ReefError, RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.protocol.base import JsonValue, json_copy, object_copy
@@ -400,8 +400,7 @@ def start_recipe_run(dispatcher: Dispatcher, scenario: str, body: Mapping[str, J
             body.get("source"),
             body.get("config", {}),
             live.recipe_sources,
-            frozenset(scenario_components(live).names),
-            None if live.training_facts is None else live.training_facts.builtin_algorithms,
+            component_objectives(live),
         )
     except RecipeConfigError as exc:
         raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc

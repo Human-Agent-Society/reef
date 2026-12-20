@@ -24,8 +24,9 @@ directory, with ``recipe.yml`` at its top: upload it first with ``PUT /reef/reci
 optional, replaces keys of the manifest's ``config``, key by key. Only the service token starts a run.
 
 Control reads and checks ``recipe.yml`` and imports nothing from the directory: the target must be a component of
-the deployment, and each objective that ``permissions`` allows must be a built-in of the training backend (else
-400).
+the deployment, and each objective that ``permissions`` allows must be a built-in of the backend that trains the
+target (else 400): an algorithm of the training backend for ``weights``, a method of the harness backend for
+``harness``.
 
 **Response:** 201 with the run: ``run_id``, ``source``, ``config`` (the manifest's config with the run's config
 merged in), ``state`` (``running``) and ``reason`` (null). A scenario that runs a recipe returns 409

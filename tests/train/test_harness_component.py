@@ -202,6 +202,9 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValueError, match=message):
             component.check_job(broken_job)
+    # A job of a scenario with no harness recipe names its method alone, by its built-in name.
+    for method in component.facts.builtin_algorithms or ():
+        component.check_job(replace(valid, parameters={"objective": method}))
     component.close()
 
 

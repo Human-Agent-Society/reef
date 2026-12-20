@@ -320,8 +320,9 @@ class HarnessTrainingComponent(LocalJobComponent):
         self.built_objects[objects.settings.key()] = objects
 
     def objects_of(self, job: TrainingJob) -> JobObjects:
-        """The objects of ``job``'s ``harness`` parameter (``job_objects``); ``ValueError`` without a usable one."""
-        return self.job_objects(HarnessJobSettings.from_json(job.parameters.get("harness")))
+        """The objects of the settings of ``job``'s parameters (``HarnessJobSettings.of_parameters``, ``job_objects``);
+        ``ValueError`` without usable settings."""
+        return self.job_objects(HarnessJobSettings.of_parameters(job.parameters))
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Accept: an offline job runs the head tree on its train tasks."""

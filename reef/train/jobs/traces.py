@@ -15,6 +15,7 @@ from typing import Any, Self
 
 from reef.core.config import config_option
 from reef.core.training_request import request_parameter
+from reef.core.values import deep_merge
 from reef.protocol.records import RequestType
 from reef.protocol.training.job_data import JobData
 from reef.samples import Samples
@@ -43,11 +44,12 @@ class TraceJobData(DistillJobData):
     so each trace starts a step unless the recipe file sets
     ``recipe.jobs.job-samples``.
     In ``manual`` a queued request takes the samples that it names,
-    possibly none, so the method reads the request beside them.
+    possibly none, so the method reads the request beside them. Uploaded ATIF trajectories are trace samples too
+    (``accepts_trajectories``): a step reads each one as a client's trace.
 
     ``job_parameters(data, evaluation_tasks)`` is the stage's parameters (``Jobs.job_parameters``); data with no sample, such as a
     request's, takes the recipe's parameters of trajectory jobs, since a harness recipe gives every kind the same
-    (``HarnessEvolutionRecipe.parameters_by_kind``). It adds what a harness step reads beside its data:
+    (``HarnessEvolutionRecipe.parameters_by_kind``), with the request's parameters over them. It adds what a harness step reads beside its data:
     ``request``, the job's training request (``request_parameter``), or None; and, with ``evaluation_split``,
     ``evaluation_tasks``, the task paths of the eval split of the scenario's imported tasks in arrival order, which
     the step evaluates on instead of its configured tasks. Control reads those paths and passes them
@@ -55,6 +57,8 @@ class TraceJobData(DistillJobData):
     """
 
     reads_requests = True
+    # An uploaded ATIF trajectory is a traffic trace, as a reported run is (``write_traffic_trace``).
+    accepts_trajectories = True
     required_request_types = frozenset(RequestType)
     settings_type = TraceJobDataSettings
     settings: TraceJobDataSettings
@@ -88,12 +92,13 @@ class TraceJobData(DistillJobData):
         return stage
 
     def job_parameters(self, data: JobData, evaluation_tasks: tuple[str, ...]) -> Mapping[str, Any]:
-        recipe = (
-            super().job_parameters(data, evaluation_tasks)
-            if data.sample_kind is not None
-            else self.context.job_parameters.get("trajectory", {})
-        )
-        parameters = {**recipe, "request": None if data.request is None else request_parameter(data.request)}
+        if data.sample_kind is not None:
+            merged = super().job_parameters(data, evaluation_tasks)
+        else:
+            # A request's parameters go over the recipe's, as they do for data with samples.
+            overrides = {} if data.request is None else data.request.parameters
+            merged = deep_merge(self.context.job_parameters.get("trajectory", {}), overrides)
+        parameters = {**merged, "request": None if data.request is None else request_parameter(data.request)}
         if self.reads_evaluation_tasks:
             parameters["evaluation_tasks"] = list(evaluation_tasks)
         return parameters
