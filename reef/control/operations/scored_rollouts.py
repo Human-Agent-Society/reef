@@ -23,9 +23,8 @@ from collections.abc import Mapping
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.trajectory_processor import TrajectoryProcessor
-from reef.core.errors import ReefError
-from reef.core.values import JsonValue
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, rollout_of
+from reef.protocol.base import JsonValue, ReefError
 from reef.storage.data.items import NewItem
 
 REQUEST_KEYS = frozenset({"evaluation_id", "name", "min_score"})

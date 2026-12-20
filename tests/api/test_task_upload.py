@@ -23,9 +23,9 @@ from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.plugins import PluginReference
 from reef.core.tasks import write_harbor_task
+from reef.protocol.training.job_data import JobData
 from reef.samples import NoSamples
 from reef.storage.data.item_kinds import task_partition
-from reef.train import JobData
 from reef.train.jobs import Jobs
 
 TOKEN = "task-upload-test-token"

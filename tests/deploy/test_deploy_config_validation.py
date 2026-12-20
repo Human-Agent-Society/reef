@@ -9,7 +9,8 @@ import pytest
 
 import reef.deploy.orchestrator as orchestrator
 from reef.cli import main as cli_main
-from reef.config.loading import DeployConfigError, load_config
+from reef.config.loading import load_config
+from reef.core.errors import DeployConfigError
 from reef.deploy.execution import validate_processes
 from reef.deploy.process import _command_argv
 

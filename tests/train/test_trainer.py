@@ -27,7 +27,7 @@ from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipeline
 
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
-from reef.artifact import InMemoryRepositoryBackend, SnapshotRef
+from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import WeightTrainingRecipe
@@ -41,12 +41,15 @@ from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.trainers.trainer_types import PendingTrainingResult
 from reef.core.errors import TrainingStartRefusedError
 from reef.core.plugins import PluginConfigError
+from reef.core.snapshot import SnapshotRef
 from reef.core.trajectory.atif import call_summary, source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
+from reef.core.work.samples import ProducedSamples
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
+from reef.protocol.training.job_data import JobData
+from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
-from reef.samples.service import ProducedSamples
 from reef.samples.trajectories import TrajectorySamples
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
@@ -55,12 +58,11 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import PipelineContext
 from reef.train.component import ScenarioRoot
 from reef.train.jobs import DistillJobData
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData, PreparedCommit, TrainingCommit
+from reef.train.types import PreparedCommit, TrainingCommit
 
 NUM_GPUS = 0
 

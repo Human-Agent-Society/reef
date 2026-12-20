@@ -28,7 +28,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
-from reef.execution.sandbox.prepared_images import PreparedImage, PreparedImageJson, TaskImages
+from reef.core.work.images import PreparedImage, PreparedImageJson
+from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 
 #: Every Harbor task environment type Reef passes to Harbor: local Docker, and each cloud type in

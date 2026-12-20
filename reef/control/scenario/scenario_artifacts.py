@@ -5,13 +5,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from reef.artifact.artifact import SnapshotRef
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain
 from reef.control.scenario.committer import ScenarioCommitter
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.core.artifact_selection import ArtifactSelection
+from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import ServedBesideArtifact
 from reef.storage.scenario.commits import active_record
 from reef.storage.scenario.store import ScenarioStore

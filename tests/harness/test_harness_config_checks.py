@@ -11,10 +11,16 @@ from tests.support.harness_render import descriptor_data, write_descriptor
 
 import reef.harness.adapters
 from reef.harness.adapters import BUILTIN_ADAPTERS, builtin_descriptor_path, get_adapter
-from reef.harness.adapters.descriptor import ADAPTER_FILE, AdapterDescriptor, AdapterRenderer, DescriptorError
+from reef.harness.adapters.descriptor import (
+    ADAPTER_FILE,
+    AdapterDescriptor,
+    AdapterRenderer,
+    DescriptorError,
+    RenderError,
+)
 from reef.harness.adapters.descriptor_parser import load_descriptor
 from reef.harness.adapters.matchers import ABSENT, parse_matcher
-from reef.harness.tree import HarnessTree, RenderError, render_tree
+from reef.harness.tree import HarnessTree, render_tree
 
 OPENCODE = "plugin/config.json"
 

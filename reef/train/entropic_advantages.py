@@ -6,7 +6,7 @@ a job.
 job's complete data. This module names no training backend and imports no torch.
 
 The advantage of a rollout is relative to the other rollouts of its comparison set, the group that the recipe's
-jobs class made (``reef.train.types.trajectory_groups``):
+jobs class made (``reef.protocol.training.job_data.trajectory_groups``):
 
 1. The weight of a rollout with reward ``r`` is ``exp(beta * r)``: a higher reward weighs more, and a larger
    ``beta`` moves more of the weight to the best rollouts.
@@ -23,7 +23,7 @@ import math
 from typing import Any
 
 from reef.core.trajectory.atif import trajectory_reward
-from reef.train.types import JobData, trajectory_groups
+from reef.protocol.training.job_data import JobData, trajectory_groups
 
 
 def adaptive_entropic_advantages(rewards: list[float]) -> tuple[tuple[float, ...], float]:

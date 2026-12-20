@@ -25,6 +25,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.gateway import reply_tool_calls, tool_summary
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.tree import TreePatch
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend import AgentExecution, HarnessJob, Services, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.calls import JobCalls
@@ -41,7 +42,6 @@ from reef.train.harness_backend.methods.reefine.agent import (
 from reef.train.harness_backend.methods.reefine.agent_gateway import ReefineGateway
 from reef.train.harness_backend.methods.reefine.multimodal import PRESETS, MultimodalProvider, MultimodalSettings
 from reef.train.harness_backend.methods.reefine.trial import trial_script
-from reef.train.types import JobData
 
 REVIEW = {"result": "complete", "covered": ["reads answers aloud"], "uncovered": [], "delivers": True}
 SPEAK = "export default function (pi) { if (process.env.PI_OFFLINE) return; }"

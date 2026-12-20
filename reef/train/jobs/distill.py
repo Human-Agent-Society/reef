@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from reef.protocol.training.job_data import JobData, Sample
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobData
 from reef.train.jobs.base import Jobs
 
 

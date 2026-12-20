@@ -22,9 +22,7 @@ from reef.core.http.generator import (
     rollout_from_document,
 )
 from reef.core.tasks import HarborTask
-from reef.harness.harbor.rollouts import TaskRollout
-from reef.samples.generator.designer import DesignerRequest
-from reef.samples.generator.harbor import OracleResult
+from reef.protocol.samples.generator import DesignerRequest, OracleResult, TaskRollout
 from reef.samples.generator.inputs import read_asset_files
 from reef.samples.generator.wire import task_document, task_from_document
 

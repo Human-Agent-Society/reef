@@ -12,10 +12,11 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
-from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCallTotals
+from reef.core.work.data import check_owner
+from reef.protocol.base import ReefError
 from reef.storage.data.call_totals import EvaluationCallTotalStore
-from reef.storage.data.metadata import RolloutCallTotals, check_owner, sum_evaluation_calls
+from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.schema import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
 

@@ -25,7 +25,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from reef.core.trajectory.atif_calls import call_shape, plain_message
-from reef.core.trajectory.payloads import ELEMENTS, atif_message, canonical_json, reply_messages, step
+from reef.core.trajectory.payloads import ELEMENTS, atif_message, reply_messages, step
+from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 
 

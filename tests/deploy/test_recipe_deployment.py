@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
+from reef.core.errors import DeployConfigError
 from reef.deploy import stack
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS, command_line_config

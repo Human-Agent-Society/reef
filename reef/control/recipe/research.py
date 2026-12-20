@@ -15,10 +15,10 @@ from typing import Any, Self
 
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import Invocation
-from reef.core.evaluation import ArtifactEvaluationSettings, RolloutScores, mean_score
+from reef.core.evaluation import ArtifactEvaluationSettings
 from reef.core.plugins import PluginConfigError
-from reef.core.values import JsonValue, require_text
-from reef.protocol.base import object_copy
+from reef.protocol.base import JsonValue, object_copy, require_text
+from reef.protocol.evaluation.scores import RolloutScores, mean_score
 from reef.protocol.recipe import call
 from reef.protocol.training import TrainingSource, request_sets
 

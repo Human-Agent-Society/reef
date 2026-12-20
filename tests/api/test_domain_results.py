@@ -10,9 +10,9 @@ from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
 from tests.support.queue_transport import headers, queue_server
 
-from reef.core.values import JsonValue
 from reef.core.work.evaluation import EvaluationRollout, RolloutResult
-from reef.samples.service.generating import GeneratedTasks, TaskWork
+from reef.core.work.samples import GeneratedTasks, TaskWork
+from reef.protocol.base import JsonValue
 
 
 async def post_resource(

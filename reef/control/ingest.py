@@ -15,14 +15,14 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.recipe_calls import RecipeCall
 from reef.control.trainers.trainer import Trainer
 from reef.core.training_request import TrainingRequest
+from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.core.work.queue import WorkItem
 from reef.core.work.training_requests import request_of
 from reef.harness.tree.checks import directive_shaped, secret_shaped
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError, validate_report_payload
 from reef.protocol.training import TrainingSource
-from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.items import ItemUse
-from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.scenario.samples import SampleStore
 

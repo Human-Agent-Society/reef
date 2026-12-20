@@ -32,12 +32,11 @@ classes, the stores and the training components all read.
 
 The boundary is directional: core imports nothing above it. In particular
 ``reef.core`` never imports ``reef.artifact`` — ``snapshot`` lives here
-so storage locators can be shared without pulling in backend implementations, and
-``reef/artifact/artifact.py`` re-exports it. Pinned by
+so storage locators can be shared without pulling in backend implementations. This boundary is checked by
 ``tests/contributing/test_dependency_boundaries.py``.
 """
 
-from reef.core.errors import ReefError, ScenarioNotFoundError
+from reef.core.errors import ScenarioNotFoundError
 from reef.core.snapshot import SnapshotRef
 
-__all__ = ["ReefError", "ScenarioNotFoundError", "SnapshotRef"]
+__all__ = ["ScenarioNotFoundError", "SnapshotRef"]

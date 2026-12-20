@@ -25,19 +25,20 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from reef.core.trajectory.index import RecordLink
-from reef.protocol.training.job_data import TaskFiles
+from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind, check_owner
+from reef.protocol.samples import FILES_DIGEST_PATTERN, TaskFiles
 from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.deleted_items import DeletedItems
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, LEGACY_HARNESS_KIND, TaskFilesReference, task_partition
 from reef.storage.data.item_uses import ItemUses
-from reef.storage.data.items import ItemGroup, ItemKind, ItemNotFoundError, NewItem, StoredItem
+from reef.storage.data.items import ItemGroup, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.job_directories import JobDirectories
-from reef.storage.data.metadata import check_item_id, check_owner, created_metadata, group_value
-from reef.storage.data.queries import MAX_QUERY_LIMIT, check_groups, check_sets
+from reef.storage.data.metadata import check_item_id, created_metadata, group_value
+from reef.storage.data.queries import check_groups, check_sets
 from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHolds, StoredSets, held_sets
 from reef.storage.data.task_collections import TaskCollectionStore
-from reef.storage.data.tasks import FILES_DIGEST_PATTERN, TaskFileStore
+from reef.storage.data.tasks import TaskFileStore
 
 logger = logging.getLogger(__name__)
 

@@ -33,14 +33,14 @@ from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads
 from reef.control.trainers.procedure import CALLS, ProcedureTransitions
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
-from reef.core.values import JsonValue
+from reef.core.work.queue import WorkItem
+from reef.protocol.base import JsonValue
+from reef.protocol.samples import Sample
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import GenerationRequests, GenerationRunner, job_from_json
 from reef.samples.generated_tasks.training import readable_task_item, sample_name
 from reef.samples.service import QueuedSampleSets
-from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.scenario.samples import TrainerSamples
-from reef.train.types import Sample
 
 logger = logging.getLogger("reef.control.trainers.pipeline")
 

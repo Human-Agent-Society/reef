@@ -17,7 +17,7 @@ from reef.core.messages import Message
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
-from reef.core.work.data import check_owner
+from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.core.work.jobs import JobLoader, JobPayload, JobRequestSummary, JobSource
 from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.deleted_items import DeletedItems
@@ -45,7 +45,6 @@ from reef.storage.data.local_tasks import (
     task_limit_errors,
 )
 from reef.storage.data.metadata import created_metadata, patched_metadata
-from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.data.segments import (
     DirectoryStore,

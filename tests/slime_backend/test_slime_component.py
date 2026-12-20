@@ -37,12 +37,14 @@ from reef.core.snapshot import RootSource
 from reef.core.trajectory.atif import trajectory_reward
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.execution.executor import ExecutorFuture, base
-from reef.protocol.training.job_data import TaskSample, TrajectorySample
+from reef.protocol.samples import TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData, trajectories
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.component import ScenarioRoot, TrainingJob
+from reef.train.component import ScenarioRoot
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE
-from reef.train.objectives import TrainingSignal
+from reef.train.objectives import TrainingSignal, next_steps
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend import runner as slime_runner
@@ -50,10 +52,11 @@ from reef.train.slime_backend.checkpoints import (
     PUBLISHED_START,
     START_STATE,
     SlimeRound,
+    SlimeStart,
     published_start,
     write_published_start,
 )
-from reef.train.slime_backend.component import ROLLOUT_FILE, SlimeStart, continued_rollout_id
+from reef.train.slime_backend.component import ROLLOUT_FILE, continued_rollout_id
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -77,9 +80,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import SlimeJobRunner, start_slime_runner
-from reef.train.slime_backend.schedule import next_steps
 from reef.train.slime_backend.settings import SlimeSettings
-from reef.train.types import JobData, trajectories
 
 #: A policy algorithm over the suite's ``pg`` family, named by dotted reference like a cookbook method's.
 REWARD_OBJECTIVE = "tests.slime_backend.test_slime_component:RewardObjective"

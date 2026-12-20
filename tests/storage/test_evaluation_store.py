@@ -15,9 +15,8 @@ from reef.core.evaluation import (
     PolicyEvaluation,
     PolicyHarness,
     PolicyModel,
-    RolloutScore,
-    RolloutScores,
 )
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStart,

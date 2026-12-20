@@ -7,7 +7,7 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
-from reef.core.values import require_text
+from reef.protocol.base import require_text
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
 from reef.storage.coordination.work_queue import clock
 from reef.storage.sql.coordination.database import CoordinationDatabase

@@ -4,7 +4,7 @@ It reads REEF_CONFIG, translates the YAML into service settings, and starts the 
 ``reef.deploy.server.startup`` builds from them.
 """
 
-from reef.config.loading import DeployConfigError
+from reef.core.errors import DeployConfigError
 from reef.deploy.orchestrator import run_service
 
 if __name__ == "__main__":

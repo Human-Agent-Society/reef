@@ -17,14 +17,15 @@ from tests.support.harness_stages import harness_stages
 from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import task_for
 
-from reef.artifact import SnapshotRef
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import write_harbor_task
 from reef.core.trajectory.atif import recorded_payload, recorded_payloads, source_record_id
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
-from reef.protocol.training.job_data import TaskSample
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import InferenceSamples
@@ -32,7 +33,6 @@ from reef.storage.data.items import NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
-from reef.train.types import JobData
 
 
 def _inference(agent_record_id: str, payload: dict) -> AgentRecord:

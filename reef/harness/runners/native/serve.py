@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.harness.adapters import get_adapter
+from reef.harness.adapters.descriptor import RenderError
 from reef.harness.capture import CaptureError, CaptureProxy
 from reef.harness.runners.native import SESSION_VERSION, TOOL_OUTPUT_DIR, Session, _Loop
 from reef.harness.runners.native.artifact_client import (
@@ -74,7 +75,7 @@ from reef.harness.runners.native.serve_types import (
     tree_of,
 )
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree, RenderError, TreePatch, validate_patch
+from reef.harness.tree import HarnessTree, TreePatch, validate_patch
 
 
 class _ServeLoop(_Loop):

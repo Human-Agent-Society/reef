@@ -27,7 +27,6 @@ from reef.core.evaluation import (
     ArtifactEvaluationSettings,
     EvaluationCollection,
     PolicyModel,
-    RolloutScore,
 )
 from reef.core.work.evaluation import (
     DECIDED_STOP_BYPASS_METADATA,
@@ -41,6 +40,7 @@ from reef.core.work.evaluation import (
 )
 from reef.data.assignments import checked_metadata
 from reef.evaluation.activation import EvaluatedActivation
+from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.scenario.evaluations import EVALUATION_STOP_REASONS, EvaluationStateConflictError, StoredEvaluation
 from reef.storage.sql.coordination.store import memory_coordination
 

@@ -7,11 +7,12 @@ from collections.abc import Mapping
 from threading import Event
 
 from reef.core.recipe_commands import RecipeCommandResult
-from reef.core.values import JsonValue
 from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
+from reef.core.work.queue import WorkItem
 from reef.execution.workers import QueueWorker, WorkerStoppedError
+from reef.protocol.base import JsonValue
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 
 
 class CommandTarget(ABC):

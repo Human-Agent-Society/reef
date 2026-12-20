@@ -15,7 +15,8 @@ from reef.core.trajectory.atif_calls import (
     response_metrics,
 )
 from reef.core.trajectory.index import atif_form
-from reef.core.trajectory.payloads import canonical_json, patch_of, patched
+from reef.core.trajectory.payloads import patch_of, patched
+from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 
 CHAT = {

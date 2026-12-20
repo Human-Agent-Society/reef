@@ -451,7 +451,6 @@ __all__ = [
     "DeclarativeMessage",
     "EmptyMessage",
     "Message",
-    "MessageError",
     "MessageFieldSpec",
     "message_field",
     "message_field_specs",

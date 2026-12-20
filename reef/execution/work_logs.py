@@ -21,7 +21,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from reef.storage.coordination.work_queue import MAX_LOG_LINES, MAX_LOG_MESSAGE, WorkItem, WorkLogLine, WorkQueue
+from reef.core.work.queue import MAX_LOG_LINES, MAX_LOG_MESSAGE, WorkItem, WorkLogLine
+from reef.storage.coordination.work_queue import WorkQueue
 
 logger = logging.getLogger(__name__)
 

@@ -6,7 +6,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 from threading import Event
 
-from reef.protocol.training.job_data import JobData, Sample, TaskFiles, TaskSample
+from reef.protocol.samples import Sample, TaskFiles, TaskSample
+from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import JobDataRef, SampleBatches
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore

@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED_CODE
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.train.task_rollouts import CHAT_COMPLETIONS_PATH, RolloutChat
 
 #: The OpenAI chat sampling options that the engines take, and SGLang's name of each.

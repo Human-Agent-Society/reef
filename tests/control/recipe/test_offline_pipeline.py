@@ -12,7 +12,8 @@ import pytest
 from reef.control.recipe import Recipe, WeightTrainingRecipe, load_recipe
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.reports import Report, ReportValidationError
-from reef.protocol.training.job_data import JobData, Sample, trajectories
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobData, trajectories
 from reef.samples import ReportContext, ReportSamples, SkippedReport
 from reef.testing import OfflineJob, OfflinePipeline
 from reef.train.jobs import DistillJobData

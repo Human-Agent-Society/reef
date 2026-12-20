@@ -18,9 +18,9 @@ from typing import Any, Self
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import BASE_FILE, MODEL_INPUT, BaseRoot, base_root_of, read_base_root
 from reef.artifact.files import ArtifactFiles
-from reef.core.values import JsonValue
 from reef.integration.tinker.checkpoint import MANIFEST
-from reef.storage.data.job_data import JobDataKind
+from reef.protocol.base import JsonValue
+from reef.protocol.training import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS

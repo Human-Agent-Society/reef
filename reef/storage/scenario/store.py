@@ -14,9 +14,9 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import Any
 
-from reef.core.errors import ReefError
 from reef.core.serving_config import ServingConfig
-from reef.storage.data.metadata import check_owner
+from reef.core.work.data import check_owner
+from reef.protocol.base import ReefError
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore

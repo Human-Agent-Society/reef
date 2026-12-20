@@ -20,8 +20,8 @@ from pathlib import Path
 from typing import Any, Self
 from urllib.parse import unquote, urlparse
 
-from reef.core.errors import ReefError
 from reef.core.plugins import NoSettings, Plugin
+from reef.protocol.base import ReefError
 from reef.storage.durable_files import fsync_dir, mkdir_durable
 
 

@@ -542,8 +542,7 @@ def resolve_proxy_runtime(
     if base_url is None:
         return None
     config: dict[str, object] = {"type": "inference_proxy", "base_url": base_url}
-    # REEF_API_KEY is the pre-rename spelling; drop it once no deployment sets it.
-    api_key = _env_value(values, "REEF_UPSTREAM_API_KEY") or _env_value(values, "REEF_API_KEY")
+    api_key = _env_value(values, "REEF_UPSTREAM_API_KEY")
     if api_key is not None:
         config["api_key"] = api_key
     timeout_raw = _env_value(values, "REEF_INFERENCE_TIMEOUT_S")
@@ -561,7 +560,6 @@ def _env_value(values: Mapping[str, str], name: str) -> str | None:
 
 __all__ = [
     "PROVIDER_APIS",
-    "SERVED_MODEL_HEADER",
     "ArtifactRequestHeaders",
     "HttpInferenceHandler",
     "InferenceProxyRuntime",

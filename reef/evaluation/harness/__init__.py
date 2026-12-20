@@ -21,7 +21,6 @@
 """
 
 from reef.evaluation.harness.evaluator import (
-    EVALUATION_SIDES,
     EvaluationContext,
     HarnessCandidate,
     HarnessCandidateEvaluator,
@@ -50,7 +49,6 @@ from reef.evaluation.harness.settings import EvaluationSettings
 from reef.evaluation.harness.tasks import EvaluationTasks, JobTasks, TaskCollector
 
 __all__ = [
-    "EVALUATION_SIDES",
     "POLICY_CLASSES",
     "CandidateRecord",
     "ComparePolicy",

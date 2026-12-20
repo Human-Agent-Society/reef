@@ -25,6 +25,7 @@ from reef.evaluation.harness.evaluator import container_binding
 from reef.evaluation.harness.scoring import verifier_reward
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import get_adapter
+from reef.harness.adapters.descriptor import RenderError
 from reef.harness.harbor.agent import (
     CONTAINER_INSTRUCTION,
     CONTAINER_ROOT,
@@ -53,7 +54,7 @@ from reef.harness.harbor.uv_runtime import UV_BUILDS, UV_VERSION, UvBuild, UvRun
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskRunError
 from reef.harness.runs.trajectory import failed_trial_error
-from reef.harness.tree import HarnessTree, RenderError, render_tree
+from reef.harness.tree import HarnessTree, render_tree
 
 SESSION_EVENT = {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "391"}]}}
 

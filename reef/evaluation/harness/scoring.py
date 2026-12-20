@@ -14,12 +14,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.core.evaluation import RolloutScore
 from reef.core.plugins import ConfiguredPlugin
 from reef.core.tasks import primary_reward
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.run import TaskResult
+from reef.protocol.evaluation.scores import RolloutScore
 
 
 class TaskScorer(ConfiguredPlugin, ABC):

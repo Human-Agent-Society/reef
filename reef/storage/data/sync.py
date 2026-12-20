@@ -12,7 +12,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from reef.core.work.data import DATA_SYNC_KIND, DATA_SYNC_QUEUE, DataSyncRequest
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
+from reef.core.work.queue import WorkItem
+from reef.storage.coordination.work_queue import WorkQueue
 
 
 class ScenarioUses(ABC):

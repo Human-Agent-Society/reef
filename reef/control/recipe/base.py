@@ -20,13 +20,13 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec, check_max_artifact_lag
 from reef.core.activation import ActivationRule
 from reef.core.config import Settings
-from reef.core.evaluation import Evaluation
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
-from reef.core.values import JsonValue
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
+from reef.protocol.base import JsonValue
+from reef.protocol.evaluation.selection import Evaluation
 from reef.protocol.recipe import Await, Step
 from reef.protocol.reports import Report
-from reef.protocol.training.job_data import SAMPLE_KINDS, SampleKind
+from reef.protocol.samples import SAMPLE_KINDS, SampleKind
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import DistillJobData, Jobs, NoJobData
 from reef.train.objectives import AlgorithmDeclaration, declared_classes, declared_max_artifact_lag, job_objective

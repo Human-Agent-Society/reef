@@ -25,10 +25,10 @@ from typing import Any
 
 from reef.core.evaluation import ARTIFACT_KINDS
 from reef.core.records_types import stored_record_artifact_id
-from reef.core.values import canonical_json
+from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import TrajectorySample
-from reef.storage.data.tasks import FILES_DIGEST_PATTERN, TaskFilesNotFoundError, TaskFileStore
+from reef.protocol.samples import FILES_DIGEST_PATTERN, TrajectorySample
+from reef.storage.data.tasks import TaskFilesNotFoundError, TaskFileStore
 
 #: Prefixes the task file partition of an owner. A scenario name never contains ``/``, so no scenario's partition
 #: starts with it, and archiving a scenario never moves an owner's task files.

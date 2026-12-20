@@ -7,14 +7,12 @@ evaluations; training on tasks assembles the same rollouts into samples.
 
 Recipe scores and acceptance rules come from ``reef.protocol.evaluation``. This package owns execution and API types.
 
-- ``scores`` groups and averages rollout scores.
+- ``scores`` defines rollout failure causes.
 - ``collection`` holds the collection that an evaluation runs on.
 - ``policy`` uses the shared harness and model values to define rollout requests and runners.
 - ``requests`` holds a client's request to evaluate one artifact, and the settings of such an evaluation.
 - ``selection`` defines backend candidate evaluation and publication decisions.
 - ``calls`` holds the model calls of an evaluation rollout.
-
-The package exports the names of these modules, so ``from reef.core.evaluation import Evaluation`` works.
 """
 
 from reef.core.evaluation.calls import (
@@ -46,36 +44,20 @@ from reef.core.evaluation.requests import (
     refuse_legacy_sandbox_key,
     request_settings,
 )
-from reef.core.evaluation.scores import (
-    FAILED,
-    OTHER_FAILURE_CAUSE,
-    ROLLOUT_FAILURE_CAUSES,
-    TRIAL_EXCEPTION_CAUSES,
-    PairedMeans,
-    RolloutScore,
-    RolloutScores,
-    mean_benchmark_score,
-    mean_score,
-    pair_rollouts,
-)
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES, TRIAL_EXCEPTION_CAUSES
 from reef.core.evaluation.selection import (
-    EVALUATION_SIDES,
     CandidateEvaluationPlugin,
     CandidateEvaluator,
     CandidateSelector,
-    Evaluation,
     EvaluationResult,
     SelectionDecision,
     UpdateCandidate,
-    VersionScores,
 )
 
 __all__ = [
     "ARTIFACT_KINDS",
     "CALLERS",
     "COLLECTION_AVERAGES",
-    "EVALUATION_SIDES",
-    "FAILED",
     "LEGACY_SANDBOX_KEY",
     "MAX_CALL_LABEL_CHARACTERS",
     "OTHER_FAILURE_CAUSE",
@@ -89,30 +71,22 @@ __all__ = [
     "CandidateEvaluator",
     "CandidateSelector",
     "CollectionAverage",
-    "Evaluation",
     "EvaluationCall",
     "EvaluationCallSummary",
     "EvaluationCallTotals",
     "EvaluationCollection",
     "EvaluationResult",
     "EvaluationTrajectory",
-    "PairedMeans",
     "PolicyEvaluation",
     "PolicyHarness",
     "PolicyModel",
     "RolloutRequest",
     "RolloutRunner",
-    "RolloutScore",
-    "RolloutScores",
     "SelectionDecision",
     "UpdateCandidate",
-    "VersionScores",
     "harness_item",
     "harness_item_config",
     "harness_item_env",
-    "mean_benchmark_score",
-    "mean_score",
-    "pair_rollouts",
     "refuse_legacy_sandbox_key",
     "request_settings",
 ]

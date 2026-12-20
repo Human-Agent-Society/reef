@@ -18,11 +18,11 @@ from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
+from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamples, DistillSamplesSettings
 from reef.samples.recorded import recorded_response
-from reef.train import PipelineContext
 from reef.train.jobs import DistillJobData
-from reef.train.types import JobData
 
 QUESTION = "What is the boiling point of water?"
 REPLY = "About 90 degrees."

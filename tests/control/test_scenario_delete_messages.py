@@ -6,16 +6,12 @@ from contextlib import closing
 
 import pytest
 
-from reef.control.workers.scenario_deletes import (
-    DELETE_KIND,
-    DELETES_QUEUE,
-    SCENARIO_DELETES_CONTRACT,
-    ScenarioCleanupResult,
-    request_cleanup,
-)
-from reef.core.messages import EmptyMessage, MessageError
+from reef.control.workers.scenario_deletes import request_cleanup
+from reef.core.messages import EmptyMessage
 from reef.core.work import scenario
-from reef.storage.coordination.work_queue import WorkItem
+from reef.core.work.queue import WorkItem
+from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, SCENARIO_DELETES_CONTRACT, ScenarioCleanupResult
+from reef.protocol.base import MessageError
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -57,9 +53,7 @@ def test_a_cleanup_item_has_the_empty_payload() -> None:
 
 
 @pytest.mark.unit
-def test_control_and_data_share_the_cleanup_contract_and_ordering_key() -> None:
-    assert SCENARIO_DELETES_CONTRACT is scenario.SCENARIO_DELETES_CONTRACT
-    assert ScenarioCleanupResult is scenario.ScenarioCleanupResult
+def test_cleanup_key_and_result_validation() -> None:
     assert scenario.cleanup_key("math") == "scenario:math"
     with pytest.raises(MessageError, match="deleted must be true or false"):
         ScenarioCleanupResult(1, ())

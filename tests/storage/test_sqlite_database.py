@@ -14,8 +14,8 @@ import pytest
 from sqlalchemy.exc import OperationalError
 from tests.support.records import report
 
-from reef.artifact import SnapshotRef
-from reef.core.errors import ReefError
+from reef.core.snapshot import SnapshotRef
+from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql import setup as sql_setup

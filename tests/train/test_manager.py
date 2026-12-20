@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from reef.control.workers.training_manager import ManagedTraining, TrainingManagerWorker
-from reef.core.training_request import TrainingSource
+from reef.protocol.training import TrainingSource
 from reef.train.manager import Cancel, ManagedJob, ManagerView, Train, TrainFrom, TrainingManager
 
 

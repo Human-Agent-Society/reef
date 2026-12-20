@@ -32,16 +32,18 @@ from reef.control.scenario.admission import ScenarioLimits
 from reef.control.scenario.factory import FixedRecipe, ModelStart
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.workers.scenario_deletes import DELETES_QUEUE, request_cleanup
+from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core import ScenarioNotFoundError
-from reef.core.errors import ReefError, ScenarioDeletedError
+from reef.core.errors import ScenarioDeletedError
 from reef.core.reports import ScoredRolloutReport
+from reef.core.work.queue import NewWork
+from reef.core.work.samples import SAMPLES_QUEUE
+from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.inference.http import InferenceProxyRuntime
+from reef.protocol.base import ReefError
 from reef.protocol.reports import Report
-from reef.samples.service import SAMPLES_QUEUE
-from reef.storage.coordination.work_queue import NewWork
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, archive_item_id, job_records_content

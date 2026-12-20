@@ -15,10 +15,11 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.trajectory.atif import has_image_content
+from reef.core.work.queue import WorkItem
 from reef.core.work.training_requests import RequestCancel
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import SampleKind
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
+from reef.protocol.samples import SampleKind
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.records import RecordAccess
 from reef.storage.scenario.samples import ListedSample, StoredSample
 from reef.storage.scenario.store import ScenarioStorage

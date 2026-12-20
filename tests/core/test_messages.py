@@ -8,7 +8,6 @@ import pytest
 from reef.core.messages import (
     EmptyMessage,
     Message,
-    MessageError,
     read_bool,
     read_int,
     read_number,
@@ -20,7 +19,7 @@ from reef.core.messages import (
     read_texts,
     stored_object,
 )
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue, MessageError
 
 
 @dataclass(frozen=True)

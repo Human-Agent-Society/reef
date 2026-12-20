@@ -17,9 +17,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings
-from reef.train.types import JobData, trajectories
 
 
 @dataclass(frozen=True)

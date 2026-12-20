@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from reef.core.serving import PHASES, StartupPhase
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 
 #: The state of one replica behind a route: ``serving`` answers now, ``starting`` runs but does not answer yet.
 EngineReplicaState = Literal["serving", "starting"]

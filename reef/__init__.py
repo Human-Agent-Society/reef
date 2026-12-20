@@ -13,7 +13,7 @@ installed Reef package.
 from importlib import import_module
 
 export_modules = {
-    "ActivationRule": "reef.evaluation",
+    "ActivationRule": "reef.core.activation",
     "AgentRecord": "reef.protocol.records",
     "CandidateEvaluationPlugin": "reef.core.evaluation.selection",
     "CandidateEvaluator": "reef.core.evaluation.selection",
@@ -21,7 +21,7 @@ export_modules = {
     "Dispatcher": "reef.control.dispatcher",
     "EvaluationResult": "reef.core.evaluation.selection",
     "InferenceRuntime": "reef.inference.contracts",
-    "MadeArtifact": "reef.evaluation",
+    "MadeArtifact": "reef.core.activation",
     "Recipe": "reef.control.recipe",
     "RecipeConfigError": "reef.control.recipe",
     "RecordStore": "reef.storage.scenario.records",
@@ -31,13 +31,13 @@ export_modules = {
     "ReportValidationError": "reef.protocol.reports",
     "RequestHeaders": "reef.core.http.wire",
     "RequestType": "reef.protocol.records",
-    "SCENARIO_METADATA_KEY": "reef.storage.scenario.commits",
+    "SCENARIO_METADATA_KEY": "reef.core.snapshot",
     "Jobs": "reef.train",
     "Scenario": "reef.control.scenario",
     "SelectionDecision": "reef.core.evaluation.selection",
     "Trainer": "reef.control.trainers.trainer",
     "TrainingComponent": "reef.train.component",
-    "TrainingJob": "reef.train.component",
+    "TrainingJob": "reef.storage.data.training_job",
     "TrainingPipeline": "reef.control.trainers.pipeline",
     "UpdateCandidate": "reef.core.evaluation.selection",
     "build_default_dispatcher": "reef.control.dispatcher",

@@ -55,37 +55,30 @@ from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import CommitPendingError, InternalError, ReefError, UpstreamLimit, UpstreamStatusError
-from reef.core.evaluation import (
-    ArtifactEvaluationRequest,
-    EvaluationCall,
-    EvaluationCallSummary,
-    PolicyModel,
-    RolloutScore,
-)
+from reef.core.errors import CommitPendingError, InternalError, UpstreamLimit, UpstreamStatusError
+from reef.core.evaluation import ArtifactEvaluationRequest, EvaluationCall, EvaluationCallSummary, PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import write_harbor_task
 from reef.core.work.evaluation import (
+    AGENT_CALLS_METADATA,
     EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
+    RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND,
     EvaluationRollout,
     item_position,
     rollout_item_id,
+    rollout_of,
     template_item_id,
 )
+from reef.core.work.queue import NewWork, WorkItem
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.template_worker import TaskTemplateWorker
-from reef.evaluation.service.worker import (
-    AGENT_CALLS_METADATA,
-    EVALUATIONS_QUEUE,
-    FAILURE_CAUSE_METADATA,
-    RETRY_WAIT_METADATA,
-    EvaluationRolloutWorker,
-    rollout_of,
-)
+from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.sandbox.task_environment import HARBOR_MODAL_ENVIRONMENT
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.agent import TreeAgent
@@ -93,7 +86,9 @@ from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.tree import HarnessTree
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.startup import serving_evaluation
-from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
+from reef.protocol.base import ReefError
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import files_digest
 from reef.storage.scenario.commits import CommitRecord
@@ -4656,13 +4651,11 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
 def test_client_evaluation_types_have_one_definition() -> None:
     from reef.core import evaluation
     from reef.core.evaluation import calls, collection, requests
-    from reef.protocol.evaluation import scores
 
     assert evaluation.request_settings is requests.request_settings
     assert evaluation.ArtifactEvaluationRequest is requests.ArtifactEvaluationRequest
     assert evaluation.EvaluationCollection is collection.EvaluationCollection
     assert evaluation.EvaluationCall is calls.EvaluationCall
-    assert evaluation.RolloutScores is scores.RolloutScores
 
 
 @pytest.mark.integration

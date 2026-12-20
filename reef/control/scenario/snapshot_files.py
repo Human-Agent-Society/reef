@@ -8,9 +8,10 @@ factory hands it to the recipe when it builds the trainers.
 
 from __future__ import annotations
 
-from reef.artifact.artifact import Artifact, ArtifactNotFoundError, SnapshotRef
+from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.artifact.components import ScenarioComponents, TextFileTree
 from reef.artifact.repository import Repository
+from reef.core.snapshot import SnapshotRef
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.store import ScenarioStore
 from reef.train.harness_backend.job_values import ArtifactTextFiles, CommittedArtifacts

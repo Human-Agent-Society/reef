@@ -9,12 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from reef.execution.sandbox.prepared_images import (
-    PreparedImage,
-    TaskImages,
-    prepared_images_from_json,
-    select_prepared_image,
-)
+from reef.core.work.images import PreparedImage, prepared_images_from_json
+from reef.execution.sandbox.prepared_images import TaskImages, select_prepared_image
 from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE, task_images_from_environ
 
 #: A synthetic image of a task's environment, by digest.

@@ -27,32 +27,29 @@ from reef.control.recipe.interface import (
     SkipRecords,
     TimePassed,
 )
-from reef.core.messages import MessageError
 from reef.core.trajectory.atif import make_trajectory
-from reef.protocol.records import AgentRecord, RequestType
-from reef.samples import ReportSamples
-from reef.samples.base import ReadyUnit, Samples
-from reef.samples.service import (
+from reef.core.work.samples import (
     MAKE_SAMPLES_KIND,
     MAKE_SAMPLES_KIND_CONTRACT,
     RECORD_SELECTION_KIND,
     SAMPLES_QUEUE,
     MadeSamples,
     MadeSet,
-    QueuedSampleSets,
-    SampleMaker,
-    SamplesWorker,
     SampleWork,
     SetToMake,
-    StoredSampleSources,
     selection_triggers,
 )
+from reef.protocol.base import MessageError
+from reef.protocol.records import AgentRecord, RequestType
+from reef.samples import ReportSamples
+from reef.samples.base import ReadyUnit, Samples
+from reef.samples.context import PipelineContext
+from reef.samples.service import QueuedSampleSets, SampleMaker, SamplesWorker, StoredSampleSources
 from reef.samples.service.making import set_to_make
 from reef.samples.service.worker import SampleProducers
 from reef.samples.trajectories import TrajectorySamples, TrajectorySet
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import PipelineContext
 from reef.train.jobs import NoJobData
 
 

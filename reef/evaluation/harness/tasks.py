@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from reef.core.plugins import ConfiguredPlugin
 from reef.core.trajectory.atif import prompt_of, recorded_payload
 from reef.harness.tree.checks import directive_shaped, secret_shaped
-from reef.protocol.training.job_data import TrajectorySample
+from reef.protocol.samples import TrajectorySample
 
 
 class TaskCollector(ConfiguredPlugin, ABC):

@@ -29,11 +29,11 @@ from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData
 
 #: The reference of the OpenClaw-RL algorithm on Slime: each job's objective, and the workers' loss family.
 OPENCLAWRL = "openclawrl"

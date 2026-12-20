@@ -19,11 +19,11 @@ from numbers import Real
 from typing import Any
 
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
-from reef.protocol.training.job_data import JobData, TrajectorySample, trajectories
-from reef.train.objectives import TrainingSignal
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData, trajectories
+from reef.train.objectives import TrainingSignal, next_steps
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
-from reef.train.slime_backend.schedule import next_steps
 
 HINT_SELECTIONS = ("shortest", "token_optimal", "sequence_optimal")
 SUBSET_MODES = ("student", "overlap", "teacher")

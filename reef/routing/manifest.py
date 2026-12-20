@@ -54,8 +54,6 @@ KEYWORD_MATCHES = ("any", "all")
 DOMAIN_CLASSIFIER_FILES = frozenset({"config.json", "tokenizer.json", "model.safetensors", "category_mapping.json"})
 #: An environment variable name that may hold a target's credential.
 ENVIRONMENT_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-#: Every status a ``RoutingRequestError`` reports; shared HTTP handling translates each one.
-ROUTING_ERROR_STATUSES = REQUEST_ERROR_STATUSES
 #: The router accepts a preview body of at most this many bytes. A larger one fails in its outer
 #: ``http.MaxBytesReader`` (apiserver/middleware.go:36), which the pinned native router reports as 400
 #: INVALID_INPUT rather than 413. Reef refuses such a body locally with 413 and never sends it.
@@ -98,7 +96,7 @@ class RoutingRequestError(RequestStatusError):
     """A routed request that Reef refuses or cannot serve, with the HTTP status the caller receives.
 
     Values: ``code`` is a non-empty machine-readable reason, such as ``unknown_target`` or
-    ``routing_timeout``; codes form an open set. ``status`` is an int in ``ROUTING_ERROR_STATUSES``. 400, 403
+    ``routing_timeout``; codes form an open set. ``status`` is an int in ``REQUEST_ERROR_STATUSES``. 400, 403
     and 413 refuse the request itself; 409 means the request's routing decision belongs to another snapshot;
     429 means the router is at its preview capacity; 502 is a router reply Reef cannot use, 503 a router or
     target that is unavailable, and 504 a router that did not answer in time.
@@ -110,8 +108,8 @@ class RoutingRequestError(RequestStatusError):
     def __init__(self, message: str, *, code: str = "invalid_route", status: int = 400) -> None:
         if not isinstance(code, str) or not code:
             raise ValueError("routing error code must be a non-empty string")
-        if type(status) is not int or status not in ROUTING_ERROR_STATUSES:
-            raise ValueError(f"routing error status must be one of {sorted(ROUTING_ERROR_STATUSES)}")
+        if type(status) is not int or status not in REQUEST_ERROR_STATUSES:
+            raise ValueError(f"routing error status must be one of {sorted(REQUEST_ERROR_STATUSES)}")
         super().__init__(
             message, code=code, status=status, max_body_bytes=PREVIEW_BODY_LIMIT_BYTES if status == 413 else None
         )

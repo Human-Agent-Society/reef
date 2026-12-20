@@ -34,7 +34,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar, Self
 
-from reef.core.errors import InternalError, ReefError
+from reef.core.errors import InternalError
 from reef.execution import owner_guard
 from reef.execution.processes import (
     CURRENT_PROCESS_SCOPE,
@@ -43,6 +43,7 @@ from reef.execution.processes import (
     ProcessScopeClosedError,
     ProcessSetup,
 )
+from reef.protocol.base import ReefError
 
 ISOLATION_ENV = "REEF_SANDBOX_ISOLATION"
 

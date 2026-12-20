@@ -11,8 +11,8 @@ from reef.artifact.backend import RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import selection_digest
 from reef.core.components import SnapshotComponents
-from reef.core.errors import ReefError
 from reef.core.snapshot import SELECTION_VIEW_PREFIX, SnapshotRef
+from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import UNLOCATED_SNAPSHOT, CommitHistoryError, CommitRecord, CommitSnapshots
 from reef.storage.scenario.store import ScenarioStore
 

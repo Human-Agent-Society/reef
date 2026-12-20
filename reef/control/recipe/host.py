@@ -53,9 +53,7 @@ from reef.control.recipe.channel import (
     ProcessConnection,
     RecipeChannel,
     RecipeConnection,
-    RecipeFailedError,
     RecipeHostError,
-    SocketConnection,
     context_from_json,
     error_json,
     raised,
@@ -77,11 +75,11 @@ from reef.control.recipe.runs import with_runs
 from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, import_plugin_class
-from reef.core.values import JsonValue
 from reef.core.work.samples import MadeSamples, MadeSet, SampleWork, SetToMake
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
-from reef.protocol.training.job_data import TrajectorySample, sample_from_dict
+from reef.protocol.samples import TrajectorySample, sample_from_dict
 from reef.samples import Samples
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service.making import SampleWorkers, made_set
@@ -620,22 +618,7 @@ if __name__ == "__main__":
     main()
 
 
-__all__ = [
-    "RECIPE_HOSTS",
-    "InProcessHost",
-    "ProcessConnection",
-    "RecipeChannel",
-    "RecipeConnection",
-    "RecipeFailedError",
-    "RecipeHost",
-    "RecipeHostError",
-    "SocketConnection",
-    "SubprocessHost",
-    "read_frame",
-    "recipe_host",
-    "serve",
-    "write_frame",
-]
+__all__ = ["RECIPE_HOSTS", "InProcessHost", "RecipeHost", "SubprocessHost", "recipe_host", "serve"]
 
 
 #: The hosts that ``reef.recipe_host`` names by a short name.

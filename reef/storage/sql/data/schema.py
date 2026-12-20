@@ -43,8 +43,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql.elements import ColumnElement
 
-from reef.core.values import canonical_json
-from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.protocol.base import canonical_json
 from reef.storage.sql.data.trajectory_nodes import trajectory_node_table
 from reef.storage.sql.schema_upgrades import SchemaStep
 from reef.storage.sql.setup import prefix_range

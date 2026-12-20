@@ -24,7 +24,6 @@ from reef.core.errors import (
     CommitPendingError,
     InferenceUnavailableError,
     InternalError,
-    ReefError,
     RequestStatusError,
     ScenarioCapacityFullError,
     ScenarioDeletedError,
@@ -37,6 +36,7 @@ from reef.core.errors import (
 from reef.core.http.errors import translate_error, translate_errors
 from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.inference.api.routed_inference import InferenceRetryTimeoutError
+from reef.protocol.base import ReefError
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError
 from reef.storage.data.sets import SetNotFoundError
 from reef.storage.data.task_collections import CollectionNotFoundError

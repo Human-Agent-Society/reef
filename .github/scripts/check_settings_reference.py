@@ -43,7 +43,7 @@ from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.samples.distill import DemonstrationSettings, DistillSamplesSettings
-from reef.samples.generated_tasks.samples import GeneratedTaskSettings
+from reef.samples.generated_tasks.settings import GeneratedTaskSettings
 from reef.samples.grid import GridSettings
 from reef.samples.sft import SFTSettings
 from reef.samples.trajectories import TrajectorySettings

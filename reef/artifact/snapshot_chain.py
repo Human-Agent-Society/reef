@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from reef.artifact.artifact import Artifact, SnapshotRef
+from reef.artifact.artifact import Artifact
 from reef.artifact.backend import StoredTree
 from reef.artifact.repository import Repository
-from reef.core.errors import ReefError
+from reef.core.snapshot import SnapshotRef
+from reef.protocol.base import ReefError
 
 
 class SnapshotNotRestorableError(ReefError):

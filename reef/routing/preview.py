@@ -424,7 +424,6 @@ class RoutingPreviewClient(TargetSelector):
 
 __all__ = [
     "EXPECTED_HASH_HEADER",
-    "PREVIEW_BODY_LIMIT_BYTES",
     "PREVIEW_PATH",
     "RETURNED_HASH_HEADER",
     "PreviewSettings",

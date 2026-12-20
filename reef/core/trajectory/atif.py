@@ -15,9 +15,10 @@ from typing import Any
 
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
-from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, canonical_json, message_entry
+from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
+from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord
-from reef.protocol.training.job_data import TrajectorySample
+from reef.protocol.samples import TrajectorySample
 
 
 def source_record_id(item: TrajectorySample) -> str:

@@ -31,8 +31,8 @@ from reef.control.api.pages.layout import document, escape, requires_table, stam
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import before_artifact_id, file_scenario, result_of, running_request_id
 from reef.control.scenario.snapshot_files import component_files
-from reef.core.evaluation import FAILED
 from reef.core.requirements import required_by
+from reef.protocol.evaluation.scores import FAILED
 
 #: The Result section shows these evaluation metrics when the row carries them.
 #: The result headline shows whether the step was published.

@@ -17,9 +17,8 @@ from reef.control.operations.evaluation_trajectories import (
 )
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, PolicyModel
 from reef.core.trajectory.atif import CONVERSATION_FIELDS
-from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EvaluationRollout
-from reef.evaluation.service.worker import EVALUATIONS_QUEUE
-from reef.storage.coordination.work_queue import WorkItem
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout
+from reef.core.work.queue import WorkItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.data.store import SQLiteDataStore

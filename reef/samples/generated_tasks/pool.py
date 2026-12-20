@@ -27,7 +27,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Literal
 
-from reef.core.values import canonical_json, require_integer, require_text
+from reef.protocol.base import canonical_json, require_integer, require_text
 from reef.samples.generated_tasks.generator import check_rewards
 from reef.samples.generated_tasks.training import (
     USE_KEY_PREFIX,

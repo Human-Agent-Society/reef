@@ -20,9 +20,10 @@ from reef.artifact import (
     HuggingFaceRevision,
     HuggingFaceSource,
 )
-from reef.artifact.artifact import Artifact, SnapshotRef
-from reef.core.errors import ReefError
+from reef.artifact.artifact import Artifact
+from reef.core.http.remote import ENGINE_GROUP_NAME
 from reef.core.serving import ServedArtifact
+from reef.core.snapshot import SnapshotRef
 from reef.core.weight_layout import ADAPTER_DIR
 from reef.inference.contracts import InferenceHandler, RuntimeContractError, full_weight_name
 from reef.inference.deployment import InferenceService
@@ -32,7 +33,6 @@ from reef.inference.engine_groups import (
     engine_group_model,
     engine_group_name,
 )
-from reef.inference.remote.config import ENGINE_GROUP_NAME
 from reef.inference.residency import (
     AdapterCapacityExhaustedError,
     AdapterResidencyError,
@@ -40,6 +40,7 @@ from reef.inference.residency import (
     parse_adapter_name,
 )
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, OpenedEngines, ServingEngines
+from reef.protocol.base import ReefError
 
 
 def full(number: int) -> str:

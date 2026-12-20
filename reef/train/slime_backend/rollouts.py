@@ -54,7 +54,6 @@ from reef.train.slime_backend.rollout_state import (
     TASK_ROLLOUTS_FILE,
     SampleFields,
     TaskJobSource,
-    TaskPrompts,
     TaskRolloutResult,
     apply_fields,
     assembled_fields,
@@ -487,13 +486,4 @@ async def generate_task_rollout(args: SlimeArguments, sample: Any, sampling_para
 generate_task_rollout.abort_mode = "request"  # type: ignore[attr-defined]
 
 
-__all__ = [
-    "GENERATE_FUNCTION_PATH",
-    "HarborRolloutSession",
-    "SampleFields",
-    "TaskJobSource",
-    "TaskPrompts",
-    "TaskRolloutResult",
-    "check_task_job_options",
-    "generate_task_rollout",
-]
+__all__ = ["GENERATE_FUNCTION_PATH", "HarborRolloutSession", "check_task_job_options", "generate_task_rollout"]

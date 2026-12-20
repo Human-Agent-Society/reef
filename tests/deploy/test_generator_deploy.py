@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from reef.config.loading import DeployConfigError
 from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
+from reef.core.errors import DeployConfigError
 from reef.deploy import generator_process as generator_main
 from reef.deploy.execution import process_executor_selection, validate_processes
 from reef.deploy.generator import GeneratorSettings, attach_generator_process, generator_process_definition

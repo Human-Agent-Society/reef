@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 from reef.control.recipe.interface import CallFinished, ProcessTrajectories, RequestTraining, StartEvaluation
 
-from reef.core.http.records import RECIPE_CALL_PREFIX, TRAINING_PREFIX, reserved_request_id
+from reef.core.http.records import RECIPE_CALL_PREFIX, TRAINING_PREFIX
 
 
 @dataclass(frozen=True)
@@ -108,4 +108,4 @@ class RecipeCalls:
         self.submitted.put(None)
 
 
-__all__ = ["RecipeCall", "RecipeCalls", "reserved_request_id"]
+__all__ = ["RecipeCall", "RecipeCalls"]

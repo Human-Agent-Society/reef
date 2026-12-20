@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from reef.artifact.artifact import Artifact, SnapshotRef
+from reef.artifact.artifact import Artifact
 from reef.artifact.backend import ArtifactBackend, RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.composite import compose_snapshot
@@ -55,17 +55,17 @@ from reef.control.trainers.training_slot import TrainingSlot
 from reef.control.training_requests import TrainingRequestQueue
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT, SnapshotComponents, snapshot_components
-from reef.core.errors import ReefError, ScenarioDeletedError
+from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports import shared_report_type
-from reef.core.snapshot import ItemIdentity, RootSource
+from reef.core.snapshot import SCENARIO_METADATA_KEY, ItemIdentity, RootSource, SnapshotRef
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
+from reef.protocol.base import ReefError
 from reef.protocol.reports import Report
 from reef.samples import NoSamples
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.commits import (
-    SCENARIO_METADATA_KEY,
     CommitRecord,
     active_snapshot,
     parse_scenario_metadata,

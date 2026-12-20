@@ -22,9 +22,9 @@ from typing import Any, Literal
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.config import config_metadata, config_option
+from reef.core.work.training import ExperimentRun
 from reef.observability.base import (
     ExperimentLogger,
-    ExperimentRun,
     ExperimentTracker,
     TrainFromExperimentEvent,
     TrainingExperimentContext,

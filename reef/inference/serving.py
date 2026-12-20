@@ -29,7 +29,6 @@ from typing import Any
 from reef.artifact.artifact import Artifact, ArtifactSourceError
 from reef.artifact.base_root import read_base_root
 from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, model_directory, read_reference
-from reef.core.errors import ReefError
 from reef.core.evaluation import ArtifactKind
 from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactWeights, WeightFiles, WeightLayout
@@ -52,6 +51,7 @@ from reef.inference.residency import (
     adapter_name,
     parse_adapter_name,
 )
+from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)
 

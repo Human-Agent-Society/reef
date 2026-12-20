@@ -12,14 +12,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from reef.core.errors import MissingResourceError, ReefError, ResourceConflictError
-from reef.core.work import data
+from reef.core.errors import MissingResourceError, ResourceConflictError
+from reef.core.work.data import ItemKind
+from reef.protocol.base import ReefError
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.tasks import SPLIT_NAMES
-
-
-ItemKind = data.ItemKind
-ITEM_KINDS = data.ITEM_KINDS
 
 
 class ItemConflictError(ResourceConflictError):

@@ -14,7 +14,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, get_args
 
-from reef.core.evaluation.scores import RolloutScore, RolloutScores, mean_score
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores, mean_score
 
 #: A harness is a base agent with optional plugin files. A model is a provider's model or full weights.
 #: A model adapter is a LoRA adapter on a base model.

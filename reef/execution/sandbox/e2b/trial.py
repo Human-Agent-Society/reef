@@ -37,12 +37,8 @@ from harbor.models.trial.paths import TrialPaths
 from tenacity import retry, retry_if_exception_type, retry_if_not_exception_type, stop_after_attempt, wait_exponential
 
 from reef.core.errors import InternalError
-from reef.execution.sandbox.prepared_images import (
-    PreparedImage,
-    PreparedImageJson,
-    prepared_images_from_json,
-    select_prepared_image,
-)
+from reef.core.work.images import PreparedImage, PreparedImageJson, prepared_images_from_json
+from reef.execution.sandbox.prepared_images import select_prepared_image
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxCreateError, SandboxRequestError
 from reef.execution.sandbox.task_environment import e2b_trial_environment
 

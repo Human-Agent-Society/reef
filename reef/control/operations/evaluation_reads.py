@@ -28,14 +28,7 @@ from reef.control.operations.evaluation_progress import (
 )
 from reef.control.operations.evaluation_reads_calls import EvaluationCallReads, EvaluationLookup
 from reef.control.operations.evaluation_results import EvaluationResults
-from reef.core.evaluation import (
-    Caller,
-    EvaluationCall,
-    EvaluationCallTotals,
-    RolloutScore,
-    mean_benchmark_score,
-    mean_score,
-)
+from reef.core.evaluation import Caller, EvaluationCall, EvaluationCallTotals
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
@@ -43,7 +36,9 @@ from reef.core.work.evaluation import (
     item_position,
     rollout_item_id,
 )
-from reef.storage.coordination.work_queue import FINAL_STATES, JsonValue, WorkItem
+from reef.core.work.queue import FINAL_STATES, WorkItem
+from reef.protocol.base import JsonValue
+from reef.protocol.evaluation.scores import RolloutScore, mean_benchmark_score, mean_score
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
 from reef.storage.data.store import DataStore

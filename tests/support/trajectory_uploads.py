@@ -29,6 +29,7 @@ from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.data.worker import DataWorker, data_jobs
+from reef.protocol.training.job_data import JobData
 from reef.samples import NoSamples, Samples
 from reef.samples.context import PipelineContext
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -36,7 +37,6 @@ from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import JobData
 from reef.train.jobs import Jobs, JobsSettings
 
 TOKEN = "upload-test-token"

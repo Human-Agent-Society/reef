@@ -15,11 +15,11 @@ from reef.control.trainers.procedure import ProcedureCommitGuard, ProcedureTrans
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.core.recipe_commands import CommandReply, RecipeCommandResult
-from reef.core.values import JsonValue
 from reef.core.work.commands import RECIPE_COMMAND
+from reef.core.work.queue import WorkItem
 from reef.execution.workers import WorkerStoppedError
+from reef.protocol.base import JsonValue
 from reef.storage.coordination.store import Coordination
-from reef.storage.coordination.work_queue import WorkItem
 
 logger = logging.getLogger(__name__)
 

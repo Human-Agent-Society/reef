@@ -16,7 +16,7 @@ from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTra
 from tests.support.samples import data_storage
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.artifact import DefaultStart, InMemoryRepositoryBackend, SnapshotRef
+from reef.artifact import DefaultStart, InMemoryRepositoryBackend
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import CompositeRecipe, Recipe
@@ -26,6 +26,8 @@ from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario import Scenario
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.core.snapshot import SnapshotRef
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.work.training import CHECKS_QUEUE
 from reef.evaluation.activation import activation_reference
 from reef.evaluation.harness import EvaluationSettings
@@ -33,8 +35,8 @@ from reef.execution.jobs import SupportsReceipt
 from reef.observability import ExperimentTracker, NullExperimentLogger
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import Samples
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import open_coordination
-from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.jobs import Jobs
 from reef.train.service.job_queue import JobQueueComponent

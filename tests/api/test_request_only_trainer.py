@@ -18,9 +18,9 @@ from reef.control.api.app import create_app
 from reef.control.recipe import Recipe
 from reef.control.scenario.factory import request_component, with_samples_configs
 from reef.control.trainers.training_slot import TrainingSlot
-from reef.core.errors import ReefError
 from reef.core.work.training_requests import request_failure
 from reef.harness.adapters import get_adapter
+from reef.protocol.base import ReefError
 from reef.train.harness_backend.facts import HarnessFacts
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}

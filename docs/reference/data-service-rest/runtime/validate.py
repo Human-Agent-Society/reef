@@ -23,10 +23,10 @@ from referencing.jsonschema import DRAFT202012
 from reef.core.http.data import response_schemas, work_item
 from reef.core.http.records import record_from_json
 from reef.core.http.resources import DATA_ROUTES, RESOURCES
-from reef.core.values import JsonValue
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.inference import SERVING_QUEUE
 from reef.data.tasks import read_tasks, submit_task
+from reef.protocol.base import JsonValue
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 

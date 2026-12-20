@@ -7,9 +7,9 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from reef.protocol.records import AgentRecord
-from reef.protocol.samples.generator import MAX_ASSET_BYTES, MAX_ASSET_FILES, TaskGenerationRequest
+from reef.protocol.samples.generator import MAX_ASSET_BYTES, MAX_ASSET_FILES
 
-__all__ = ["MAX_ASSET_BYTES", "MAX_ASSET_FILES", "TaskGenerationRequest", "read_asset_files", "record_document"]
+__all__ = ["read_asset_files", "record_document"]
 
 
 def record_document(record: AgentRecord) -> dict[str, object]:

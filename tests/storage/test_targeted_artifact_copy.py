@@ -7,10 +7,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from reef.core.messages import MessageError
 from reef.core.work.data import ARTIFACT_COPY_KIND, ArtifactCopyRequest, check_owner
+from reef.core.work.queue import WorkItem
 from reef.data.worker import ArtifactCopy, copy_scenario_artifacts
-from reef.storage.coordination.work_queue import WorkItem
+from reef.protocol.base import MessageError
 from reef.storage.data.artifact_items import artifact_copy_key, request_artifact_copy
 
 

@@ -6,7 +6,7 @@ count, and what happens to a partial last step. The component parses it from
 its job parameters. The objective's ``rollout_unit``
 says which rows one step keeps together. ``schedule_job_data`` expands both
 into the source rows of each optimizer step, which ``prepare_tinker_job`` turns
-into the rows of a Tinker loss. ``next_steps`` is the step counter that an
+into the rows of a Tinker loss. ``reef.train.objectives.next_steps`` is the step counter that an
 objective keeps in its state. Reef's control plane reads none of it.
 """
 
@@ -16,7 +16,6 @@ import random
 from dataclasses import dataclass
 
 from reef.protocol.training.job_data import JobData, trajectories
-from reef.train import objectives
 from reef.train.step_scheduling import RolloutUnit, StepScheduling, job_data_schedule_seed, pack_rollouts, rollout_ids
 
 
@@ -98,7 +97,3 @@ def schedule_job_data(data: JobData, unit: RolloutUnit, scheduling: StepScheduli
             for first in range(0, len(order), step_size)
         )
     return StepRows(tuple(steps), dropped)
-
-
-#: The step counter of an algorithm's ``state`` plus one: the function of ``reef.train.objectives``.
-next_steps = objectives.next_steps

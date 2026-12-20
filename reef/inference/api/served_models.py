@@ -13,12 +13,11 @@ from typing import Any
 from aiohttp import web
 from sqlalchemy.exc import SQLAlchemyError
 
-from reef.core.errors import ReefError
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.serving import ServedArtifact
-from reef.core.values import JsonValue
 from reef.core.work.inference import ACTIVE, CACHE_SECONDS
 from reef.inference.startup import STARTUP_FAILED_PREFIX
+from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.served_models import ServedModels
 
 logger = logging.getLogger(__name__)

@@ -39,6 +39,7 @@ from reef.core.prompts import untrusted_text
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.execution.sandbox.environment import download_directory
 from reef.execution.sandbox.process import ProgramExecutor, ProgramLaunchError, ProgramTimeoutError
+from reef.harness import gateway
 from reef.harness.adapters import get_adapter
 from reef.harness.gateway import AgentGateway, AgentTool, refuse
 from reef.harness.runs.model_binding import ModelBinding
@@ -51,7 +52,6 @@ from reef.samples.generator.designer import (
     DesignerError,
     ReefDesigner,
 )
-from reef.train import harness_backend
 from reef.train.harness_backend.methods.reefine.agent import launch_pi, rendered_files
 
 logger = logging.getLogger(__name__)
@@ -449,7 +449,7 @@ class SeedVariantDesigner(VariantDesigner):
         """Write a variant of a seeded parent from variant alone, returning its reply and model receipts."""
 
 
-class ModelCalls(harness_backend.ModelCalls):
+class ModelCalls(gateway.ModelCalls):
     """One agent run's model-call budget, and the receipts of the calls Reef recorded.
 
     ``is_spent`` says the budget refused a call: the agent's model error that follows is its own limit, not an outage.

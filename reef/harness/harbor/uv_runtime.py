@@ -18,7 +18,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 
 #: The uv release that every build below is of. The python adapter's ``install.version`` is this release.
 UV_VERSION = "0.13.4"

@@ -37,10 +37,11 @@ from typing import Any
 
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.tasks.split import TaskSplit, TaskSplitConflictError, extend_split_by_source
-from reef.core.values import require_integer
 from reef.execution.jobs import Failed, SupportsReceipt
+from reef.protocol.base import require_integer
 from reef.protocol.records import AgentRecord
-from reef.protocol.training.job_data import TaskSample, sample_from_dict, sample_to_dict
+from reef.protocol.samples import TaskSample, sample_from_dict, sample_to_dict
+from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.samples.generated_tasks.generator import GeneratedTaskResult, HeldOutTask, RejectedTask, TaskGenerator
 from reef.samples.generated_tasks.results import (
     TaskRolloutResult,
@@ -50,7 +51,6 @@ from reef.samples.generated_tasks.results import (
     save_rollout_result,
 )
 from reef.samples.generated_tasks.training import published_train_tasks, task_item, train_task_names
-from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.tasks import (
     GenerationState,
     SplitName,

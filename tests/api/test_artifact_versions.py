@@ -31,12 +31,13 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import Trainer
+from reef.core.training_jobs import SavedCheckpoint
 from reef.inference.contracts import InferenceArtifact, InferenceHandler
 from reef.observability import TrainFromExperimentEvent, TrainingExperimentContext, TrainingExperimentEvent
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.component import SavedCheckpoint, SnapshotStart
+from reef.train.component import SnapshotStart
 
 
 class BlockingBackend(InferenceHandler):

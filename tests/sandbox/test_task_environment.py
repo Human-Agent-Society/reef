@@ -22,7 +22,7 @@ from tests.support.e2b_api import CreateRun, FakeE2BApi
 from tests.support.e2b_api import serving as serving_e2b
 from tests.support.e2b_trials import E2B_TASK_TOML, VERIFIER_IMAGE, harbor_e2b_environments, prepared_image
 
-from reef.execution.sandbox.prepared_images import PreparedImage
+from reef.core.work.images import PreparedImage
 from reef.execution.sandbox.process import (
     SANDBOX_CAPACITY_ERRORS,
     SANDBOX_REQUEST_ERRORS,

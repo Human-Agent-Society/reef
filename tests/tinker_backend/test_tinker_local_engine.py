@@ -15,10 +15,10 @@ from tests.support.job_data import job_data_ref
 from tests.support.runtime_stubs import RunningEngines
 
 from reef.artifact.artifact import Artifact
-from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
-from reef.core.errors import RuntimeConfigError
+from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
+from reef.core.work.jobs import job_id_for
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.serving import serving_runtime_config
 from reef.deploy.training import local_model_required
@@ -27,13 +27,14 @@ from reef.inference.remote.runtime import RemoteServingRuntimeFactory
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
 from reef.integration.tinker.weights import TinkerSamplerWeights
-from reef.train.component import TrainingJob, job_id_for
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
 from reef.train.objectives import TrainingSignal, class_reference
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
-from reef.train.types import JobData, TrajectorySample
 
 TOKENS = ("REEF_REMOTE_CONTROL_TOKEN", "REEF_REMOTE_INFERENCE_TOKEN")
 #: What the engines load: the adapter at each snapshot's sampler path, at the configs' LoRA rank.

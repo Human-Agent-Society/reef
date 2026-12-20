@@ -20,8 +20,7 @@ import yaml
 from harbor.models.task.config import NetworkMode, PhaseNetworkPolicyConfig
 from pydantic import ValidationError
 
-from reef.core.errors import ReefError
-from reef.protocol.base import JsonValue, object_copy
+from reef.protocol.base import JsonValue, ReefError, object_copy
 
 #: The value of ``schema`` that this module reads.
 RECIPE_SCHEMA = "reef.recipe/1"

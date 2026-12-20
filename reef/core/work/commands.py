@@ -1,7 +1,8 @@
 """Queue registration for recipe commands submitted through Data."""
 
+from reef.core.messages import EmptyMessage
 from reef.core.recipe_commands import RecipeCommand, RecipeCommandResult
-from reef.core.work.queue import EmptyMessage, QueueContract, WorkKind
+from reef.core.work.queue import QueueContract, WorkKind
 
 RECIPE_COMMANDS = "recipe_commands"
 

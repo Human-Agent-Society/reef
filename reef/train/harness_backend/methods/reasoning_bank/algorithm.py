@@ -27,12 +27,12 @@ from string import Template
 from typing import Any, Self
 
 from reef.core.config import config_option
-from reef.core.errors import ReefError
 from reef.core.plugins import PluginSettings
 from reef.core.prompts import untrusted_text
 from reef.core.trajectory.atif import atif_messages
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.checks import directive_shaped, secret_shaped
+from reef.protocol.base import ReefError
 from reef.train.harness_backend import HarnessAlgorithm, HarnessJob, Trace
 from reef.train.harness_backend.methods.reasoning_bank.memory import (
     MAX_DESCRIPTION_CHARS,

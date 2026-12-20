@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 from tests.support.job_data import job_data_ref
 
-from reef.core import training_jobs as progress
-from reef.core.messages import Message, MessageError
+from reef.core.messages import Message
+from reef.core.training_jobs import SavedCheckpoint
 from reef.core.work import jobs
 from reef.core.work import training as queues
 from reef.core.work.jobs import (
@@ -19,7 +19,9 @@ from reef.core.work.jobs import (
     JobRequestSummary,
     JobResult,
     StoredCheckpoint,
+    job_id_for,
 )
+from reef.core.work.queue import WorkItem
 from reef.core.work.training import (
     CHECK_KIND_CONTRACT,
     CHECKS_CONTRACT,
@@ -28,16 +30,16 @@ from reef.core.work.training import (
     JOBS_CONTRACT,
     JOBS_QUEUE,
     CheckMetadata,
+    ExperimentRun,
     JobMetadata,
     check_kind,
     job_kind,
 )
-from reef.observability.base import ExperimentRun
+from reef.protocol.base import MessageError
 from reef.protocol.training.job_data import JobData
-from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.data.store import SQLiteDataStore
-from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob, job_id_for
 from reef.train.service.job_queue import listed_checkpoints
 
 
@@ -171,25 +173,6 @@ def test_the_metadata_of_an_item_reads_with_its_defaults() -> None:
     assert CheckMetadata.of(check) == CheckMetadata(12.5, False)
     with pytest.raises(MessageError, match="stored_content must be a list"):
         JobMetadata.of(WorkItem(JOBS_QUEUE, "j1", "s", job_kind("steps"), {}, metadata={"stored_content": "j1:1"}))
-
-
-@pytest.mark.unit
-def test_worker_and_component_imports_keep_the_same_protocol_types() -> None:
-    assert JobStatus is progress.JobStatus
-    assert job_id_for is jobs.job_id_for
-    assert JobPayload is jobs.JobPayload
-    assert JobResult is jobs.JobResult
-    assert CheckPayload is jobs.CheckPayload
-    assert CheckResult is jobs.CheckResult
-    assert StoredCheckpoint is jobs.StoredCheckpoint
-    assert SavedCheckpoint is progress.SavedCheckpoint
-    assert JobMetadata is queues.JobMetadata
-    assert CheckMetadata is queues.CheckMetadata
-    assert ExperimentRun is queues.ExperimentRun
-    assert JOBS_CONTRACT is queues.JOBS_CONTRACT
-    assert CHECKS_CONTRACT is queues.CHECKS_CONTRACT
-    assert JOB_KIND_CONTRACT is queues.JOB_KIND_CONTRACT
-    assert CHECK_KIND_CONTRACT is queues.CHECK_KIND_CONTRACT
 
 
 @pytest.mark.unit

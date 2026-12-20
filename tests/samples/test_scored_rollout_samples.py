@@ -9,10 +9,10 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
+from reef.protocol.training.job_data import JobData
+from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
-from reef.train import PipelineContext
 from reef.train.jobs import DistillJobData
-from reef.train.types import JobData
 
 
 def rollout_pipeline(context: PipelineContext) -> TrainingPipeline:

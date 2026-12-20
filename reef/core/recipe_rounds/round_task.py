@@ -24,9 +24,8 @@ from urllib.parse import urlsplit
 
 import tomli_w
 
-from reef.core.errors import ReefError
 from reef.core.recipe_rounds.manifest import DOCKERFILE, RecipeBudget, RecipeManifest
-from reef.protocol.base import JsonValue, object_copy
+from reef.protocol.base import JsonValue, ReefError, object_copy
 
 #: The variables of the trial process that hold the round's two tokens.
 SRC_TOKEN_VARIABLE = "REEF_RECIPE_SRC_TOKEN"

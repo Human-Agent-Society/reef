@@ -20,6 +20,7 @@ from reef.control.api.app import create_harness_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.scenario.factory import FixedRecipe
+from reef.core.work.harness import HARNESS_SYNC_QUEUE
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -123,7 +124,7 @@ def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(tmp_p
     asyncio.run(run())
     # The app closed the harness service's dispatcher; the shared queue still holds the import for control.
     with closing(open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None)) as shared:
-        (item,) = shared.work_queue.read_changes(harness_imports.HARNESS_SYNC_QUEUE, 0)
+        (item,) = shared.work_queue.read_changes(HARNESS_SYNC_QUEUE, 0)
     assert item.state == "queued" and item.scenario == "demo"
 
 

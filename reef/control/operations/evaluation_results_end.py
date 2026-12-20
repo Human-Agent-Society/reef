@@ -21,9 +21,8 @@ from reef.control.operations.evaluation_progress import (
 )
 from reef.control.recipe.interface import Activate, ArtifactEvaluated
 from reef.control.scenario.scenario import Scenario
-from reef.core.errors import InternalError, ReefError
+from reef.core.errors import InternalError
 from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation, harness_item
-from reef.core.messages import MessageError
 from reef.core.work.evaluation import (
     EVALUATIONS_QUEUE,
     RETRY_WAIT_METADATA,
@@ -33,7 +32,9 @@ from reef.core.work.evaluation import (
     rollout_of,
 )
 from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
-from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkQueue
+from reef.core.work.queue import NewWork, WorkItem
+from reef.protocol.base import MessageError, ReefError
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 
 logger = logging.getLogger(__name__)

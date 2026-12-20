@@ -36,6 +36,7 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.train.component import TrainingBackendFacts
@@ -46,7 +47,6 @@ from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.parameters import TinkerJobDefaults
-from reef.train.types import JobData
 
 
 @dataclass(frozen=True, kw_only=True)

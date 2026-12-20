@@ -20,7 +20,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from reef.config.loading import interpolate_config
+from reef.core.config import interpolate_config
 from reef.deploy.execution import process_executor_config, process_executor_selection
 from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS, log_status
 from reef.execution.executor import Executor

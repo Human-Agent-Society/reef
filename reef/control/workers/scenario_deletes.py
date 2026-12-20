@@ -19,24 +19,17 @@ from threading import Lock
 from reef.artifact.backend import ArtifactBackend
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.served_models import ServedModelsPublisher
-from reef.core.errors import ReefError
-from reef.core.work.queue import EmptyMessage
+from reef.core.messages import EmptyMessage
 from reef.core.work.samples import (
     GENERATE_TASKS_KIND,
     RECORD_SELECTION_KIND,
     RECORD_SELECTION_KIND_CONTRACT,
     SAMPLES_QUEUE,
 )
-from reef.core.work.scenario import (
-    DELETE_KIND,
-    DELETES_QUEUE,
-    SCENARIO_DELETE_KIND_CONTRACT,
-    SCENARIO_DELETES_CONTRACT,
-    ScenarioCleanupResult,
-    cleanup_key,
-)
+from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupResult, cleanup_key
 from reef.core.work.training import CHECKS_QUEUE
 from reef.execution.workers import ServiceWorker
+from reef.protocol.base import ReefError
 from reef.samples.service import request_selection
 from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
@@ -274,14 +267,4 @@ class DeletedScenarioCleanup:
             raise AnswerPendingError(f"the services have not answered the delete of {scenario!r} yet: {pending}")
 
 
-__all__ = [
-    "DELETES_QUEUE",
-    "DELETE_KIND",
-    "SCENARIO_DELETES_CONTRACT",
-    "SCENARIO_DELETE_KIND_CONTRACT",
-    "AnswerPendingError",
-    "DeletedScenarioCleanup",
-    "DeletedScenarioFollower",
-    "ScenarioCleanupResult",
-    "request_cleanup",
-]
+__all__ = ["AnswerPendingError", "DeletedScenarioCleanup", "DeletedScenarioFollower", "request_cleanup"]

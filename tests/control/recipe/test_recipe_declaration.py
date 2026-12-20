@@ -16,20 +16,15 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.stages import PipelineSpec
 from reef.core.activation import MadeArtifact
 from reef.core.config import config_option
-from reef.core.evaluation import (
-    Evaluation,
-    PolicyEvaluation,
-    PolicyHarness,
-    PolicyModel,
-    RolloutScore,
-    RolloutScores,
-    VersionScores,
-)
+from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.protocol.evaluation.selection import Evaluation, VersionScores
 from reef.protocol.reports import Report
-from reef.protocol.training.job_data import JobData, Sample, SampleKind
+from reef.protocol.samples import Sample, SampleKind
+from reef.protocol.training.job_data import JobData
 from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, SkippedReport
 from reef.samples.context import PipelineContext
 from reef.testing import OfflinePipeline

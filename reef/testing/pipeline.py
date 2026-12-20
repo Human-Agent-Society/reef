@@ -11,16 +11,17 @@ from typing import Any
 
 from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
 from reef.config.training import training_deployment_for
-from reef.control.api.request_handling import normalize_request_payload
 from reef.control.recipe import Recipe, WeightTrainingRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.core.http.records import normalize_request_payload
 from reef.core.trajectory.index import TrajectoryIndex
 from reef.deploy.orchestrator import load_deployment
 from reef.deploy.scenario_cli import recipe_object
 from reef.deploy.server.startup_recipes import recipe_of
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError, validate_report_payload
-from reef.protocol.training.job_data import JobData, Sample
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.train.component import training_backend_facts
 from reef.train.objectives import TrainingSignal

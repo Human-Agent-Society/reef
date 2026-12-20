@@ -32,9 +32,10 @@ from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.control.scenario.registry_settings import ScenarioRegistrySettings, ScenarioRegistrySettingsHost
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_requests import TrainingRequestQueue
-from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
+from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import ExperimentReportQueue
+from reef.protocol.base import ReefError
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.store import ScenarioStorage, recipe_sha256
 
@@ -411,6 +412,10 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
             dropped = self._scenarios.pop(scenario, None)
             self.last_used_at.pop(scenario, None)
         return dropped
+
+    def close_replaced(self, instance: Scenario) -> None:
+        """Close a replaced or rolled-back instance once no local cycle runs on it."""
+        self.lifecycle.close_replaced(instance)
 
     def require_archivable(self) -> None:
         """Raise ``NotImplementedError`` when the repository backend cannot archive a scenario's registration, so a

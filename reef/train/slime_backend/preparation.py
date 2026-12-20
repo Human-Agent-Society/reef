@@ -16,12 +16,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.score_centering import sampler_topk_columns
 from reef.train.slime_backend.schedule import MaterializedSchedule, schedule_job_data
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData, trajectories
 
 
 @dataclass(frozen=True, slots=True)

@@ -11,10 +11,10 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
+from reef.protocol.samples import TrajectorySample
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
-from reef.train.types import TrajectorySample
 
 #: The built-in name of the TTT-Discover algorithm on Slime: each job's objective, and the workers' loss family.
 TTTD = "tttd"
@@ -225,7 +225,7 @@ def test_tttd_objective_flags_a_batch_of_constant_groups() -> None:
     # The processor keeps one constant-reward group when every group is
     # constant; the objective reports that batch, whose advantages carry no
     # signal, through constant_groups_retained.
-    from reef.train.types import JobData
+    from reef.protocol.training.job_data import JobData
 
     def sample(record_id: str, reward: float) -> TrajectorySample:
         return policy_trajectory(record_id, (5, 1), (1,), (-0.1,), reward)

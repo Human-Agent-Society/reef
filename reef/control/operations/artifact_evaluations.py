@@ -69,7 +69,7 @@ from reef.core.work.evaluation import (
     rollout_of,
 )
 from reef.core.work.inference import SERVING_QUEUE
-from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, NewWork, WorkItem
+from reef.core.work.queue import DEFERRED_ATTEMPTS, NewWork, WorkItem
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStartConflictError,

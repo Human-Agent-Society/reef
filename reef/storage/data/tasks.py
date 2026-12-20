@@ -45,9 +45,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from reef.core.errors import MissingResourceError, ReefError
+from reef.core.errors import MissingResourceError
 from reef.core.plugins import Plugin
-from reef.protocol.training.job_data import FILES_DIGEST_PATTERN, TaskFiles
+from reef.protocol.base import ReefError
+from reef.protocol.samples import TaskFiles
 
 SplitName = Literal["train", "eval"]
 SPLIT_NAMES: tuple[SplitName, ...] = ("train", "eval")
@@ -502,7 +503,6 @@ class TaskFileStore(Plugin, ABC):
 
 
 __all__ = [
-    "FILES_DIGEST_PATTERN",
     "MAX_TASK_DIRECTORY_ENTRIES",
     "MAX_TASK_FILES",
     "MAX_TASK_FILE_BYTES",

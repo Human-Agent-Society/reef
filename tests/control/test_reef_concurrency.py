@@ -18,14 +18,16 @@ from tests.support.polling import wait_until
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
-from reef.artifact import Artifact, ArtifactConflictError, InMemoryRepositoryBackend, Repository, SnapshotRef
+from reef.artifact import Artifact, ArtifactConflictError, InMemoryRepositoryBackend, Repository
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.factory import FixedRecipe
+from reef.core.snapshot import SnapshotRef
+from reef.core.training_jobs import SavedCheckpoint
 from reef.protocol.records import AgentRecord
 from reef.samples.service import SamplesWorker
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types import TrainingCommit
 

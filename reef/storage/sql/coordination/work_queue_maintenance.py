@@ -7,7 +7,8 @@ from collections.abc import Collection, Mapping
 from sqlalchemy import and_, delete, exists, not_, select
 
 from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE
-from reef.storage.coordination.work_queue import FINAL_STATES, HELD_STATES, WorkItem, WorkMaintenance, clock
+from reef.core.work.queue import FINAL_STATES, HELD_STATES, WorkItem
+from reef.storage.coordination.work_queue import WorkMaintenance, clock
 from reef.storage.sql.coordination.database import WORK_SEQUENCE
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, SQLWorkQueueBase, item_from_row, queue_operation
 

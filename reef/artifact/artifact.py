@@ -11,19 +11,10 @@ from types import MappingProxyType
 from reef.core.components import COMPONENTS_METADATA_KEY, SnapshotComponents, snapshot_components
 from reef.core.errors import MissingResourceError, ResourceConflictError, ServiceUnavailableError
 
-# Re-export the pure identity types while keeping ``reef.core`` independent of
-# storage implementations.
-from reef.core.snapshot import (
-    LOCAL_SNAPSHOT_PREFIX,
-    SCENARIO_METADATA_KEY,
-    SnapshotRef,
-    decode_snapshot_ref,
-    encode_snapshot_ref,
-)
+from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SCENARIO_METADATA_KEY, SnapshotRef
 
 __all__ = [
     "ARTIFACT_ID_METADATA_KEY",
-    "LOCAL_SNAPSHOT_PREFIX",
     "SNAPSHOT_METADATA_KEYS",
     "TRAINING_STARTS_METADATA_KEY",
     "Artifact",
@@ -35,11 +26,8 @@ __all__ = [
     "ArtifactRepository",
     "ArtifactSourceError",
     "ArtifactValidator",
-    "SnapshotRef",
     "artifact_components",
     "content_metadata",
-    "decode_snapshot_ref",
-    "encode_snapshot_ref",
     "training_starts_of",
     "with_training_starts",
 ]

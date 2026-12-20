@@ -20,8 +20,8 @@ from tests.support.slime_stack import Stack, batch_for
 
 from reef.core.training_request import TrainingRequest
 from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.component import TrainingJob
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
 from reef.train.slime_backend.objectives.native import (
     DATASET_SOURCE_PATH,

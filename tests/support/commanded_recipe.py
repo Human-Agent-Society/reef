@@ -13,8 +13,8 @@ from reef.control.recipe.interface import (
     RecipeProgress,
 )
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core.values import JsonValue
-from reef.protocol.training.job_data import TrajectorySample
+from reef.protocol.base import JsonValue
+from reef.protocol.samples import TrajectorySample
 
 
 class PausedRecipe(RecipeAlgorithm):

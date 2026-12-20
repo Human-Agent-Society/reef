@@ -11,7 +11,7 @@ from typing import Any
 
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
-from reef.core.values import JsonValue, require_integer
+from reef.protocol.base import JsonValue, require_integer
 
 
 async def sse_json_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[dict[str, Any]]:

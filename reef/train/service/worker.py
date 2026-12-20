@@ -84,8 +84,9 @@ from typing import cast
 
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
-from reef.core.errors import InternalError, ReefError
+from reef.core.errors import InternalError
 from reef.core.work.jobs import ArchiveCheckPayload, CheckResult, JobCheckPayload, JobResult, StoredCheckpoint
+from reef.core.work.queue import WorkItem
 from reef.core.work.training import (
     CHECK_KIND_CONTRACT,
     CHECKS_QUEUE,
@@ -100,9 +101,11 @@ from reef.core.work.training import (
     job_kind,
 )
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
-from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.protocol.base import JsonValue, ReefError
+from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 from reef.storage.data.store import DataStore
-from reef.train.component import TrainingComponent, TrainingJob
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import TrainingComponent
 from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
     UNASKED_CHECK_ERROR,

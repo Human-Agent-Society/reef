@@ -14,9 +14,9 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, HuggingFaceRevisionFiles, read_reference
-from reef.core.values import JsonValue
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.integration.tinker.sampling import TinkerSampler
+from reef.protocol.base import JsonValue
 from reef.train.spindle_backend.export import CheckpointExporter
 from reef.train.spindle_backend.facts import SpindleFullFacts
 from reef.train.spindle_backend.settings import SpindleFullSettings

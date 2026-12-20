@@ -25,7 +25,7 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema
 
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.sql.coordination.schema import ADDED_INDEXES, CoordinationTables, coordination_tables
 from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema

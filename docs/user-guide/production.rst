@@ -122,13 +122,13 @@ Embed Reef in a Python service
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 If you run your own aiohttp server, use the same settings for both layouts.
-Call ``reef.deploy.build_app(settings)`` for one process. For a split deployment,
+Call ``reef.assembly.build_app(settings)`` for one process. For a split deployment,
 pass the name you would give to ``reef serve --service``.
 
 .. code-block:: python
 
    from aiohttp import web
-   from reef.deploy import ServiceSettings, build_app
+   from reef.assembly import ServiceSettings, build_app
 
 
    def data_service(settings: ServiceSettings) -> web.Application:
