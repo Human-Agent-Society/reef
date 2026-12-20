@@ -18,8 +18,7 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any, cast
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.evaluation_results import (
-    EvaluationResults,
+from reef.control.operations.evaluation_progress import (
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
@@ -27,6 +26,7 @@ from reef.control.operations.evaluation_results import (
     rollout_result,
     rollout_waits,
 )
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.evaluation_trajectories import (
     StoredCalls,
     attempt_trajectories,

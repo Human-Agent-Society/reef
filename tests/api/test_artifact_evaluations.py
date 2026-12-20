@@ -35,18 +35,16 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations, RetrySelectionConflictError
 from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
 from reef.control.operations.data import DataAccess
-from reef.control.operations.evaluation_reads import CALLS_SETTLE_SECONDS, EvaluationReads
-from reef.control.operations.evaluation_results import (
-    ACTIVATION_ATTEMPTS,
+from reef.control.operations.evaluation_progress import (
     CANCELLED_ERROR,
-    FAILURE_CHECK_ROLLOUTS,
     FAILURES_ERROR,
     ROLLOUTS_LOST_ERROR,
     STOPPED_ERROR,
-    EvaluationResults,
     evaluation_stop_reason,
     rollout_work,
 )
+from reef.control.operations.evaluation_reads import CALLS_SETTLE_SECONDS, EvaluationReads
+from reef.control.operations.evaluation_results import ACTIVATION_ATTEMPTS, FAILURE_CHECK_ROLLOUTS, EvaluationResults
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
 from reef.control.recipe import Recipe

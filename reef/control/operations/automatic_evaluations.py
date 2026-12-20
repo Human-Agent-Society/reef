@@ -10,7 +10,8 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.evaluation_results import CANCELLED_ERROR, EvaluationResults, evaluation_stop_reason
+from reef.control.operations.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.core.evaluation import ArtifactEvaluationSettings
 from reef.core.values import JsonValue
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, preparation_id

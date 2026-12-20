@@ -42,10 +42,9 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations import evaluation_results
 from reef.control.operations.collections import collection_tasks
 from reef.control.operations.data import DataAccess, DataStoreUnavailableError
-from reef.control.operations.evaluation_results import (
+from reef.control.operations.evaluation_progress import (
     CANCELLED_ERROR,
     DECIDED_ERROR,
-    EvaluationResults,
     evaluation_stop_reason,
     rollout_cancelled,
     rollout_ended,
@@ -54,6 +53,7 @@ from reef.control.operations.evaluation_results import (
     rollout_work,
     template_work,
 )
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ReefError
 from reef.core.evaluation import (
