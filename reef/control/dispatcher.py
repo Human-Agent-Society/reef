@@ -17,7 +17,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import ArtifactBackend
 from reef.artifact.sources import SourceFiles
 from reef.control import ingest
-from reef.control.assembly import assemble_service_workers, assemble_training_workers
+from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
 from reef.control.candidates import ScenarioCandidates
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
@@ -298,6 +298,15 @@ class Dispatcher(
         self.sweeper: EndedWorkSweeper | None = None
         #: Set when another control instance took the lease (``control_lease_lost``).
         self.lease_lost = Event()
+        self.publisher = assemble_control_publisher(
+            self.workers,
+            services=self.services,
+            coordination=coordination,
+            live=self.live,
+            registry=self.registry,
+            control_lease=control_lease,
+            control_instance=self,
+        )
         assembled = assemble_service_workers(
             self.workers,
             services=self.services,
@@ -311,18 +320,16 @@ class Dispatcher(
             record_retention_lock=self.record_retention_lock,
             local_workers=self.local_workers,
             local_artifact_dir=local_artifact_dir,
-            control_lease=control_lease,
+            publisher=self.publisher,
             work_retention_seconds=work_retention_seconds,
             training_manager=training_manager,
             data_store=data_store,
             recipes=recipes,
             command_target=self,
             store_changes=self,
-            control_instance=self,
             item_sync=self,
             managed_training=self,
         )
-        self.publisher = assembled.publisher
         self.command_worker = assembled.command_worker
         self.sweeper = assembled.sweeper
         self.sample_workers = assembled.sample_workers
@@ -356,9 +363,8 @@ class Dispatcher(
                 daemon=True,
             )
             self.background_threads.idle_unload_thread.start()
-        # QueueWorker.start() clears stopped; do not start workers after losing the control lease.
-        if not self.lease_lost.is_set():
-            self.workers.start()
+        self.workers.start()
+        # QueueWorker.start() clears stopped; stop the command worker again if lease loss ran before start().
         if self.lease_lost.is_set() and self.command_worker is not None:
             self.command_worker.begin_stop()
 

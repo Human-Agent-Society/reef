@@ -121,6 +121,45 @@ def assemble_training_workers(
         )
 
 
+def assemble_control_publisher(
+    workers: ServiceWorkers,
+    *,
+    services: ServiceSet,
+    coordination: Coordination,
+    live: LiveObjects,
+    registry: ScenarioRegistry,
+    control_lease: ControlLeaseState | None,
+    control_instance: ControlInstance,
+) -> ServedModelsPublisher | None:
+    """Take the control lease and start ``ServedModelsPublisher`` when ``services.runs_control`` is true.
+
+    Return the started publisher so the caller can store it before adding workers (such as ``RecipeCommandWorker``)
+    that check the publisher handle immediately when ``workers`` is already running. Return ``None`` when control is
+    disabled.
+    """
+    if not services.runs_control:
+        return None
+    lease = (
+        take_control_lease(coordination.control_lease, instance_id("control"))
+        if control_lease is None
+        else control_lease
+    )
+    runtime = live.runtime
+    request_timeout_seconds = 300.0 if runtime is None else runtime.inference_timeout_s
+    publisher = ServedModelsPublisher(
+        registry,
+        coordination,
+        control_instance,
+        lease,
+        instance_id=lease.instance_id,
+        stop_delay_seconds=CACHE_SECONDS + request_timeout_seconds,
+    )
+    workers.add(publisher)
+    # The publisher extends the lease; it starts now, so a slow start-up does not let the lease expire.
+    publisher.start()
+    return publisher
+
+
 def assemble_service_workers(
     workers: ServiceWorkers,
     *,
@@ -135,46 +174,28 @@ def assemble_service_workers(
     record_retention_lock: Lock,
     local_workers: LocalTrainingWorkers,
     local_artifact_dir: Path | None,
-    control_lease: ControlLeaseState | None,
+    publisher: ServedModelsPublisher | None,
     work_retention_seconds: float,
     training_manager: TrainingManager | None,
     data_store: DataStore | None,
     recipes: RecipeLoader | None,
     command_target: CommandTarget,
     store_changes: StoreChanges,
-    control_instance: ControlInstance,
     item_sync: ItemSync,
     managed_training: ManagedTraining,
 ) -> AssembledWorkers:
     """Register control, inference, and samples workers for ``services`` and return the handles kept by control.
 
-    When ``services.runs_control`` is true, ``ServedModelsPublisher`` is started immediately so a slow startup cannot
-    let the control lease expire.
+    When ``services.runs_control`` is true, ``publisher`` must already be created and started by
+    :func:`assemble_control_publisher` so callers can store it before adding ``RecipeCommandWorker``.
     """
-    publisher: ServedModelsPublisher | None = None
     command_worker: RecipeCommandWorker | None = None
     sweeper: EndedWorkSweeper | None = None
     sample_workers: HostedSampleWorkers | None = None
 
     if services.runs_control:
-        lease = (
-            take_control_lease(coordination.control_lease, instance_id("control"))
-            if control_lease is None
-            else control_lease
-        )
-        runtime = live.runtime
-        request_timeout_seconds = 300.0 if runtime is None else runtime.inference_timeout_s
-        publisher = ServedModelsPublisher(
-            registry,
-            coordination,
-            control_instance,
-            lease,
-            instance_id=lease.instance_id,
-            stop_delay_seconds=CACHE_SECONDS + request_timeout_seconds,
-        )
-        workers.add(publisher)
-        # The publisher extends the lease; it starts now, so a slow start-up does not let the lease expire.
-        publisher.start()
+        if publisher is None:
+            raise ValueError("publisher is required when services.runs_control is true")
         command_worker = RecipeCommandWorker(queue, command_target, worker_id=instance_id("recipe-command"))
         workers.add(command_worker)
         workers.add(StoreChangesWatcher(registry, coordination.work_queue, store_changes))
@@ -200,6 +221,8 @@ def assemble_service_workers(
         if data_store is not None:
             workers.add(DataSyncWorker(coordination.work_queue, item_sync, worker_id=instance_id("data-sync")))
     else:
+        if publisher is not None:
+            raise ValueError("publisher must be None when services.runs_control is false")
         # Another process runs control: this one drops what it keeps of each scenario that a delete marked.
         workers.add(DeletedScenarioFollower(coordination.work_queue, registry))
 

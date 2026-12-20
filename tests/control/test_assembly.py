@@ -14,6 +14,7 @@ from reef.artifact.repository import ArtifactBackend
 from reef.control.assembly import (
     GENERATION_SLOTS,
     AssembledWorkers,
+    assemble_control_publisher,
     assemble_service_workers,
     assemble_training_workers,
 )
@@ -223,6 +224,15 @@ def build_assembly_context(
 
 
 def call_assemble_service_workers(context: AssemblyContext) -> AssembledWorkers:
+    publisher = assemble_control_publisher(
+        context.workers,
+        services=context.services,
+        coordination=context.coordination,
+        live=context.live,
+        registry=context.registry,
+        control_lease=None,
+        control_instance=context.target,
+    )
     return assemble_service_workers(
         context.workers,
         services=context.services,
@@ -236,14 +246,13 @@ def call_assemble_service_workers(context: AssemblyContext) -> AssembledWorkers:
         record_retention_lock=context.record_retention_lock,
         local_workers=context.local_workers,
         local_artifact_dir=None,
-        control_lease=None,
+        publisher=publisher,
         work_retention_seconds=60.0,
         training_manager=context.training_manager,
         data_store=context.data_store,
         recipes=None,
         command_target=context.target,
         store_changes=context.target,
-        control_instance=context.target,
         item_sync=context.target,
         managed_training=context.target,
     )
@@ -371,7 +380,42 @@ def test_dispatcher_lease_loss_during_assembly_stops_workers_and_command_worker(
     try:
         assert dispatcher.lease_lost.is_set()
         assert not dispatcher.local_workers.cycles_run()
+        assert dispatcher.workers.started
         assert dispatcher.command_worker is not None
         assert dispatcher.command_worker.stopped.is_set()
+    finally:
+        dispatcher.close()
+
+
+def test_dispatcher_sets_publisher_before_adding_command_worker_on_started_group() -> None:
+    dispatcher = Dispatcher.__new__(Dispatcher)
+    owner_checked: list[bool] = []
+
+    class CheckingRecipes(RecipeLoader):
+        """Verifies ``check_command_owner`` passes while ``assemble_service_workers`` reads ``stage_environ``."""
+
+        def load(self, recipe: Mapping[str, object]) -> Recipe:
+            return Recipe()
+
+        def stage_environ(self) -> Mapping[str, str]:
+            dispatcher.check_command_owner()
+            owner_checked.append(True)
+            return {}
+
+    workers = ServiceWorkers()
+    workers.start()
+    dispatcher.__init__(
+        InMemoryRepositoryBackend.factory(),
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        components=frozenset({"control"}),
+        workers=workers,
+        recipes=CheckingRecipes(),
+    )
+    try:
+        assert owner_checked == [True]
+        assert dispatcher.publisher is not None
+        assert dispatcher.command_worker is not None
+        assert not dispatcher.command_worker.stopped.is_set()
     finally:
         dispatcher.close()
