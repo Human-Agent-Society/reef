@@ -2163,7 +2163,7 @@ def test_cancelled_non_pinned_adapter_load_records_adapter_and_keeps_files(compo
             query={"layout": "adapter", "adapter_name": "ad1"},
             content=SimpleNamespace(iter_chunked=lambda size: _async_chunks([data])),
         )
-        task = asyncio.create_task(server.load_weights(request))
+        task = asyncio.create_task(server.weights.load_weights(request))
         assert await asyncio.to_thread(entered.wait, 5)
         task.cancel()
         await asyncio.sleep(0.05)
@@ -2212,7 +2212,7 @@ def test_cancelled_upload_extraction_waits_for_thread_before_cleanup(server, tmp
             query={"layout": "full"},
             content=SimpleNamespace(iter_chunked=lambda size: _async_chunks([b"tar"])),
         )
-        task = asyncio.create_task(server.load_weights(request))
+        task = asyncio.create_task(server.weights.load_weights(request))
         assert await asyncio.to_thread(entered.wait, 5)
         task.cancel()
         await asyncio.sleep(0.05)
@@ -2244,7 +2244,7 @@ def test_cancelled_unload_adapter_drain_restores_admission(component, server, tm
             headers={"Authorization": f"Bearer {CONTROL_TOKEN}", "x-reef-owner-sequence": "1"},
             match_info={"group": group.name, "name": name},
         )
-        task = asyncio.create_task(server.unload_adapter(request))
+        task = asyncio.create_task(server.weights.unload_adapter(request))
         await asyncio.sleep(0.05)
         assert not group.pins.accepting
         task.cancel()
