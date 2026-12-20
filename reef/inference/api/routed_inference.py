@@ -22,8 +22,9 @@ from reef.inference.contracts import InferenceStream
 from reef.inference.http import HttpInferenceHandler
 from reef.observability.operations import OperationMeasurement, OperationMetrics
 from reef.protocol.records import AgentRecord, RequestType
+from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.lifecycle import PendingWrites
-from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingScenario
+from reef.routing.manifest import RoutingScenario
 from reef.routing.selection import TargetSelector
 
 WriteResult = TypeVar("WriteResult")

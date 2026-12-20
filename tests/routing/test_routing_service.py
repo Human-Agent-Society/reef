@@ -43,7 +43,7 @@ from reef.inference.api.streaming import stream_record
 from reef.inference.contracts import InferenceStream
 from reef.inference.http import HttpInferenceHandler
 from reef.observability.operations import OperationMetrics
-from reef.routing.manifest import RoutingDecision
+from reef.routing.adapter import RoutingDecision
 from reef.routing.preview import PreviewSettings
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult

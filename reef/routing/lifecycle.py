@@ -39,8 +39,9 @@ from aiohttp import web
 from aiohttp.typedefs import Middleware
 
 from reef.core.http.payload import UPLOAD_ACCEPTANCE, UploadAcceptance
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.managed.reef_lifecycle_client import CANDIDATE_CHECK_PATH, MAX_SOCKET_PATH_BYTES, LifecycleStatus
-from reef.routing.manifest import RoutingAdapter, RoutingRequestError, finite_positive_seconds, is_router_config_hash
+from reef.routing.manifest import RoutingRequestError, finite_positive_seconds, is_router_config_hash
 
 WriteResult = TypeVar("WriteResult")
 logger = logging.getLogger(__name__)

@@ -31,6 +31,7 @@ from reef.core.http.web import service_application
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.service import deployment_replica
 from reef.inference.contracts import InferenceHandler
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import (
     ADMITTED_ROUTING,
     LifecycleSettings,
@@ -42,7 +43,7 @@ from reef.routing.lifecycle import (
     create_control_app,
     register_admission,
 )
-from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, check_policy_change
+from reef.routing.manifest import RoutingRequestError, RoutingSnapshot, check_policy_change
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
 from reef.storage.scenario.records import RecordRetention
 

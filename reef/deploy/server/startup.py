@@ -55,8 +55,8 @@ from reef.execution.workers import SERVICE_NAMES, ServiceSet
 from reef.inference.api.routed_inference import InferenceRetryPolicy
 from reef.inference.contracts import InferenceHandler
 from reef.observability import build_experiment_tracker, build_record_observer
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import LifecycleSettings
-from reef.routing.manifest import RoutingAdapter
 from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.segments import LocalDirectoryStore, LocalSegmentStore, SegmentStore

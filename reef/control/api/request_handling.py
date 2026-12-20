@@ -27,8 +27,8 @@ from reef.inference.api.routed_inference import (
 )
 from reef.inference.connections import ProviderConnections
 from reef.protocol.records import AgentRecord, RequestType
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import PendingWrites
-from reef.routing.manifest import RoutingAdapter
 from reef.routing.selection import TargetSelector
 
 logger = logging.getLogger(__name__)
