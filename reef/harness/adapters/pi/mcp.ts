@@ -28,7 +28,9 @@ function toolName(server, tool) {
   const ambiguous = server.includes("__") || tool.includes("__") || server.endsWith("_") || tool.startsWith("_");
   if (!ambiguous && /^[a-zA-Z0-9_-]{1,64}$/.test(name)) return name;
   const suffix = createHash("sha256").update(JSON.stringify([server, tool])).digest("hex").slice(0, 12);
-  return name.slice(0, 51).replace(/[^a-zA-Z0-9_-]/g, "_") + "_" + suffix;
+  // A literal tool name can look like a normalized name and its suffix. Reserve a separate prefix.
+  const rewritten = `mcp_h__${server}__${tool}`;
+  return rewritten.slice(0, 51).replace(/[^a-zA-Z0-9_-]/g, "_") + "_" + suffix;
 }
 
 async function registerTools(pi, names, server, client) {
