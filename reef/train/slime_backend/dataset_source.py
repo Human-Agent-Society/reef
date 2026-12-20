@@ -15,6 +15,7 @@ the rollout manager's process imports this module.
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from slime.data.data_source import RolloutDataSourceWithBuffer
@@ -24,7 +25,13 @@ from slime.utils.types import Sample
 
 from reef.storage.durable_files import read_json
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
-from reef.train.slime_backend.rollouts import GENERATE_FUNCTION_PATH, TaskJobSource, TaskPrompts
+from reef.train.slime_backend.rollouts import (
+    GENERATE_FUNCTION_PATH,
+    PartialRolloutRecord,
+    RolloutCursorState,
+    TaskJobSource,
+    TaskPrompts,
+)
 
 
 class ReefDatasetSource(RolloutDataSourceWithBuffer):
@@ -41,6 +48,7 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
     Their count is a positive multiple of ``rollout_batch_size``.
     A task job has one prompt per recorded task and can have a partially filled last batch.
     The inherited cursor and buffer track Slime's position and pending sample groups for the loaded job.
+    When a task job records ``cursor_state``, it tracks pending incomplete prompts and is the authoritative cursor.
     """
 
     def __init__(self, args: Any) -> None:
@@ -50,6 +58,7 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         self.token: str | None = None
         self.tokenizer: Any = None
         self.processor: Any = None
+        self.cursor_state: RolloutCursorState | None = None
 
     def load_dataset(self, path: str) -> Dataset:
         """Read the JSONL file at ``path`` with Slime's prompt format and length limit.
@@ -92,8 +101,9 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
     def refresh(self) -> None:
         """Load the job's prompts when its recorded driver token changes.
 
-        Reset Slime's buffer and position the cursor after ``skip_rollouts * rollout_batch_size`` prompts.
-        Shuffle for that cursor's epoch if Slime enables shuffling.
+        Reset Slime's buffer. For a task job with ``cursor_state``, restore ``epoch_id`` and ``sample_offset`` from
+        that cursor and ignore ``skip_rollouts``. Otherwise position the cursor after
+        ``skip_rollouts * rollout_batch_size`` prompts. Shuffle for that cursor's epoch if Slime enables shuffling.
         Raise RuntimeError for a missing record and propagate errors from loading the recorded job.
         """
         record = read_json(self.record_path)
@@ -103,6 +113,7 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
             return
         args = self.args
         if "tasks" in record:
+            source = TaskJobSource.from_record(record)
             self.dataset = TaskPrompts(
                 [
                     Sample(
@@ -110,17 +121,23 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
                         generate_function_path=GENERATE_FUNCTION_PATH,
                         metadata={"task": name, "path": path, "token": record["token"]},
                     )
-                    for name, path in TaskJobSource.from_record(record).tasks
+                    for name, path in source.tasks
                 ],
                 args.rollout_seed,
             )
+            self.cursor_state = source.cursor_state
         else:
             self.dataset = self.load_dataset(record["path"])
+            self.cursor_state = None
         # The previous job's aborted groups are not this job's prompts.
         self.buffer: list[Any] = []
-        self.epoch_id, self.sample_offset = divmod(
-            record["skip_rollouts"] * args.rollout_batch_size, len(self.dataset)
-        )
+        if self.cursor_state is not None:
+            self.epoch_id = self.cursor_state.epoch
+            self.sample_offset = self.cursor_state.dataset_cursor
+        else:
+            self.epoch_id, self.sample_offset = divmod(
+                record["skip_rollouts"] * args.rollout_batch_size, len(self.dataset)
+            )
         if args.rollout_shuffle:
             self.dataset.shuffle(self.epoch_id)
         self.token = record["token"]
@@ -129,13 +146,38 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         """Read up to ``num_samples`` prompt groups (a nonnegative count) from the current job.
 
         For tasks, return exactly that many groups in Slime's source order. Each group has
-        ``n_samples_per_prompt`` samples. Continue from the current cursor across as many epochs as needed.
-        Slime updates its epoch and cursor at each wrap and applies the configured shuffle.
+        ``n_samples_per_prompt`` samples sharing one ``group_index``, and each sample receives a distinct ``index``.
+        When ``cursor_state`` is active, pending incomplete prompts are emitted before advancing the cursor and each
+        sample carries ``metadata["prompt_id"]``; callers must call ``finish_prompt()`` once a prompt group reaches a
+        terminal outcome so it leaves ``pending``.
         For dataset jobs, return the groups from one call to Slime's data source.
         """
         self.refresh()
         if not isinstance(self.dataset, TaskPrompts):
             return super().get_samples(num_samples)
+        if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 0:
+            raise ValueError(f"num_samples must be a non-negative integer, got {num_samples!r}")
+        if self.cursor_state is not None:
+            if num_samples == 0:
+                return []
+            batch, _ = self.cursor_state.next_batch(self.dataset, num_samples, shuffle=bool(self.args.rollout_shuffle))
+            cursor_groups: list[list[Any]] = []
+            for prompt_id, prompt_sample in batch:
+                group: list[Any] = []
+                for _ in range(self.args.n_samples_per_prompt):
+                    sample = copy.deepcopy(prompt_sample)
+                    metadata = dict(sample.metadata) if isinstance(sample.metadata, dict) else {}
+                    metadata["prompt_id"] = prompt_id
+                    sample.metadata = metadata
+                    sample.group_index = self.sample_group_index
+                    sample.index = self.sample_index
+                    self.sample_index += 1
+                    group.append(sample)
+                self.sample_group_index += 1
+                cursor_groups.append(group)
+            self.epoch_id = self.cursor_state.epoch
+            self.sample_offset = self.cursor_state.dataset_cursor
+            return cursor_groups
         # Slime reads at most one new epoch per call.
         groups = []
         while num_samples > 0:
@@ -143,6 +185,24 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
             groups.extend(super().get_samples(size))
             num_samples -= size
         return groups
+
+    def finish_prompt(self, prompt_id: str, *, status: str) -> PartialRolloutRecord | None:
+        """Mark ``prompt_id`` terminal in ``cursor_state`` when partial-rollout tracking is active."""
+        if self.cursor_state is None:
+            return None
+        return self.cursor_state.finish(prompt_id, status=status)
+
+    def advance_prompt_turns(self, prompt_id: str, completed_turns: int) -> PartialRolloutRecord | None:
+        """Update ``completed_turns`` for ``prompt_id`` in ``cursor_state`` when active."""
+        if self.cursor_state is None:
+            return None
+        return self.cursor_state.advance_turns(prompt_id, completed_turns)
+
+    def cursor_snapshot(self) -> dict[str, Any] | None:
+        """Serialize ``cursor_state`` for checkpointing, or return None when tracking is inactive."""
+        if self.cursor_state is None:
+            return None
+        return self.cursor_state.to_record()
 
     def __len__(self) -> int:
         """Refresh the job and return its prompt count, independent of the cursor and buffer.
