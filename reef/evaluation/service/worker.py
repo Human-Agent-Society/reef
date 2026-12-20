@@ -74,7 +74,7 @@ from reef.core.work.evaluation import (
 )
 from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
-from reef.evaluation.service.endpoints import CandidateEndpoints
+from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
@@ -91,6 +91,7 @@ from reef.execution.workers import (
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.harness.harbor.runner import task_agent_tools, trial_directory
+from reef.protocol.samples.generator import TaskRollout
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
@@ -523,17 +524,7 @@ class EvaluationRolloutWorker(QueueWorker):
         tools fails only a trial that failed with an error. When the inference service failed its model calls
         (``RolloutCalls.service_failure``), the attempt fails with no score, and the rollout is retried as any other
         failed attempt."""
-        template = (
-            self.queue.read(EVALUATIONS_QUEUE, template_item_id(rollout.evaluation_id, rollout.task_index))
-            if rollout.sandbox == "e2b"
-            else None
-        )
-        if rollout.requires_prepared_templates:
-            unprepared = f"the templates of task {rollout.task_name!r} were not prepared"
-            if template is None:
-                raise ItemFailedError(f"{unprepared}: the queue no longer holds its template item")
-            if template.state != "finished":
-                raise ItemFailedError(f"{unprepared}: {template.error or f'its template item is {template.state}'}")
+        template = self.prepared_template(rollout)
         # The trial reads the task directory again when its verifier starts, so the directory stays until it ends.
         with self.endpoints.held_task_version(rollout) as (task_directory, task_digest):
             if rollout.task_digest is not None and task_digest != rollout.task_digest:
@@ -549,42 +540,12 @@ class EvaluationRolloutWorker(QueueWorker):
                         "does not give its agent"
                     )
             served = self.served_candidate(rollout, lease_lost, attempt)
-            # A tree in a remote environment reaches the capture proxy through the bridge, on loopback (RFC #986).
-            bridged = rollout.tree is not None and rollout.sandbox != "docker"
             calls = RolloutCalls(self.endpoints, rollout, attempt, self.pending_calls)
             with (
                 tempfile.TemporaryDirectory(prefix="reef-evaluation-") as work,
                 self.endpoints.open(rollout, served) as endpoint,
             ):
-                runner = TaskRolloutRunner(
-                    reef_url=endpoint.url,
-                    scenario=rollout.scenario,
-                    model=rollout.model.name,
-                    model_adapter=rollout.model.adapter,
-                    token=endpoint.token,
-                    work_dir=Path(work),
-                    agent=(
-                        TreeHarness.from_spec(rollout.tree).agent(
-                            Path(work), bridge=bridged, task_directory=task_directory
-                        )
-                        if rollout.tree is not None
-                        else rollout.agent
-                    ),
-                    # A tree's agent on Docker runs in the task's container, which reaches the capture proxy at this address.
-                    agent_host=None if rollout.tree is None or bridged else self.agent_host,
-                    environment=rollout.sandbox,
-                    is_reporting=False,
-                    is_unrecorded=True,
-                    concurrency=1,
-                    lab=self.lab,
-                    capture_observer=calls,
-                    # ``calls`` keeps each call as it lands, so the runner keeps no call body: an agent's request holds
-                    # the whole conversation so far, and a long rollout's bodies reached hundreds of MiB.
-                    keeps_turns=False,
-                    # Managed trials use the prepared template or its verified image.
-                    builds_templates=not rollout.requires_prepared_templates,
-                    task_images=TaskImages.of_task(task_directory, prepared_images) if prepared_images else None,
-                )
+                runner = self.rollout_runner(rollout, endpoint, Path(work), task_directory, prepared_images, calls)
                 request = RolloutRequest(runner.harness, runner.policy_model, str(task_directory))
                 try:
                     [result] = asyncio.run(
@@ -601,73 +562,147 @@ class EvaluationRolloutWorker(QueueWorker):
                 # The trial directory is under ``work``, so read it before the block removes it.
                 trial = trial_directory(result.trial_uri)
                 self.keep_verifier_output(rollout, attempt, trial)
-                # A trial that the sandbox service refused for want of capacity waits in the queue for capacity and runs
-                # again, and the attempt does not count. That holds also after the agent called the model: a separate
-                # verifier that found no sandbox gave no score of the candidate. A sandbox request that the service
-                # refused as invalid fails the same way again, so the rollout fails for good, with the service's reason
-                # and no score.
-                exception_type = trial_exception_type(result.trial_uri)
-                self.observe_trial(
-                    rollout,
-                    EvaluationTrial(
-                        rollout.scenario,
-                        rollout.evaluation_id,
-                        rollout.task_index,
-                        rollout.task_name,
-                        rollout.repeat,
-                        attempt,
-                        trial,
-                        result.error,
-                        deferred=exception_type in SANDBOX_CAPACITY_ERRORS,
-                    ),
-                )
-                if exception_type in SANDBOX_CAPACITY_ERRORS:
-                    raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
-                if exception_type in SANDBOX_REQUEST_ERRORS:
-                    raise failed_attempt(
-                        ItemFailedError(f"the sandbox service refused the sandbox: {result.error}"),
-                        attempt,
-                        "sandbox_start_failed",
-                    )
-                # A required tool-less agent step (such as a native sub-agent with ``tools: []``) fails the trial
-                # with ``result.error``, so a refusal of the last call counts then.
-                refusal = calls.refusal_and_cause(trial_failed=bool(result.error))
-                if refusal is not None:
-                    # The agent met a provider refusal, so a score, 0 above all, would judge the provider, and a new
-                    # sandbox at once would meet the same refusal.
-                    refusal_error, refusal_cause = refusal
-                    raise failed_attempt(ItemFailedError(refusal_error), attempt, refusal_cause)
-                service_failure = calls.service_failure()
-                if service_failure is not None:
-                    # The agent stopped on a failed call or lost much of its time to them, so a score, 0 above all, would
-                    # judge the service. Another attempt can find the service well again.
-                    raise failed_attempt(ReefError(service_failure), attempt, "provider_unavailable")
-                if not calls.answered:
-                    # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
-                    # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
-                    # the rollout is retried as any other failed attempt.
-                    no_model = ReefError(
-                        f"the rollout reached no model: {result.error or 'the agent made no model call'}"
-                    )
-                    if exception_type in TRIAL_EXCEPTION_CAUSES:
-                        raise failed_attempt(no_model, attempt, TRIAL_EXCEPTION_CAUSES[exception_type])
-                    raise no_model
-                score = runner.rollout_score(result)
-                if score.is_failed:
-                    # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.
-                    return RolloutResult(
-                        score, None, result.error, exception_type, calls.truncated, result.extra_instructions
-                    )
-                # A trial that ended with an error can still have a score: the verifier scores what an agent left when
-                # it ran out of time. The class of the error stays with the score, so a reader can count such rollouts.
-                return RolloutResult(
-                    score,
-                    verifier_rewards(result.rewards),
-                    None,
-                    exception_type,
-                    calls.truncated,
-                    result.extra_instructions,
-                )
+                return self.trial_result(rollout, attempt, runner, result, calls, trial)
+
+    def prepared_template(self, rollout: EvaluationRollout) -> WorkItem | None:
+        """The template item of ``rollout``'s task on ``e2b``; None on another sandbox, or when the queue no longer
+        holds the item. Raise ``ItemFailedError`` for a rollout that requires prepared templates when that item is
+        missing or did not finish: the rollout fails for good with the item's error."""
+        template = (
+            self.queue.read(EVALUATIONS_QUEUE, template_item_id(rollout.evaluation_id, rollout.task_index))
+            if rollout.sandbox == "e2b"
+            else None
+        )
+        if rollout.requires_prepared_templates:
+            unprepared = f"the templates of task {rollout.task_name!r} were not prepared"
+            if template is None:
+                raise ItemFailedError(f"{unprepared}: the queue no longer holds its template item")
+            if template.state != "finished":
+                raise ItemFailedError(f"{unprepared}: {template.error or f'its template item is {template.state}'}")
+        return template
+
+    def rollout_runner(
+        self,
+        rollout: EvaluationRollout,
+        endpoint: CandidateEndpoint,
+        work_dir: Path,
+        task_directory: Path,
+        prepared_images: tuple[PreparedImage, ...],
+        calls: RolloutCalls,
+    ) -> TaskRolloutRunner:
+        """The runner of one trial of ``rollout`` in ``work_dir``, whose agent calls the candidate at ``endpoint``.
+
+        The agent is the rollout's own, or the agent of its harness tree, which reaches the capture proxy through the
+        bridge in a remote sandbox and at ``agent_host`` on Docker. ``calls`` keeps each call as it ends, so the runner
+        keeps no call body. The trial builds no template when the rollout requires prepared ones, and starts
+        ``prepared_images``, when there are any, for the environments of ``task_directory``."""
+        # A tree in a remote environment reaches the capture proxy through the bridge, on loopback (RFC #986).
+        bridged = rollout.tree is not None and rollout.sandbox != "docker"
+        return TaskRolloutRunner(
+            reef_url=endpoint.url,
+            scenario=rollout.scenario,
+            model=rollout.model.name,
+            model_adapter=rollout.model.adapter,
+            token=endpoint.token,
+            work_dir=work_dir,
+            agent=(
+                TreeHarness.from_spec(rollout.tree).agent(work_dir, bridge=bridged, task_directory=task_directory)
+                if rollout.tree is not None
+                else rollout.agent
+            ),
+            # A tree's agent on Docker runs in the task's container, which reaches the capture proxy at this address.
+            agent_host=None if rollout.tree is None or bridged else self.agent_host,
+            environment=rollout.sandbox,
+            is_reporting=False,
+            is_unrecorded=True,
+            concurrency=1,
+            lab=self.lab,
+            capture_observer=calls,
+            # ``calls`` keeps each call as it lands, so the runner keeps no call body: an agent's request holds
+            # the whole conversation so far, and a long rollout's bodies reached hundreds of MiB.
+            keeps_turns=False,
+            # Managed trials use the prepared template or its verified image.
+            builds_templates=not rollout.requires_prepared_templates,
+            task_images=TaskImages.of_task(task_directory, prepared_images) if prepared_images else None,
+        )
+
+    def trial_result(
+        self,
+        rollout: EvaluationRollout,
+        attempt: int,
+        runner: TaskRolloutRunner,
+        result: TaskRollout,
+        calls: RolloutCalls,
+        trial: Path | None,
+    ) -> RolloutResult:
+        """The result of attempt ``attempt`` of ``rollout`` from its ended trial: ``result`` of ``runner``, the
+        kept ``calls``, and the trial directory ``trial``, which must still exist. First give the trial to the
+        observer (``observe_trial``). Raise as ``score`` documents for a trial with no score of the candidate: a
+        sandbox with no capacity, an invalid sandbox request, a provider refusal, a failed inference service, and a
+        rollout that reached no model."""
+        # A trial that the sandbox service refused for want of capacity waits in the queue for capacity and runs
+        # again, and the attempt does not count. That holds also after the agent called the model: a separate
+        # verifier that found no sandbox gave no score of the candidate. A sandbox request that the service
+        # refused as invalid fails the same way again, so the rollout fails for good, with the service's reason
+        # and no score.
+        exception_type = trial_exception_type(result.trial_uri)
+        self.observe_trial(
+            rollout,
+            EvaluationTrial(
+                rollout.scenario,
+                rollout.evaluation_id,
+                rollout.task_index,
+                rollout.task_name,
+                rollout.repeat,
+                attempt,
+                trial,
+                result.error,
+                deferred=exception_type in SANDBOX_CAPACITY_ERRORS,
+            ),
+        )
+        if exception_type in SANDBOX_CAPACITY_ERRORS:
+            raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
+        if exception_type in SANDBOX_REQUEST_ERRORS:
+            raise failed_attempt(
+                ItemFailedError(f"the sandbox service refused the sandbox: {result.error}"),
+                attempt,
+                "sandbox_start_failed",
+            )
+        # A required tool-less agent step (such as a native sub-agent with ``tools: []``) fails the trial
+        # with ``result.error``, so a refusal of the last call counts then.
+        refusal = calls.refusal_and_cause(trial_failed=bool(result.error))
+        if refusal is not None:
+            # The agent met a provider refusal, so a score, 0 above all, would judge the provider, and a new
+            # sandbox at once would meet the same refusal.
+            refusal_error, refusal_cause = refusal
+            raise failed_attempt(ItemFailedError(refusal_error), attempt, refusal_cause)
+        service_failure = calls.service_failure()
+        if service_failure is not None:
+            # The agent stopped on a failed call or lost much of its time to them, so a score, 0 above all, would
+            # judge the service. Another attempt can find the service well again.
+            raise failed_attempt(ReefError(service_failure), attempt, "provider_unavailable")
+        if not calls.answered:
+            # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
+            # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
+            # the rollout is retried as any other failed attempt.
+            no_model = ReefError(f"the rollout reached no model: {result.error or 'the agent made no model call'}")
+            if exception_type in TRIAL_EXCEPTION_CAUSES:
+                raise failed_attempt(no_model, attempt, TRIAL_EXCEPTION_CAUSES[exception_type])
+            raise no_model
+        score = runner.rollout_score(result)
+        if score.is_failed:
+            # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.
+            return RolloutResult(score, None, result.error, exception_type, calls.truncated, result.extra_instructions)
+        # A trial that ended with an error can still have a score: the verifier scores what an agent left when
+        # it ran out of time. The class of the error stays with the score, so a reader can count such rollouts.
+        return RolloutResult(
+            score,
+            verifier_rewards(result.rewards),
+            None,
+            exception_type,
+            calls.truncated,
+            result.extra_instructions,
+        )
 
     def write_agent_calls(self, rollout: EvaluationRollout, attempt: int, count: int) -> None:
         """Write that attempt ``attempt`` of ``rollout`` captured ``count`` agent calls (``AGENT_CALLS_METADATA``),
