@@ -680,6 +680,7 @@ def build_dispatcher(
                 else TrainingManager.from_setting(settings.training_manager, setting="training.manager")
             ),
             recipes=DeploymentRecipes(settings, env),
+            start=False,
         )
         if dispatcher.services.runs_evaluation:
             # The worker serves each rollout's candidate itself, from the scenario's repository.
@@ -734,7 +735,7 @@ def build_dispatcher(
                     worker_id=instance_id("data"),
                 )
             )
-        return dispatcher
+        return dispatcher.start()
     except BaseException:
         if dispatcher is not None:
             # The dispatcher owns these resources now; its workers must stop before their stores close.

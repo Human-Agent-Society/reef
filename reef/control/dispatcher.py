@@ -10,7 +10,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, Lock, Thread
-from typing import Any
+from typing import Any, Self
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -148,6 +148,7 @@ class Dispatcher(
         training_max_jobs: int = 1,
         training_manager: TrainingManager | None = None,
         recipes: RecipeLoader | None = None,
+        start: bool = True,
     ) -> None:
         """``recipes`` gives each scenario its recipe: the recipe that it mounts (``ScenarioRegistry.set_recipe``),
         or the recipe of a scenario that mounts none (``RecipeLoader.unmounted``); None loads no mounted recipe, so
@@ -186,7 +187,9 @@ class Dispatcher(
 
         The data store keeps the data directory of each training job (``reef.storage.data.job_data``): control writes
         it, and the training service opens it. Without a data store, ``memory_data_store`` keeps them.
-        The constructor starts the workers; ``close`` stops them first and closes the store last. Control deletes
+        When ``start`` is true, the constructor calls :meth:`start` to start the workers; with ``start=False``, the
+        caller calls :meth:`start` after adding any extra workers. ``close`` stops them first and closes the store
+        last. Control deletes
         the work items that ended more than ``work_retention_seconds`` ago, and cleans up the deleted scenarios
         (``EndedWorkSweeper``).
 
@@ -339,34 +342,56 @@ class Dispatcher(
         #: What each scenario serves, and the changes to it.
         self.serving = ScenarioServing(self.registry, coordination, self.publisher, self)
         self.training_status = TrainingStatus(self.live, self.registry, self.errors)
-        if self.services.runs_control:
-            self.background_threads.preload_thread = Thread(
-                target=self.preload_scenarios,
-                args=(backend_factory.list_registrations(),),
-                name="reef-preload",
-                daemon=True,
-            )
-            self.background_threads.preload_thread.start()
         self.operational_metrics = OperationalMetrics(self.registry, self.errors, self.local_workers.closed)
-        if self.experiment_tracker.operational_metrics_enabled:
-            self.background_threads.metrics_thread = Thread(
-                target=self.operational_metrics.run,
-                name="reef-operational-metrics",
-                daemon=True,
-            )
-            self.background_threads.metrics_thread.start()
-        if scenario_idle_unload_seconds is not None:
-            self.background_threads.idle_unload_thread = Thread(
-                target=self.run_idle_unload,
-                args=(scenario_idle_unload_seconds,),
-                name="reef-idle-unload",
-                daemon=True,
-            )
-            self.background_threads.idle_unload_thread.start()
-        self.workers.start()
-        # QueueWorker.start() clears stopped; stop the command worker again if lease loss ran before start().
-        if self.lease_lost.is_set() and self.command_worker is not None:
-            self.command_worker.begin_stop()
+        self.scenario_idle_unload_seconds = scenario_idle_unload_seconds
+        self.lifecycle_lock = Lock()
+        self.started = False
+        self.closed = False
+        if start:
+            self.start()
+
+    def start(self) -> Self:
+        """Start background threads and service workers. Idempotent; raises if closed."""
+        with self.lifecycle_lock:
+            if self.closed:
+                raise RuntimeError("dispatcher is closed")
+            if self.started:
+                return self
+            self.started = True
+            if self.services.runs_control:
+                self.background_threads.preload_thread = Thread(
+                    target=self.preload_scenarios,
+                    args=(self.backend_factory.list_registrations(),),
+                    name="reef-preload",
+                    daemon=True,
+                )
+                self.background_threads.preload_thread.start()
+            if self.experiment_tracker.operational_metrics_enabled:
+                self.background_threads.metrics_thread = Thread(
+                    target=self.operational_metrics.run,
+                    name="reef-operational-metrics",
+                    daemon=True,
+                )
+                self.background_threads.metrics_thread.start()
+            if self.scenario_idle_unload_seconds is not None:
+                self.background_threads.idle_unload_thread = Thread(
+                    target=self.run_idle_unload,
+                    args=(self.scenario_idle_unload_seconds,),
+                    name="reef-idle-unload",
+                    daemon=True,
+                )
+                self.background_threads.idle_unload_thread.start()
+            self.workers.start()
+            # QueueWorker.start() clears stopped; stop the command worker again if lease loss ran before start().
+            if self.lease_lost.is_set() and self.command_worker is not None:
+                self.command_worker.begin_stop()
+        return self
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
 
     # -- Scenario API (delegates to registry) ----------------------------
 
@@ -1278,6 +1303,10 @@ class Dispatcher(
 
     def close(self) -> None:
         """Stop all scenario workers, then close this dispatcher's runtime."""
+        with self.lifecycle_lock:
+            if self.closed:
+                return
+            self.closed = True
         if self.local_workers.closed.is_set():
             return
         if self.command_worker is not None:
@@ -1344,6 +1373,7 @@ def build_default_dispatcher(
     local_artifact_dir: Path | None = None,
     scenario_storage: ScenarioStorage,
     coordination: Coordination,
+    start: bool = True,
 ) -> Dispatcher:
     """Build a Dispatcher whose scenarios mount no recipe, so each runs the record-only ``Recipe``.
 
@@ -1359,4 +1389,5 @@ def build_default_dispatcher(
         local_artifact_dir=local_artifact_dir,
         scenario_storage=scenario_storage,
         coordination=coordination,
+        start=start,
     )
