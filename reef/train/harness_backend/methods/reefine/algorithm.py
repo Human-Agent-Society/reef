@@ -26,7 +26,8 @@ from reef.core.plugins import PluginConfigError
 from reef.harness.adapters import get_adapter
 from reef.train.harness_backend import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.methods.reefine.agent import ReefineAgent, answer_with_agent
-from reef.train.harness_backend.methods.reefine.answer import EXTENSION_ADAPTER, answer_request, learn_from_failures
+from reef.train.harness_backend.methods.reefine.answer import answer_request, learn_from_failures
+from reef.train.harness_backend.methods.reefine.answer_formatting import EXTENSION_ADAPTER
 from reef.train.harness_backend.methods.reefine.multimodal import MultimodalSettings
 
 #: How long one trial of the agent may take when the method's ``trial_timeout_s`` says nothing.

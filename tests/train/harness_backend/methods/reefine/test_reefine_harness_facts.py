@@ -27,7 +27,7 @@ from tests.train.harness_backend.methods.reefine.support import (
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.tree import HarnessTree
-from reef.train.harness_backend.methods.reefine import answer as reefine_answer
+from reef.train.harness_backend.methods.reefine import answer_formatting as reefine_formatting
 from reef.train.harness_backend.methods.reefine.harness_facts import harness_facts
 
 CHAT = {"commands/chat.md": "# chat\n\nChat mode is on."}
@@ -83,9 +83,9 @@ def test_the_request_prompt_names_the_harness_its_rules_file_its_command_and_its
 
 def test_a_config_file_is_offered_only_where_it_enforces_a_behavior_and_keeps_to_its_keys() -> None:
     skill_rules_commands = ("skill", "rules", "command")
-    assert reefine_answer.request_parts("opencode") == (*skill_rules_commands, "config")
-    assert reefine_answer.request_parts("hermes") == skill_rules_commands
-    assert reefine_answer.request_parts("pi") == (*skill_rules_commands, "extension")
+    assert reefine_formatting.request_parts("opencode") == (*skill_rules_commands, "config")
+    assert reefine_formatting.request_parts("hermes") == skill_rules_commands
+    assert reefine_formatting.request_parts("pi") == (*skill_rules_commands, "extension")
     agent = {"chat": {"mode": "primary", "prompt": "Chat.", "permission": {"*": "deny", "websearch": "allow"}}}
     # A second config target is not the harness config: dropped, while the primary config and the command land.
     files = {"config/primary.json": json.dumps({"agent": agent}), "config/env.json": json.dumps({"agent": agent})}
@@ -322,7 +322,7 @@ def test_terminus_gets_its_own_facts_and_runs_in_its_task_container() -> None:
     assert f"This harness is {facts.title}" in model.prompt and facts.tools in model.prompt
     # Its runs happen in a task's Linux container: the prompt says so instead of the person's platforms.
     assert facts.machine in model.prompt and "macOS, Linux or Windows under WSL 2" not in model.prompt
-    assert reefine_answer.request_parts("terminus") == ("skill", "rules", "command")
+    assert reefine_formatting.request_parts("terminus") == ("skill", "rules", "command")
     text = review_prompt(model)
     assert "This harness is Terminus 2" in text and "pi.registerCommand" not in text
 

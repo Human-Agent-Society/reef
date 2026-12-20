@@ -39,6 +39,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
 from reef.train.harness_backend.methods.reefine import ReefineMethod
 from reef.train.harness_backend.methods.reefine import answer as reefine_answer
+from reef.train.harness_backend.methods.reefine import answer_formatting as reefine_formatting
 from reef.train.types import JobData
 
 #: An extension pi's validation refuses: it writes to the session's stdout while it has a UI.
@@ -145,7 +146,7 @@ def test_the_review_reads_the_whole_design_in_its_own_script_and_the_record_keep
     model = Model(designed(skill("run-tests", text), design=design), json.dumps(REVIEW))
     outcome = answer(model)
     kept = outcome.notes["design"]
-    assert len(kept) <= reefine_answer.DESIGN_CHARS and kept.endswith(how_to_use) and "[...]" in kept
+    assert len(kept) <= reefine_formatting.DESIGN_CHARS and kept.endswith(how_to_use) and "[...]" in kept
     review_prompt = model.prompts[2]
     assert design in review_prompt  # the whole design, not the record's cut
     assert f"# {chat}" in review_prompt and "\\u804a" not in review_prompt
@@ -174,13 +175,13 @@ def test_a_reply_whose_outer_json_broke_is_written_again_not_read_by_a_list_nest
     assert "close every object and array" in model.prompts[2]
     # A stray bracket in prose before a whole answer is no slip: the text before it closes what it opened.
     prose = "Notes [draft] follow.\n" + designed(CLAUDE_FILES)
-    assert reefine_answer.slipped_json(prose) is None and reefine_answer.slipped_json(broken) is not None
-    assert reefine_answer.slipped_json("no json here") is None
+    assert reefine_formatting.slipped_json(prose) is None and reefine_formatting.slipped_json(broken) is not None
+    assert reefine_formatting.slipped_json("no json here") is None
 
 
 def test_a_stray_bracket_in_prose_before_an_answer_with_requires_is_no_slip() -> None:
     prose = "Notes [draft] follow.\n" + designed(CLAUDE_FILES, requires=CLAUDE_REQUIRES)
-    assert reefine_answer.slipped_json(prose) is None
+    assert reefine_formatting.slipped_json(prose) is None
 
 
 def test_a_design_that_says_no_file_can_deliver_is_answered_with_no_change_and_its_limits() -> None:
@@ -193,7 +194,7 @@ def test_a_design_that_says_no_file_can_deliver_is_answered_with_no_change_and_i
     model = Model(designed(), limits_only)
     outcome = answer(model, "terminus")
     assert outcome.patch.changes == {} and "failure" not in outcome.notes
-    assert outcome.notes["declined"] == reefine_answer.DECLINED and outcome.notes["design"] == DESIGN
+    assert outcome.notes["declined"] == reefine_formatting.DECLINED and outcome.notes["design"] == DESIGN
     assert outcome.notes["review"]["limits"] == ["a mode to enter"]
     assert model.answered == 2  # the answer and its review, no retry
     short = json.dumps(
@@ -260,10 +261,10 @@ def test_a_refused_answer_is_on_the_activity_while_the_step_runs() -> None:
 
 def test_the_request_prompt_is_told_the_machine_the_change_runs_on() -> None:
     reported = {"platform": "darwin", "release": "24.6.0", "commands": {"afplay": True, "mpv": False}}
-    told = reefine_answer.client_text(TrainingRequest("speak", "s", "r", client=reported))
+    told = reefine_formatting.client_text(TrainingRequest("speak", "s", "r", client=reported))
     assert "platform: darwin 24.6.0" in told and "on its PATH: afplay" in told and "not on its PATH: mpv" in told
     assert "requires item" in told
-    unknown = reefine_answer.client_text(TrainingRequest("speak", "s", "r"))
+    unknown = reefine_formatting.client_text(TrainingRequest("speak", "s", "r"))
     assert "unknown" in unknown and "WSL 2" in unknown
 
 
