@@ -20,8 +20,9 @@ from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.core.evaluation import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
-from reef.evaluation.service import artifact_endpoint
-from reef.evaluation.service.artifact_endpoint import CLOSED_ERROR, ArtifactEndpoint, ProviderCooldowns, refusal_limit
+from reef.evaluation.service import artifact_endpoint, artifact_endpoint_server
+from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns, refusal_limit
+from reef.evaluation.service.artifact_endpoint_server import CLOSED_ERROR
 from reef.harness.capture import CaptureProxy
 from reef.inference.contracts import (
     REQUEST_SESSION_KEY,
@@ -305,7 +306,9 @@ def test_no_other_failure_is_sent_again_and_a_refusal_keeps_its_status_limit_and
     runtime, handler = scripted(failure, REPLY)
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
         answer_status, body, retry_after = answered(endpoint.url, CHAT)
-    header = None if wait_seconds is None or status not in artifact_endpoint.REFUSAL_STATUSES else str(wait_seconds)
+    header = (
+        None if wait_seconds is None or status not in artifact_endpoint_server.REFUSAL_STATUSES else str(wait_seconds)
+    )
     assert (answer_status, body["error"].get("code"), retry_after) == (status, code, header)
     assert body["error"].get("retry_after_seconds") == wait_seconds
     assert len(handler.payloads) == 1
@@ -533,7 +536,7 @@ def test_transient_retry_timeout_preserves_original_refusal(monkeypatch: pytest.
 
 @pytest.mark.unit
 def test_opened_stream_prefetch_preserves_stream_object_and_recording_fields() -> None:
-    from reef.evaluation.service.artifact_endpoint import OpenedStream
+    from reef.evaluation.service.artifact_endpoint_server import OpenedStream
     from reef.inference.contracts import InferenceAdmissionHandle
 
     async def non_empty() -> object:
