@@ -1222,18 +1222,40 @@ class TrainingPipeline:
             self.pending = self.request_job_data(request)
             return self.pending
         data_id = f"{self.scenario}:data:{self.data_number}"
-        start = self.start_job(JobSlotFree(data_id, sample_count))
-        if start is None:
-            raise RuntimeError(f"the recipe of scenario {self.scenario!r} planned no job, although its samples wait")
-        taken = start.plan.taken_sample_ids
-        by_id = {stored.sample_id: stored for stored in self.store.read(taken)} if taken else {}
-        missing = [sample_id for sample_id in taken if sample_id not in by_id]
-        if missing:
-            raise RuntimeError(
-                f"scenario {self.scenario!r} is missing samples planned for job {data_id}: {sorted(missing)}"
-            )
-        samples = {sample_id: by_id[sample_id].sample for sample_id in taken}
-        groups = {sample_id: by_id[sample_id].group for sample_id in taken}
+        planned: dict[str, StoredSample] = {}
+        self.queries.planned_samples = planned
+        try:
+            start = self.start_job(JobSlotFree(data_id, sample_count))
+            if start is None:
+                raise RuntimeError(
+                    f"the recipe of scenario {self.scenario!r} planned no job, although its samples wait"
+                )
+            taken = start.plan.taken_sample_ids
+            unread = [sample_id for sample_id in dict.fromkeys(taken) if sample_id not in planned]
+            if unread:
+                for stored in self.store.read(unread):
+                    planned[stored.sample_id] = stored
+            missing = [sample_id for sample_id in taken if sample_id not in planned]
+            if missing:
+                for sample_id in missing:
+                    self.held.pop(sample_id, None)
+                raise RuntimeError(
+                    f"scenario {self.scenario!r} is missing samples planned for job {data_id}: {sorted(missing)}"
+                )
+            ineligible = [
+                sample_id for sample_id in taken if planned[sample_id].split != "train" or planned[sample_id].stale
+            ]
+            if ineligible:
+                for sample_id in ineligible:
+                    self.held.pop(sample_id, None)
+                raise RuntimeError(
+                    f"scenario {self.scenario!r} samples planned for job {data_id} are no longer trainable: "
+                    f"{sorted(ineligible)}"
+                )
+            samples = {sample_id: planned[sample_id].sample for sample_id in taken}
+            groups = {sample_id: planned[sample_id].group for sample_id in taken}
+        finally:
+            self.queries.planned_samples = None
         self.reserved_sample_ids = taken
         self.pending_parameters = start.parameters
         self.pending = start.plan.job_data(samples, groups, data_id)
@@ -1418,6 +1440,8 @@ class PipelineQueries(ControlQueries):
         self.listed_untrained: list[SampleSummary] | None = None
         #: The position of each sample of ``listed_untrained``, by ID; None before the first page.
         self.positions: dict[str, int] | None = None
+        #: Samples read during one automatic ``build_job_data`` planning attempt; None outside planning.
+        self.planned_samples: dict[str, StoredSample] | None = None
 
     def forget(self) -> None:
         """Drop what the reads of the last event listed, so that the next read lists the samples again."""
@@ -1446,8 +1470,15 @@ class PipelineQueries(ControlQueries):
     def samples(self, sample_ids: tuple[str, ...]) -> tuple[Sample, ...]:
         if not sample_ids:
             return ()
-        read = {stored.sample_id: stored.sample for stored in self.pipeline.store.read(sample_ids)}
-        return tuple(read[sample_id] for sample_id in sample_ids)
+        planned = self.planned_samples
+        if planned is None:
+            read = {stored.sample_id: stored.sample for stored in self.pipeline.store.read(sample_ids)}
+            return tuple(read[sample_id] for sample_id in sample_ids)
+        missing = [sample_id for sample_id in dict.fromkeys(sample_ids) if sample_id not in planned]
+        if missing:
+            for stored in self.pipeline.store.read(missing):
+                planned[stored.sample_id] = stored
+        return tuple(planned[sample_id].sample for sample_id in sample_ids)
 
     def untrained(self) -> list[SampleSummary]:
         """Every untrained sample that the recipe reads, in store order, read once until ``forget``."""

@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from reef.control.recipe.interface import StartJob
 from reef.control.trainers.pipeline import PipelineQueries, TrainingPipeline
 from reef.protocol.samples import TrajectorySample
 from reef.storage.scenario.samples import ListedSample
@@ -71,6 +72,8 @@ class RecordingStore:
       each ID present in ``listings``, preserving input order and duplicates.
     - ``replace_listings(listings)`` replaces ``listings`` after validating the listing invariants (without checking
       old ``contents`` rows unless a key is still present).
+    - ``replace_contents(contents)`` replaces ``contents`` after validating that each key matches ``sample_id`` and
+      agrees with any matching row in ``listings``.
     Purpose: tests in this module construct it to assert which store operations ``TrainingPipeline`` calls.
     """
 
@@ -121,6 +124,11 @@ class RecordingStore:
         self.validate_contents(validated, self.contents)
         self.listings = validated
 
+    def replace_contents(self, contents: Mapping[str, FakeStored]) -> None:
+        """Replace the current stored contents after validating consistency with listings."""
+        self.validate_contents(self.listings, contents)
+        self.contents = dict(contents)
+
     def page(self, *, after_sequence: int = 0, limit: int = 256, kind: str | None = None) -> tuple[FakeStored, ...]:
         self.page_calls += 1
         raise AssertionError("auto-mode read_store/has_unread_samples must not call page()")
@@ -152,6 +160,14 @@ def make_pipeline(store: RecordingStore, *, trains_upload=None, auto_ids: list[s
     pipeline.trained_sample_ids = set()
     pipeline.held = {}
     pipeline.reserved_sample_ids = ()
+    pipeline.scenario = "s"
+    pipeline.pending = None
+    pipeline.pending_parameters = {}
+    pipeline.data_number = 0
+    pipeline.transitions = None
+    pipeline.training_requests = {}
+    pipeline.failed_requests = {}
+    pipeline.received_input = False
     pipeline.facts = SimpleNamespace(accepts_trajectories=True, accepts_imported_tasks=True, buffer_size=None)  # type: ignore[assignment]
     pipeline.recipe = SimpleNamespace(
         trains_upload=trains_upload or (lambda sample_id, sample: True),
@@ -265,3 +281,77 @@ def test_untrained_reconciles_deleted_held_samples_and_samples_still_raises_for_
     # samples() still raises KeyError for genuinely unknown IDs.
     with pytest.raises(KeyError):
         pipeline.queries.samples(("unknown",))
+
+
+@pytest.mark.unit
+def test_build_job_data_uses_planned_sample_snapshot_and_clears_cache() -> None:
+    first_listing = ListedSample(1, "t1", "task", "d1", "train", {}, None, None, None, False)
+    replaced_listing = ListedSample(1, "t1", "task", "d2", "train", {}, None, None, None, False)
+    store = RecordingStore(
+        [first_listing], {"t1": FakeStored(1, "t1", "train", {"version": 1}, component=None, group=None)}
+    )
+    built: list[dict[str, Any]] = []
+
+    def plan_job(event: Any, queries: PipelineQueries) -> tuple[StartJob]:
+        seen = queries.samples(("t1",))
+        assert seen == ({"version": 1},)
+        # Simulate an authorized replacement committing between planning and job construction.
+        store.replace_contents({})
+        store.replace_listings([replaced_listing])
+        store.replace_contents({"t1": FakeStored(1, "t1", "train", {"version": 2}, component=None, group=None)})
+        plan = SimpleNamespace(
+            taken_sample_ids=("t1",),
+            job_data=lambda samples, groups, data_id: built.append(dict(samples)) or {"data_id": data_id},
+        )
+        return (StartJob(plan),)  # type: ignore[arg-type]
+
+    pipeline = make_pipeline(store, auto_ids=["t1"])
+    pipeline.recipe = SimpleNamespace(
+        trains_upload=lambda sample_id, sample: True,
+        automatic_job_samples=lambda queries: ["t1"],
+        status=dict,
+        handle=plan_job,
+    )
+
+    data = pipeline.build_job_data(1)
+    assert data == {"data_id": "s:data:1"}
+    assert built == [{"t1": {"version": 1}}]
+    assert store.read_calls == [["t1"]]
+    assert pipeline.queries.planned_samples is None
+
+
+@pytest.mark.unit
+def test_build_job_data_rejects_freshly_read_non_train_sample_without_reserving() -> None:
+    train_listing = ListedSample(1, "t1", "task", "d1", "train", {}, None, None, None, False)
+    eval_listing = ListedSample(1, "t1", "task", "d1", "eval", {}, None, None, None, False)
+    store = RecordingStore(
+        [train_listing], {"t1": FakeStored(1, "t1", "train", {"version": 1}, component=None, group=None)}
+    )
+
+    def plan_without_reading(event: Any, queries: PipelineQueries) -> tuple[StartJob]:
+        # Simulate a Data update moving t1 to eval-only after readiness passed and before the fresh build read.
+        store.replace_contents({})
+        store.replace_listings([eval_listing])
+        store.replace_contents({"t1": FakeStored(1, "t1", "eval", {"version": 1}, component=None, group=None)})
+        plan = SimpleNamespace(
+            taken_sample_ids=("t1",),
+            job_data=lambda samples, groups, data_id: (_ for _ in ()).throw(
+                AssertionError("must not build eval sample")
+            ),
+        )
+        return (StartJob(plan),)  # type: ignore[arg-type]
+
+    pipeline = make_pipeline(store, auto_ids=["t1"])
+    pipeline.recipe = SimpleNamespace(
+        trains_upload=lambda sample_id, sample: True,
+        automatic_job_samples=lambda queries: ["t1"],
+        status=dict,
+        handle=plan_without_reading,
+    )
+
+    with pytest.raises(RuntimeError, match="no longer trainable"):
+        pipeline.build_job_data(1)
+    assert pipeline.held == {}
+    assert pipeline.pending is None
+    assert pipeline.reserved_sample_ids == ()
+    assert pipeline.queries.planned_samples is None
