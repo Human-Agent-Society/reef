@@ -10,19 +10,22 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Any, Self
 
+from reef.artifact.artifact import Artifact
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.sources import SourceFiles
 from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
 from reef.control.candidates import ScenarioCandidates
-from reef.control.dispatcher_commands import DispatcherCommandsMixin
+from reef.control.dispatcher_commands import DispatcherCommands, DispatcherCommandsHost
 from reef.control.dispatcher_lifecycle import DispatcherLifecycleMixin
-from reef.control.dispatcher_manager import DispatcherManagerMixin
+from reef.control.dispatcher_manager import DispatcherManager, DispatcherManagerHost
 from reef.control.dispatcher_records import DispatcherRecordsMixin
 from reef.control.dispatcher_settings import DispatcherSettingsMixin
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
+from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes
 from reef.control.scenario.registry import CommitFollower, ScenarioLifecycle, ScenarioRegistry
@@ -39,17 +42,22 @@ from reef.control.workers.store_changes import StoreChanges
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.control.workers.training_manager import ManagedTraining
 from reef.control.workers.work_retention import EndedWorkSweeper
+from reef.core.artifact_selection import ArtifactSelection
+from reef.core.recipe_commands import RecipeCommandResult
+from reef.core.snapshot import ItemIdentity
+from reef.core.values import JsonValue
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.samples.service import request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.store import Coordination
+from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.artifact_items import request_artifact_copy
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.scenario.records import RecordAccess
 from reef.storage.scenario.store import ScenarioStorage
-from reef.train.manager import TrainingManager
+from reef.train.manager import ManagerAction, ManagerView, TrainingManager
 from reef.train.service.job_queue import JobExperimentRecorder, JobQueueComponent
 
 logger = logging.getLogger(__name__)
@@ -72,10 +80,10 @@ class BackgroundThreads:
 
 class Dispatcher(
     DispatcherLifecycleMixin,
-    DispatcherCommandsMixin,
     DispatcherRecordsMixin,
     DispatcherSettingsMixin,
-    DispatcherManagerMixin,
+    DispatcherCommandsHost,
+    DispatcherManagerHost,
     CommandTarget,
     ScenarioLifecycle,
     StoreChanges,
@@ -295,6 +303,10 @@ class Dispatcher(
         self.sweeper: EndedWorkSweeper | None = None
         #: The sample workers of this process's samples service, when its recipes run out of control's process.
         self.sample_workers: HostedSampleWorkers | None = None
+        #: Recipe command execution, procedure commit guards, and invocation run reads.
+        self.commands = DispatcherCommands(self)
+        #: Training manager views/actions and artifact import/sync operations.
+        self.manager = DispatcherManager(self)
         self.publisher = assemble_control_publisher(
             self.workers,
             services=self.services,
@@ -639,6 +651,69 @@ class Dispatcher(
                 raise errors[0]
         finally:
             self.close_done.set()
+
+    def give_recipe_command(
+        self, scenario: str, command: str, arguments: Mapping[str, JsonValue], component: str | None = None
+    ) -> dict[str, Any]:
+        """Give the recipe of ``scenario`` a client's command through ``commands``."""
+        return self.commands.give_recipe_command(scenario, command, arguments, component)
+
+    def bind_procedures(self, scenario: Scenario) -> None:
+        """Bind procedure transitions on loaded trainers through ``commands``."""
+        self.commands.bind_procedures(scenario)
+
+    def apply_recipe_command(self, item: WorkItem) -> RecipeCommandResult:
+        """Apply one queued recipe command through ``commands``."""
+        return self.commands.apply_recipe_command(item)
+
+    def read_recipe_run(
+        self, scenario: str, run_id: str | None = None, component: str | None = None, *, request_id: str | None = None
+    ) -> dict[str, JsonValue] | None:
+        """Read a recipe invocation tree through ``commands``."""
+        return self.commands.read_recipe_run(scenario, run_id, component, request_id=request_id)
+
+    def manager_views(self) -> tuple[ManagerView, ...]:
+        """Return training manager views through ``manager``."""
+        return self.manager.manager_views()
+
+    def run_manager_action(self, view: ManagerView, action: ManagerAction, *, job_limit: int) -> None:
+        """Run one training manager action through ``manager``."""
+        self.manager.run_manager_action(view, action, job_limit=job_limit)
+
+    def import_target(self, scenario: str, component: str | None) -> str:
+        """Return the component that an import into ``component`` lands in through ``manager``."""
+        return self.manager.import_target(scenario, component)
+
+    def import_artifact(
+        self,
+        scenario: str,
+        files: SourceFiles,
+        component: str | None,
+        *,
+        source: Mapping[str, str],
+        directory: Path,
+        item: ItemIdentity | None = None,
+    ) -> ComponentArtifact:
+        """Publish an imported artifact through ``manager``."""
+        return self.manager.import_artifact(scenario, files, component, source=source, directory=directory, item=item)
+
+    def sync_artifact(
+        self,
+        scenario: str,
+        artifact: Artifact,
+        *,
+        component: str,
+        expected_selection: ArtifactSelection,
+        metrics: Mapping[str, Any],
+    ) -> ComponentArtifact:
+        """Activate and start training from a merged artifact through ``manager``."""
+        return self.manager.sync_artifact(
+            scenario, artifact, component=component, expected_selection=expected_selection, metrics=metrics
+        )
+
+    def current_artifact(self, scenario: str) -> Artifact:
+        """Return the current artifact of ``scenario`` through ``manager``."""
+        return self.manager.current_artifact(scenario)
 
 
 def start_daemon_thread(name: str, target: Callable[..., object], *arguments: object) -> Thread:
