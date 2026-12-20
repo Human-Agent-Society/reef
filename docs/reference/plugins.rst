@@ -14,7 +14,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - Base classes
    * - `artifact_backend`_
      - An artifact backend: where the versions of a model or a harness are kept, and how an artifact is read and checked.
-     - 4
+     - 5
    * - `control_policies`_
      - The policies that a deployment gives control: admission of scenarios, processing of trajectories, and export archives.
      - 3
@@ -61,7 +61,10 @@ Import from ``reef.plugins.artifact_backend``.
 - ``ArtifactBackend``: Where a deployment keeps the versions of each scenario's artifact: a deployment names its class in ``storage.artifact_backend``.
   Abstract: ``build_backend``, ``from_config``, ``has_archived_registration``.
 - ``RepositoryBackend``: Durable storage bound to one scenario repository.
-  Abstract: ``artifact_snapshot``, ``bind_artifact_id``, ``commit_snapshot``, ``current``, ``discard_all_content``, ``discard_content``, ``materialize``, ``materialize_content``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``, ``store_content``.
+  Abstract: ``artifact_snapshot``, ``bind_artifact_id``, ``commit_snapshot``, ``current``, ``materialize``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``.
+  Data to set: ``contents``.
+- ``StoredContents``: The stored content of one scenario repository (``RepositoryBackend.contents``).
+  Abstract: ``discard``, ``discard_all``, ``materialize``, ``store``.
 - ``ArtifactSourceReader``: Opens the files that a URI names, for an artifact import (RFC #980).
   Abstract: ``open``, ``schemes``.
 - ``SourceFiles``: The files that an import's URI names, where the source keeps them.

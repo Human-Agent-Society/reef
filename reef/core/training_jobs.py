@@ -28,7 +28,7 @@ class SavedCheckpoint:
       reports the checkpoint. ``changed_parts`` is empty.
     - In the value that the training service writes into the jobs queue, ``content`` is the name under which
       the training service stored the files of that directory in the artifact store of the job's scenario
-      (``RepositoryBackend.store_content``), and ``changed_parts`` is ``TrainingComponent.changed_parts`` of the
+      (``StoredContents.store``), and ``changed_parts`` is ``TrainingComponent.changed_parts`` of the
       checkpoint, a frozenset of non-empty strings.
 
     A component makes the first value; ``TrainingJobWorker`` makes the second of it, and ``JobLoop`` reads the

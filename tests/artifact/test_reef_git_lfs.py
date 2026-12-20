@@ -743,14 +743,14 @@ def test_the_hub_layout_keeps_snapshots_on_tags_and_moving_refs_on_branches(
     assert factory.has_registration("math") and factory.list_registrations() == ("math",)
 
     # Stored content is replaced and deleted, so its ref is a branch; a snapshot of it is a tag as any other.
-    backend.store_content("job:1", candidate)
+    backend.contents.store("job:1", candidate)
     (content_ref,) = set(run_git("--git-dir", str(remote), "show-ref").split()[1::2]) - refs.keys()
     assert content_ref.startswith(f"refs/heads/reef/contents/{encoded}/")
     by_name = backend.publish_stored(
         StoredFiles(content="job:1"), metadata={"artifact_id": "a1"}, expected_parent=published
     )
     assert by_name.parent_revision == published.revision and backend.current() == by_name
-    backend.discard_content("job:1")
+    backend.contents.discard("job:1")
     assert content_ref not in run_git("--git-dir", str(remote), "show-ref")
     assert factory.list_registrations() == ("math",)
 
@@ -873,16 +873,16 @@ def test_a_backend_publishes_a_snapshot_of_stored_content_and_bound_artifacts_by
 
     checkpoint = root_tree(tmp_path / "one", {"AGENTS.md": "first", "docs/notes.md": "n"}).local_path
     assert checkpoint is not None
-    training.store_content("job:0", checkpoint)
+    training.contents.store("job:0", checkpoint)
     # Storing a name again replaces its files; a symlink is stored as the file that it names.
     (checkpoint / "docs" / "notes.md").unlink()
     (checkpoint / "AGENTS.md").write_text("evolved")
     (tmp_path / "linked.md").write_text("linked")
     (checkpoint / "link.md").symlink_to(tmp_path / "linked.md")
-    training.store_content("job:0", checkpoint)
+    training.contents.store("job:0", checkpoint)
     shutil.rmtree(checkpoint)
     evolved = {"AGENTS.md": "evolved", "link.md": "linked"}
-    assert files_of(reader.materialize_content("job:0")) == evolved
+    assert files_of(reader.contents.materialize("job:0")) == evolved
 
     # A snapshot of several components: stored content for one, and the bound artifact of the other.
     files = {"weights": StoredFiles(artifact_id="w0"), "harness": StoredFiles(content="job:0")}
@@ -913,13 +913,13 @@ def test_a_backend_publishes_a_snapshot_of_stored_content_and_bound_artifacts_by
     assert files_of(reader.materialize(again).local_path) == evolved
 
     # Discarded content is gone, a second discard changes nothing, and every snapshot keeps its files.
-    control.discard_content("job:0")
-    training.discard_content("job:0")
+    control.contents.discard("job:0")
+    training.contents.discard("job:0")
     for missing in (StoredFiles(content="job:0"), StoredFiles(artifact_id="unknown")):
         with pytest.raises(ArtifactNotFoundError):
             control.publish_stored(missing, metadata={"artifact_id": "x"}, expected_parent=again)
     with pytest.raises(ArtifactNotFoundError):
-        reader.materialize_content("job:0")
+        reader.contents.materialize("job:0")
     assert control.current() == again
     assert files_of(backend("late").materialize(flat).local_path) == evolved
 
@@ -965,14 +965,14 @@ def test_a_checkpoint_on_one_host_is_stored_and_served_with_one_copy_of_its_weig
     export = tmp_path / "export"
     export.mkdir()
     (export / "model.safetensors").write_bytes(weights)
-    training.store_content("job:1", export)
+    training.contents.store("job:1", export)
     stored = next((tmp_path / "artifacts.git" / "lfs" / "objects").rglob("*/*/*"))
     assert same_file(stored, export / "model.safetensors")
     assert copies_of(tmp_path, byte_count) == 1
     published = control.publish_stored(
         StoredFiles(content="job:1"), metadata={"artifact_id": "a1"}, expected_parent=root
     )
-    control.discard_content("job:1")
+    control.contents.discard("job:1")
     shutil.rmtree(export)
     # Two services read the snapshot: each cache entry is a link to the stored object, not a copy.
     for reader in (inference, training):
@@ -1012,8 +1012,8 @@ def test_a_weight_file_with_another_name_is_copied_and_both_ways_give_the_clean_
             "agent", remote, work_dir=tmp_path / f"{name}-work", cache_dir=tmp_path / f"{name}-cache"
         )
         backend.register(root_tree(tmp_path / f"{name}-root", {"config.json": "{}"}), metadata={})
-        backend.store_content("job:1", directory)
-        trees.append(run_git("rev-parse", f"{backend.content_commit('job:1')}^{{tree}}", cwd=remote))
+        backend.contents.store("job:1", directory)
+        trees.append(run_git("rev-parse", f"{backend.contents.commit('job:1')}^{{tree}}", cwd=remote))
         stored = next(path for path in (remote / "lfs" / "objects").rglob("*/*/*") if path.is_file())
         assert stored.read_bytes() == weights
         weight_files.append((stored, directory / "model.safetensors"))
@@ -1030,7 +1030,7 @@ def test_content_whose_upload_failed_is_not_stored_so_no_snapshot_names_its_miss
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``publish_stored`` pushes without the LFS upload, so the objects must be on the remote already. The push of
-    ``store_content`` uploads them before it moves the content's ref: when the upload fails, the ref does not exist,
+    ``GitLFSContents.store`` uploads them before it moves the content's ref: when the upload fails, the ref does not exist,
     and a snapshot of that content cannot be published."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
@@ -1045,7 +1045,7 @@ def test_content_whose_upload_failed_is_not_stored_so_no_snapshot_names_its_miss
     shutil.rmtree(remote / "lfs", ignore_errors=True)
     (remote / "lfs").write_text("not a directory")
     with pytest.raises(ArtifactPublicationError):
-        training.store_content("job:1", export)
+        training.contents.store("job:1", export)
     assert "contents" not in run_git("--git-dir", str(remote), "show-ref")
     with pytest.raises(ArtifactNotFoundError, match="no content 'job:1'"):
         control.publish_stored(StoredFiles(content="job:1"), metadata={"artifact_id": "a1"}, expected_parent=root)
@@ -1053,7 +1053,7 @@ def test_content_whose_upload_failed_is_not_stored_so_no_snapshot_names_its_miss
 
     # Once the upload works, the same call stores the content, and the snapshot's object is on the remote.
     (remote / "lfs").unlink()
-    training.store_content("job:1", export)
+    training.contents.store("job:1", export)
     published = control.publish_stored(
         StoredFiles(content="job:1"), metadata={"artifact_id": "a1"}, expected_parent=root
     )
@@ -1098,12 +1098,12 @@ def test_stored_content_and_a_carried_component_keep_every_file_also_one_named_a
     )
     checkpoint = root_tree(tmp_path / "checkpoint", {**own, "AGENTS.md": "evolved"}).local_path
     assert checkpoint is not None
-    training.store_content("job:1", checkpoint)
-    assert every_file(reader.materialize_content("job:1")) == {**own, "AGENTS.md": "evolved"}
+    training.contents.store("job:1", checkpoint)
+    assert every_file(reader.contents.materialize("job:1")) == {**own, "AGENTS.md": "evolved"}
     empty = tmp_path / "empty"
     empty.mkdir()
-    training.store_content("job:2", empty)
-    assert every_file(reader.materialize_content("job:2")) == {}
+    training.contents.store("job:2", empty)
+    assert every_file(reader.contents.materialize("job:2")) == {}
 
     # The weights change, and the harness h0 is carried with its own files of those names.
     weights = {**manifest, "weights": {"metadata": {}, "artifact_id": "w1"}}
@@ -1144,7 +1144,7 @@ def test_a_materialized_weight_file_cannot_be_written_into_the_repositorys_objec
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     (checkpoint / "model.safetensors").write_bytes(b"GOOD" * 1000)
-    training.store_content("job:1", checkpoint)
+    training.contents.store("job:1", checkpoint)
     published = training.publish_stored(
         StoredFiles(content="job:1"), metadata={"artifact_id": "a1"}, expected_parent=root
     )
@@ -1259,20 +1259,20 @@ def test_discarded_content_leaves_no_lfs_object_and_no_copy_on_the_host(
     for step in range(5):
         export.mkdir()
         (export / "model.safetensors").write_bytes(os.urandom(byte_count))
-        training.store_content(f"job:{step}", export)
+        training.contents.store(f"job:{step}", export)
         shutil.rmtree(export)
     assert copies_of(tmp_path / "training", byte_count) == 0
     published = control.publish_stored(
         StoredFiles(content="job:2"), metadata={"artifact_id": "a1"}, expected_parent=root
     )
     # An admission check made a discarded checkpoint local in control.
-    committed = (control.materialize_content("job:2") / "model.safetensors").read_bytes()
-    control.materialize_content("job:0")
+    committed = (control.contents.materialize("job:2") / "model.safetensors").read_bytes()
+    control.contents.materialize("job:0")
     assert object_bytes(remote) == 5 * byte_count
     assert copies_of(tmp_path, byte_count) == 5
 
     for step in range(5):
-        control.discard_content(f"job:{step}")
+        control.contents.discard(f"job:{step}")
     assert object_bytes(remote) == 5 * byte_count
     control_factory.reclaim_discarded()
     assert object_bytes(remote) == byte_count
@@ -1291,7 +1291,7 @@ def test_discarded_content_leaves_no_lfs_object_and_no_copy_on_the_host(
 def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
     writer: str, starts: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A write makes a ref reference LFS objects: ``store_content`` uploads them and then moves its ref, and
+    """A write makes a ref reference LFS objects: ``GitLFSContents.store`` uploads them and then moves its ref, and
     ``publish_parts`` reads the trees of stored content and pushes a snapshot of them without an upload. A
     reclamation can see such objects with no ref: the new content's, the object that the upload found on the
     remote, or the object of content that is discarded after the publish read its trees. When the write holds the
@@ -1311,13 +1311,13 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
     for name, weights in (("old", old_weights), ("new", new_weights)):
         (tmp_path / name).mkdir()
         (tmp_path / name / "model.safetensors").write_bytes(weights)
-    training.store_content("job:old", tmp_path / "old")
+    training.contents.store("job:old", tmp_path / "old")
     stores = writer.startswith("store")
     writer_work_dir = (tmp_path / ("training" if stores else "publisher") / "work").resolve()
 
     def write() -> None:
         if stores:
-            training.store_content("job:new", tmp_path / "new")
+            training.contents.store("job:new", tmp_path / "new")
         else:
             publisher.publish_stored(
                 StoredFiles(content="job:old"), metadata={"artifact_id": "a1"}, expected_parent=root
@@ -1365,7 +1365,7 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
         ) -> str:
             started = pool.submit(write)
             assert pushing.wait(30)
-            control.discard_content("job:old")
+            control.contents.discard("job:old")
             listed = super().run(
                 command, cwd=cwd, source_error=source_error, input_text=input_text, environment=environment
             )
@@ -1382,7 +1382,7 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
         if starts == "before the pass":
             started = pool.submit(write)
             assert pushing.wait(30)
-            control.discard_content("job:old")
+            control.contents.discard("job:old")
             held = objects()
             assert lfs_objects.reclaim(GitClient(tmp_path)) is None
             assert objects() == held
@@ -1396,7 +1396,7 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
     removed = lfs_objects.reclaim(GitClient(tmp_path))
     assert removed == ((hashlib.sha256(old_weights).hexdigest(),) if writer == "store of new bytes" else ())
     if stores:
-        assert (control.materialize_content("job:new") / "model.safetensors").read_bytes() == new_weights
+        assert (control.contents.materialize("job:new") / "model.safetensors").read_bytes() == new_weights
     else:
         published = backend("reader").materialize(control.current()).local_path
         assert published is not None and (published / "model.safetensors").read_bytes() == old_weights

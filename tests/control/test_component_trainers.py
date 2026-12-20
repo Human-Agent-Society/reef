@@ -1965,7 +1965,7 @@ def test_a_job_queued_after_the_delete_does_not_run_when_the_cycle_stops_before_
         assert (cancelled.state, cancelled.error, cancelled.progress) == ("failed", SCENARIO_DELETED_ERROR, ())
         assert training.submitted == []
         with pytest.raises(ArtifactNotFoundError):
-            factory("agent").materialize_content(job_records_content(job.id))
+            factory("agent").contents.materialize(job_records_content(job.id))
     finally:
         stopped.set()
         checks.stop()

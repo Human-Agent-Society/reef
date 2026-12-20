@@ -206,7 +206,7 @@ class DeletedScenarioCleanup:
         - The inference service stops serving the scenario (``ServedModelsPublisher.withdraw``). The delete did
           this already, unless it stopped after its mark or ran in a process without control.
         - Every job of the scenario that has not ended is cancelled (``cancel_scenario_jobs``).
-        - Every stored content of the scenario leaves the artifact store (``RepositoryBackend.discard_all_content``).
+        - Every stored content of the scenario leaves the artifact store (``StoredContents.discard_all``).
           A training worker that stores after this finds the mark and discards what it stored. Then this process
           drops its backend of the scenario and its local state (``ArtifactBackend.forget_scenario``).
         - Each training service is asked to move aside what its component keeps for the scenario
@@ -233,7 +233,7 @@ class DeletedScenarioCleanup:
             if self.publisher is not None:
                 self.publisher.withdraw(scenario)
             cancel_scenario_jobs(self.queue, scenario)
-            self.backends(scenario).discard_all_content()
+            self.backends(scenario).contents.discard_all()
             self.backends.forget_scenario(scenario)
             archives = [archive_item_id(scenario, component.facts.name) for component in self.job_components]
             for component in self.job_components:

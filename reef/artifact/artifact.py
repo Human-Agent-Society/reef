@@ -304,7 +304,7 @@ class Artifact:
     @classmethod
     def stored(cls, content: str) -> Artifact:
         """An unpublished artifact with a fresh ID whose files are the stored content ``content`` of its scenario's
-        repository backend (``RepositoryBackend.store_content``). It has no local path: the process that makes it
+        repository backend (``StoredContents.store``). It has no local path: the process that makes it
         need not hold the files."""
         token = uuid.uuid4().hex
         return cls(

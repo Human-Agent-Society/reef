@@ -134,7 +134,7 @@ def test_materialized_snapshots_keep_their_manifest_and_composed_staging_carries
     assert TextFileTree().read_files(materialized.component(HARNESS)) == {"AGENTS.md": "seed"}
 
     # A snapshot staged by name: the evolved harness is stored content, and the weights are the bound artifact.
-    backend.store_content("h1", tree(tmp_path / "h1", {"AGENTS.md": "evolved"}))
+    backend.contents.store("h1", tree(tmp_path / "h1", {"AGENTS.md": "evolved"}))
     staged_manifest = SnapshotComponents({WEIGHTS: ComponentEntry("w0"), HARNESS: ComponentEntry("h1")})
     staged = repository.stage_stored(
         1,
@@ -162,7 +162,7 @@ def test_a_view_of_a_selection_has_no_file_until_it_is_read_and_a_discard_remove
     backend = InMemoryRepositoryBackend("agent", directory=tmp_path / "repository")
     manifest = SnapshotComponents({WEIGHTS: ComponentEntry("w0"), HARNESS: ComponentEntry("h0")})
     root_ref = backend.register(Artifact.local(root), metadata={COMPONENTS_METADATA_KEY: manifest.to_dict()})
-    backend.store_content("h1", tree(tmp_path / "h1", {"AGENTS.md": "evolved"}))
+    backend.contents.store("h1", tree(tmp_path / "h1", {"AGENTS.md": "evolved"}))
     backend.publish_stored(
         {WEIGHTS: StoredFiles(artifact_id="w0"), HARNESS: StoredFiles(content="h1")},
         metadata={

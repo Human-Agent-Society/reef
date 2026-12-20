@@ -29,6 +29,7 @@ from reef.artifact.artifact import (
     content_metadata,
 )
 from reef.artifact.composite import compose_snapshot
+from reef.artifact.contents import StoredContents
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
 from reef.core.plugins import Plugin
@@ -72,7 +73,7 @@ class StoredFiles:
     """The files of one artifact, named where a repository backend holds them already.
 
     Values: exactly one of ``content`` and ``artifact_id`` is a non-empty string, and the other is None.
-    ``content`` names stored content of the repository (``RepositoryBackend.store_content``). ``artifact_id`` names
+    ``content`` names stored content of the repository (``RepositoryBackend.contents``). ``artifact_id`` names
     an artifact that a stored snapshot of the repository binds: the files are that snapshot's files of the
     artifact, without the files that the backend adds to a snapshot.
 
@@ -103,47 +104,16 @@ class RepositoryBackend(ArtifactRepository):
     ``commit_snapshot`` moves the head to it after the scenario's commit history holds it. A head that a failure
     left behind is repaired from the commit history; the head never overrides committed scenario state.
 
-    Besides its snapshots, the repository holds stored content: named file trees with no parent, no metadata and
-    no artifact ID, which no head moves to. The process that has a checkpoint's files stores them
-    (``store_content``), and another process commits them as a snapshot by name (``publish_stored``, whose
-    storage part a backend implements as ``publish_parts``). Content lives until ``discard_content``, and at most
-    until the scenario is deleted (``discard_all_content``); a snapshot made of it keeps its files after that.
+    Besides its snapshots, the repository holds stored content (``contents``): named file trees that no head moves
+    to. The process that has a checkpoint's files stores them (``StoredContents.store``), and another process
+    commits them as a snapshot by name (``publish_stored``, whose storage part a backend implements as
+    ``publish_parts``). A snapshot made of a content keeps its files after the content is discarded.
+
+    A subclass sets ``contents`` when it is constructed.
     """
 
-    @abstractmethod
-    def store_content(self, name: str, directory: Path) -> None:
-        """Store the files of ``directory`` as the content ``name``, a non-empty string.
-
-        Afterwards the content ``name`` holds exactly the files of ``directory``, by relative path and bytes,
-        whatever their names, also when ``name`` held other files before; so a repeated call after a failure is
-        safe. A symlink is stored as the file that it names. The change is atomic for a reader: a concurrent
-        ``publish_stored`` or ``materialize_content`` of ``name`` sees all the files of before or all the files of
-        after, and a directory that ``materialize_content`` returned keeps its files. No snapshot, head or
-        artifact ID changes. Raise ``ArtifactPublicationError`` when the files cannot be stored; the content
-        ``name`` is then as it was before.
-        """
-
-    @abstractmethod
-    def materialize_content(self, name: str) -> Path:
-        """A local directory that holds exactly the files of the content ``name``. The caller does not change
-        it. Raise ``ArtifactNotFoundError`` when the repository holds no content ``name``."""
-
-    @abstractmethod
-    def discard_content(self, name: str) -> None:
-        """Remove the content ``name``; a name that the repository does not hold changes nothing.
-
-        Every snapshot keeps its files. Raise ``ArtifactPublicationError`` when the content cannot be removed.
-        """
-
-    @abstractmethod
-    def discard_all_content(self) -> None:
-        """Remove every content of this scenario's repository, whatever its name. Every snapshot keeps its files.
-
-        Control's sweep calls it after the scenario was deleted, so content lives no longer than its scenario. The
-        scenario's registration is archived then (``ArtifactBackend.archive_registration``), so the
-        call must find the content of a scenario that has no registration; the sweep repeats a call that failed.
-        Raise ``ArtifactPublicationError`` when the content cannot be removed.
-        """
+    #: The stored content of the repository.
+    contents: StoredContents
 
     def publish_stored(
         self,
@@ -710,7 +680,7 @@ class Repository(ArtifactRepository):
     def materialize_stored(self, staged: Artifact) -> Artifact:
         """The staged snapshot ``staged`` of ``stored_trees`` with its files in a local directory.
 
-        The files of stored content come from ``RepositoryBackend.materialize_content``, and the files of a bound
+        The files of stored content come from ``StoredContents.materialize``, and the files of a bound
         artifact from ``resolve_artifact``. A snapshot of several components is composed once under ``local_root``
         and kept until ``discard``.
         """
@@ -745,7 +715,7 @@ class Repository(ArtifactRepository):
     def stored_files(self, files: StoredFiles) -> Path:
         """A local directory with the files that ``files`` names; it need not exist when they are no files."""
         if files.content is not None:
-            return self.backend.materialize_content(files.content)
+            return self.backend.contents.materialize(files.content)
         path = self.backend.resolve_artifact(str(files.artifact_id)).local_path
         if path is None:
             raise ArtifactPublicationError(f"artifact {files.artifact_id!r} has no local files")
@@ -1034,7 +1004,7 @@ class Repository(ArtifactRepository):
             if owned is not None:
                 # The snapshot keeps the files. A failure leaves content that no job item names.
                 try:
-                    self.backend.discard_content(owned)
+                    self.backend.contents.discard(owned)
                 except ArtifactError:
                     logger.warning("could not discard the stored content %s", owned)
         path = artifact.local_path

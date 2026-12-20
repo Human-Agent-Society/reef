@@ -229,7 +229,7 @@ def harness_step_records(
         return {"status": "not_recorded", "files": []}
     # The training service stored the job's record directory in the artifact store when the job ended.
     try:
-        directory = scenario.repository.backend.materialize_content(job_records_content(str(job["job_id"])))
+        directory = scenario.repository.backend.contents.materialize(job_records_content(str(job["job_id"])))
     except ArtifactNotFoundError:
         return {"status": "missing", "files": []}
     try:

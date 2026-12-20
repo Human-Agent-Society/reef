@@ -188,7 +188,7 @@ def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(
             # The service stored the checkpoint's files in the artifact store, and names that content.
             (checkpoint,) = view.status("one").checkpoints
             assert checkpoint.content and checkpoint.artifact_path is None
-            assert (backend.materialize_content(checkpoint.content) / VERSION_FILE).read_text() == "w1"
+            assert (backend.contents.materialize(checkpoint.content) / VERSION_FILE).read_text() == "w1"
             assert coordination.control_lease.current() is None
             assert not Path(config.task_file_dir).exists()
         assert component.closed
