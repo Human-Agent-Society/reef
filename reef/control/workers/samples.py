@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from reef.control.recipe.host import RecipeHostError
 from reef.control.scenario.registry import ScenarioRegistry
+from reef.control.trainers.procedure import StaleProcedureError
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.core.work.samples import ProducedSamples
 from reef.execution.workers import ItemFailedError
@@ -73,6 +74,10 @@ class LocalSampleProducers(SampleProducers):
                     produced = current.produce_samples(
                         component, UndeletedSelection(selection, self.registry, scenario)
                     )
+                except StaleProcedureError:
+                    if self.registry.was_deleted(scenario):
+                        raise ItemFailedError(SCENARIO_DELETED_ERROR) from None
+                    return ProducedSamples(changed=False, background=False)
                 except Exception as error:
                     # The next selection must restore a failed host or an uncertain commit from storage.
                     if isinstance(error, RecipeHostError) or component_trainer.trainer.pipeline.needs_reload:

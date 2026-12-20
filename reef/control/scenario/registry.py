@@ -140,6 +140,7 @@ class ScenarioRegistry:
         self._backend_factory = backend_factory
         self._scenarios: dict[str, Scenario] = {}
         self._scenario_locks: dict[str, RLock] = {}
+        self._procedure_locks: dict[str, Lock] = {}
         self._lock = Lock()
         #: Every training scenario in binding order; the first is the one a single-scenario runtime binds.
         self._training_scenarios: list[str] = []
@@ -313,6 +314,18 @@ class ScenarioRegistry:
         finally:
             if acquired:
                 lock.release()
+
+    def procedure_lock(self, scenario: str) -> Lock:
+        """Return the lock that serializes procedure journal commits with reload, remove and unload.
+
+        Lock order: cycle lock -> ``lock_for`` -> trainer lock -> ``procedure_lock`` -> ``_lock``.
+        """
+        with self._lock:
+            lock = self._procedure_locks.get(scenario)
+            if lock is None:
+                lock = Lock()
+                self._procedure_locks[scenario] = lock
+            return lock
 
     def set_evaluation_and_activation(
         self,
@@ -523,11 +536,12 @@ class ScenarioRegistry:
         """
         with self.lock_for(scenario):
             recovered = self._scenario_factory.load_or_create(scenario)
-            self.apply_stored_settings(recovered)
-            with self._lock:
-                dropped = self._scenarios.get(scenario)
-                self._scenarios[scenario] = recovered
-                self.last_used_at[scenario] = time.monotonic()
+            with self.procedure_lock(scenario):
+                self.apply_stored_settings(recovered)
+                with self._lock:
+                    dropped = self._scenarios.get(scenario)
+                    self._scenarios[scenario] = recovered
+                    self.last_used_at[scenario] = time.monotonic()
             if dropped is not None:
                 # Close outside the state lock: teardown may join the stages'
                 # worker threads. Accepts reach the recovered instance, so
@@ -563,7 +577,7 @@ class ScenarioRegistry:
         Any preload error goes with it. The stored settings stay until
         ``archive_store``. Call under ``lock_for(scenario)``.
         """
-        with self._lock:
+        with self.procedure_lock(scenario), self._lock:
             dropped = self._scenarios.pop(scenario, None)
             self.last_used_at.pop(scenario, None)
             self._training_scenarios = [name for name in self._training_scenarios if name != scenario]
@@ -576,7 +590,7 @@ class ScenarioRegistry:
         All durable state stays, and the next request loads the scenario
         again. Call this method under ``lock_for(scenario)``.
         """
-        with self._lock:
+        with self.procedure_lock(scenario), self._lock:
             dropped = self._scenarios.pop(scenario, None)
             self.last_used_at.pop(scenario, None)
         return dropped
@@ -622,6 +636,7 @@ class ScenarioRegistry:
         """Release the per-scenario lock's slot once nothing holds it; a later create makes a fresh one."""
         with self._lock:
             self._scenario_locks.pop(scenario, None)
+            self._procedure_locks.pop(scenario, None)
 
     def archive_store(self, scenario: str) -> tuple[str, ...]:
         return self._storage.archive(scenario)

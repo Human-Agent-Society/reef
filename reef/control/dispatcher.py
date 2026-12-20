@@ -32,7 +32,7 @@ from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import RECIPE_STATE_STORE_NAME
-from reef.control.trainers.procedure import ProcedureTransitions, read_receipt
+from reef.control.trainers.procedure import ProcedureCommitGuard, ProcedureTransitions, read_receipt
 from reef.control.training_errors import TrainingErrors
 from reef.control.workers.data_sync import ItemSync
 from reef.control.workers.recipe_commands import CommandTarget, RecipeCommandWorker
@@ -98,6 +98,22 @@ class BackgroundThreads:
     preload_thread: Thread | None = None
     metrics_thread: Thread | None = None
     idle_unload_thread: Thread | None = None
+
+
+class _ScenarioProcedureGuard(ProcedureCommitGuard):
+    """Serializes one scenario instance's procedure commits with registry replacement."""
+
+    def __init__(self, registry: ScenarioRegistry, scenario: Scenario) -> None:
+        self._lock = registry.procedure_lock(scenario.name)
+        self._registry = registry
+        self._scenario = scenario
+
+    @property
+    def lock(self) -> Lock:
+        return self._lock
+
+    def is_current(self) -> bool:
+        return self._registry.instance_state(self._scenario) is InstanceState.CURRENT
 
 
 def managed_request(request: JobRequestSummary | None) -> bool:
@@ -508,6 +524,7 @@ class Dispatcher(
                 publisher.instance_id,
                 publisher.lease_number,
                 scenario.recipe_sha256,
+                guard=_ScenarioProcedureGuard(self.registry, scenario),
             )
 
     def check_command_owner(self) -> None:
