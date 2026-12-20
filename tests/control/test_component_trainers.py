@@ -841,7 +841,7 @@ def test_a_retry_settled_for_a_taken_slot_stays_settled_after_a_restart(
 def fail_first_record_of(monkeypatch: pytest.MonkeyPatch, scenario: Scenario, component: str) -> list[bool]:
     """Make ``component``'s next commit record fail once, after its trainer acknowledged the batch."""
     committer = scenario._committer
-    original = committer.append_training_record
+    original = committer.commit_ops.append_training_record
     failed: list[bool] = []
 
     def append(**kwargs: Any) -> Any:
@@ -850,7 +850,7 @@ def fail_first_record_of(monkeypatch: pytest.MonkeyPatch, scenario: Scenario, co
             raise OSError("transient store write error")
         return original(**kwargs)
 
-    monkeypatch.setattr(committer, "append_training_record", append)
+    monkeypatch.setattr(committer.commit_ops, "append_training_record", append)
     return failed
 
 

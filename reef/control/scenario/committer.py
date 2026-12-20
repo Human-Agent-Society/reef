@@ -21,8 +21,13 @@ from reef.artifact.snapshot_chain import ArtifactSnapshotChain
 from reef.artifact.sources import SourceFiles
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.scenario.binding import ScenarioBinding
-from reef.control.scenario.committer_artifacts import ArtifactHeadSync, CommitterArtifactMixin, ComponentArtifact
-from reef.control.scenario.committer_commits import CommitterCommitsMixin
+from reef.control.scenario.committer_artifacts import (
+    ArtifactHeadSync,
+    CommitterArtifacts,
+    CommitterArtifactsHost,
+    ComponentArtifact,
+)
+from reef.control.scenario.committer_commits import CommitterCommits, CommitterCommitsHost
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer import ComponentTrainer
 from reef.core.artifact_selection import ArtifactSelection
@@ -38,7 +43,7 @@ from reef.train.types import SavedArtifactPublication
 logger = logging.getLogger(__name__)
 
 
-class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
+class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
     """Order one scenario's commits, activations, new training starts, imports, syncs and retries; delegate snapshot
     queries.
 
@@ -111,6 +116,8 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
             None,
         )
         self._artifact_head_sync = ArtifactHeadSync("synchronized")
+        self.artifact_ops = CommitterArtifacts(self)
+        self.commit_ops = CommitterCommits(self, self.artifact_ops)
         self.record_commit_status()
 
     @property
@@ -163,21 +170,21 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
         ``CommitPendingError`` while a training result waits for its commit.
         """
         with self._lock, self._publication_lock:
-            selected, snapshot = self.resolve_artifact(artifact_id, component)
+            selected, snapshot = self.artifact_ops.resolve_artifact(artifact_id, component)
             components = self._binding.components
             current_ref = self._artifacts.current
             served = Artifact(current_ref, self._artifacts.repository)
             # The active selection is read from metadata: selecting fetches no file.
-            active = self._artifacts.repository.selection(current_ref, self.component_names())
+            active = self._artifacts.repository.selection(current_ref, self.artifact_ops.component_names())
             if active.components[selected.component] == selected.artifact_id:
                 return selected
-            self.require_no_pending_commit("activate an artifact")
-            target = self.snapshot_with(served, selected, snapshot)
-            record = self.append_operation_record(
+            self.artifact_ops.require_no_pending_commit("activate an artifact")
+            target = self.artifact_ops.snapshot_with(served, selected, snapshot)
+            record = self.commit_ops.append_operation_record(
                 "activate",
                 target.ref,
                 component=None if components.single else selected.component,
-                components=self.recorded_components(target, target.ref.revision),
+                components=self.artifact_ops.recorded_components(target, target.ref.revision),
             )
             self._artifacts.activate(target.ref, expected=current_ref)
             self.advance_to(record.commit_number)
@@ -196,7 +203,7 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
             records = self.snapshot_queries.records()
             if commit_number and not any(record.commit_number == commit_number for record in records):
                 raise ValueError(f"scenario {self.name!r} has no operation at commit {commit_number}")
-            self.require_no_pending_commit("restore a selection")
+            self.artifact_ops.require_no_pending_commit("restore a selection")
             preceding = tuple(record for record in records if record.commit_number <= commit_number)
             previous = active_record(preceding)
             if commit_number and previous is None and preceding[0].commit_number > 1:
@@ -206,13 +213,16 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
             selection = (
                 previous.selection
                 if previous is not None and previous.selection is not None
-                else repository.selection(ref, self.component_names())
+                else repository.selection(ref, self.artifact_ops.component_names())
             )
             current_ref = self._artifacts.current
-            if repository.selection(current_ref, self.component_names()).artifact_ids == selection.artifact_ids:
+            if (
+                repository.selection(current_ref, self.artifact_ops.component_names()).artifact_ids
+                == selection.artifact_ids
+            ):
                 return selection.artifact_ids
             target = repository.select(selection)
-            record = self.append_operation_record(
+            record = self.commit_ops.append_operation_record(
                 "restore", target.ref, component=None, components=selection.artifact_ids, selection=selection
             )
             self._artifacts.activate(target.ref, expected=current_ref)
@@ -252,13 +262,13 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
                 raise ReefError(
                     f"scenario {self.name!r} keeps no durable commit history, so it serves its active selection alone"
                 )
-            selected, snapshot = self.resolve_artifact(artifact_id, component)
-            served = self.snapshot_queries.served_beside(self._commit_number, self.component_names()).get(
+            selected, snapshot = self.artifact_ops.resolve_artifact(artifact_id, component)
+            served = self.snapshot_queries.served_beside(self._commit_number, self.artifact_ops.component_names()).get(
                 selected.artifact_id
             )
             if served is not None:
                 return selected
-            self.require_no_pending_commit("serve an artifact")
+            self.artifact_ops.require_no_pending_commit("serve an artifact")
             components = self._binding.components
             current = Artifact(self._artifacts.current, self._artifacts.repository)
             loaded = components.loaded_component
@@ -278,12 +288,12 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
                         f"{loaded!r} that it has loaded, so it cannot serve artifact {selected.artifact_id!r} of "
                         f"component {selected.component!r} beside the active selection"
                     )
-            target = self.snapshot_with(current, selected, snapshot)
-            record = self.append_operation_record(
+            target = self.artifact_ops.snapshot_with(current, selected, snapshot)
+            record = self.commit_ops.append_operation_record(
                 "serve",
                 target.ref,
                 component=None if components.single else selected.component,
-                components=self.recorded_components(target, target.ref.revision),
+                components=self.artifact_ops.recorded_components(target, target.ref.revision),
             )
             self.advance_to(record.commit_number)
             return selected
@@ -299,19 +309,21 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
         result waits for its commit.
         """
         with self._lock, self._publication_lock:
-            served = self.snapshot_queries.served_beside(self._commit_number, self.component_names()).get(artifact_id)
+            served = self.snapshot_queries.served_beside(self._commit_number, self.artifact_ops.component_names()).get(
+                artifact_id
+            )
             if served is None:
                 raise ArtifactNotFoundError(
                     f"scenario {self.name!r} does not serve artifact {artifact_id!r} beside its active selection"
                 )
-            self.require_no_pending_commit("stop serving an artifact")
+            self.artifact_ops.require_no_pending_commit("stop serving an artifact")
             if self._binding.components.single:
                 recorded_component, components = None, None
             else:
                 recorded_component = served.component
                 components = served.selection.artifact_ids
             view = self._artifacts.repository.select(served.selection)
-            record = self.append_operation_record(
+            record = self.commit_ops.append_operation_record(
                 "stop_serving",
                 view.ref,
                 component=recorded_component,
@@ -337,13 +349,15 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
         """
         # The start can import weights for minutes: readers of the snapshots wait only for the record.
         with self._lock:
-            selected, snapshot = self.resolve_artifact(artifact_id, component)
-            component_trainer = self.component_trainer(selected.component)
-            self.require_no_pending_commit("set the training start")
-            self.start_trainer(component_trainer, snapshot)
+            selected, snapshot = self.artifact_ops.resolve_artifact(artifact_id, component)
+            component_trainer = self.artifact_ops.component_trainer(selected.component)
+            self.artifact_ops.require_no_pending_commit("set the training start")
+            self.commit_ops.start_trainer(component_trainer, snapshot)
             with self._publication_lock:
-                record = self.append_operation_record(
-                    "train_from", snapshot.ref, component=self.component_on_record(component_trainer.component)
+                record = self.commit_ops.append_operation_record(
+                    "train_from",
+                    snapshot.ref,
+                    component=self.artifact_ops.component_on_record(component_trainer.component),
                 )
                 self.advance_to(record.commit_number)
             return selected
@@ -379,42 +393,45 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
         ``ArtifactSourceError`` when the copy fails; ``CommitPendingError`` while a
         training result waits for its commit. Nothing changes then.
         """
-        component, layout = self.import_target(component)
+        component, layout = self.artifact_ops.import_target(component)
         artifact_id = None if item is None else item.artifact_id
         if artifact_id is not None:
             with self._publication_lock:
-                listed = self.snapshot_queries.artifacts(self._commit_number, self.component_names())
+                listed = self.snapshot_queries.artifacts(self._commit_number, self.artifact_ops.component_names())
             if any((row["artifact_id"], row["component"]) == (artifact_id, component) for row in listed):
                 return ComponentArtifact(component, artifact_id)
         components = self._binding.components
         imported = layout.stored(files, directory, artifact_id=artifact_id)
         with self._lock, self._publication_lock:
-            self.require_no_pending_commit("import an artifact")
+            self.artifact_ops.require_no_pending_commit("import an artifact")
             next_commit_number = self._commit_number + 1
             components.validate(directory, component)
             if components.single:
                 staged = self._artifacts.stage(next_commit_number, imported, parent=self._artifacts.checkpoint)
                 metadata = dict(staged.metadata)
             else:
-                staged = self.stage_combination(next_commit_number, component, imported)
-                metadata = {**dict(staged.metadata), COMPONENTS_METADATA_KEY: self.snapshot_manifest(staged).to_dict()}
+                staged = self.artifact_ops.stage_combination(next_commit_number, component, imported)
+                metadata = {
+                    **dict(staged.metadata),
+                    COMPONENTS_METADATA_KEY: self.artifact_ops.snapshot_manifest(staged).to_dict(),
+                }
             # Published beside the chain: the chain tip, the backend head and the active selection stay.
             published_ref = self._artifacts.publish(
                 staged, expected_parent=self._artifacts.checkpoint, metadata=metadata, advance_heads=False
             )
             # The record needs the snapshot's metadata, not its files.
             published = self._artifacts.repository.snapshot(published_ref)
-            record = self.append_operation_record(
+            record = self.commit_ops.append_operation_record(
                 "import",
                 published_ref,
                 component=None if components.single else component,
-                components=self.recorded_components(published, published_ref.revision),
+                components=self.artifact_ops.recorded_components(published, published_ref.revision),
                 metrics={"source": dict(source)},
             )
             self.advance_to(record.commit_number)
             return ComponentArtifact(
                 component,
-                self.snapshot_manifest(published).artifact_id(component, published_ref.revision),
+                self.artifact_ops.snapshot_manifest(published).artifact_id(component, published_ref.revision),
             )
 
     def sync_artifact(
@@ -446,14 +463,14 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
             ):
                 raise ArtifactConflictError(f"scenario {self.name!r} is running a step; sync again when it ends")
             current_ref, checkpoint = self._artifacts.current, self._artifacts.checkpoint
-            current_selection = self._artifacts.repository.selection(current_ref, self.component_names())
+            current_selection = self._artifacts.repository.selection(current_ref, self.artifact_ops.component_names())
             if current_selection != expected_selection:
                 raise ArtifactConflictError(
                     f"scenario {self.name!r} changed its active artifacts during the sync; sync again"
                 )
-            component_trainer = self.component_trainer(component)
+            component_trainer = self.artifact_ops.component_trainer(component)
             next_commit_number = self._commit_number + 1
-            staged = self.stage_publication(
+            staged = self.artifact_ops.stage_publication(
                 next_commit_number, SavedArtifactPublication(artifact, component), checkpoint
             )
             try:
@@ -463,18 +480,18 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
                     expected_parent=checkpoint,
                     metadata={
                         **dict(staged.metadata),
-                        COMPONENTS_METADATA_KEY: self.snapshot_manifest(staged).to_dict(),
+                        COMPONENTS_METADATA_KEY: self.artifact_ops.snapshot_manifest(staged).to_dict(),
                     },
                     advance_heads=False,
                 )
                 # The trainer reads its own component of the snapshot, and no other component's files.
                 published = self._artifacts.repository.snapshot(published_ref)
-                self.start_trainer(component_trainer, published)
-                record = self.append_operation_record(
+                self.commit_ops.start_trainer(component_trainer, published)
+                record = self.commit_ops.append_operation_record(
                     "sync",
                     published_ref,
                     component=None if self._binding.components.single else component,
-                    components=self.recorded_components(published, published_ref.revision),
+                    components=self.artifact_ops.recorded_components(published, published_ref.revision),
                     metrics=metrics,
                 )
             except Exception:
@@ -485,7 +502,8 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
             self._artifacts.activate(published_ref, expected=current_ref)
             self.advance_to(record.commit_number)
             return ComponentArtifact(
-                component, self.snapshot_manifest(published).artifact_id(component, published_ref.revision)
+                component,
+                self.artifact_ops.snapshot_manifest(published).artifact_id(component, published_ref.revision),
             )
 
     def resume_training_starts(self) -> None:
@@ -498,7 +516,7 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
         """
         records = self._store.history() if self._store.durable else ()
         for component_trainer in self.trainers:
-            last = self.last_record_for(component_trainer.component)
+            last = self.artifact_ops.last_record_for(component_trainer.component)
             last_commit_number = 0 if last is None else last.commit_number
             start = next(
                 (
@@ -506,12 +524,12 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
                     for record in reversed(records)
                     if record.commit_number > last_commit_number
                     and record.operation in ("train_from", "sync")
-                    and self.starts_trainer(record, component_trainer.component)
+                    and self.artifact_ops.starts_trainer(record, component_trainer.component)
                 ),
                 None,
             )
             if start is not None:
-                self.start_trainer(component_trainer, self._artifacts.repository.snapshot(start.snapshot))
+                self.commit_ops.start_trainer(component_trainer, self._artifacts.repository.snapshot(start.snapshot))
 
     def training_start(self, component_trainer: ComponentTrainer, snapshot: Artifact) -> str:
         """The start of a job of ``component_trainer`` that trains from its component of ``snapshot``: the name of
@@ -525,8 +543,8 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
     def request_start(self, artifact_id: str, component: str) -> str:
         """The start of a job of ``component``'s trainer that trains from ``artifact_id`` (``training_start``). Raise
         as :meth:`resolve_artifact` does, and ``TrainingStartRefusedError``."""
-        selected, snapshot = self.resolve_artifact(artifact_id, component)
-        return self.training_start(self.component_trainer(selected.component), snapshot)
+        selected, snapshot = self.artifact_ops.resolve_artifact(artifact_id, component)
+        return self.training_start(self.artifact_ops.component_trainer(selected.component), snapshot)
 
 
 __all__ = ["ComponentArtifact", "ScenarioCommitter"]
