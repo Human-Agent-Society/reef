@@ -30,7 +30,7 @@ permissions: {actions: [train]}
 
 
 def deployment(tmp_path: Path) -> ServiceSettings:
-    """A CPU training deployment under ``tmp_path`` whose recipe host keeps recipe sources in a directory."""
+    """A CPU training deployment under ``tmp_path`` that keeps recipe sources in a directory (``reef.recipe_sources``)."""
     config, _ = resolve_deployment_config(
         {"training": {"backend": "tests.support.training_deployment:LocalDeployment"}}, None, tmp_path / "serve.yaml"
     )
@@ -44,10 +44,7 @@ def deployment(tmp_path: Path) -> ServiceSettings:
             "config": {"label": "memory"},
         },
         tokens=(TOKEN,),
-        recipe_host={
-            "module": "subprocess",
-            "config": {"sources": {"module": "directory", "config": {"path": str(tmp_path / "sources")}}},
-        },
+        recipe_sources={"module": "directory", "config": {"path": str(tmp_path / "sources")}},
     )
 
 

@@ -20,6 +20,7 @@ from reef.artifact.sources import ArtifactSourceReader
 from reef.config.recipe_settings import recipe_config_arguments
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.recipe.host import RECIPE_HOSTS, RecipeHost
+from reef.control.recipe.sources import RECIPE_SOURCES, RecipeSources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, config_option
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
@@ -615,6 +616,16 @@ class ServiceSettings:
             "path), which a recipe's pipeline.source names."
         ),
     )
+    #: Unset, or a ``RecipeSources`` plugin reference: a key of ``RECIPE_SOURCES`` with its config, or a class.
+    recipe_sources: Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("reef", "recipe_sources"),
+        help=(
+            "Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a "
+            "recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset "
+            "uses the sources of reef.recipe_host, if it sets them, else the deployment keeps none."
+        ),
+    )
     task_import_manifest: str | None = config_option(
         None,
         public_path=("task_import", "manifest"),
@@ -872,6 +883,8 @@ class ServiceSettings:
             DataServiceCredentials.reference(self.data_credentials, setting="data.credentials")
         if self.recipe_host is not None:
             RecipeHost.reference(self.recipe_host, setting="reef.recipe_host", builtins=RECIPE_HOSTS)
+        if self.recipe_sources is not None:
+            RecipeSources.reference(self.recipe_sources, setting="reef.recipe_sources", builtins=RECIPE_SOURCES)
         if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
             raise ValueError("data.url must be a non-empty URL")
         archive_bytes = self.max_task_archive_bytes

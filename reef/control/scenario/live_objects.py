@@ -25,6 +25,7 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.host import InProcessHost, ProcessHost, RecipeHost
 from reef.control.recipe.run_state import RunSettings
+from reef.control.recipe.sources import RecipeSources
 from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.core.errors import ConfigError, ReefError
 from reef.core.model_metadata import ModelMetadata
@@ -95,6 +96,8 @@ class LiveObjects:
       lock (``reef.control.trainers.recipe_calls.RecipeCalls``), or ``None`` in a process that makes none.
     - ``data_service`` is where recipe code reads a scenario's stores, the data service
       (``reef.storage.scenario.data_service.DataServiceReads``), or ``None`` to read them in this process.
+    - ``recipe_sources`` keeps the uploaded recipe directories that a recipe run names (``reef.recipe_sources``), or
+      is None when the deployment keeps none.
     - ``recipe_host`` is where each trainer's recipe runs (``reef.control.recipe.host.RecipeHost``, the deployment's
       ``reef.recipe_host``): in this process by default.
     - ``samples_in_process`` is whether this process also runs the samples service. Its trainers then make the
@@ -123,6 +126,7 @@ class LiveObjects:
     recipe_calls: RecipeCalls | None = None
     data_service: DataServiceReads | None = None
     recipe_host: RecipeHost = field(default_factory=InProcessHost)
+    recipe_sources: RecipeSources | None = None
 
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):

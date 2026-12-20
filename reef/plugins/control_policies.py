@@ -9,7 +9,7 @@ The base classes of this kind: ``ScenarioAdmission``, ``TrajectoryProcessor``, `
 
 from reef.control.operations.data import KINDS
 from reef.control.operations.data_transfer import ArchiveWriter, ArchiveWriters, FileWriter, S3Writer
-from reef.control.operations.recipe_calls import TrajectoryProcessor
+from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference
 

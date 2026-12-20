@@ -31,7 +31,8 @@ from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
-from reef.control.recipe.host import recipe_host
+from reef.control.recipe.host import ProcessHost, recipe_host
+from reef.control.recipe.sources import recipe_sources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, harness_adapter
 from reef.control.trainers.recipe_calls import RecipeCalls
@@ -274,8 +275,13 @@ def build_dispatcher(
         # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
         served_url = settings.served_url or default_served_url(settings.host, settings.port)
         live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
-    # Where each trainer's recipe runs (``reef.recipe_host``).
-    live = replace(live, recipe_host=recipe_host(settings.recipe_host), recipe_calls=recipe_calls)
+    # Where each trainer's recipe runs (``reef.recipe_host``), and the uploaded recipe directories that a run names
+    # (``reef.recipe_sources``, else the host's sources).
+    host = recipe_host(settings.recipe_host)
+    sources = recipe_sources(settings.recipe_sources, "reef.recipe_sources")
+    if sources is None and isinstance(host, ProcessHost):
+        sources = host.sources
+    live = replace(live, recipe_host=host, recipe_calls=recipe_calls, recipe_sources=sources)
     if settings.data_url is not None:
         # Recipe code reads the scenarios' stores through the data service, not in this process.
         live = replace(

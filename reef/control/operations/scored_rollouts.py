@@ -22,7 +22,7 @@ from collections.abc import Mapping
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_reads import EvaluationReads
-from reef.control.operations.recipe_calls import TrajectoryProcessor
+from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.core.errors import ReefError
 from reef.core.values import JsonValue
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, rollout_of
