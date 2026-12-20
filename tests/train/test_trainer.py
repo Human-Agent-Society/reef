@@ -143,9 +143,9 @@ def test_a_trainer_sends_its_sets_to_the_samples_service_unless_its_process_make
 def finish(trainer: Trainer) -> None:
     """Commit the end of ``trainer``'s running job, when one runs: its job ended in ``submit``."""
     while trainer.job_running:
-        ended = trainer.advance_job()
+        ended = trainer.jobs.advance_job()
         assert ended is not None
-        trainer.settle_commit(trainer.prepare_commit(ended))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
 
 
 def record_commit(session: CommitHistoryScenarioStore, step: int, prepared) -> None:
@@ -434,7 +434,7 @@ def test_trainer_reserves_batch_and_commits_backend_preparation() -> None:
     trainer = preparing_trainer(one_pair_records())
     make_samples(trainer)
 
-    result = trainer.advance_job()
+    result = trainer.jobs.advance_job()
 
     assert result is not None
     assert trainer.pending_job_data is not None
@@ -448,8 +448,8 @@ def test_trainer_reserves_batch_and_commits_backend_preparation() -> None:
     assert result.metrics["training_job"]["event"] == "submitted"
     assert result.artifact is None
     assert trainer.state == JobLoopState("recording:base").to_dict()
-    prepared = trainer.prepare_commit(result)
-    trainer.settle_commit(prepared)
+    prepared = trainer.jobs.prepare_commit(result)
+    trainer.jobs.settle_commit(prepared)
     assert trainer.job_running
     finish(trainer)
     assert JobLoopState.from_dict(trainer.state).finished_jobs == 1
@@ -483,12 +483,12 @@ def test_prepared_training_result_requires_a_state_mapping() -> None:
 def test_a_retried_preparation_returns_the_cached_commit() -> None:
     with closing(preparing_trainer(one_pair_records())) as trainer:
         make_samples(trainer)
-        result = trainer.advance_job()
+        result = trainer.jobs.advance_job()
         assert result is not None
-        prepared = trainer.prepare_commit(result, {"provider_request_id": "request-1"})
+        prepared = trainer.jobs.prepare_commit(result, {"provider_request_id": "request-1"})
         assert prepared.metrics is not None and prepared.metrics["provider_request_id"] == "request-1"
-        assert trainer.prepare_commit(result, {"provider_request_id": "request-2"}) is prepared
-        trainer.settle_commit(prepared)
+        assert trainer.jobs.prepare_commit(result, {"provider_request_id": "request-2"}) is prepared
+        trainer.jobs.settle_commit(prepared)
         assert trainer.algorithm_state_dict() == result.state
         finish(trainer)
 
@@ -498,17 +498,17 @@ def test_the_trainer_builds_jobs_only_from_samples_that_the_samples_service_made
     trainer = preparing_trainer(one_pair_records())
 
     # The trainer's own cycle reads the sample store only: no record became a sample yet.
-    assert trainer.advance_job() is None
+    assert trainer.jobs.advance_job() is None
     assert trainer.pipeline_status()["ready_samples"] == 0
 
     # The samples service makes the samples; the next cycle builds the job from them.
-    assert trainer.produce_samples() == ProducedSamples(
+    assert trainer.data.produce_samples() == ProducedSamples(
         changed=True, background=False, records_read=2, samples_created=1, record_sequences=(1, 2)
     )
-    assert trainer.produce_samples() == ProducedSamples(
+    assert trainer.data.produce_samples() == ProducedSamples(
         changed=False, background=False, records_read=0, samples_created=0
     )
-    result = trainer.advance_job()
+    result = trainer.jobs.advance_job()
     assert result is not None and len(trainer.pending_job_data.samples) == 1
 
 
@@ -526,14 +526,14 @@ def test_a_selection_names_the_tasks_that_read_and_stored_each_sample() -> None:
 
     trainer = preparing_trainer(one_pair_records())
     selection = Recording()
-    produced = trainer.produce_samples(selection)
+    produced = trainer.data.produce_samples(selection)
     assert produced.record_sequences == (1, 2) and selection.reports[-1] == (2, 1)
     store = trainer.pipeline.store.store
     (item,) = store.data.query(store.owner, kind="trajectory", group=("stored_by_task", "task-1"))
     assert item.metadata["read_by_task"] == "task-1"
     assert trainer.pipeline.selection_task is None, "the task ends with the step"
     # A step outside a task names no task.
-    assert trainer.produce_samples().record_sequences is None
+    assert trainer.data.produce_samples().record_sequences is None
 
 
 @pytest.mark.unit
@@ -545,7 +545,7 @@ def test_trainer_takes_job_samples_and_buffers_one_job_only_with_a_backend() -> 
     trainer = preparing_trainer(records, pipeline_factory=partial(threshold_pipeline, job_samples=2))
     assert (trainer.job_samples, trainer.pipeline.buffer_size) == (2, 2)
     make_samples(trainer)
-    assert trainer.advance_job() is not None
+    assert trainer.jobs.advance_job() is not None
     data = trainer.pending_job_data
     assert data is not None and len(data.samples) == 2
     # The samples service read every record; the third sample waits in the buffer for the next job.
@@ -662,11 +662,11 @@ def test_trainer_restores_algorithm_state_from_metadata() -> None:
     first = preparing_trainer(records, pipeline_factory=pipeline, samples=samples)
     make_samples(first)
 
-    first_result = first.advance_job()
+    first_result = first.jobs.advance_job()
     assert first_result is not None
     assert source_record_id(first.pending_job_data.samples[0]) == "i1"
-    prepared = first.prepare_commit(first_result)
-    first.settle_commit(prepared)
+    prepared = first.jobs.prepare_commit(first_result)
+    first.jobs.settle_commit(prepared)
     record_commit(session, 1, prepared)
     finish(first)
     assert JobLoopState.from_dict(first.state).finished_jobs == 1
@@ -677,16 +677,16 @@ def test_trainer_restores_algorithm_state_from_metadata() -> None:
     recovered_state = first.algorithm_state_dict()
     second = preparing_trainer(records, pipeline_factory=pipeline, algorithm_state=recovered_state, samples=samples)
 
-    second.restore_consumed_records(prepared.consumed_ids)
+    second.data.restore_consumed_records(prepared.consumed_ids)
     assert second.state == recovered_state
     make_samples(second)
-    second_result = second.advance_job()
+    second_result = second.jobs.advance_job()
     assert second_result is not None
     assert source_record_id(second.pending_job_data.samples[0]) == "i2"
-    prepared = second.prepare_commit(second_result)
-    second.settle_commit(prepared)
+    prepared = second.jobs.prepare_commit(second_result)
+    second.jobs.settle_commit(prepared)
     finish(second)
-    assert second.advance_job() is None
+    assert second.jobs.advance_job() is None
     session.close()
 
 
@@ -704,10 +704,10 @@ def test_commit_retains_readable_records_and_recovery_skips_committed_consumptio
             first_store.append(item)
         first = preparing_trainer(first_store, samples=sample_store(storage, "math", first_session).for_trainer(""))
         make_samples(first)
-        first_result = first.advance_job()
+        first_result = first.jobs.advance_job()
         assert first_result is not None
-        prepared = first.prepare_commit(first_result)
-        first.settle_commit(prepared)
+        prepared = first.jobs.prepare_commit(first_result)
+        first.jobs.settle_commit(prepared)
         record_commit(first_session, 1, prepared)
         finish(first)
         first_state = first.algorithm_state_dict()
@@ -730,19 +730,19 @@ def test_commit_retains_readable_records_and_recovery_skips_committed_consumptio
             algorithm_state=first_state,
             samples=sample_store(storage, "math", second_session).for_trainer(""),
         )
-        second.restore_consumed_records(prepared.consumed_ids)
+        second.data.restore_consumed_records(prepared.consumed_ids)
         assert second.state == first_state
         make_samples(second)
-        second_result = second.advance_job()
+        second_result = second.jobs.advance_job()
         assert second_result is not None
         assert source_record_id(second.pending_job_data.samples[0]) == second_inference.agent_record_id
-        prepared = second.prepare_commit(second_result)
-        second.settle_commit(prepared)
+        prepared = second.jobs.prepare_commit(second_result)
+        second.jobs.settle_commit(prepared)
         finish(second)
         assert second_store.count("math") == 4
         archived = second_store.audit_page("math")
         assert [entry.item for entry in archived] == [first_inference, first_report, second_inference, second_report]
-        assert second.advance_job() is None
+        assert second.jobs.advance_job() is None
     storage.close()
 
 
@@ -860,23 +860,23 @@ def test_capacity_loss_skips_orphan_report_and_remains_visible_after_restart(tmp
         trainer = preparing_trainer(records)
         assert trainer.pipeline_status()["record_data_incomplete"] is True
         make_samples(trainer)
-        result = trainer.advance_job()
+        result = trainer.jobs.advance_job()
         assert result is not None
         assert source_record_id(trainer.pending_job_data.samples[0]) == "i3"
-        prepared = trainer.prepare_commit(result)
+        prepared = trainer.jobs.prepare_commit(result)
         assert "r2" in prepared.consumed_ids
         assert prepared.metrics["records/data_incomplete"] == 1
-        trainer.settle_commit(prepared)
+        trainer.jobs.settle_commit(prepared)
         finish(trainer)
         ended_state = trainer.algorithm_state_dict()
-        assert trainer.advance_job() is None
+        assert trainer.jobs.advance_job() is None
         assert "Skipping report r2" in caplog.text
     with closing(SQLiteDataStore(tmp_path / "data", task_files)) as data:
         records = item_records(data)
         resumed = preparing_trainer(records, algorithm_state=ended_state)
-        resumed.restore_consumed_records(prepared.consumed_ids)
+        resumed.data.restore_consumed_records(prepared.consumed_ids)
         make_samples(resumed)
-        assert resumed.advance_job() is None
+        assert resumed.jobs.advance_job() is None
         assert resumed.pipeline_status()["evicted_record_count"] == 1
         assert records.read("math", "i3") is not None
 

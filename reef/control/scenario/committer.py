@@ -538,7 +538,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
         takes the job. Raise ``TrainingStartRefusedError`` when the trainer cannot start from it."""
         trainer = component_trainer.trainer
         name = None if self._binding.components.single else component_trainer.component
-        return trainer.import_start(snapshot.component_files(name, trainer.start_files))
+        return trainer.data.import_start(snapshot.component_files(name, trainer.data.start_files))
 
     def request_start(self, artifact_id: str, component: str) -> str:
         """The start of a job of ``component``'s trainer that trains from ``artifact_id`` (``training_start``). Raise

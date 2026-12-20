@@ -337,7 +337,7 @@ class Scenario:
         new = [record for record in own if record.commit_number > read_commit_number]
         before_replay_samples = trainer.pipeline.stored_sample_count
         try:
-            trainer.read_commits(new, committed_jobs(own))
+            trainer.data.read_commits(new, committed_jobs(own))
         except StaleProcedureError as exc:
             raise StaleProcedureError(
                 str(exc),
@@ -348,7 +348,7 @@ class Scenario:
         if new:
             self.job_ends_read_commit_number[component_trainer.component] = new[-1].commit_number
         try:
-            produced = trainer.produce_samples(selection, self.served_artifacts(), history=own)
+            produced = trainer.data.produce_samples(selection, self.served_artifacts(), history=own)
         except StaleProcedureError as exc:
             if replay_samples > 0:
                 raise StaleProcedureError(
@@ -394,7 +394,7 @@ class Scenario:
         # training does not wait, also when the selected artifact does not start.
         if trainer.pipeline.training_mode == "auto" and automatic_jobs and not self.selection_serves():
             return None
-        result = trainer.pending_result() or trainer.poll_jobs()
+        result = trainer.jobs.pending_result() or trainer.jobs.poll_jobs()
         if result is not None:
             return result
         # The next request decides whether the trainer takes one more job beside the running ones.
@@ -417,7 +417,7 @@ class Scenario:
         component_trainer = self._committer.artifact_ops.component_trainer(component)
         trainer = component_trainer.trainer
         judged = trainer.pipeline.judged(self.served_artifacts())
-        data = trainer.reserve_job(automatic_jobs=automatic_jobs and judged)
+        data = trainer.jobs.reserve_job(automatic_jobs=automatic_jobs and judged)
         if data is None:
             return None
         component = component_trainer.component
@@ -425,9 +425,11 @@ class Scenario:
         # A failed request submits no job, so it takes no start: an import that failed must not fail again.
         if request is None or request.train_from is None or trainer.pipeline.request_failure(request.id) is not None:
             # The job listing names the artifact of the training start, which the commit history holds.
-            return trainer.submit_job(data, train_from_artifact_id=self.artifact_status()[component]["training_start"])
+            return trainer.jobs.submit_job(
+                data, train_from_artifact_id=self.artifact_status()[component]["training_start"]
+            )
         artifact_id = request.train_from
-        return trainer.submit_job(
+        return trainer.jobs.submit_job(
             data, start=self._committer.request_start(artifact_id, component), train_from_artifact_id=artifact_id
         )
 
@@ -611,7 +613,7 @@ class Scenario:
 
     def used_record(self, record_id: str) -> AgentRecord | None:
         """The record item of another scenario that this scenario uses, read as its record, or None."""
-        return self.stepping_trainers()[0].trainer.used_record(record_id)
+        return self.stepping_trainers()[0].trainer.data.used_record(record_id)
 
     def artifact_status(self) -> dict[str, dict[str, str | None]]:
         """Each component's active artifact and training start; see :meth:`CommitterArtifacts.artifact_status`."""

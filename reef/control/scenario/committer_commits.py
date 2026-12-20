@@ -81,7 +81,7 @@ class CommitterCommits:
 
     def start_trainer(self, component_trainer: ComponentTrainer, snapshot: Artifact) -> None:
         """Start ``component_trainer`` from its component of ``snapshot``."""
-        component_trainer.trainer.start_from(self._host.training_start(component_trainer, snapshot))
+        component_trainer.trainer.data.start_from(self._host.training_start(component_trainer, snapshot))
 
     def commit(self, result: TrainingCommit, *, component: str | None = None) -> Any:
         """Commit ``component``'s pending training result ``result`` as one record at the next commit number; return
@@ -116,7 +116,7 @@ class CommitterCommits:
                 None if retrying else self.prepare_experiment(trainer, next_commit_number, component, result)
             )
             with self._host._publication_lock:
-                prepared = trainer.prepare_commit(result, correlation_metrics)
+                prepared = trainer.jobs.prepare_commit(result, correlation_metrics)
                 # The recipe's activation decides whether the step's artifact serves. The training record keeps the
                 # result. The artifact has no ID yet, so the event names the commit.
                 activated = (
@@ -315,7 +315,7 @@ class CommitterCommits:
             elif record.activated:
                 # Publication moved the chain tip alone; the snapshot serves now that its record landed.
                 self._host._artifacts.activate(record.snapshot, expected=expected)
-        trainer.settle_commit(prepared)
+        trainer.jobs.settle_commit(prepared)
         if not self._host._store.durable:
             self._host._artifact_head_sync = ArtifactHeadSync("synchronized")
         if record.operation == "training":

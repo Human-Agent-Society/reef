@@ -18,7 +18,7 @@ from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.scenario.factory import FixedRecipe
-from reef.control.trainers.trainer import Trainer
+from reef.control.trainers.trainer_data import TrainerData
 from reef.core import ReefError
 from reef.core.trajectory.atif import source_record_id
 from reef.inference.contracts import InferenceHandler
@@ -228,7 +228,7 @@ def _hold_job_submission(monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event]
 
 
 class SamplesHold:
-    """A hold on control's samples step (``Trainer.produce_samples``) that a test closes and opens.
+    """A hold on control's samples step (``TrainerData.produce_samples``) that a test closes and opens.
 
     Values: ``closed`` is whether a new step waits before it reads records; ``running`` is the number of steps that
     passed the hold and run now. Each step passes the hold while it is open. ``close`` returns when no step runs,
@@ -243,11 +243,11 @@ class SamplesHold:
         self.condition = Condition()
         self.closed = False
         self.running = 0
-        produce_samples = Trainer.produce_samples
+        produce_samples = TrainerData.produce_samples
         hold = self
 
         def held_samples(
-            trainer: Trainer,
+            data: TrainerData,
             selection: Selection | None = None,
             served: ServedArtifacts | None = None,
             *,
@@ -258,13 +258,13 @@ class SamplesHold:
                     raise TimeoutError("test did not release the held samples worker")
                 hold.running += 1
             try:
-                return produce_samples(trainer, selection, served, history=history)
+                return produce_samples(data, selection, served, history=history)
             finally:
                 with hold.condition:
                     hold.running -= 1
                     hold.condition.notify_all()
 
-        monkeypatch.setattr(Trainer, "produce_samples", held_samples)
+        monkeypatch.setattr(TrainerData, "produce_samples", held_samples)
 
     def close(self) -> None:
         """Hold each new step, and return when no step runs; ``TimeoutError`` when a step still runs after

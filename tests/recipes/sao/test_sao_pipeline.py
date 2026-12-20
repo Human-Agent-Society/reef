@@ -486,9 +486,9 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     consumed: set[str] = set()
     # Submission, the checkpoint decision and the job's end are one commit each.
     for step in range(1, 4):
-        result = first.advance_job()
+        result = first.jobs.advance_job()
         assert result is not None
-        prepared = first.prepare_commit(result)
+        prepared = first.jobs.prepare_commit(result)
         first_session.append_commit(
             expected_commit_number=step - 1,
             commit=CommitRecord(
@@ -502,7 +502,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
                 consumed_ids=prepared.consumed_ids,
             ),
         )
-        first.settle_commit(prepared)
+        first.jobs.settle_commit(prepared)
         consumed |= prepared.consumed_ids
     assert JobLoopState.from_dict(first.state).finished_jobs == 1
     assert first_session.records.count("math") == 4
@@ -513,10 +513,10 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     second_session = second_storage.open("math")
     try:
         second = _trainer(second_storage, second_session, prepared.algorithm_state)
-        second.restore_consumed_records(frozenset(consumed))
+        second.data.restore_consumed_records(frozenset(consumed))
         make_samples(second)
         assert JobLoopState.from_dict(second.state).finished_jobs == 1
-        assert second.advance_job() is not None
+        assert second.jobs.advance_job() is not None
         assert [source_record_id(job.read_data().samples[0]) for job in component.submitted] == [
             "i1",
             "i2",

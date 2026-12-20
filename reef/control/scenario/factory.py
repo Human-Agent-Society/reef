@@ -682,8 +682,8 @@ class ScenarioFactory:
             for component_trainer in trainers:
                 # Scenario() checked that every trainer names a component the scenario serves: each has a state.
                 recovered = recovered_states[component_trainer.component]
-                component_trainer.trainer.restore_committed_records(recovered.committed_ids)
-                component_trainer.trainer.restore_consumed_records(recovered.consumed_ids)
+                component_trainer.trainer.data.restore_committed_records(recovered.committed_ids)
+                component_trainer.trainer.data.restore_consumed_records(recovered.consumed_ids)
             scenario.resume_training_starts()
             return scenario
         except BaseException:

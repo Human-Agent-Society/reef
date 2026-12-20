@@ -130,7 +130,7 @@ def test_trainer_dispatches_only_required_data_types() -> None:
         )
     )
     make_samples(trainer)
-    trainer.advance_job()
+    trainer.jobs.advance_job()
 
     assert "push:report" in events
     assert "push:inference" not in events
@@ -155,14 +155,14 @@ def test_trainer_waits_for_commit_before_acknowledging_batch() -> None:
     )
     make_samples(trainer)
 
-    result = trainer.advance_job()
+    result = trainer.jobs.advance_job()
 
     assert result is not None
     assert result.metrics["training_job"]["event"] == "submitted"
     assert events == ["push:report", "build", "submit:batch-1"]
     events.append("commit:math")
-    prepared = trainer.prepare_commit(result)
-    trainer.settle_commit(prepared)
+    prepared = trainer.jobs.prepare_commit(result)
+    trainer.jobs.settle_commit(prepared)
     assert events == ["push:report", "build", "submit:batch-1", "commit:math", "ack:batch-1"]
 
 
@@ -185,15 +185,15 @@ def test_a_job_without_a_checkpoint_ends_without_an_artifact() -> None:
         root=STUB_ROOT,
     )
     make_samples(trainer)
-    submitted = trainer.advance_job()
+    submitted = trainer.jobs.advance_job()
     assert submitted is not None
-    trainer.settle_commit(trainer.prepare_commit(submitted))
+    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(submitted))
 
-    ended = trainer.advance_job()
+    ended = trainer.jobs.advance_job()
 
     assert ended is not None and ended.artifact is None
     assert ended.metrics["training_job"]["event"] == "finished"
-    trainer.settle_commit(trainer.prepare_commit(ended))
+    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
     assert JobLoopState.from_dict(trainer.state).finished_jobs == 1
 
 
@@ -220,14 +220,14 @@ def test_trainer_keeps_pending_result_when_external_commit_fails() -> None:
     )
     make_samples(trainer)
 
-    result = trainer.advance_job()
+    result = trainer.jobs.advance_job()
     assert result is not None
     with pytest.raises(RuntimeError, match="storage failed"):
         fail_commit(result)
 
     assert "ack:batch-1" not in events
     assert trainer.state == JobLoopState("example:base").to_dict()
-    assert trainer.advance_job() is result
+    assert trainer.jobs.advance_job() is result
 
 
 @pytest.mark.unit
@@ -247,13 +247,13 @@ def test_trainer_reads_only_new_records() -> None:
     )
 
     make_samples(trainer)
-    first = trainer.advance_job()
+    first = trainer.jobs.advance_job()
     assert first is not None
-    prepared = trainer.prepare_commit(first)
-    trainer.settle_commit(prepared)
+    prepared = trainer.jobs.prepare_commit(first)
+    trainer.jobs.settle_commit(prepared)
     records.append(report)
     make_samples(trainer)
-    trainer.advance_job()
+    trainer.jobs.advance_job()
 
     assert events.count("push:report") == 1
     assert trainer.data_offset == 1
