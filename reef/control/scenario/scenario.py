@@ -18,7 +18,8 @@ from reef.control.scenario.committer import ScenarioCommitter
 from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.live_objects import root_model
 from reef.control.trainers.procedure import StaleProcedureError
-from reef.control.trainers.trainer import ComponentTrainer, Trainer, committed_jobs
+from reef.control.trainers.trainer import ComponentTrainer, Trainer
+from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT
