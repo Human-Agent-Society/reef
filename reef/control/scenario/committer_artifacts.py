@@ -16,7 +16,7 @@ from reef.artifact.artifact import (
 )
 from reef.artifact.backend import StoredFiles
 from reef.artifact.components import ArtifactLayout
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
+from reef.artifact.repository import Repository, SnapshotNotRestorableError
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
@@ -82,7 +82,7 @@ class CommitterArtifactsHost(ABC):
     root_source: RootSource
     snapshot_queries: ScenarioSnapshots
     _binding: ScenarioBinding
-    _artifacts: ArtifactSnapshotChain
+    _artifacts: Repository
     _commit_number: int
     _store: ScenarioStore
 
@@ -164,9 +164,11 @@ class CommitterArtifacts:
         active = active_record(records)
         active_revision = creation if active is None else active.snapshot.revision
         recovered_active: Mapping[str, str] = {}
-        if active is None and self._host._artifacts.current != queries.creation_artifact:
-            repository = self._host._artifacts.repository
-            recovered_active = repository.selection(self._host._artifacts.current, names).artifact_ids
+        if active is None and self._host._artifacts.require_current_artifact() != queries.creation_artifact:
+            repository = self._host._artifacts
+            recovered_active = repository.selection(
+                self._host._artifacts.require_current_artifact(), names
+            ).artifact_ids
         trainers = {component_trainer.component: component_trainer for component_trainer in self._host.trainers}
         status: dict[str, dict[str, str | None]] = {}
         for name in names:
@@ -280,7 +282,7 @@ class CommitterArtifacts:
         """
         component, ref = self.artifact_snapshot(artifact_id, component)
         # The snapshot carries its metadata; a reader makes local the component that it reads.
-        snapshot = self._host._artifacts.repository.snapshot(ref)
+        snapshot = self._host._artifacts.snapshot(ref)
         try:
             self.require_components(snapshot)
         except ReefError as exc:
@@ -305,7 +307,7 @@ class CommitterArtifacts:
         scenario_metadata = scenario_metadata_for(
             name=self._host.name,
             source=self._host.root_source,
-            start_artifact=self._host._artifacts.start,
+            start_artifact=self._host._artifacts.start_artifact,
             commit_number=commit_number,
             algorithm_state=prepared.algorithm_state,
             record_progress=RecordProgress(
@@ -320,9 +322,7 @@ class CommitterArtifacts:
             component=self.component_on_record(component),
             active_artifact=active_artifact,
             active_selection=(
-                None
-                if active_artifact is None
-                else self._host._artifacts.repository.selections.get(active_artifact.revision)
+                None if active_artifact is None else self._host._artifacts.selections.get(active_artifact.revision)
             ),
         )
         return {
@@ -337,7 +337,7 @@ class CommitterArtifacts:
         snapshot of several components has no check of its own (``ScenarioComponents``)."""
         if self._host._binding.components.single:
             return snapshot
-        repository = self._host._artifacts.repository
+        repository = self._host._artifacts
         artifact_ids = dict(repository.selection(active.ref, self.component_names()).components)
         artifact_ids[selected.component] = selected.artifact_id
         return repository.select(ArtifactSelection(artifact_ids))
@@ -359,7 +359,7 @@ class CommitterArtifacts:
             return publication
         # The start's own metadata names its starts; its files stay in the artifact store.
         _, ref = self.artifact_snapshot(start, component)
-        metadata = self._host._artifacts.repository.snapshot_metadata(ref)
+        metadata = self._host._artifacts.snapshot_metadata(ref)
         if not self._host._binding.components.single:
             snapshot = Artifact(ref, None, metadata=metadata)
             try:
@@ -379,7 +379,7 @@ class CommitterArtifacts:
         """
         artifact_id = publication.artifact.artifact_id
         try:
-            stored = self._host._artifacts.repository.backend.artifact_snapshot(artifact_id)
+            stored = self._host._artifacts.backend.artifact_snapshot(artifact_id)
         except ArtifactNotFoundError:
             return None
         if stored.parent_revision != checkpoint.revision:
@@ -442,8 +442,8 @@ class CommitterArtifacts:
         belongs to the staged snapshot and is discarded with it.
         """
         components = self._host._binding.components
-        repository = self._host._artifacts.repository
-        active = repository.selection(self._host._artifacts.current, components.names).artifact_ids
+        repository = self._host._artifacts
+        active = repository.selection(self._host._artifacts.require_current_artifact(), components.names).artifact_ids
         entries: dict[str, ComponentEntry] = {}
         files: dict[str, StoredFiles] = {}
         for name in components.names:
@@ -458,7 +458,7 @@ class CommitterArtifacts:
             next_commit_number,
             files,
             {COMPONENTS_METADATA_KEY: SnapshotComponents(entries).to_dict()},
-            parent=self._host._artifacts.checkpoint,
+            parent=self._host._artifacts.require_checkpoint_artifact(),
             owned_content=content.content if owned else None,
         )
 
@@ -473,7 +473,7 @@ class CommitterArtifacts:
         if content.local_path is None:
             raise ReefError(f"scenario {self._host.name!r}: a staged component needs its local files")
         name = f"staged:{content.artifact_id}"
-        backend = self._host._artifacts.repository.backend
+        backend = self._host._artifacts.backend
         backend.contents.store(name, content.local_path)
         try:
             stored = Artifact(content.ref, None, metadata=content.storage_metadata, content=name)
@@ -486,5 +486,5 @@ class CommitterArtifacts:
         """Record component identities for durable artifacts independently of storage snapshot identities."""
         if ref.local:
             return None
-        repository = self._host._artifacts.repository
+        repository = self._host._artifacts
         return repository.selection(ref, self.component_names())

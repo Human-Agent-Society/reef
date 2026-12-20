@@ -178,7 +178,7 @@ def test_harbor_task_values_and_validation_do_not_depend_on_harness() -> None:
 
 
 def test_snapshot_chain_does_not_depend_on_scenario_or_trainer() -> None:
-    module = importlib.import_module("reef.artifact.snapshot_chain")
+    module = importlib.import_module("reef.artifact.repository")
     tree = ast.parse(inspect.getsource(module))
 
     imported = _imported_modules(tree, package="reef.artifact")

@@ -11,7 +11,7 @@ from threading import RLock
 from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactError, ArtifactNotFoundError
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain
+from reef.artifact.repository import Repository
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import RootSource, SnapshotRef
 from reef.core.work.inference import ServedBesideArtifact
@@ -26,7 +26,7 @@ class ScenarioSnapshots:
         self,
         *,
         name: str,
-        artifacts: ArtifactSnapshotChain,
+        artifacts: Repository,
         store: ScenarioStore,
         publication_lock: RLock,
         root_source: RootSource,
@@ -48,7 +48,7 @@ class ScenarioSnapshots:
     @property
     def creation_artifact(self) -> SnapshotRef:
         """The scenario's root snapshot, which the scenario was created with."""
-        return self._artifacts.start
+        return self._artifacts.start_artifact
 
     def creation_components(self, commit_number: int, *, retry: bool = False) -> Mapping[str, str] | None:
         """The ``artifact_id`` of each component the creation artifact binds; ``None`` without a manifest or when it cannot be read.
@@ -63,7 +63,7 @@ class ScenarioSnapshots:
             if self.creation_read_failed_at == commit_number and not retry:
                 return None
             try:
-                manifest = self._artifacts.repository.snapshot(self.creation_artifact).components
+                manifest = self._artifacts.snapshot(self.creation_artifact).components
             except ArtifactError:
                 self.creation_read_failed_at = commit_number
                 return None
@@ -92,7 +92,9 @@ class ScenarioSnapshots:
             # Without a durable log nothing names the active selection but the chain: a recovery row stands for it.
             recovered = not records and commit_number > 0
             activating = [record for record in records if record.activates]
-            active_id = activating[-1].snapshot.revision if activating else self._artifacts.current.revision
+            active_id = (
+                activating[-1].snapshot.revision if activating else self._artifacts.require_current_artifact().revision
+            )
             activated = {self.creation_artifact.revision, active_id} | {
                 record.snapshot.revision for record in activating
             }
@@ -129,7 +131,7 @@ class ScenarioSnapshots:
                 rows.append(
                     self.snapshot_row(
                         commit_number=commit_number,
-                        snapshot=self._artifacts.current,
+                        snapshot=self._artifacts.require_current_artifact(),
                         checkpoint=True,
                         recorded_at=None,
                         operation="recovery",
@@ -147,7 +149,7 @@ class ScenarioSnapshots:
         snapshot. Without a durable journal, the current snapshot supplies its own manifest.
         Each ``commit_number`` and current revision is read once.
         """
-        current_revision = self._artifacts.current.revision
+        current_revision = self._artifacts.require_current_artifact().revision
         if self.manifests_read is not None and self.manifests_read[:2] == (commit_number, current_revision):
             return self.manifests_read[2]
         known: dict[str, Mapping[str, str]] = {}
@@ -157,8 +159,8 @@ class ScenarioSnapshots:
         for record in self.records():
             if record.artifact_ids is not None:
                 known[record.snapshot.revision] = record.artifact_ids
-        if not self._store.durable and self._artifacts.current.revision not in known:
-            current = self._artifacts.repository.snapshot(self._artifacts.current)
+        if not self._store.durable and self._artifacts.require_current_artifact().revision not in known:
+            current = self._artifacts.snapshot(self._artifacts.require_current_artifact())
             if current.components is not None:
                 known[current.ref.revision] = current.components.artifact_ids(current.ref.revision)
         self.manifests_read = (commit_number, current_revision, known)
@@ -168,8 +170,8 @@ class ScenarioSnapshots:
         """The ``artifact_id`` of each component the active selection binds; ``None`` for a flat snapshot or when unknown."""
         record = active_record(self.records())
         if record is None:
-            if self._artifacts.current != self.creation_artifact:
-                artifact = self._artifacts.repository.snapshot(self._artifacts.current)
+            if self._artifacts.require_current_artifact() != self.creation_artifact:
+                artifact = self._artifacts.snapshot(self._artifacts.require_current_artifact())
                 manifest = artifact.components
                 return None if manifest is None else manifest.artifact_ids(artifact.ref.revision)
             return self.creation_components(commit_number)
@@ -222,7 +224,7 @@ class ScenarioSnapshots:
             made = [row for row in self.snapshot_rows(commit_number) if row["checkpoint"]]
             beside = self.served_beside(commit_number, components)
             active = self.active_components(commit_number) or self.bound_artifact_ids(
-                self._artifacts.current.revision, components, commit_number
+                self._artifacts.require_current_artifact().revision, components, commit_number
             )
             activated = self.activated_artifacts(commit_number, components)
             seen: set[tuple[str, str]] = set()
@@ -372,7 +374,7 @@ class ScenarioSnapshots:
             return self.creation_artifact, True
         if found is not None:
             return found
-        current = self._artifacts.current
+        current = self._artifacts.require_current_artifact()
         if current.revision == revision:
             # A logless scenario still publishes durable snapshots; local selection views have no stored bytes.
             return current, current.durable

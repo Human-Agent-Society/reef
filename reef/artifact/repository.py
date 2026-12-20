@@ -26,8 +26,13 @@ from reef.artifact.composite import compose_snapshot
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
 from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SELECTION_VIEW_PREFIX, SnapshotRef
+from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)
+
+
+class SnapshotNotRestorableError(ReefError):
+    """A snapshot has identity but no durable bytes to restore."""
 
 
 def selection_digest(selection: ArtifactSelection) -> str:
@@ -374,14 +379,15 @@ class Repository(ArtifactRepository):
         commit_number: int,
         artifact: Artifact,
         *,
-        parent: SnapshotRef,
+        parent: SnapshotRef | None = None,
     ) -> Artifact:
         """Stage ``artifact`` as the flat snapshot of commit ``commit_number`` with the parent ``parent``.
 
         An artifact with a local path is copied under ``local_root``. An artifact of stored content
         (``Artifact.content``) is staged by name: nothing is copied, and ``publish`` has the backend make the
-        snapshot of that content.
+        snapshot of that content. Defaults ``parent`` to the current checkpoint artifact.
         """
+        parent = self.require_checkpoint_artifact() if parent is None else parent
         if artifact.content is not None:
             return self.stage_stored(
                 commit_number, StoredFiles(content=artifact.content), artifact.storage_metadata, parent=parent
@@ -446,7 +452,7 @@ class Repository(ArtifactRepository):
         self,
         artifact: Artifact,
         *,
-        expected_parent: SnapshotRef,
+        expected_parent: SnapshotRef | None = None,
         metadata: Mapping[str, object] | None = None,
         advance_heads: bool = True,
         activate: bool = True,
@@ -457,8 +463,10 @@ class Repository(ArtifactRepository):
         storage head the backend owns (``RepositoryBackend.publish``'s
         ``advance_head``); ``activate`` then also makes the snapshot the active
         artifact (``current``). ``advance_heads=False`` mints a snapshot beside
-        the chain that no head moves to.
+        the chain that no head moves to. Defaults ``expected_parent`` to the
+        current checkpoint artifact.
         """
+        expected_parent = self.require_checkpoint_artifact() if expected_parent is None else expected_parent
         stored = self.stored_trees.get(artifact.ref.revision)
         if stored is None:
             ref = self._backend.publish(

@@ -8,7 +8,6 @@ from tests.support.artifact_backend_plugin import TestArtifactBackend
 from reef.artifact import (
     Artifact,
     ArtifactConflictError,
-    ArtifactSnapshotChain,
     HuggingFaceSource,
     InMemoryRepositoryBackend,
     Repository,
@@ -60,17 +59,21 @@ def test_snapshot_chain_owns_heads_staging_and_publication(tmp_path: Path) -> No
         checkpoint_artifact=root,
         local_dir=tmp_path / "local",
     )
-    chain = ArtifactSnapshotChain(repository)
-    assert chain.current == chain.checkpoint == chain.start == root
+    assert (
+        repository.require_current_artifact()
+        == repository.require_checkpoint_artifact()
+        == repository.start_artifact
+        == root
+    )
 
     candidate = tmp_path / "candidate"
     candidate.mkdir()
     (candidate / "model.txt").write_text("trained")
-    staged = chain.stage(2, Artifact.local(candidate))
-    published = chain.publish(staged)
+    staged = repository.stage(2, Artifact.local(candidate))
+    published = repository.publish(staged)
 
-    assert chain.current == published
-    assert chain.checkpoint == published
+    assert repository.require_current_artifact() == published
+    assert repository.require_checkpoint_artifact() == published
     assert published.parent_revision == root.revision
 
 

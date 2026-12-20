@@ -7,7 +7,7 @@ level up. Boundaries this package holds:
 - Repository backends are scenario-agnostic. A backend stores one
   repository; the factory owns the scenario-name-to-backend mapping. Nothing
   here knows what a scenario, trainer, or commit history is;
-  ``ArtifactSnapshotChain``'s caller decides transaction ordering.
+  ``Repository``'s caller decides transaction ordering.
 - Snapshots are immutable and heads move only by compare-and-swap
   (``activate`` takes ``expected``; ``publish`` takes
   ``expected_parent``), so concurrent publication conflicts loudly
@@ -74,8 +74,7 @@ from reef.artifact.files import ArtifactFiles, DirectoryFiles, directory_checksu
 from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.peft import AdapterArtifactError, PEFTValidator, read_peft_config
-from reef.artifact.repository import Repository
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
+from reef.artifact.repository import Repository, SnapshotNotRestorableError
 from reef.artifact.sources import (
     REFERENCE_FILE,
     ArtifactSourceReader,
@@ -108,7 +107,6 @@ __all__ = [
     "ArtifactMaterializationError",
     "ArtifactNotFoundError",
     "ArtifactPublicationError",
-    "ArtifactSnapshotChain",
     "ArtifactSourceError",
     "ArtifactSourceReader",
     "ArtifactSources",
