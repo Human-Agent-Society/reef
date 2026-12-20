@@ -145,7 +145,7 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
     ) -> Mapping[str, object] | None:
         """Store how Reef evaluates and activates each new artifact of ``scenario``; see
         :meth:`ScenarioRegistry.set_evaluation_and_activation`."""
-        return self.registry.set_evaluation_and_activation(
+        return self.registry.settings.set_evaluation_and_activation(
             scenario, artifact_evaluation=artifact_evaluation, activation=activation
         )
 
@@ -154,7 +154,7 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
         queue a serving request that carries it, so inference applies it without an activation. Return the stored
         ``serving_config`` and the ``effective_serving_config``."""
         with self.registry.lock_for(scenario):
-            current = self.registry.set_serving_config(scenario, update)
+            current = self.registry.settings.set_serving_config(scenario, update)
             if self.publisher is not None:
                 self.publisher.publish(current)
             return {
@@ -168,12 +168,12 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
         ``ValueError`` for a config that is not an object of objects by component, or that the registry refuses."""
         if not isinstance(config, Mapping):
             raise ValueError("samples_config must map component names to objects")
-        current = self.registry.set_samples_config(scenario, config)
+        current = self.registry.settings.set_samples_config(scenario, config)
         return {"samples_config": current.samples_config}
 
     def stored_settings(self, scenario: str) -> ScenarioSettings:
         """The settings stored for ``scenario``; defaults when none are stored."""
-        return self.registry.stored_settings(scenario)
+        return self.registry.settings.stored_settings(scenario)
 
     def scenario_settings(self, scenario: str) -> dict[str, Any]:
         """The settings of an existing scenario as JSON, for ``GET /reef/scenarios/{scenario}/settings``.
@@ -195,7 +195,7 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
         ``ScenarioNotFoundError`` for an unknown scenario.
         """
         with self.locked_scenario(scenario) as current:
-            settings = self.registry.stored_settings(scenario)
+            settings = self.registry.settings.stored_settings(scenario)
             try:
                 effective_serving = current.effective_serving_config(settings.serving_config)
             except ValueError:
@@ -210,7 +210,7 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
                 "training_mode": current.training_mode,
                 "artifact_evaluation": settings.artifact_evaluation,
                 "activation": settings.activation,
-                "effective_activation": self.registry.effective_activation(scenario, settings),
+                "effective_activation": self.registry.settings.effective_activation(scenario, settings),
                 "serving_config": settings.serving_config.to_json(),
                 "effective_serving_config": effective_serving,
                 "served": self.serving.served_mapping(current),

@@ -485,7 +485,7 @@ class Dispatcher(
             return
         if not isinstance(recipe, Mapping):
             raise ValueError("recipe must be an object or null")
-        self.registry.check_recipe(scenario, recipe)
+        self.registry.settings.check_recipe(scenario, recipe)
 
     def set_recipe(self, scenario: str, recipe: object) -> dict[str, Any]:
         """Mount ``recipe`` on ``scenario``, or unmount its recipe for None, and load the scenario again with it
@@ -493,7 +493,7 @@ class Dispatcher(
         recipe that is not an object or null, or that the registry refuses."""
         if recipe is not None and not isinstance(recipe, Mapping):
             raise ValueError("recipe must be an object or null")
-        current = self.registry.set_recipe(scenario, recipe)
+        current = self.registry.settings.set_recipe(scenario, recipe)
         return {"recipe": current.recipe_setting}
 
     def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:

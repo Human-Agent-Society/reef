@@ -29,7 +29,7 @@ from reef.artifact.backend import ArtifactBackend
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
-from reef.control.scenario.registry_settings import ScenarioRegistrySettingsMixin
+from reef.control.scenario.registry_settings import ScenarioRegistrySettings, ScenarioRegistrySettingsHost
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_requests import TrainingRequestQueue
 from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
@@ -92,7 +92,7 @@ class InstanceState(Enum):
     REMOVED = "removed"
 
 
-class ScenarioRegistry(ScenarioRegistrySettingsMixin):
+class ScenarioRegistry(ScenarioRegistrySettingsHost):
     """In-memory scenario table with factory, per-scenario locks, and the
     single-training-scenario invariant.
 
@@ -151,6 +151,7 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         self.last_used_at: dict[str, float] = {}
         #: The scenarios that admission let load and that are not loaded yet. Each one holds a load slot.
         self.loading: set[str] = set()
+        self.settings = ScenarioRegistrySettings(self)
 
     @property
     def training_status_scenario_names(self) -> tuple[str, ...]:
@@ -476,7 +477,7 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         """
         try:
             settings = self._storage.read_settings(instance.name)
-            rule = self.activation_rule(instance.name, settings)
+            rule = self.settings.activation_rule(instance.name, settings)
             instance.set_activation_rule(rule)
             instance.set_serves(settings.serves)
             try:
@@ -621,7 +622,10 @@ class CommitFollower:
         """
         history = current.store.history()
         behind = bool(history) and history[-1].commit_number > current.commit_number
-        if not behind and recipe_sha256(self.registry.stored_settings(current.name).recipe) == current.recipe_sha256:
+        if (
+            not behind
+            and recipe_sha256(self.registry.settings.stored_settings(current.name).recipe) == current.recipe_sha256
+        ):
             return None
         with self.lock:
             if self.closed:
