@@ -13,7 +13,8 @@ from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotResto
 from reef.artifact.sources import SourceFiles
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.scenario.binding import ScenarioBinding
-from reef.control.scenario.committer import ComponentArtifact, ScenarioCommitter
+from reef.control.scenario.committer import ScenarioCommitter
+from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.live_objects import root_model
 from reef.control.trainers.trainer import ComponentTrainer, Trainer, committed_jobs
 from reef.core.activation import ActivationRule
