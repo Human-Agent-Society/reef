@@ -1866,7 +1866,7 @@
         }
       ],
       "description": "Shared payload for rollout and template work; template repeat is 0. Exactly one of agent/tree is nonnull. The parent evaluation owns task order, concurrency and failure limits. selection values are artifact IDs; workers resolve scope through the parent and scenario.",
-      "x-source": "reef/core/work/evaluation.py#L56"
+      "x-source": "reef/core/work/evaluation.py#L145"
     },
     "RolloutResult": {
       "type": "object",
@@ -1958,7 +1958,7 @@
         }
       ],
       "description": "A failed score is a finished rollout without a score, not transport failure. Rewards values remain unconstrained JSON because the source reader checks only the object.",
-      "x-source": "reef/core/work/evaluation.py#L298"
+      "x-source": "reef/core/work/evaluation.py#L387"
     },
     "PreparedImage": {
       "type": "object",
@@ -2060,7 +2060,7 @@
         }
       ],
       "description": "{} means the builder returned None. An explicit empty image collection emits prepared_images: [] and task_digest; all non-None collections preserve both keys. task_digest here is a nonempty string or null, not restricted to SHA-256 by the source. Image (directory, source_image) pairs must be unique.",
-      "x-source": "reef/core/work/evaluation.py#L375"
+      "x-source": "reef/core/work/evaluation.py#L489"
     },
     "ItemCount": {
       "type": "object",

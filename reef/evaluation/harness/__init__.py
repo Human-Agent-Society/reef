@@ -12,7 +12,8 @@
     ``HarnessTaskEvaluator``: scores any tree on any tasks through the
     cache, and scores a ``HarnessCandidate`` against the head tree.
 ``policy``
-    The publication policies ``compare``, ``floor`` and ``none``.
+    The publication policies ``compare``, ``floor`` and ``none``, and the
+    rules that they decide by: ``compare_scores`` and ``check_floor``.
 ``tasks``
     The tasks each job evaluates, and the collection of traffic prompts.
 ``settings``

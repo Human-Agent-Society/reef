@@ -1137,7 +1137,7 @@ def test_worker_scope_stops_harbor_without_a_shared_registry(tmp_path: Path, mon
 
 def test_generator_contracts_decode_without_a_task_loader():
     from reef.core.http import generator
-    from reef.core.task_document import task_document
+    from reef.core.http.generator import task_document
     from reef.protocol.samples import generator as values
     from reef.samples.generator import DesignerRequest, OracleResult, TaskGenerationRequest, wire
 
