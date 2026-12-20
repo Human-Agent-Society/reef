@@ -2,11 +2,12 @@
 
 Reef keeps the items of each owner (trajectories, tasks, records and artifacts of the library) in its own
 ``DataStore``, in SQLite or PostgreSQL (``storage.data_store``). A plugin and a deployment's own service read and
-write items through it. ``TaskFileStore`` keeps the directories of tasks, and ``SegmentStore`` the content that items
-keep outside their rows: implement them for another object store. ``DataServiceCredentials`` gives the tokens of the
+write items through it. ``TaskFileStore`` keeps the directories of tasks, ``SegmentStore`` the content that items
+keep outside their rows, and the ``DirectoryStore`` of a segment store the data directories of training jobs:
+implement them for another object store. ``DataServiceCredentials`` gives the tokens of the
 data service's reads.
 
-The base classes of this kind: ``SegmentStore``, ``TaskFileStore``, ``DataServiceCredentials``.
+The base classes of this kind: ``SegmentStore``, ``DirectoryStore``, ``TaskFileStore``, ``DataServiceCredentials``.
 """
 
 from reef.control.dispatcher import Dispatcher

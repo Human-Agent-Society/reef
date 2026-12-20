@@ -74,7 +74,7 @@ from reef.routing.lifecycle import LifecycleSettings
 from reef.routing.manifest import RoutingAdapter
 from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination, instance_id
-from reef.storage.data.segments import LocalSegmentStore, SegmentStore
+from reef.storage.data.segments import LocalDirectoryStore, LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads, StaticDataServiceCredentials
@@ -462,7 +462,11 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
         choice = "postgres" if settings.record_backend == "postgres" else "sqlite"
     segments = build_segment_store(settings)
     # Without a segment store, the job data directories stay in a directory that the services share.
-    job_directories = segments if segments is not None else LocalSegmentStore(directory / "job-directories")
+    job_directories = (
+        segments.directories
+        if segments is not None
+        else LocalDirectoryStore(directory / "job-directories" / "directories")
+    )
     ttl_seconds = settings.job_directory_ttl_s
     writers = settings.job_data_writers
     try:

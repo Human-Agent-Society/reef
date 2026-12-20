@@ -23,7 +23,7 @@ from reef.core.trajectory.payloads import provider_payload
 from reef.storage.data.items import StoredItem
 from reef.storage.data.segments import (
     DirectoryStore,
-    LocalSegmentStore,
+    LocalDirectoryStore,
     SegmentLine,
     SegmentNotFoundError,
     SegmentPartition,
@@ -41,9 +41,9 @@ class SQLDataDatabase(ABC):
 
     Values: the tables are those of ``data_tables``, in its order, each as ``<name>_table``. ``segments`` is None, or
     the segment store that keeps the content of trajectory items and nodes in the partition of each owner.
-    ``job_directory_store`` keeps the job data directories: ``job_directories`` when given, else ``segments``,
-    else a local segment store in a new temporary directory, ``private_job_directory``, that the store removes when
-    it closes. A subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
+    ``job_directory_store`` keeps the job data directories: ``job_directories`` when given, else the
+    ``directories`` of ``segments``, else a local directory store in a new temporary directory,
+    ``private_job_directory``, that the store removes when it closes. A subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
     transactions run at once, ``lock_scenarios`` and ``pack_lock``.
 
     Purpose: ``SQLDataStore`` is one, and gives itself to the objects of its operations (``ItemReads``,
@@ -81,10 +81,10 @@ class SQLDataDatabase(ABC):
         if job_directories is not None:
             self.job_directory_store = job_directories
         elif segments is not None:
-            self.job_directory_store = segments
+            self.job_directory_store = segments.directories
         else:
             self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
-            self.job_directory_store = LocalSegmentStore(self.private_job_directory)
+            self.job_directory_store = LocalDirectoryStore(self.private_job_directory)
 
     @abstractmethod
     @contextmanager

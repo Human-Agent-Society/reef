@@ -513,9 +513,9 @@ def test_a_local_directory_delete_moves_the_whole_directory_out_of_its_key_or_ra
     source = tmp_path / "source"
     source.mkdir()
     (source / "job.json").write_text("{}")
-    store.write_directory("job-data/kept", source)
-    store.write_directory("job-data/gone", source)
-    store.delete_directory("job-data/missing")
+    store.directories.write_directory("job-data/kept", source)
+    store.directories.write_directory("job-data/gone", source)
+    store.directories.delete_directory("job-data/missing")
 
     def fail(*args, **kwargs):
         raise PermissionError("cannot move the directory")
@@ -523,8 +523,8 @@ def test_a_local_directory_delete_moves_the_whole_directory_out_of_its_key_or_ra
     with monkeypatch.context() as patch:
         patch.setattr(segments_module.os, "replace", fail)
         with pytest.raises(PermissionError):
-            store.delete_directory("job-data/kept")
-    assert store.read_directory_uri("job-data/kept") is not None
-    store.delete_directory("job-data/gone")
-    assert store.read_directory_uri("job-data/gone") is None
+            store.directories.delete_directory("job-data/kept")
+    assert store.directories.read_directory_uri("job-data/kept") is not None
+    store.directories.delete_directory("job-data/gone")
+    assert store.directories.read_directory_uri("job-data/gone") is None
     assert list((tmp_path / "directories" / ".deleted").iterdir()) == []
