@@ -138,10 +138,11 @@ def test_real_pi_offers_no_built_in_tool_when_the_settings_name_none(tmp_path: P
     assert [tool["function"]["name"] for tool in request["tools"]] == ["tidepool_probe"]
 
 
-def test_real_pi_calls_a_task_tool_with_builtins_disabled() -> None:
+def test_real_pi_calls_distinct_task_tools_with_builtins_disabled() -> None:
     # A stdio server that checks the original tool name and arguments. Only pi sees the server prefix.
     program = """
 import json, sys
+name = sys.argv[1]
 for line in sys.stdin:
     message = json.loads(line)
     if "id" not in message:
@@ -152,15 +153,23 @@ for line in sys.stdin:
                   "serverInfo": {"name": "catalog", "version": "1.0.0"}}
     elif message["method"] == "tools/list":
         schema = {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}
-        result = {"tools": [{"name": "lookup", "description": "Look up a key", "inputSchema": schema}]}
+        result = {"tools": [{"name": name, "description": "Look up a key", "inputSchema": schema}]}
     else:
-        assert message["method"] == "tools/call" and params["name"] == "lookup"
-        result = {"content": [{"type": "text", "text": "Found " + params["arguments"]["key"]}]}
+        assert message["method"] == "tools/call" and params["name"] == name
+        result = {"content": [{"type": "text", "text": name + " found " + params["arguments"]["key"]}]}
     print(json.dumps({"id": message["id"], "jsonrpc": "2.0", "result": result}), flush=True)
 """
-    server = {"type": "stdio", "command": sys.executable, "args": ["-c", program]}
-    name = "mcp__catalog__lookup"
-    model = StubOpenAI(tool_calls=[(name, {"key": "kelp"})])
+    # These last two pairs would both register as mcp__a__b__c if pi only joined the names.
+    tools = [
+        ("catalog", "lookup", "mcp__catalog__lookup"),
+        ("a__b", "c", "mcp__a__b__c_528239e9b39f"),
+        ("a", "b__c", "mcp__a__b__c_d28d61bbce29"),
+    ]
+    servers = {
+        server: {"type": "stdio", "command": sys.executable, "args": ["-c", program, tool]}
+        for server, tool, _ in tools
+    }
+    model = StubOpenAI(tool_calls=[(name, {"key": server}) for server, _, name in tools])
     threading.Thread(target=model.serve_forever, daemon=True).start()
     try:
         descriptor = get_adapter("pi")
@@ -169,13 +178,16 @@ for line in sys.stdin:
             HarnessTree({"config/primary.json": '{"defaultTools": []}'}),
             descriptor,
             binding.config_overlays(descriptor),
-            task_overlays=[("mcp", {"mcpServers": {"catalog": server}})],
+            task_overlays=[("mcp", {"mcpServers": servers})],
         )
-        result = run_task(descriptor, files, "Look up kelp", binary=REAL_PI, timeout=60.0)
+        result = run_task(descriptor, files, "Look up each key", binary=REAL_PI, timeout=60.0)
     finally:
         model.shutdown()
         model.server_close()
 
     assert result.exit_code == 0, (result.stdout, result.stderr)
-    assert [tool["function"]["name"] for tool in json.loads(model.bodies[0])["tools"]] == [name]
-    assert "Found kelp" in model.bodies[-1]
+    assert {tool["function"]["name"] for tool in json.loads(model.bodies[0])["tools"]} == {
+        name for _, _, name in tools
+    }
+    for server, tool, _ in tools:
+        assert f"{tool} found {server}" in model.bodies[-1]
