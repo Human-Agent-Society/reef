@@ -28,7 +28,7 @@ from reef.core.work.samples import (
 )
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupResult, cleanup_key
 from reef.core.work.training import CHECKS_QUEUE
-from reef.execution.workers import ServiceWorker
+from reef.execution.workers import IntervalWorker
 from reef.protocol.base import ReefError
 from reef.samples.service import request_selection
 from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue
@@ -53,12 +53,14 @@ def request_cleanup(queue: WorkQueue, scenario: str) -> None:
     queue.request(DELETES_QUEUE, scenario, DELETE_KIND, cleanup_key(scenario), EmptyMessage().to_json())
 
 
-class DeletedScenarioFollower(ServiceWorker):
+class DeletedScenarioFollower(IntervalWorker):
     """Drops what a process without control keeps of each deleted scenario.
 
     Values: ``queue`` holds the cleanup items; ``registry`` holds the loaded scenarios and the backends of this
     process; ``interval_seconds`` is the positive time between two reads; ``after_sequence`` is the newest
     ``changed_sequence`` of a cleanup item that this follower handled, 0 before the first.
+    ``dropped_local_scenarios`` says that the first round since ``start`` dropped the deleted scenarios that this
+    process keeps something of.
 
     Purpose: the dispatcher of a process that does not run control runs one: the samples, evaluation, data or
     harness service. Inference and training build no dispatcher and run none. Each cleanup item names a scenario that a delete marked, or tried to mark. The follower closes
@@ -70,43 +72,28 @@ class DeletedScenarioFollower(ServiceWorker):
     """
 
     def __init__(self, queue: WorkQueue, registry: ScenarioRegistry, *, interval_seconds: float = 2.0) -> None:
-        if interval_seconds <= 0:
-            raise ValueError("interval_seconds is positive")
+        super().__init__(
+            thread_name="reef-deleted-scenarios",
+            interval_seconds=interval_seconds,
+            round_error="could not drop the deleted scenarios",
+        )
         self.queue = queue
         self.registry = registry
-        self.interval_seconds = interval_seconds
         self.after_sequence = 0
-        self.stopped = threading.Event()
-        self.thread: threading.Thread | None = None
+        self.dropped_local_scenarios = False
 
     def start(self) -> None:
-        if self.thread is not None:
-            return
-        self.stopped.clear()
-        self.thread = threading.Thread(target=self.run, name="reef-deleted-scenarios", daemon=True)
-        self.thread.start()
+        if self.thread is None:
+            self.dropped_local_scenarios = False
+        super().start()
 
-    def stop(self) -> None:
-        self.stopped.set()
-        if self.thread is not None:
-            self.thread.join()
-            self.thread = None
-
-    def run(self) -> None:
-        started = False
-        while not self.stopped.is_set():
-            try:
-                if not started:
-                    # A cleanup item goes after the work retention: what an earlier run left is found by the mark.
-                    self.registry.drop_deleted_local_scenarios()
-                    started = True
-                self.run_once()
-            except Exception:
-                logger.exception("could not drop the deleted scenarios")
-            self.stopped.wait(self.interval_seconds)
-
-    def run_once(self) -> None:
-        """Drop the scenario of each cleanup item that changed since the last read, in change order."""
+    def run_round(self) -> None:
+        """Drop the scenario of each cleanup item that changed since the last read, in change order. The first round
+        since ``start`` first drops every deleted scenario that this process keeps something of."""
+        if not self.dropped_local_scenarios:
+            # A cleanup item goes after the work retention: what an earlier run left is found by the mark.
+            self.registry.drop_deleted_local_scenarios()
+            self.dropped_local_scenarios = True
         for item in self.queue.read_changes(DELETES_QUEUE, self.after_sequence):
             self.registry.drop_deleted(item.scenario)
             self.after_sequence = item.changed_sequence
