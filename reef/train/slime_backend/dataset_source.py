@@ -16,6 +16,7 @@ the rollout manager's process imports this module.
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 from typing import Any
 
 from slime.data.data_source import RolloutDataSourceWithBuffer
@@ -32,6 +33,8 @@ from reef.train.slime_backend.rollouts import (
     TaskJobSource,
     TaskPrompts,
 )
+
+CURSOR_STATE_METADATA_KEY = "reef_cursor_state"
 
 
 class ReefDatasetSource(RolloutDataSourceWithBuffer):
@@ -204,6 +207,46 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
             return None
         return self.cursor_state.to_record()
 
+    def state_dict(self) -> dict[str, Any]:
+        """Include ``cursor_state`` in Slime's data-source checkpoint without mutating live metadata."""
+        state = dict(super().state_dict())
+        metadata_raw = state.get("metadata")
+        metadata = dict(metadata_raw) if isinstance(metadata_raw, Mapping) else {}
+        if self.cursor_state is not None:
+            metadata[CURSOR_STATE_METADATA_KEY] = self.cursor_state.to_record()
+            state["epoch_id"] = self.cursor_state.epoch
+            state["sample_offset"] = self.cursor_state.dataset_cursor
+        else:
+            metadata.pop(CURSOR_STATE_METADATA_KEY, None)
+        state["metadata"] = metadata
+        return state
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore Slime's data-source checkpoint and validate ``cursor_state`` before mutating live state."""
+        if not isinstance(state, Mapping):
+            raise ValueError("state must be a mapping")
+        metadata_raw = state.get("metadata")
+        if metadata_raw is not None and not isinstance(metadata_raw, Mapping):
+            raise ValueError("state metadata must be a mapping or None")
+        metadata = dict(metadata_raw) if isinstance(metadata_raw, Mapping) else {}
+        parsed_cursor: RolloutCursorState | None = None
+        if CURSOR_STATE_METADATA_KEY in metadata:
+            raw_cursor = metadata.pop(CURSOR_STATE_METADATA_KEY)
+            if raw_cursor is not None:
+                if not isinstance(raw_cursor, Mapping):
+                    raise ValueError("reef_cursor_state must be a mapping or None")
+                try:
+                    parsed_cursor = RolloutCursorState.from_record(raw_cursor)
+                except (KeyError, TypeError) as exc:
+                    raise ValueError(f"invalid reef_cursor_state: {exc}") from exc
+        clean_state = dict(state)
+        clean_state["metadata"] = metadata
+        super().load_state_dict(clean_state)
+        self.cursor_state = parsed_cursor
+        if parsed_cursor is not None:
+            self.epoch_id = parsed_cursor.epoch
+            self.sample_offset = parsed_cursor.dataset_cursor
+
     def __len__(self) -> int:
         """Refresh the job and return its prompt count, independent of the cursor and buffer.
 
@@ -213,4 +256,4 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         return len(self.dataset)
 
 
-__all__ = ["ReefDatasetSource"]
+__all__ = ["CURSOR_STATE_METADATA_KEY", "ReefDatasetSource"]
