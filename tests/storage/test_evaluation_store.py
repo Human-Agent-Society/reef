@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 from sqlalchemy.schema import DropTable
 
-from reef.control.operations.evaluation_results import evaluation_stop_reason
+from reef.control.operations.evaluation_progress import evaluation_stop_reason
 from reef.core.errors import ScenarioDeletedError
 from reef.core.evaluation import (
     ArtifactEvaluationRequest,

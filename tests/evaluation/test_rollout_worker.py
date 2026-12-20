@@ -29,7 +29,7 @@ from tests.support.provider_streams import STREAMS, folded
 
 from reef.artifact.artifact import Artifact
 from reef.control.candidates import ScenarioCandidates
-from reef.control.operations.evaluation_results import rollout_failure_cause
+from reef.control.operations.evaluation_progress import rollout_failure_cause
 from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
 from reef.core.messages import MessageError

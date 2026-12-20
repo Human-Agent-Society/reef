@@ -8,8 +8,9 @@ reads the request, calls one operation, and writes the response.
   collections and a scenario's benchmarks, and ``tasks`` its task archives and a scenario's task listing.
 - ``data_transfer`` imports and exports items for the data service worker (``reef.data.worker``).
 - ``artifact_evaluations`` handles the evaluations of an artifact that a client asks for.
-  ``evaluation_reads`` reads them, their rollouts and the calls of their rollouts. ``evaluation_results`` ends them
-  as their rollouts end, and ``evaluation_trajectories`` reads the model calls of their rollouts as trajectories.
+  ``evaluation_reads`` reads them, their rollouts and the calls of their rollouts. ``evaluation_progress`` holds
+  their rollout state and progress helpers, ``evaluation_results`` ends them as their rollouts end, and
+  ``evaluation_trajectories`` reads the model calls of their rollouts as trajectories.
 - ``recipe_calls`` makes the calls that a recipe asks control for outside the trainer's lock: an evaluation start
   and a training request.
 - ``scored_rollouts`` is Reef's own trajectory processor: it writes the scored rollouts of an evaluation into a

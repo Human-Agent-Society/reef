@@ -10,7 +10,8 @@ import sqlalchemy
 from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.control.operations.evaluation_results import EvaluationResults, rollout_work
+from reef.control.operations.evaluation_progress import rollout_work
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe import Recipe
 from reef.core.evaluation import ArtifactEvaluationRequest, PolicyModel
 from reef.core.work.evaluation import EvaluationRollout

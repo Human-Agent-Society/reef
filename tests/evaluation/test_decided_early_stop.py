@@ -11,15 +11,15 @@ import pytest
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.evaluation_results import (
+from reef.control.operations.evaluation_progress import (
     CANCELLED_ERROR,
     DECIDED_ERROR,
     DECIDED_STOP_PREFIX,
-    EvaluationResults,
     evaluation_stop_reason,
     rollout_cancelled,
     rollout_work,
 )
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.core.evaluation import (
     ArtifactEvaluationRequest,
     ArtifactEvaluationSettings,
