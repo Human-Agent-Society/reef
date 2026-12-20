@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from reef.control.operations import evaluation_reads as reads_module
+from reef.control.operations import evaluation_reads_calls as reads_module
 from reef.control.operations.evaluation_reads import EvaluationReads
 
 

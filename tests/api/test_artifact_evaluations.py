@@ -44,7 +44,8 @@ from reef.control.operations.evaluation_progress import (
     evaluation_stop_reason,
     rollout_work,
 )
-from reef.control.operations.evaluation_reads import CALLS_SETTLE_SECONDS, EvaluationReads
+from reef.control.operations.evaluation_reads import EvaluationReads
+from reef.control.operations.evaluation_reads_calls import CALLS_SETTLE_SECONDS
 from reef.control.operations.evaluation_results import FAILURE_CHECK_ROLLOUTS, EvaluationResults
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
