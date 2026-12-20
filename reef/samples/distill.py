@@ -30,7 +30,7 @@ from reef.core.trajectory.rendering import (
     normalize_messages_for_template,
     trajectory_tools,
 )
-from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import ReportContext, ReportSamples
 
 

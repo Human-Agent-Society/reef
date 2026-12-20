@@ -25,8 +25,8 @@ from reef.core.config import config_option
 from reef.core.job_data import TrajectorySample
 from reef.core.reports import GridRolloutReport
 from reef.core.trajectory.atif import make_trajectory
-from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.distill import student_call, student_sample
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 
 

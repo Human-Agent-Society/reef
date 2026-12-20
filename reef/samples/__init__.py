@@ -64,8 +64,9 @@ Values and shared parts:
   sets whose samples the pipeline stores as one group, which trains together.
 * ``ServedArtifacts`` and ``lags_behind`` (``staleness.py``): the artifacts that the scenario served, and whether
   training data lags more than a given number of them behind the served one.
-* ``SampleAssembly`` (``assembly.py``): a report and its inference records into one policy sample, or one
-  multi-turn sample. ``samples.py``: readers of recorded inferences and the policy sample builders.
+* ``recorded.py``: readers of recorded inferences and the policy sample builders. Its ``SampleAssembly`` makes a
+  report and its inference records, or the calls of a task rollout, into one policy sample, or one multi-turn
+  sample.
 
 The subpackage ``generator``, which this module does not import, is the generator process. It runs the slow steps
 that need containers (the designer prompt, the authoring rules, the oracle check, and the task rollouts) in a

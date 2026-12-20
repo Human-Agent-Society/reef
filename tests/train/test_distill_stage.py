@@ -19,7 +19,7 @@ from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.samples.distill import DistillSamples, DistillSamplesSettings
-from reef.samples.samples import recorded_response
+from reef.samples.recorded import recorded_response
 from reef.train import PipelineContext
 from reef.train.jobs import DistillJobData
 from reef.train.types import JobData
