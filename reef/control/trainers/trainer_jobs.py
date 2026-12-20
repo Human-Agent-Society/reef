@@ -167,32 +167,12 @@ class TrainerJobsMixin(_TrainerJobsBase):
                 # Committed without a job: the failed request is consumed alone and the catalog row names why.
                 result = self.skip_failed_request(data, data.request.id, failure)
             else:
-                try:
-                    result = (
-                        self.job_loop_required()
-                        .submit(
-                            JobLoopState.from_dict(observed_state),
-                            data,
-                            self._pipeline.pending_parameters,
-                            start=start,
-                            train_from=None if start is None or data.request is None else data.request.train_from,
-                            train_from_artifact_id=train_from_artifact_id,
-                            directory=self.pending_job_directory,
-                        )
-                        .result
-                    )
-                except JobCheckPendingError:
-                    with self._lock:
-                        reservation = self.pending_commit
-                        if isinstance(reservation, JobDataReservation) and reservation.data_id == data.data_id:
-                            self._pipeline.release_job_data(data.data_id)
-                            self.pending_commit = None
-                        self.job_check_waits = True
+                submitted = self.submit_to_job_loop(
+                    observed_state, data, start=start, train_from_artifact_id=train_from_artifact_id
+                )
+                if submitted is None:
                     return None
-                except BaseException:
-                    with self._lock:
-                        self.job_check_waits = False
-                    raise
+                result = submitted
         with self._lock:
             self.job_check_waits = False
             reservation = self.pending_commit
@@ -202,6 +182,48 @@ class TrainerJobsMixin(_TrainerJobsBase):
                 data=data, result=result, consumed_ids=reservation.consumed_ids
             )
             return result
+
+    def submit_to_job_loop(
+        self,
+        observed_state: Mapping[str, Any],
+        data: JobData,
+        *,
+        start: str | None,
+        train_from_artifact_id: str | None,
+    ) -> TrainingCommit | None:
+        """Submit the job of the reserved ``data`` through the job loop, from the trainer state ``observed_state``,
+        and return the job loop's commit. The caller does not hold the lock.
+
+        Return None when the training component waits for the check of the job (``JobCheckPendingError``): the
+        reservation of ``data`` is released, and ``job_check_waits`` becomes True. Any other failure sets
+        ``job_check_waits`` to False and propagates.
+        """
+        try:
+            return (
+                self.job_loop_required()
+                .submit(
+                    JobLoopState.from_dict(observed_state),
+                    data,
+                    self._pipeline.pending_parameters,
+                    start=start,
+                    train_from=None if start is None or data.request is None else data.request.train_from,
+                    train_from_artifact_id=train_from_artifact_id,
+                    directory=self.pending_job_directory,
+                )
+                .result
+            )
+        except JobCheckPendingError:
+            with self._lock:
+                reservation = self.pending_commit
+                if isinstance(reservation, JobDataReservation) and reservation.data_id == data.data_id:
+                    self._pipeline.release_job_data(data.data_id)
+                    self.pending_commit = None
+                self.job_check_waits = True
+            return None
+        except BaseException:
+            with self._lock:
+                self.job_check_waits = False
+            raise
 
     def advance_job(self, *, train_from_artifact_id: str | None = None) -> TrainingCommit | None:
         """Move the trainer's jobs forward and return the next commit, if any: the result that waits for its commit,
@@ -281,14 +303,7 @@ class TrainerJobsMixin(_TrainerJobsBase):
             released = frozenset(self._pipeline.consumed_requests)
             # The records that the stages ended since the last commit, in whichever process the stages run.
             ended_records = self._pipeline.store.ended_record_ids() - self.committed_record_ids
-            loss = self._records.loss(self.scenario)
-            metrics = {**dict(result.metrics), **dict(correlation_metrics or {})}
-            if loss.record_count > 0:
-                metrics.update({"records/evicted_count": loss.record_count, "records/data_incomplete": 1})
-            request = None if pending.data is None else pending.data.request
-            if request is not None:
-                # The step's own dict, when it wrote one, carries what its method added to ``requires``.
-                metrics.setdefault("training_request", {"id": request.id, **request.to_json()})
+            metrics = self.commit_metrics(result, pending.data, correlation_metrics)
             prepared = PreparedCommit(
                 algorithm_state=dict(result.state),
                 high_water_sequence=self._data_sequence,
@@ -302,6 +317,22 @@ class TrainerJobsMixin(_TrainerJobsBase):
             )
             self.pending_commit = replace(pending, prepared_commit=prepared)
             return prepared
+
+    def commit_metrics(
+        self, result: TrainingCommit, data: JobData | None, correlation_metrics: Mapping[str, Any] | None
+    ) -> dict[str, Any]:
+        """The metrics of the commit of ``result``: the result's metrics, then ``correlation_metrics``, the count of
+        the scenario's evicted records when there are any, and the training request of ``data`` under
+        ``training_request`` unless the result names one. The caller holds the lock."""
+        metrics = {**dict(result.metrics), **dict(correlation_metrics or {})}
+        loss = self._records.loss(self.scenario)
+        if loss.record_count > 0:
+            metrics.update({"records/evicted_count": loss.record_count, "records/data_incomplete": 1})
+        request = None if data is None else data.request
+        if request is not None:
+            # The step's own dict, when it wrote one, carries what its method added to ``requires``.
+            metrics.setdefault("training_request", {"id": request.id, **request.to_json()})
+        return metrics
 
     def settle_commit(self, prepared: PreparedCommit) -> None:
         """Expose one prepared state after its scenario commit has settled."""

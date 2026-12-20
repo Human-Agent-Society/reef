@@ -26,6 +26,8 @@ from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.procedure import StaleProcedureError
+from reef.control.trainers.trainer_jobs import TrainerJobsMixin
+from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError
@@ -54,10 +56,18 @@ from reef.storage.scenario.samples import SampleListing, TrainerSamples, memory_
 from reef.train.component import ScenarioRoot
 from reef.train.types import JobData, TrainingCommit
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class ComponentTrainer:
-    """One trainer and the snapshot component it evolves."""
+    """One trainer and the snapshot component that it evolves.
+
+    Values: ``component`` is a non-empty component name, and ``trainer`` is a ``Trainer``; the constructor checks both.
+
+    Purpose: ``reef.control.trainers.builder.build_trainers`` makes them, and the scenario's committer reads the
+    trainer of each component.
+    """
 
     component: str
     trainer: Trainer
@@ -67,12 +77,6 @@ class ComponentTrainer:
             raise ValueError("component must be a non-empty string")
         if not isinstance(self.trainer, Trainer):
             raise TypeError("trainer must be a Trainer")
-
-
-from reef.control.trainers.trainer_jobs import TrainerJobsMixin
-from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult
-
-logger = logging.getLogger(__name__)
 
 
 class Trainer(TrainerJobsMixin):
@@ -164,39 +168,20 @@ class Trainer(TrainerJobsMixin):
             )
             # Control writes the stores; the recipe reads only through the context.
             pipeline.use_stores(PipelineStores(task_storage, samples))
-            if pipeline.training_mode != training_mode:
-                pipeline.close()
-                raise ValueError("pipeline_factory must preserve the requested training_mode")
-            if trains and pipeline.facts.job_samples is None:
-                pipeline.close()
-                raise PluginConfigError(
-                    "the recipe's jobs class has no job_samples: set recipe.jobs.job-samples, "
-                    "the fewest samples one training job trains"
-                )
             try:
-                initial_state: dict[str, Any]
-                if algorithm_state is not None:
-                    initial_state = dict(algorithm_state)
-                elif job_loop is None:
-                    initial_state = {}
-                elif root is None:
-                    raise ValueError(
-                        f"a new trainer of scenario {scenario!r} starts from the scenario's root: give root"
+                if pipeline.training_mode != training_mode:
+                    raise ValueError("pipeline_factory must preserve the requested training_mode")
+                if trains and pipeline.facts.job_samples is None:
+                    raise PluginConfigError(
+                        "the recipe's jobs class has no job_samples: set recipe.jobs.job-samples, "
+                        "the fewest samples one training job trains"
                     )
-                else:
-                    try:
-                        start = job_loop.component.root_start(root)
-                    except ValueError as exc:
-                        raise TrainingStartRefusedError(
-                            f"scenario {scenario!r} cannot train from its root snapshot {root.artifact.ref.revision}: {exc}"
-                        ) from exc
-                    initial_state = JobLoopState(start).to_dict()
                 trainer = cls(
                     scenario=scenario,
                     records=records,
                     pipeline=pipeline,
                     job_loop=job_loop,
-                    state=initial_state,
+                    state=cls.initial_state(scenario, job_loop, root, algorithm_state),
                     record_links=stored_records,
                     memory_store=memory_store,
                 )
@@ -209,6 +194,31 @@ class Trainer(TrainerJobsMixin):
                 memory_store.close()
             raise
         return trainer
+
+    @staticmethod
+    def initial_state(
+        scenario: str, job_loop: JobLoop | None, root: ScenarioRoot | None, algorithm_state: Mapping[str, Any] | None
+    ) -> dict[str, Any]:
+        """The state that a new trainer object of ``scenario`` starts with.
+
+        It is ``algorithm_state``, the trainer's committed state, when one is given. Else a trainer without a
+        ``job_loop`` starts with no state, and a trainer that trains starts its first job from ``root``
+        (``TrainingComponent.root_start``). Raise ``ValueError`` when such a trainer has no ``root``, and
+        ``TrainingStartRefusedError`` when its component cannot start from ``root``.
+        """
+        if algorithm_state is not None:
+            return dict(algorithm_state)
+        if job_loop is None:
+            return {}
+        if root is None:
+            raise ValueError(f"a new trainer of scenario {scenario!r} starts from the scenario's root: give root")
+        try:
+            start = job_loop.component.root_start(root)
+        except ValueError as exc:
+            raise TrainingStartRefusedError(
+                f"scenario {scenario!r} cannot train from its root snapshot {root.artifact.ref.revision}: {exc}"
+            ) from exc
+        return JobLoopState(start).to_dict()
 
     def __init__(
         self,
@@ -541,25 +551,10 @@ class Trainer(TrainerJobsMixin):
         consumed it. Consumption state is independent of record visibility in storage."""
         if item.agent_record_id in self.consumed_record_ids:
             return
-        if item.request_type is RequestType.REPORT:
-            if any(ref in self.consumed_record_ids for ref in item.references):
-                self.skipped_record_ids.add(item.agent_record_id)
-                return
-            missing = [
-                ref
-                for ref in item.references
-                if self._records.read(self.scenario, ref) is None and self.used_record(ref) is None
-            ]
-            if missing:
-                logger.warning(
-                    "Skipping report %s in scenario %s: %d referenced records are no longer stored; "
-                    "training data is incomplete",
-                    item.agent_record_id,
-                    self.scenario,
-                    len(missing),
-                )
-                self.skipped_record_ids.add(item.agent_record_id)
-                return
+        if item.request_type is RequestType.REPORT and self.report_cannot_train(item):
+            # The report ends without samples at the end of the step (``produce_samples``).
+            self.skipped_record_ids.add(item.agent_record_id)
+            return
         if item.request_type not in self.pipeline.required_request_types:
             return
         reader = self._pipeline.context.records
@@ -569,6 +564,26 @@ class Trainer(TrainerJobsMixin):
             # The record comes from the trainer's stores, so a stage can read it again (``RecordReader.gives``).
             with reader.giving(item):
                 self._pipeline.push(item, link)
+
+    def report_cannot_train(self, report: AgentRecord) -> bool:
+        """Whether the ``report`` record cannot train: a record that it references was consumed, or is no longer
+        stored in this scenario or in a scenario that this one uses. Log a warning for records that are not stored."""
+        if any(ref in self.consumed_record_ids for ref in report.references):
+            return True
+        missing = [
+            ref
+            for ref in report.references
+            if self._records.read(self.scenario, ref) is None and self.used_record(ref) is None
+        ]
+        if not missing:
+            return False
+        logger.warning(
+            "Skipping report %s in scenario %s: %d referenced records are no longer stored; training data is incomplete",
+            report.agent_record_id,
+            self.scenario,
+            len(missing),
+        )
+        return True
 
     def produce_samples(
         self,

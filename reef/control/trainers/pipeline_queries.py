@@ -79,34 +79,29 @@ class PipelineReadsMixin(_PipelineReadsBase):
         if self.training_mode == "manual":
             return
         while listed_samples := self.store.listing(after_sequence=self.store_sequence):
-            untrainable: list[str] = []
+            # Read the content of the untrained uploads of the page together: the recipe decides on the content.
             upload_ids = [
-                entry.sample_id
-                for entry in listed_samples
-                if entry.component is None
-                and entry.kind == "trajectory"
+                listed.sample_id
+                for listed in listed_samples
+                if listed.component is None
+                and listed.kind == "trajectory"
                 and self.accepts_trajectories
-                and entry.train_counts.get(self.store.trainer, 0) == 0
-                and entry.sample_id not in self.trained_sample_ids
-                and not entry.stale
+                and not self.trained_or_stale(listed)
             ]
             uploads = {stored.sample_id: stored for stored in self.store.read(upload_ids)} if upload_ids else {}
+            untrainable: list[str] = []
             for listed in listed_samples:
                 self.store_sequence = listed.sequence
-                if (
-                    listed.train_counts.get(self.store.trainer, 0) > 0
-                    or listed.sample_id in self.trained_sample_ids
-                    or listed.stale
-                ):
+                if self.trained_or_stale(listed):
                     self.held.pop(listed.sample_id, None)
                     continue
                 if listed.component is None and listed.kind == "trajectory":
-                    stored = uploads.get(listed.sample_id)
+                    upload = uploads.get(listed.sample_id)
                     keeps = (
                         self.accepts_trajectories
-                        and stored is not None
-                        and isinstance(stored.sample, TrajectorySample)
-                        and self.recipe.trains_upload(stored.sample_id, stored.sample)
+                        and upload is not None
+                        and isinstance(upload.sample, TrajectorySample)
+                        and self.recipe.trains_upload(upload.sample_id, upload.sample)
                     )
                 else:
                     keeps = self.listed_trains(listed)
@@ -121,6 +116,16 @@ class PipelineReadsMixin(_PipelineReadsBase):
                 for sample_id in untrainable:
                     if sample_id not in trains:
                         self.held.pop(sample_id, None)
+
+    def trained_or_stale(self, listed: ListedSample) -> bool:
+        """Whether no automatic job of this trainer takes the sample of ``listed`` again: a commit counted it trained
+        by this trainer, job data of this process consumed it (``trained_sample_ids``), or it carries the stale
+        mark."""
+        return (
+            listed.train_counts.get(self.store.trainer, 0) > 0
+            or listed.sample_id in self.trained_sample_ids
+            or listed.stale
+        )
 
     def trainable(self, stored: StoredSample) -> Sample | None:
         """The sample of ``stored`` when this trainer trains it, or None.
@@ -288,18 +293,18 @@ class PipelineQueries(PipelineQueriesBase):
         self.positions = None
 
     @staticmethod
-    def summary(
-        sample_id: str, kind: SampleKind, group: str | None, component: str | None, split: str
-    ) -> SampleSummary:
-        """The summary of one stored sample of this scenario."""
+    def summary(listed: ListedSample) -> SampleSummary:
+        """The summary of one stored sample of this scenario, from its listing."""
         origin: SampleOrigin
-        if component is not None:
+        if listed.component is not None:
             origin = "recipe"
-        elif kind == "trajectory":
+        elif listed.kind == "trajectory":
             origin = "upload"
         else:
             origin = "imported"
-        return SampleSummary(sample_id, kind, group, origin, "train" if split == "train" else "eval")
+        return SampleSummary(
+            listed.sample_id, listed.kind, listed.group, origin, "train" if listed.split == "train" else "eval"
+        )
 
     def records(self, record_ids: tuple[str, ...]) -> tuple[AgentRecord, ...]:
         reader = self.pipeline.context.records
@@ -330,9 +335,7 @@ class PipelineQueries(PipelineQueriesBase):
             pipeline.read_store()
             pipeline.reconcile_held()
             untrained = [
-                self.summary(listed.sample_id, listed.kind, listed.group, listed.component, listed.split)
-                for sample_id, listed in pipeline.held.items()
-                if sample_id not in reserved
+                self.summary(listed) for sample_id, listed in pipeline.held.items() if sample_id not in reserved
             ]
         else:
             trainer = pipeline.store.trainer
@@ -340,7 +343,7 @@ class PipelineQueries(PipelineQueriesBase):
             while listed := pipeline.store.store.listing(after_sequence=after_sequence, limit=MAX_QUERY_LIMIT):
                 after_sequence = listed[-1].sequence
                 untrained.extend(
-                    self.summary(entry.sample_id, entry.kind, entry.group, entry.component, entry.split)
+                    self.summary(entry)
                     for entry in listed
                     if entry.component in (trainer, None)
                     and not entry.stale
@@ -361,15 +364,12 @@ class PipelineQueries(PipelineQueriesBase):
         return tuple(untrained[start : start + limit])
 
     def sample_summaries(self, sample_ids: tuple[str, ...]) -> tuple[SampleSummary, ...]:
-        return tuple(
-            self.summary(entry.sample_id, entry.kind, entry.group, entry.component, entry.split)
-            for entry in self.pipeline.store.listed(sample_ids)
-        )
+        return tuple(self.summary(entry) for entry in self.pipeline.store.listed(sample_ids))
 
     def imported_tasks(self, split: Literal["train", "eval"]) -> tuple[SampleSummary, ...]:
         # A scenario can use one item more than once (RFC #1420): the recipe reads each task once.
         tasks = {
-            entry.sample_id: self.summary(entry.sample_id, entry.kind, entry.group, entry.component, entry.split)
+            entry.sample_id: self.summary(entry)
             for entry in self.pipeline.store.store.listed_imported_tasks()
             if entry.split == split
         }
