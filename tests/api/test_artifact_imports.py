@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -70,47 +71,52 @@ def store(tmp_path: Path) -> Path:
 def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
     """RFC #1263: an artifact that training makes names its training start, then that start's own starts."""
     value, _, _ = dispatcher(tmp_path)
-    scenario = value.get_or_create_scenario("math")
-    files = weights(tmp_path / "qwen")
-    imported = value.import_artifact(
-        "math", opened(files), None, source=source(files), directory=store(tmp_path), item=ItemIdentity("qwen-base")
-    )
-    value.train_from("math", imported.artifact_id)
-    train(value, 1)
-    first = value.list_artifacts("math")[0]["artifact_id"]
-    value.train_from("math", first)
-    train(value, 2)
-    second = value.list_artifacts("math")[0]["artifact_id"]
+    with closing(value):
+        scenario = value.get_or_create_scenario("math")
+        files = weights(tmp_path / "qwen")
+        imported = value.import_artifact(
+            "math",
+            opened(files),
+            None,
+            source=source(files),
+            directory=store(tmp_path),
+            item=ItemIdentity("qwen-base"),
+        )
+        value.train_from("math", imported.artifact_id)
+        train(value, 1)
+        first = value.list_artifacts("math")[0]["artifact_id"]
+        value.train_from("math", first)
+        train(value, 2)
+        second = value.list_artifacts("math")[0]["artifact_id"]
 
-    def starts(artifact_id: str) -> tuple[str, ...]:
-        return training_starts_of(scenario.resolve_artifact(artifact_id)[1])
+        def starts(artifact_id: str) -> tuple[str, ...]:
+            return training_starts_of(scenario.resolve_artifact(artifact_id)[1])
 
-    assert starts(imported.artifact_id) == ()
-    assert starts(first) == (imported.artifact_id,)
-    assert starts(second) == (first, imported.artifact_id)
-    value.close()
+        assert starts(imported.artifact_id) == ()
+        assert starts(first) == (imported.artifact_id,)
+        assert starts(second) == (first, imported.artifact_id)
 
 
 @pytest.mark.unit
 def test_a_base_root_is_imported_only_into_the_deployment_whose_default_start_it_names(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
-    scenario = value.get_or_create_scenario("math")
-    for name, model in (("same", "stub"), ("other", "qwen")):
-        (tmp_path / name).mkdir()
-        (tmp_path / name / BASE_FILE).write_text(BaseRoot({"model": model}).to_text())
-    imported = value.import_artifact(
-        "math", opened(tmp_path / "same"), None, source=source(tmp_path / "same"), directory=store(tmp_path)
-    )
-    row = value.list_artifacts("math")[0]
-    assert (row["operation"], row["artifact_id"]) == ("import", imported.artifact_id)
-    _, stored_artifact = scenario.resolve_artifact(imported.artifact_id)
-    assert read_base_root(stored_artifact.materialize().local_path) == BaseRoot({"model": "stub"})
-    with pytest.raises(ValueError, match="model: 'qwen', not 'stub'"):
-        value.import_artifact(
-            "math", opened(tmp_path / "other"), None, source=source(tmp_path / "other"), directory=store(tmp_path)
+    with closing(value):
+        scenario = value.get_or_create_scenario("math")
+        for name, model in (("same", "stub"), ("other", "qwen")):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / BASE_FILE).write_text(BaseRoot({"model": model}).to_text())
+        imported = value.import_artifact(
+            "math", opened(tmp_path / "same"), None, source=source(tmp_path / "same"), directory=store(tmp_path)
         )
-    assert len(value.list_artifacts("math")) == 2
-    value.close()
+        row = value.list_artifacts("math")[0]
+        assert (row["operation"], row["artifact_id"]) == ("import", imported.artifact_id)
+        _, stored_artifact = scenario.resolve_artifact(imported.artifact_id)
+        assert read_base_root(stored_artifact.materialize().local_path) == BaseRoot({"model": "stub"})
+        with pytest.raises(ValueError, match="model: 'qwen', not 'stub'"):
+            value.import_artifact(
+                "math", opened(tmp_path / "other"), None, source=source(tmp_path / "other"), directory=store(tmp_path)
+            )
+        assert len(value.list_artifacts("math")) == 2
 
 
 @pytest.mark.unit

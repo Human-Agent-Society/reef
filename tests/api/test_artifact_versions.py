@@ -75,22 +75,22 @@ def restart(tmp_path: Path, backend_factory) -> tuple[Dispatcher, ImportingCompo
 @pytest.mark.unit
 def test_the_settings_report_the_components_defaults_under_the_recipes_job_parameters(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path, job_defaults={"batch_size": 4})
-    value.get_or_create_scenario("math")
-    # What a job of each kind trains with: the recipe names the objective, and the component the batch size.
-    assert value.scenario_settings("math")["job_parameters"] == {
-        kind: {"objective": "sft", "batch_size": 4} for kind in ("trajectory", "task")
-    }
-    value.close()
+    with closing(value):
+        value.get_or_create_scenario("math")
+        # What a job of each kind trains with: the recipe names the objective, and the component the batch size.
+        assert value.scenario_settings("math")["job_parameters"] == {
+            kind: {"objective": "sft", "batch_size": 4} for kind in ("trajectory", "task")
+        }
 
 
 @pytest.mark.unit
 def test_the_settings_report_the_recipes_job_parameters_of_a_component_without_defaults(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
-    value.get_or_create_scenario("math")
-    assert value.scenario_settings("math")["job_parameters"] == {
-        kind: {"objective": "sft"} for kind in ("trajectory", "task")
-    }
-    value.close()
+    with closing(value):
+        value.get_or_create_scenario("math")
+        assert value.scenario_settings("math")["job_parameters"] == {
+            kind: {"objective": "sft"} for kind in ("trajectory", "task")
+        }
 
 
 @pytest.mark.unit
@@ -98,157 +98,160 @@ def test_the_status_names_each_components_active_artifact_and_training_start(tmp
     """Both start at the root snapshot; training moves both, activation moves only the active one, and train-from
     moves only the training start."""
     value, _, _ = dispatcher(tmp_path)
-    scenario = value.get_or_create_scenario("math")
-    base = scenario.repository.resolve(scenario.repository.start_artifact).artifact_id
-    (component,) = scenario.artifact_status()
+    with closing(value):
+        scenario = value.get_or_create_scenario("math")
+        base = scenario.repository.resolve(scenario.repository.start_artifact).artifact_id
+        (component,) = scenario.artifact_status()
 
-    def artifacts() -> dict:
-        return value.build_training_status()["scenarios"]["math"]["artifacts"][component]
+        def artifacts() -> dict:
+            return value.build_training_status()["scenarios"]["math"]["artifacts"][component]
 
-    assert artifacts() == {"active": base, "training_start": base}
-    train(value, 1)
-    trained = value.list_artifacts("math")[0]["artifact_id"]
-    assert artifacts() == {"active": trained, "training_start": trained}
-    value.serving.activate("math", base)
-    assert artifacts() == {"active": base, "training_start": trained}
-    value.train_from("math", base)
-    assert artifacts() == {"active": base, "training_start": base}
-    value.close()
+        assert artifacts() == {"active": base, "training_start": base}
+        train(value, 1)
+        trained = value.list_artifacts("math")[0]["artifact_id"]
+        assert artifacts() == {"active": trained, "training_start": trained}
+        value.serving.activate("math", base)
+        assert artifacts() == {"active": base, "training_start": trained}
+        value.train_from("math", base)
+        assert artifacts() == {"active": base, "training_start": base}
 
 
 @pytest.mark.unit
 def test_activate_serves_an_existing_artifact_and_writes_no_new_one(tmp_path) -> None:
     value, runtime, _ = dispatcher(tmp_path)
-    train(value, 1)
-    train(value, 2)
-    train(value, 3)
-    scenario = value.get_or_create_scenario("math")
+    with closing(value):
+        train(value, 1)
+        train(value, 2)
+        train(value, 3)
+        scenario = value.get_or_create_scenario("math")
 
-    before = value.list_artifacts("math")
-    # Each job commits its submission, its checkpoint and its end; only the checkpoint is an artifact.
-    assert [row["operation"] for row in before] == ["training", "training", "training", "creation"]
-    assert [row["active"] for row in before] == [True, False, False, False]
-    # Each snapshot made its own artifact: a training step's, and the creation's, the scenario's root snapshot.
-    assert all(row["artifact_id"] and row["component"] for row in before)
-    assert all(not {"release_id", "content_id", "parent_release_id"} & row.keys() for row in before)
-    assert before[-1]["artifact_id"] == scenario.repository.resolve(scenario.repository.start_artifact).artifact_id
-    target = before[-2]
-    target_ref = scenario.artifact_snapshot(target["artifact_id"])[1]
-    last_training_commit = value.build_training_status()["scenarios"]["math"]["last_training_commit"]
-    checkpoint = scenario.repository.checkpoint_artifact
-    stored = stored_paths(tmp_path)
-    trainer_state = dict(scenario.trainer.state)
-    wait_for_serving(value)
-    runtime.restore_order.clear()
-    served_before = len(runtime.activated)
+        before = value.list_artifacts("math")
+        # Each job commits its submission, its checkpoint and its end; only the checkpoint is an artifact.
+        assert [row["operation"] for row in before] == ["training", "training", "training", "creation"]
+        assert [row["active"] for row in before] == [True, False, False, False]
+        # Each snapshot made its own artifact: a training step's, and the creation's, the scenario's root snapshot.
+        assert all(row["artifact_id"] and row["component"] for row in before)
+        assert all(not {"release_id", "content_id", "parent_release_id"} & row.keys() for row in before)
+        assert before[-1]["artifact_id"] == scenario.repository.resolve(scenario.repository.start_artifact).artifact_id
+        target = before[-2]
+        target_ref = scenario.artifact_snapshot(target["artifact_id"])[1]
+        last_training_commit = value.build_training_status()["scenarios"]["math"]["last_training_commit"]
+        checkpoint = scenario.repository.checkpoint_artifact
+        stored = stored_paths(tmp_path)
+        trainer_state = dict(scenario.trainer.state)
+        wait_for_serving(value)
+        runtime.restore_order.clear()
+        served_before = len(runtime.activated)
 
-    activated = value.serving.activate("math", target["artifact_id"])
-    wait_for_serving(value)
+        activated = value.serving.activate("math", target["artifact_id"])
+        wait_for_serving(value)
 
-    # The snapshot serves as it was made: its own id and bytes, no copy, no new snapshot.
-    assert activated.artifact_id == target["artifact_id"]
-    assert activated.component == target["component"]
-    assert scenario.current_snapshot() == target_ref
-    assert scenario.repository.checkpoint_artifact == checkpoint
-    assert scenario.repository.backend.current() == checkpoint
-    assert stored_paths(tmp_path) == stored
-    assert runtime.activated[served_before:] == ["w1"]
-    # Activation leaves every trainer's start alone: the component imports nothing.
-    assert runtime.restore_order == ["inference"]
-    assert scenario.trainer.state == trainer_state
-    record = scenario.store.history()[-1]
-    assert record.operation == "activate"
-    assert record.snapshot == scenario.current_snapshot()
-    assert record.checkpoint is False and record.algorithm_state is None and record.component is None
-    after = value.list_artifacts("math")
-    assert len(after) == len(before)
-    assert [row["artifact_id"] for row in after if row["active"]] == [target["artifact_id"]]
-    status = value.build_training_status()["scenarios"]["math"]
-    assert status["commit_number"] == 10
-    assert status["last_training_commit"] == last_training_commit
-    # Activating the active artifact changes nothing.
-    assert value.serving.activate("math", target["artifact_id"]) == activated
-    assert len(scenario.store.history()) == 10
-    value.close()
+        # The snapshot serves as it was made: its own id and bytes, no copy, no new snapshot.
+        assert activated.artifact_id == target["artifact_id"]
+        assert activated.component == target["component"]
+        assert scenario.current_snapshot() == target_ref
+        assert scenario.repository.checkpoint_artifact == checkpoint
+        assert scenario.repository.backend.current() == checkpoint
+        assert stored_paths(tmp_path) == stored
+        assert runtime.activated[served_before:] == ["w1"]
+        # Activation leaves every trainer's start alone: the component imports nothing.
+        assert runtime.restore_order == ["inference"]
+        assert scenario.trainer.state == trainer_state
+        record = scenario.store.history()[-1]
+        assert record.operation == "activate"
+        assert record.snapshot == scenario.current_snapshot()
+        assert record.checkpoint is False and record.algorithm_state is None and record.component is None
+        after = value.list_artifacts("math")
+        assert len(after) == len(before)
+        assert [row["artifact_id"] for row in after if row["active"]] == [target["artifact_id"]]
+        status = value.build_training_status()["scenarios"]["math"]
+        assert status["commit_number"] == 10
+        assert status["last_training_commit"] == last_training_commit
+        # Activating the active artifact changes nothing.
+        assert value.serving.activate("math", target["artifact_id"]) == activated
+        assert len(scenario.store.history()) == 10
 
 
 @pytest.mark.unit
 def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -> None:
     value, runtime, _ = dispatcher(tmp_path)
-    train(value, 1)
-    train(value, 2)
-    scenario = value.get_or_create_scenario("math")
-    served = scenario.current_snapshot()
-    target = value.list_artifacts("math")[-2]
-    runtime.restore_order.clear()
-    served_before = len(runtime.activated)
+    with closing(value):
+        train(value, 1)
+        train(value, 2)
+        scenario = value.get_or_create_scenario("math")
+        served = scenario.current_snapshot()
+        target = value.list_artifacts("math")[-2]
+        runtime.restore_order.clear()
+        served_before = len(runtime.activated)
 
-    start = value.train_from("math", target["artifact_id"])
+        start = value.train_from("math", target["artifact_id"])
 
-    assert start.artifact_id == target["artifact_id"]
-    assert scenario.current_snapshot() == served
-    assert runtime.activated[served_before:] == []
-    # Control imports nothing: it names the snapshot, and the training service imports it for the next job.
-    assert runtime.restore_order == []
-    record = scenario.store.history()[-1]
-    assert (record.operation, record.selection.components, record.component) == (
-        "train_from",
-        {"weights": start.artifact_id},
-        None,
-    )
-    assert [row["artifact_id"] for row in value.list_artifacts("math") if row["active"]] == [
-        scenario.repository.resolve(served).artifact_id
-    ]
-    named = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
-    assert named is not None and named.root is None
-    # The next job starts from the snapshot, which the training service imports when it takes the job.
-    train(value, 3)
-    assert runtime.restore_order[0] == "training"
-    assert runtime.submitted[-1].start == str(runtime.imported[-1])
-    assert value.list_artifacts("math")[0]["parent_artifact_id"] == target["artifact_id"]
-    value.close()
+        assert start.artifact_id == target["artifact_id"]
+        assert scenario.current_snapshot() == served
+        assert runtime.activated[served_before:] == []
+        # Control imports nothing: it names the snapshot, and the training service imports it for the next job.
+        assert runtime.restore_order == []
+        record = scenario.store.history()[-1]
+        assert (record.operation, record.selection.components, record.component) == (
+            "train_from",
+            {"weights": start.artifact_id},
+            None,
+        )
+        assert [row["artifact_id"] for row in value.list_artifacts("math") if row["active"]] == [
+            scenario.repository.resolve(served).artifact_id
+        ]
+        named = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
+        assert named is not None and named.root is None
+        # The next job starts from the snapshot, which the training service imports when it takes the job.
+        train(value, 3)
+        assert runtime.restore_order[0] == "training"
+        assert runtime.submitted[-1].start == str(runtime.imported[-1])
+        assert value.list_artifacts("math")[0]["parent_artifact_id"] == target["artifact_id"]
 
 
 @pytest.mark.unit
 def test_restore_and_operation_history_use_artifact_identities(tmp_path) -> None:
     async def run() -> None:
         value, _, _ = dispatcher(tmp_path)
-        train(value, 1)
-        train(value, 2)
-        scenario = value.get_or_create_scenario("math")
-        artifacts = scenario.artifacts()
-        target = artifacts[-2]
-        component = target["component"]
-        start = scenario.artifact_status()[component]["training_start"]
-        stored = stored_paths(tmp_path)
-        async with TestClient(TestServer(create_app(value))) as client:
-            response = await client.get("/reef/scenarios/math/operations?limit=2")
-            assert response.status == 200
-            history = await response.json()
-            assert history["next_after_commit_number"] == 2
-            operation = history["operations"][-1]
-            assert operation["components"] == {component: target["artifact_id"]}
-            assert "artifact_ref" not in operation
-            restored = await client.post(
-                "/reef/scenarios/math/restore", json={"commit_number": operation["commit_number"]}
-            )
-            assert restored.status == 200
-            assert await restored.json() == {"scenario": "math", "components": {component: target["artifact_id"]}}
-            assert stored_paths(tmp_path) == stored
-            assert scenario.artifact_status()[component] == {"active": target["artifact_id"], "training_start": start}
-            assert scenario.store.history()[-1].operation == "restore"
-            assert len(scenario.artifacts()) == len(artifacts)
-            for payload in (
-                {"commit_number": True},
-                {"commit_number": -1},
-                {"commit_number": 999},
-                {"artifact_id": "old"},
-            ):
-                assert (await client.post("/reef/scenarios/math/restore", json=payload)).status == 400
-            assert (await client.post("/reef/scenarios/missing/restore", json={"commit_number": 0})).status == 404
-            root = await client.post("/reef/scenarios/math/restore", json={"commit_number": 0})
-            assert (await root.json())["components"] == {component: artifacts[-1]["artifact_id"]}
-        value.close()
+        with closing(value):
+            train(value, 1)
+            train(value, 2)
+            scenario = value.get_or_create_scenario("math")
+            artifacts = scenario.artifacts()
+            target = artifacts[-2]
+            component = target["component"]
+            start = scenario.artifact_status()[component]["training_start"]
+            stored = stored_paths(tmp_path)
+            async with TestClient(TestServer(create_app(value))) as client:
+                response = await client.get("/reef/scenarios/math/operations?limit=2")
+                assert response.status == 200
+                history = await response.json()
+                assert history["next_after_commit_number"] == 2
+                operation = history["operations"][-1]
+                assert operation["components"] == {component: target["artifact_id"]}
+                assert "artifact_ref" not in operation
+                restored = await client.post(
+                    "/reef/scenarios/math/restore", json={"commit_number": operation["commit_number"]}
+                )
+                assert restored.status == 200
+                assert await restored.json() == {"scenario": "math", "components": {component: target["artifact_id"]}}
+                assert stored_paths(tmp_path) == stored
+                assert scenario.artifact_status()[component] == {
+                    "active": target["artifact_id"],
+                    "training_start": start,
+                }
+                assert scenario.store.history()[-1].operation == "restore"
+                assert len(scenario.artifacts()) == len(artifacts)
+                for payload in (
+                    {"commit_number": True},
+                    {"commit_number": -1},
+                    {"commit_number": 999},
+                    {"artifact_id": "old"},
+                ):
+                    assert (await client.post("/reef/scenarios/math/restore", json=payload)).status == 400
+                assert (await client.post("/reef/scenarios/missing/restore", json={"commit_number": 0})).status == 404
+                root = await client.post("/reef/scenarios/math/restore", json={"commit_number": 0})
+                assert (await root.json())["components"] == {component: artifacts[-1]["artifact_id"]}
 
     asyncio.run(run())
 
@@ -256,27 +259,27 @@ def test_restore_and_operation_history_use_artifact_identities(tmp_path) -> None
 @pytest.mark.unit
 def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
     value, _, backend_factory = dispatcher(tmp_path)
-    created = value.get_or_create_scenario("math").artifacts()[0]
-    train(value, 1)
-    train(value, 2)
-    first = value.list_artifacts("math")[-2]
-    activated = value.serving.activate("math", first["artifact_id"])
-    value.train_from("math", created["artifact_id"])
-    value.close()
+    with closing(value):
+        created = value.get_or_create_scenario("math").artifacts()[0]
+        train(value, 1)
+        train(value, 2)
+        first = value.list_artifacts("math")[-2]
+        activated = value.serving.activate("math", first["artifact_id"])
+        value.train_from("math", created["artifact_id"])
 
     restarted, component = restart(tmp_path, backend_factory)
-    recovered = restarted.get_or_create_scenario("math")
-    wait_for_serving(restarted)
+    with closing(restarted):
+        recovered = restarted.get_or_create_scenario("math")
+        wait_for_serving(restarted)
 
-    # The active artifact is the last activation in the log, not the newest checkpoint.
-    assert recovered.serving_artifact_id() == activated.artifact_id
-    assert component.activated == ["w1"]
-    assert [row["artifact_id"] for row in recovered.artifacts() if row["active"]] == [first["artifact_id"]]
-    # The training start is taken again: the trainer's own commits do not record it yet.
-    assert SnapshotStart.from_text(JobLoopState.from_dict(recovered.trainer.state).start) is not None
-    train(restarted, 3)
-    assert component.submitted[-1].start == str(component.imported[-1])
-    restarted.close()
+        # The active artifact is the last activation in the log, not the newest checkpoint.
+        assert recovered.serving_artifact_id() == activated.artifact_id
+        assert component.activated == ["w1"]
+        assert [row["artifact_id"] for row in recovered.artifacts() if row["active"]] == [first["artifact_id"]]
+        # The training start is taken again: the trainer's own commits do not record it yet.
+        assert SnapshotStart.from_text(JobLoopState.from_dict(recovered.trainer.state).start) is not None
+        train(restarted, 3)
+        assert component.submitted[-1].start == str(component.imported[-1])
 
 
 @pytest.mark.unit
@@ -307,51 +310,54 @@ def test_a_lost_activation_record_leaves_the_artifact_the_log_names(tmp_path) ->
 def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tmp_path) -> None:
     tracker = RecordingExperimentTracker()
     value, _, _ = dispatcher(tmp_path, experiment_tracker=tracker)
-    train(value, 1)
-    train(value, 2)
-    creation, target = value.list_artifacts("math")[:-3:-1]
-    # The creation is the scenario's root snapshot, whose artifact_id is its revision.
-    created, target_version = creation["artifact_id"], target["artifact_id"]
+    with closing(value):
+        train(value, 1)
+        train(value, 2)
+        creation, target = value.list_artifacts("math")[:-3:-1]
+        # The creation is the scenario's root snapshot, whose artifact_id is its revision.
+        created, target_version = creation["artifact_id"], target["artifact_id"]
 
-    value.serving.activate("math", target_version)
-    value.train_from("math", created)
-    train(value, 3)
-    value.registry.experiment_reports.flush()
+        value.serving.activate("math", target_version)
+        value.train_from("math", created)
+        train(value, 3)
+        value.registry.experiment_reports.flush()
 
-    # Each job reports three commits; the activation at step 7 reports nothing, the new start at step 8 opens the
-    # next segment.
-    assert [(event.context.run_segment, event.context.run_step) for event in tracker.events] == [
-        *((0, run_step) for run_step in range(6)),
-        *((8, run_step) for run_step in range(3)),
-    ]
-    (start,) = tracker.starts
-    assert (start.commit_number, start.run_segment) == (8, 0)
-    assert start.start_artifacts.components == {"weights": creation["artifact_id"]}
-    # The steps after the new start name the training start as their source, not the active selection.
-    assert {event.context.source_artifacts.components["weights"] for event in tracker.events[6:7]} == {
-        creation["artifact_id"]
-    }
-    value.close()
+        # Each job reports three commits; the activation at step 7 reports nothing, the new start at step 8 opens the
+        # next segment.
+        assert [(event.context.run_segment, event.context.run_step) for event in tracker.events] == [
+            *((0, run_step) for run_step in range(6)),
+            *((8, run_step) for run_step in range(3)),
+        ]
+        (start,) = tracker.starts
+        assert (start.commit_number, start.run_segment) == (8, 0)
+        assert start.start_artifacts.components == {"weights": creation["artifact_id"]}
+        # The steps after the new start name the training start as their source, not the active selection.
+        assert {event.context.source_artifacts.components["weights"] for event in tracker.events[6:7]} == {
+            creation["artifact_id"]
+        }
 
 
 @pytest.mark.unit
 def test_older_versions_and_version_catalog_survive_restart(tmp_path) -> None:
     value, _, backend_factory = dispatcher(tmp_path)
-    for index in (1, 2, 3):
-        train(value, index)
-    scenario = value.get_or_create_scenario("math")
+    with closing(value):
+        for index in (1, 2, 3):
+            train(value, index)
+        scenario = value.get_or_create_scenario("math")
 
-    version_one = scenario.artifacts()[-2]
-    version_one_ref = scenario.artifact_snapshot(version_one["artifact_id"])[1]
-    assert scenario.repository.resolve(version_one_ref).local_path.joinpath("model.txt").read_text() == "w1"
+        version_one = scenario.artifacts()[-2]
+        version_one_ref = scenario.artifact_snapshot(version_one["artifact_id"])[1]
+        assert scenario.repository.resolve(version_one_ref).local_path.joinpath("model.txt").read_text() == "w1"
 
-    restarted, _ = restart(tmp_path, backend_factory)
-    recovered = restarted.get_or_create_scenario("math")
-    assert [version["operation"] for version in recovered.snapshot_queries.snapshot_rows(recovered.commit_number)] == [
-        *(["training"] * 9),
-        "creation",
-    ]
-    assert recovered.artifacts() == scenario.artifacts()
+        restarted, _ = restart(tmp_path, backend_factory)
+        recovered = restarted.get_or_create_scenario("math")
+        assert [
+            version["operation"] for version in recovered.snapshot_queries.snapshot_rows(recovered.commit_number)
+        ] == [
+            *(["training"] * 9),
+            "creation",
+        ]
+        assert recovered.artifacts() == scenario.artifacts()
 
 
 @pytest.mark.unit
@@ -361,32 +367,32 @@ def test_request_records_the_artifact_id_captured_before_inference(tmp_path) -> 
 
     async def run() -> None:
         value, _, _ = serving_dispatcher(tmp_path)
-        train(value, 1)
-        await asyncio.to_thread(wait_for_serving, value)
-        selected_version = value.get_or_create_scenario("math").serving_artifact_id()
-        backend = BlockingBackend()
-        async with TestClient(TestServer(create_app(value, inference_handler=backend))) as client:
-            request = asyncio.create_task(
-                client.post(
-                    "/v1/chat/completions",
-                    headers={"x-reef-scenario": "math"},
-                    json={"model": "reef", "messages": [{"role": "user", "content": "hi"}]},
+        with closing(value):
+            train(value, 1)
+            await asyncio.to_thread(wait_for_serving, value)
+            selected_version = value.get_or_create_scenario("math").serving_artifact_id()
+            backend = BlockingBackend()
+            async with TestClient(TestServer(create_app(value, inference_handler=backend))) as client:
+                request = asyncio.create_task(
+                    client.post(
+                        "/v1/chat/completions",
+                        headers={"x-reef-scenario": "math"},
+                        json={"model": "reef", "messages": [{"role": "user", "content": "hi"}]},
+                    )
                 )
-            )
-            await asyncio.wait_for(backend.started.wait(), timeout=10)
+                await asyncio.wait_for(backend.started.wait(), timeout=10)
 
-            await asyncio.to_thread(train, value, 2)
-            assert value.get_or_create_scenario("math").serving_artifact_id() != selected_version
+                await asyncio.to_thread(train, value, 2)
+                assert value.get_or_create_scenario("math").serving_artifact_id() != selected_version
 
-            backend.finish.set()
-            response = await request
-            assert response.status == 200
-            record_id = response.headers["x-reef-agent-record-id"]
-        item = value.get_or_create_scenario("math").records.read("math", record_id)
-        assert backend.artifact_id == selected_version
-        assert item.artifact_id is not None
-        assert item.artifact_id == selected_version
-        value.close()
+                backend.finish.set()
+                response = await request
+                assert response.status == 200
+                record_id = response.headers["x-reef-agent-record-id"]
+            item = value.get_or_create_scenario("math").records.read("math", record_id)
+            assert backend.artifact_id == selected_version
+            assert item.artifact_id is not None
+            assert item.artifact_id == selected_version
 
     asyncio.run(run())
 
