@@ -36,9 +36,9 @@ from reef.routing.managed.containers import ContainerCommandError, ContainerEven
 from reef.routing.managed.deployment_controller import (
     IMAGE_BUILD_LOG,
     RoutingDeploymentController,
-    RoutingDeploymentError,
     RoutingReadinessTimeoutError,
 )
+from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
 from reef.routing.managed.policy import PolicyState
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError, RoutingControlTimeoutError
 from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
