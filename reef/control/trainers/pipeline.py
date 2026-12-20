@@ -1231,6 +1231,25 @@ class TrainingPipeline:
                     f"the recipe of scenario {self.scenario!r} planned no job, although its samples wait"
                 )
             taken = start.plan.taken_sample_ids
+            live_by_id = {entry.sample_id: entry for entry in self.store.listed(taken)} if taken else {}
+            missing_live = [sample_id for sample_id in taken if sample_id not in live_by_id]
+            ineligible_live = [
+                sample_id
+                for sample_id in taken
+                if sample_id in live_by_id and (live_by_id[sample_id].split != "train" or live_by_id[sample_id].stale)
+            ]
+            if missing_live or ineligible_live:
+                for sample_id in (*missing_live, *ineligible_live):
+                    self.held.pop(sample_id, None)
+                if missing_live:
+                    raise RuntimeError(
+                        f"scenario {self.scenario!r} is missing samples planned for job {data_id}: "
+                        f"{sorted(missing_live)}"
+                    )
+                raise RuntimeError(
+                    f"scenario {self.scenario!r} samples planned for job {data_id} are no longer trainable: "
+                    f"{sorted(ineligible_live)}"
+                )
             unread = [sample_id for sample_id in dict.fromkeys(taken) if sample_id not in planned]
             if unread:
                 for stored in self.store.read(unread):

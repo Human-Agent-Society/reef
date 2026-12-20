@@ -355,3 +355,37 @@ def test_build_job_data_rejects_freshly_read_non_train_sample_without_reserving(
     assert pipeline.pending is None
     assert pipeline.reserved_sample_ids == ()
     assert pipeline.queries.planned_samples is None
+
+
+@pytest.mark.unit
+def test_build_job_data_rejects_deleted_cached_sample_without_reserving() -> None:
+    listing = ListedSample(1, "t1", "task", "d1", "train", {}, None, None, None, False)
+    store = RecordingStore([listing], {"t1": FakeStored(1, "t1", "train", {"version": 1}, component=None, group=None)})
+
+    def plan_then_delete(event: Any, queries: PipelineQueries) -> tuple[StartJob]:
+        assert queries.samples(("t1",)) == ({"version": 1},)
+        # Simulate deletion after the recipe cached the planned content snapshot.
+        store.replace_contents({})
+        store.replace_listings([])
+        plan = SimpleNamespace(
+            taken_sample_ids=("t1",),
+            job_data=lambda samples, groups, data_id: (_ for _ in ()).throw(
+                AssertionError("must not build deleted sample")
+            ),
+        )
+        return (StartJob(plan),)  # type: ignore[arg-type]
+
+    pipeline = make_pipeline(store, auto_ids=["t1"])
+    pipeline.recipe = SimpleNamespace(
+        trains_upload=lambda sample_id, sample: True,
+        automatic_job_samples=lambda queries: ["t1"],
+        status=dict,
+        handle=plan_then_delete,
+    )
+
+    with pytest.raises(RuntimeError, match="missing samples"):
+        pipeline.build_job_data(1)
+    assert pipeline.held == {}
+    assert pipeline.pending is None
+    assert pipeline.reserved_sample_ids == ()
+    assert pipeline.queries.planned_samples is None
