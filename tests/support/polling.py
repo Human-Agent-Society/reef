@@ -64,18 +64,28 @@ async def async_became_true(
     """Whether ``condition`` returned true within ``timeout_seconds``.
 
     The call checks ``condition`` at once and then every ``interval_seconds`` using ``asyncio.sleep``. It awaits
-    awaitable results. It returns at the first true result, or False when the deadline passes.
+    awaitable results. A timeout covers the full loop, including callback awaits and sleeps. It returns at the
+    first true result, or False when the deadline passes.
     """
-    deadline = time.monotonic() + timeout_seconds
-    while True:
-        result = condition()
-        if inspect.isawaitable(result):
-            result = await result
-        if result:
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        await asyncio.sleep(interval_seconds)
+    # Track callback TimeoutError objects so only the polling deadline maps to False.
+    callback_timeout: BaseException | None = None
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            while True:
+                try:
+                    result = condition()
+                    if inspect.isawaitable(result):
+                        result = await result
+                except TimeoutError as exc:
+                    callback_timeout = exc
+                    raise
+                if result:
+                    return True
+                await asyncio.sleep(interval_seconds)
+    except TimeoutError as exc:
+        if exc is callback_timeout:
+            raise
+        return False
 
 
 async def async_wait_until(
@@ -99,13 +109,27 @@ async def async_wait_for_value[
     interval_seconds: float = 0.01,
     message: str = "the value did not appear",
 ) -> T:
-    """Return the first non-None value awaited from ``read``; raise ``AssertionError`` after ``timeout_seconds``."""
-    deadline = time.monotonic() + timeout_seconds
-    while (value := await read()) is None:
-        if time.monotonic() >= deadline:
-            raise AssertionError(f"{message} within {timeout_seconds} s")
-        await asyncio.sleep(interval_seconds)
-    return value
+    """Return the first non-None value awaited from ``read``; raise ``AssertionError`` after ``timeout_seconds``.
+
+    A timeout covers the full loop, including callback awaits and sleeps.
+    """
+    # Track callback TimeoutError objects so only the polling deadline maps to AssertionError.
+    callback_timeout: BaseException | None = None
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            while True:
+                try:
+                    value = await read()
+                except TimeoutError as exc:
+                    callback_timeout = exc
+                    raise
+                if value is not None:
+                    return value
+                await asyncio.sleep(interval_seconds)
+    except TimeoutError as exc:
+        if exc is callback_timeout:
+            raise
+        raise AssertionError(f"{message} within {timeout_seconds} s") from None
 
 
 def written_pid(path: Path, *, timeout_seconds: float = 10.0) -> int:
