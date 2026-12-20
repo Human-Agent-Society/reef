@@ -9,7 +9,8 @@ import pytest
 from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.control.operations.evaluation_results import ACTIVATION_ATTEMPTS, EvaluationResults
+from reef.control.operations.evaluation_activations import ACTIVATION_ATTEMPTS
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe import Recipe
 from reef.core.errors import CommitPendingError, ReefError
 from reef.core.evaluation import (
@@ -120,19 +121,19 @@ def test_exhausted_activation_attempts_stay_pending_until_reconciled(
             raise CommitPendingError("a training result waits for its commit")
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
-    results.activate("s", req)
-    while results.due_activations:
-        key, waiting = next(iter(results.due_activations.items()))
-        results.due_activations.pop(key)
-        results.activate(key[0], waiting[0], tries=waiting[1], order=waiting[3])
+    results.activations.activate("s", req)
+    while results.activations.due_activations:
+        key, waiting = next(iter(results.activations.due_activations.items()))
+        results.activations.due_activations.pop(key)
+        results.activations.activate(key[0], waiting[0], tries=waiting[1], order=waiting[3])
 
     assert len(calls) == ACTIVATION_ATTEMPTS
-    assert results.pending_activation_evaluations == {}
+    assert results.activations.pending_activation_evaluations == {}
     with dispatcher.locked_scenario("s") as current:
         assert [row.evaluation_id for row in current.store.evaluations.pending_activations()] == ["e1"]
 
     blocked = False
-    results.reconcile_pending_activations()
+    results.activations.reconcile_pending_activations()
     assert len(calls) == ACTIVATION_ATTEMPTS + 1
     with dispatcher.locked_scenario("s") as current:
         assert current.store.evaluations.pending_activations() == ()
@@ -153,7 +154,7 @@ def test_permanent_failure_clears_pending_activation(tmp_path: Path, monkeypatch
         raise ReefError("artifact is invalid")
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
-    results.activate("s", req)
+    results.activations.activate("s", req)
     with dispatcher.locked_scenario("s") as current:
         assert current.store.evaluations.pending_activations() == ()
 
@@ -182,8 +183,8 @@ def test_superseding_activation_clears_older_pending_activation(
             raise CommitPendingError("waiting")
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
-    results.activate("s", older)
-    results.activate("s", later)
+    results.activations.activate("s", older)
+    results.activations.activate("s", later)
     assert calls == ["a1", "a2"]
     with dispatcher.locked_scenario("s") as current:
         assert current.store.evaluations.pending_activations() == ()
@@ -243,9 +244,9 @@ def test_activation_rule_error_still_finishes_and_later_activation_clears_older_
         assert results.end(current, "e-new", newer, result=_result(0.9), error=None) is True
 
     # Simulate retry exhaustion dropping e-old from memory while keeping its durable marker.
-    results.pending_activation_evaluations.pop(("s", older.component, older.artifact_id), None)
+    results.activations.pending_activation_evaluations.pop(("s", older.component, older.artifact_id), None)
     monkeypatch.setattr(dispatcher.serving, "activate", lambda s, a, c: None)
-    results.activate("s", newer)
+    results.activations.activate("s", newer)
     with dispatcher.locked_scenario("s") as current:
         assert current.store.evaluations.pending_activations() == ()
 
@@ -268,10 +269,10 @@ def test_reopened_evaluation_drops_queued_activation_retry(tmp_path: Path, monke
         raise CommitPendingError("waiting")
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
-    results.activate("s", req)
+    results.activations.activate("s", req)
     activation_key = ("s", req.component, req.artifact_id)
-    assert activation_key in results.due_activations
-    retry = results.due_activations.pop(activation_key)
+    assert activation_key in results.activations.due_activations
+    retry = results.activations.due_activations.pop(activation_key)
 
     # Reopen the evaluation and finish it again with a non-activating score.
     with dispatcher.locked_scenario("s") as current:
@@ -280,9 +281,9 @@ def test_reopened_evaluation_drops_queued_activation_retry(tmp_path: Path, monke
         assert current.store.evaluations.pending_activations() == ()
 
     monkeypatch.setattr(dispatcher.serving, "activate", lambda s, a, c: calls.append(f"activated:{a}"))
-    results.activate_due(activation_key, retry)
+    results.activations.activate_due(activation_key, retry)
     assert calls == ["a1"]
-    assert activation_key not in results.pending_activation_evaluations
+    assert activation_key not in results.activations.pending_activation_evaluations
 
 
 def test_transient_marker_read_failure_requeues_activation_retry(
@@ -304,9 +305,9 @@ def test_transient_marker_read_failure_requeues_activation_retry(
         raise CommitPendingError("waiting")
 
     monkeypatch.setattr(dispatcher.serving, "activate", defer)
-    results.activate("s", req)
+    results.activations.activate("s", req)
     activation_key = ("s", req.component, req.artifact_id)
-    retry = results.due_activations.pop(activation_key)
+    retry = results.activations.due_activations.pop(activation_key)
 
     with dispatcher.locked_scenario("s") as current:
         real_pending = current.store.evaluations.pending_activations
@@ -315,16 +316,16 @@ def test_transient_marker_read_failure_requeues_activation_retry(
             "pending_activations",
             lambda: (_ for _ in ()).throw(RuntimeError("store offline")),
         )
-        results.activate_due(activation_key, retry)
-        assert activation_key in results.due_activations
-        assert activation_key in results.pending_activation_evaluations
+        results.activations.activate_due(activation_key, retry)
+        assert activation_key in results.activations.due_activations
+        assert activation_key in results.activations.pending_activation_evaluations
 
         # Once marker reads recover, the requeued retry completes activation and clears both maps.
-        requeued = results.due_activations.pop(activation_key)
+        requeued = results.activations.due_activations.pop(activation_key)
         monkeypatch.setattr(current.store.evaluations, "pending_activations", real_pending)
         monkeypatch.setattr(dispatcher.serving, "activate", lambda s, a, c: calls.append(a))
-        results.activate_due(activation_key, requeued)
+        results.activations.activate_due(activation_key, requeued)
 
     assert calls == ["a1"]
-    assert activation_key not in results.due_activations
-    assert activation_key not in results.pending_activation_evaluations
+    assert activation_key not in results.activations.due_activations
+    assert activation_key not in results.activations.pending_activation_evaluations

@@ -35,6 +35,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations, RetrySelectionConflictError
 from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
 from reef.control.operations.data import DataAccess
+from reef.control.operations.evaluation_activations import ACTIVATION_ATTEMPTS
 from reef.control.operations.evaluation_progress import (
     CANCELLED_ERROR,
     FAILURES_ERROR,
@@ -44,7 +45,7 @@ from reef.control.operations.evaluation_progress import (
     rollout_work,
 )
 from reef.control.operations.evaluation_reads import CALLS_SETTLE_SECONDS, EvaluationReads
-from reef.control.operations.evaluation_results import ACTIVATION_ATTEMPTS, FAILURE_CHECK_ROLLOUTS, EvaluationResults
+from reef.control.operations.evaluation_results import FAILURE_CHECK_ROLLOUTS, EvaluationResults
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
 from reef.control.recipe import Recipe
@@ -1485,7 +1486,7 @@ def test_collection_average_controls_progress_and_activation(
     async def run() -> None:
         evaluations = ArtifactEvaluations(dispatcher)
         activated: list[str] = []
-        evaluations.results.activate = lambda scenario, request: activated.append(request.artifact_id)
+        evaluations.results.activations.activate = lambda scenario, request: activated.append(request.artifact_id)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add", "sort", "sum", "wait")
             for task, benchmark in (("add", "lite"), ("sort", "full"), ("sum", "full"), ("wait", "lite")):
@@ -3176,7 +3177,7 @@ def test_a_model_artifact_is_evaluated_with_a_harness_tree_from_an_artifact_item
             response = await client.post("/reef/scenarios/s/update", headers=AUTH, json=rule)
             assert response.status == 200, await response.text()
             activated: list[str] = []
-            evaluations.results.activate = lambda scenario, request: activated.append(request.artifact_id)
+            evaluations.results.activations.activate = lambda scenario, request: activated.append(request.artifact_id)
             item_id = tree_item(dispatcher, harness_tree(tmp_path / "tree"))
             harness = {
                 "item": item_id,
@@ -3981,7 +3982,7 @@ def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_i
 ) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     queue = dispatcher.queue
-    monkeypatch.setattr("reef.control.operations.evaluation_results.ACTIVATION_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 0.05)
 
     async def run() -> None:
         evaluations = ArtifactEvaluations(dispatcher)
@@ -4020,7 +4021,7 @@ def test_an_activation_that_waits_for_a_commit_does_not_hold_up_the_end_of_anoth
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     queue = dispatcher.queue
     # The next try is far away: a reader of the results that waited for it would end no evaluation meanwhile.
-    monkeypatch.setattr("reef.control.operations.evaluation_results.ACTIVATION_RETRY_SECONDS", 60.0)
+    monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 60.0)
 
     async def run() -> None:
         evaluations = ArtifactEvaluations(dispatcher)
@@ -4070,13 +4071,13 @@ def test_a_waiting_activation_does_not_replace_a_later_activation_of_its_compone
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
     older = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
     later = ArtifactEvaluationRequest("a2", "weights", harness={"name": "terminus-2"})
-    results.activate("s", older)
-    assert list(results.due_activations) == [("s", "weights", "a1")]
-    results.activate("s", later)
+    results.activations.activate("s", older)
+    assert list(results.activations.due_activations) == [("s", "weights", "a1")]
+    results.activations.activate("s", later)
     # The later activation supersedes the waiting one: its entry is gone, and a retry of the older
     # request (as the reader would make from a copy taken before) activates nothing.
-    assert results.due_activations == {}
-    results.activate("s", older, tries=1, order=1)
+    assert results.activations.due_activations == {}
+    results.activations.activate("s", older, tries=1, order=1)
     assert calls == ["a1", "a2"]
 
 
@@ -4090,9 +4091,9 @@ def test_waiting_activations_of_two_components_of_one_artifact_do_not_replace_ea
         raise CommitPendingError("a training result waits for its commit")
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
-    results.activate("s", ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"}))
-    results.activate("s", ArtifactEvaluationRequest("a1", "harness", model="served"))
-    assert set(results.due_activations) == {("s", "weights", "a1"), ("s", "harness", "a1")}
+    results.activations.activate("s", ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"}))
+    results.activations.activate("s", ArtifactEvaluationRequest("a1", "harness", model="served"))
+    assert set(results.activations.due_activations) == {("s", "weights", "a1"), ("s", "harness", "a1")}
 
 
 def test_a_waiting_activation_is_tried_at_most_the_attempt_limit(
@@ -4108,11 +4109,11 @@ def test_a_waiting_activation_is_tried_at_most_the_attempt_limit(
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
     request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
-    results.activate("s", request)
-    while results.due_activations:
-        (key, waiting) = next(iter(results.due_activations.items()))
-        results.due_activations.pop(key)
-        results.activate(key[0], waiting[0], tries=waiting[1], order=waiting[3])
+    results.activations.activate("s", request)
+    while results.activations.due_activations:
+        (key, waiting) = next(iter(results.activations.due_activations.items()))
+        results.activations.due_activations.pop(key)
+        results.activations.activate(key[0], waiting[0], tries=waiting[1], order=waiting[3])
     assert len(calls) == ACTIVATION_ATTEMPTS
 
 
@@ -4129,19 +4130,19 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
         raise InternalError("the serving store failed")
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
-    monkeypatch.setattr("reef.control.operations.evaluation_results.ACTIVATION_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 0.01)
     request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
     with results.due_settles_lock:
-        results.due_activations[("s", "weights", "a1")] = (request, 1, 0.0, 1, None)
+        results.activations.due_activations[("s", "weights", "a1")] = (request, 1, 0.0, 1, None)
     results.open()
     try:
         for _ in range(200):
-            if called and not results.due_activations:
+            if called and not results.activations.due_activations:
                 break
             time.sleep(0.01)
         # The reader took the waiting activation, logged its failure, and goes on reading.
         assert called == [("s", "a1", "weights")]
-        assert results.due_activations == {}
+        assert results.activations.due_activations == {}
         assert results.thread is not None and results.thread.is_alive()
     finally:
         results.close()

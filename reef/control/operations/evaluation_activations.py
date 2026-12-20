@@ -1,0 +1,471 @@
+"""Artifact activation tracking, retry scheduling, and pending-activation recovery for evaluations."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+
+from reef.control.dispatcher import Dispatcher
+from reef.core.errors import CommitPendingError, InternalError, ReefError, ScenarioNotFoundError
+from reef.core.evaluation import ArtifactEvaluationRequest, harness_item
+
+logger = logging.getLogger(__name__)
+
+#: How often Reef tries to activate an artifact that passed its evaluation while training results wait to commit,
+#: and the seconds it waits after the first attempt, growing with each.
+ACTIVATION_ATTEMPTS = 5
+ACTIVATION_RETRY_SECONDS = 1.0
+
+
+class EvaluationActivations:
+    """Tracks pending and retried artifact activations for one ``EvaluationResults`` instance.
+
+    Values:
+    - ``dispatcher``: ``Dispatcher`` used to activate artifacts, list scenarios, and open scenario locks.
+    - ``due_settles_lock``: ``threading.Lock`` shared with ``EvaluationResults``; guards all five mutable fields below.
+    - ``due_activations``: dict (may be empty) mapping ``(scenario, component, artifact_id)`` to
+      ``(request, tries, due_at, order, commit_number)`` where ``request.component == component``,
+      ``request.artifact_id == artifact_id``, ``tries`` is an ``int`` with ``1 <= tries < ACTIVATION_ATTEMPTS``
+      (attempts already made), ``due_at`` is a ``float`` Unix timestamp (seconds) for the next retry, ``order`` is an
+      ``int`` with ``1 <= order <= activation_count`` when assigned by ``activate`` (or a caller-supplied positive
+      ``int``), and ``commit_number`` is an ``int`` creation commit number or ``None`` when unavailable.
+    - ``pending_activation_evaluations``: dict (may be empty) mapping ``(scenario, component, artifact_id)`` to a
+      non-empty list of unique ``(evaluation_id, finished_at)`` pairs (``str``, ``float | None``) in insertion order
+      with durable pending-activation markers. Keys with no remaining pairs are removed.
+    - ``activation_count``: non-negative ``int`` (``>= 0``), monotonically non-decreasing; incremented by ``1`` each
+      time ``activate`` assigns an order (when called with ``order=0``).
+    - ``activated_orders``: dict (may be empty) mapping ``(scenario, component)`` to the highest ``order``
+      (``int >= 0``) of a completed activation for that scenario and component. Used as the fallback supersession
+      check when ``commit_number`` is ``None``. Bounded above by ``activation_count`` when all orders are assigned
+      by ``activate``.
+    - ``activation_commit_numbers``: dict (may be empty) mapping ``(scenario, component, artifact_id)`` to the
+      artifact's creation commit number (``int``) for the next ``activate`` call with that key. Passing ``None`` to
+      ``remember_activation_commit`` removes the key instead of storing ``None``.
+
+    Purpose:
+    ``EvaluationResults`` records activation commit numbers, durable pending markers, and activation requests;
+    ``EvaluationResults.read_results`` pops due retries and runs ``activate_due``; startup recovery calls
+    ``reconcile_pending_activations``. On construction, all dicts are empty and ``activation_count`` is ``0``.
+
+    Locking:
+    ``pop_due`` requires the caller to hold ``due_settles_lock``. All other public methods acquire
+    ``due_settles_lock`` internally around reads and updates of the five guarded fields and release it before
+    calling ``dispatcher`` or ``clear_pending_activation``. ``activate_due`` requires
+    ``activation_key == (activation_key[0], retry[0].component, retry[0].artifact_id)`` and a ``retry`` tuple that
+    satisfies the ``due_activations`` value domain.
+    """
+
+    def __init__(self, dispatcher: Dispatcher, lock: threading.Lock) -> None:
+        self.dispatcher = dispatcher
+        self.due_settles_lock = lock
+        #: The activations that found a training result waiting for its commit (``activate``): the request, the
+        #: tries made, the time of the next try, the request order, and the artifact's commit number (or ``None``).
+        #: By scenario, component and evaluated artifact ID; ``EvaluationResults.read_results`` runs them.
+        self.due_activations: dict[
+            tuple[str, str, str], tuple[ArtifactEvaluationRequest, int, float, int, int | None]
+        ] = {}
+        #: Evaluation IDs and finish times with durable pending-activation markers, keyed like ``due_activations``
+        #: so ``activate`` keeps its existing signature. ``due_settles_lock`` guards this dict.
+        self.pending_activation_evaluations: dict[tuple[str, str, str], list[tuple[str, float | None]]] = {}
+        #: The count of activation requests made, and the order of the last activation of each scenario and component
+        #: (used as the fallback check when an activation has no commit number).
+        #: ``due_settles_lock`` guards these values.
+        self.activation_count = 0
+        self.activated_orders: dict[tuple[str, str], int] = {}
+        #: Commit numbers for activations keyed like ``pending_activation_evaluations`` so ``activate`` keeps its
+        #: existing signature. ``due_settles_lock`` guards this dict.
+        self.activation_commit_numbers: dict[tuple[str, str, str], int] = {}
+
+    def pop_due(
+        self, now: float
+    ) -> dict[tuple[str, str, str], tuple[ArtifactEvaluationRequest, int, float, int, int | None]]:
+        """Remove and return every entry ``(key, retry)`` in ``due_activations`` with ``retry[2] <= now``.
+
+        Precondition: the caller holds ``due_settles_lock``. Entries with ``retry[2] > now`` remain unchanged.
+        """
+        activations = {
+            activation_key: retry for activation_key, retry in self.due_activations.items() if retry[2] <= now
+        }
+        for activation_key in activations:
+            self.due_activations.pop(activation_key)
+        return activations
+
+    def remember_activation_commit(
+        self,
+        scenario: str,
+        request: ArtifactEvaluationRequest,
+        commit_number: int | None,
+    ) -> None:
+        """Record the artifact's creation commit number for ``activate`` without changing its signature."""
+        activation_key = (scenario, request.component, request.artifact_id)
+        with self.due_settles_lock:
+            if commit_number is None:
+                self.activation_commit_numbers.pop(activation_key, None)
+            else:
+                self.activation_commit_numbers[activation_key] = commit_number
+
+    def current_active_commit(self, scenario: str, component: str | None) -> int | None:
+        """Return the active artifact's creation commit number for ``component``, or ``None`` if unavailable."""
+        try:
+            with self.dispatcher.locked_scenario(scenario) as current:
+                return current.active_commit_number(component)
+        except (ReefError, ScenarioNotFoundError, ValueError) as exc:
+            logger.warning("could not read active commit for %s/%s: %s", scenario, component, exc)
+            return None
+
+    def remember_pending_activation(
+        self,
+        scenario: str,
+        request: ArtifactEvaluationRequest,
+        evaluation_id: str,
+        finished_at: float | None,
+    ) -> None:
+        """Track a durable pending-activation marker so ``activate`` can clear it without extra arguments."""
+        activation_key = (scenario, request.component, request.artifact_id)
+        entry = (evaluation_id, finished_at)
+        with self.due_settles_lock:
+            entries = self.pending_activation_evaluations.setdefault(activation_key, [])
+            if entry not in entries:
+                entries.append(entry)
+
+    def clear_pending_activation(
+        self, scenario: str, evaluation_id: str | None, finished_at: float | None = None
+    ) -> None:
+        """Clear a durable pending activation marker outside ``due_settles_lock``."""
+        if evaluation_id is None:
+            return
+        try:
+            with self.dispatcher.locked_scenario(scenario) as current:
+                current.store.evaluations.clear_activation_pending(evaluation_id, finished_at)
+        except InternalError:
+            raise
+        except (ReefError, ScenarioNotFoundError, ValueError) as exc:
+            logger.warning(
+                "could not clear pending activation of evaluation %s in %s: %s", evaluation_id, scenario, exc
+            )
+
+    def activate_due(
+        self,
+        activation_key: tuple[str, str, str],
+        retry: tuple[ArtifactEvaluationRequest, int, float, int, int | None],
+    ) -> None:
+        """Run a queued activation retry after checking that its durable evaluation marker is still pending."""
+        scenario = activation_key[0]
+        component_key = (scenario, retry[0].component)
+        commit_number = retry[4]
+        with self.due_settles_lock:
+            tracked = list(self.pending_activation_evaluations.get(activation_key, ()))
+        if not tracked:
+            with self.due_settles_lock:
+                # A retry detached from its durable marker must not override a later activation or operator restore.
+                if retry[3] < self.activated_orders.get(component_key, 0):
+                    return
+            if commit_number is not None:
+                self.remember_activation_commit(scenario, retry[0], commit_number)
+            self.activate(scenario, retry[0], tries=retry[1], order=retry[3])
+            return
+        if commit_number is not None:
+            self.remember_activation_commit(scenario, retry[0], commit_number)
+        validated = False
+        try:
+            with self.dispatcher.locked_scenario(scenario) as current:
+                pending = {
+                    (stored.evaluation_id, stored.finished_at)
+                    for stored in current.store.evaluations.pending_activations()
+                }
+                still_tracked = [entry for entry in tracked if entry in pending]
+                with self.due_settles_lock:
+                    current_entries = self.pending_activation_evaluations.get(activation_key, [])
+                    kept = [entry for entry in current_entries if entry in pending]
+                    if kept:
+                        self.pending_activation_evaluations[activation_key] = kept
+                    else:
+                        self.pending_activation_evaluations.pop(activation_key, None)
+                if not still_tracked:
+                    return
+                validated = True
+                self.activate(scenario, retry[0], tries=retry[1], order=retry[3])
+        except ScenarioNotFoundError:
+            with self.due_settles_lock:
+                self.pending_activation_evaluations.pop(activation_key, None)
+        except InternalError:
+            raise
+        except Exception:
+            if not validated:
+                # Requeue on a temporary marker-read failure so activation resumes without a Control restart.
+                logger.exception("could not validate pending activation %s of %s", retry[0].artifact_id, scenario)
+                component_key = (scenario, retry[0].component)
+                with self.due_settles_lock:
+                    # A known-commit retry may legitimately have an older completion order than an older commit that
+                    # activated later; requeue it so the next attempt checks the live active commit.
+                    not_superseded = commit_number is not None or retry[3] >= self.activated_orders.get(
+                        component_key, 0
+                    )
+                    if activation_key not in self.due_activations and not_superseded:
+                        self.due_activations[activation_key] = (
+                            retry[0],
+                            retry[1],
+                            time.time() + ACTIVATION_RETRY_SECONDS,
+                            retry[3],
+                            commit_number,
+                        )
+                return
+            raise
+
+    def activate(
+        self,
+        scenario: str,
+        request: ArtifactEvaluationRequest,
+        *,
+        tries: int = 0,
+        order: int = 0,
+    ) -> None:
+        """Activate the evaluated artifact. While a training result waits for its commit, the activation is refused:
+        ``read_results`` then tries again after ``ACTIVATION_RETRY_SECONDS`` times the tries made, up to
+        ``ACTIVATION_ATTEMPTS`` tries in all. The caller does not wait for those tries, so the thread that ends
+        evaluations goes on with the other evaluations meanwhile. ``tries`` is the number of tries made before,
+        and ``order`` the completion order fallback when no commit number was recorded via
+        ``remember_activation_commit``. A request superseded by a newer commit (or a later fallback request) of
+        the same component does not activate.
+
+        Durable pending-activation markers tracked in ``pending_activation_evaluations`` are cleared on success,
+        supersession, or permanent failure. They stay stored when ``ACTIVATION_ATTEMPTS`` is exhausted so
+        reconciliation retries them."""
+        component_key = (scenario, request.component)
+        activation_key = (scenario, request.component, request.artifact_id)
+        superseded_entries: list[tuple[str, float | None]] = []
+        superseded_now = False
+        with self.due_settles_lock:
+            commit_number = self.activation_commit_numbers.get(activation_key)
+            if not order:
+                self.activation_count += 1
+                order = self.activation_count
+            if commit_number is None and order < self.activated_orders.get(component_key, 0):
+                self.due_activations.pop(activation_key, None)
+                superseded_entries = self.pending_activation_evaluations.pop(activation_key, [])
+                superseded_now = True
+        if superseded_now:
+            for ev_id, fin_at in superseded_entries:
+                self.clear_pending_activation(scenario, ev_id, fin_at)
+            return
+        cleared_entries: list[tuple[str, float | None]] = []
+        cleaned_under_lock = False
+        try:
+            if commit_number is None:
+                self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
+            else:
+                # Hold the scenario lock across check, activate, and supersession cleanup so a concurrent restore
+                # cannot let delayed cleanup drop a newly eligible intermediate commit.
+                with self.dispatcher.locked_scenario(scenario) as current:
+                    active_commit = current.active_commit_number(request.component)
+                    if active_commit is not None and commit_number < active_commit:
+                        with self.due_settles_lock:
+                            self.due_activations.pop(activation_key, None)
+                            self.activation_commit_numbers.pop(activation_key, None)
+                            superseded_entries = self.pending_activation_evaluations.pop(activation_key, [])
+                        superseded_now = True
+                    else:
+                        self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
+                        with self.due_settles_lock:
+                            self.activated_orders[component_key] = max(
+                                order, self.activated_orders.get(component_key, 0)
+                            )
+                            superseded = [
+                                key
+                                for key, waiting in self.due_activations.items()
+                                if key[0] == scenario
+                                and key[1] == request.component
+                                and (
+                                    (waiting[4] is not None and waiting[4] <= commit_number)
+                                    or (waiting[4] is None and waiting[3] <= order)
+                                )
+                            ]
+                            for key in superseded:
+                                self.due_activations.pop(key)
+                                self.activation_commit_numbers.pop(key, None)
+                                cleared_entries.extend(self.pending_activation_evaluations.pop(key, []))
+                            self.activation_commit_numbers.pop(activation_key, None)
+                            cleared_entries.extend(self.pending_activation_evaluations.pop(activation_key, []))
+                        cleaned_under_lock = True
+                        max_finished_at = max(
+                            (fin_at for _, fin_at in cleared_entries if fin_at is not None), default=None
+                        )
+                        if max_finished_at is not None:
+                            self.clear_older_pending_activations(
+                                scenario, request.component, max_finished_at, commit_number=commit_number
+                            )
+        except CommitPendingError:
+            tries += 1
+            if tries < ACTIVATION_ATTEMPTS:
+                due_at = time.time() + ACTIVATION_RETRY_SECONDS * tries
+                active_commit = (
+                    self.current_active_commit(scenario, request.component) if commit_number is not None else None
+                )
+                with self.due_settles_lock:
+                    not_superseded = (
+                        (active_commit is None or commit_number >= active_commit)
+                        if commit_number is not None
+                        else order >= self.activated_orders.get(component_key, 0)
+                    )
+                    if not_superseded:
+                        self.due_activations[activation_key] = (
+                            request,
+                            tries,
+                            due_at,
+                            order,
+                            commit_number,
+                        )
+            else:
+                with self.due_settles_lock:
+                    self.pending_activation_evaluations.pop(activation_key, None)
+                    self.activation_commit_numbers.pop(activation_key, None)
+                logger.warning(
+                    "artifact %s of %s passed its evaluation but stayed inactive: training kept committing",
+                    request.artifact_id,
+                    scenario,
+                )
+        except InternalError:
+            raise
+        except (ReefError, ValueError) as exc:
+            logger.warning("could not activate artifact %s of %s: %s", request.artifact_id, scenario, exc)
+            with self.due_settles_lock:
+                failed_entries = self.pending_activation_evaluations.pop(activation_key, [])
+                self.activation_commit_numbers.pop(activation_key, None)
+            for ev_id, fin_at in failed_entries:
+                self.clear_pending_activation(scenario, ev_id, fin_at)
+        else:
+            if superseded_now:
+                for ev_id, fin_at in superseded_entries:
+                    self.clear_pending_activation(scenario, ev_id, fin_at)
+                return
+            if not cleaned_under_lock:
+                with self.due_settles_lock:
+                    # Always advance the fallback order so an older unknown-commit retry cannot replace this activation.
+                    self.activated_orders[component_key] = max(order, self.activated_orders.get(component_key, 0))
+                    # This activation is the later one for every waiting request of the component that it
+                    # supersedes, and it ends the waiting of its own artifact.
+                    superseded = [
+                        key
+                        for key, waiting in self.due_activations.items()
+                        if key[0] == scenario and key[1] == request.component and waiting[3] <= order
+                    ]
+                    for key in superseded:
+                        self.due_activations.pop(key)
+                        self.activation_commit_numbers.pop(key, None)
+                        cleared_entries.extend(self.pending_activation_evaluations.pop(key, []))
+                    self.activation_commit_numbers.pop(activation_key, None)
+                    cleared_entries.extend(self.pending_activation_evaluations.pop(activation_key, []))
+                max_finished_at = max((fin_at for _, fin_at in cleared_entries if fin_at is not None), default=None)
+                if max_finished_at is not None:
+                    # Clear older markers before the winning marker (ascending finished_at) so a partial failure
+                    # never leaves an older superseded artifact pending without the newer winner.
+                    self.clear_older_pending_activations(
+                        scenario, request.component, max_finished_at, commit_number=commit_number
+                    )
+            else:
+                max_finished_at = max((fin_at for _, fin_at in cleared_entries if fin_at is not None), default=None)
+            for ev_id, fin_at in dict.fromkeys(cleared_entries):
+                if fin_at is None or max_finished_at is None or fin_at > max_finished_at:
+                    self.clear_pending_activation(scenario, ev_id, fin_at)
+
+    def clear_older_pending_activations(
+        self,
+        scenario: str,
+        component: str,
+        finished_at: float,
+        *,
+        commit_number: int | None = None,
+    ) -> None:
+        """Clear durable pending activations of ``component`` superseded by an activation."""
+        try:
+            with self.dispatcher.locked_scenario(scenario) as current:
+                if commit_number is not None:
+                    active_commit = current.active_commit_number(component)
+                    if active_commit is not None and active_commit != commit_number:
+                        return
+                evaluations = current.store.evaluations
+                for stored in evaluations.pending_activations():
+                    if stored.request.component != component or stored.finished_at is None:
+                        continue
+                    stored_commit = (
+                        current.artifact_commit_number(stored.request.artifact_id, component)
+                        if commit_number is not None
+                        else None
+                    )
+                    if commit_number is not None and stored_commit is not None:
+                        superseded = stored_commit < commit_number or (
+                            stored_commit == commit_number and stored.finished_at <= finished_at
+                        )
+                    else:
+                        superseded = stored.finished_at <= finished_at
+                    if superseded:
+                        evaluations.clear_activation_pending(stored.evaluation_id, stored.finished_at)
+        except InternalError:
+            raise
+        except (ReefError, ScenarioNotFoundError, ValueError) as exc:
+            logger.warning("could not clear superseded pending activations of %s/%s: %s", scenario, component, exc)
+
+    def reconcile_pending_activations(self) -> None:
+        """Retry durable pending artifact activations across scenarios, newest commit first.
+
+        Re-checks each pending marker and its ``finished_at`` under the scenario lock before invoking activation so
+        a retried evaluation cannot be activated from a stale snapshot.
+        """
+        for row in self.dispatcher.list_scenarios():
+            scenario = row["scenario"]
+            to_activate: list[tuple[int | None, float | None, str, ArtifactEvaluationRequest]] = []
+            try:
+                with self.dispatcher.locked_scenario(scenario) as current:
+                    evaluations = current.store.evaluations
+                    for stored in evaluations.pending_activations():
+                        if current.isolated_artifact(stored.request.artifact_id) or (
+                            harness_item(stored.request.harness) is not None
+                        ):
+                            evaluations.clear_activation_pending(stored.evaluation_id, stored.finished_at)
+                            continue
+                        commit_number = current.artifact_commit_number(
+                            stored.request.artifact_id, stored.request.component
+                        )
+                        active_commit = current.active_commit_number(stored.request.component)
+                        if commit_number is not None and active_commit is not None and commit_number < active_commit:
+                            evaluations.clear_activation_pending(stored.evaluation_id, stored.finished_at)
+                            continue
+                        to_activate.append((commit_number, stored.finished_at, stored.evaluation_id, stored.request))
+            except Exception:
+                logger.exception("could not read pending activations of %s", scenario)
+                continue
+            by_component: dict[str, list[tuple[int | None, float | None, str, ArtifactEvaluationRequest]]] = {}
+            for entry in to_activate:
+                by_component.setdefault(entry[3].component, []).append(entry)
+            ordered: list[tuple[int | None, float | None, str, ArtifactEvaluationRequest]] = []
+            for entries in by_component.values():
+                if all(entry[0] is not None for entry in entries):
+                    entries.sort(key=lambda entry: (entry[0] or 0, entry[1] or 0.0), reverse=True)
+                else:
+                    # Mixed known and unknown commit numbers cannot be compared: preserve oldest-finished-first order.
+                    entries.sort(key=lambda entry: entry[1] or 0.0)
+                ordered.extend(entries)
+            for commit_number, finished_at, evaluation_id, request in ordered:
+                try:
+                    with self.dispatcher.locked_scenario(scenario) as current:
+                        still_pending = any(
+                            stored.evaluation_id == evaluation_id and stored.finished_at == finished_at
+                            for stored in current.store.evaluations.pending_activations()
+                        )
+                        if not still_pending:
+                            continue
+                        self.remember_pending_activation(scenario, request, evaluation_id, finished_at)
+                        self.remember_activation_commit(scenario, request, commit_number)
+                        self.activate(scenario, request)
+                except Exception:
+                    logger.exception(
+                        "could not reconcile pending activation of evaluation %s in %s", evaluation_id, scenario
+                    )
+
+
+__all__ = [
+    "ACTIVATION_ATTEMPTS",
+    "ACTIVATION_RETRY_SECONDS",
+    "EvaluationActivations",
+]
