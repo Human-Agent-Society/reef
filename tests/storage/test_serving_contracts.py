@@ -9,7 +9,7 @@ import pytest
 from reef.core import serving as runtime
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.messages import EmptyMessage, MessageError
-from reef.core.served_models import ScheduledStop, ServedArtifact, ServedBesideArtifact
+from reef.core.serving import ServedArtifact
 from reef.core.work import inference
 from reef.core.work.inference import (
     INFERENCE_OWNER_CONTRACT,
@@ -23,8 +23,10 @@ from reef.core.work.inference import (
     STOP_SERVING_KIND,
     STOP_SERVING_KIND_CONTRACT,
     WITHDRAWAL,
+    ScheduledStop,
     ServeArtifactRequest,
     ServeArtifactResult,
+    ServedBesideArtifact,
     ServePayload,
     ServeRequest,
     ServeResult,

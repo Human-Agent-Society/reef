@@ -11,7 +11,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from reef.core.records_types import AgentRecord
+from reef.protocol.records import AgentRecord
 from reef.samples.generated_tasks.generation import GenerationJob, GenerationOutcome, GenerationRunner
 from reef.samples.generated_tasks.generator import GeneratorState, TaskGenerator
 from reef.samples.generated_tasks.settings import DEFAULT_GENERATION_FAILURE_LIMIT, StoredGeneratorState

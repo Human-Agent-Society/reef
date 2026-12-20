@@ -12,9 +12,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif import exchange_messages
 from reef.core.trajectory.rendering import flatten_content
+from reef.protocol.records import AgentRecord
 
 
 @dataclass(frozen=True)

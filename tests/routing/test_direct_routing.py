@@ -41,7 +41,7 @@ from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.dispatcher import Dispatcher
 from reef.core.http.errors import translate_error
 from reef.core.http.web import MAX_REQUEST_BYTES
-from reef.core.records_types import ROLLOUT_HEADER
+from reef.core.http.wire import ROLLOUT_HEADER
 from reef.deploy.server.startup import build_app
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import LifecycleSettings

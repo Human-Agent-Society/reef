@@ -22,8 +22,8 @@ from typing import Any, Self
 
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif import trajectory_reward
+from reef.protocol.records import AgentRecord
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.context import PipelineContext
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings

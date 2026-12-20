@@ -28,7 +28,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.job_data import TrajectorySample
+from reef.protocol.training.job_data import TrajectorySample
 from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings
 from reef.train.slime_backend.objectives.distill.algorithm import distill_sample_row
 

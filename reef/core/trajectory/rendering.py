@@ -17,9 +17,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.job_data import JobData, Sample, TrajectorySample
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, TRUNCATED_FINISH_REASONS
+from reef.protocol.training.job_data import JobData, Sample, TrajectorySample
 
 
 def flatten_content(content: Any) -> str:

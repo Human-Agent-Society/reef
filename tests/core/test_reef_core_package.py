@@ -10,15 +10,15 @@ import pytest
 
 import reef
 from reef.control.recipe.errors import RecipeConfigError
-from reef.core import AgentRecord, RequestType
 from reef.core.errors import ConfigError, DeployConfigError, ReefError, RuntimeConfigError
 from reef.core.plugins import PluginConfigError
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import RecordConflictError, RecordStore
 
 
 @pytest.mark.unit
-def test_core_package_exports_protocol_and_record_types() -> None:
+def test_record_types_live_in_protocol_and_storage() -> None:
     assert tuple(RequestType) == (RequestType.INFERENCE, RequestType.REPORT)
     assert AgentRecord.__module__ == "reef.protocol.records"
     assert RecordStore.__module__ == "reef.storage.scenario.records"

@@ -9,7 +9,7 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.sample_processing import get_processing, list_processing, read_processing_log
 from reef.control.operations.samples import MAX_SAMPLES_PER_PAGE, list_samples, read_next_job
 from reef.core.http.web import add_public_route
-from reef.core.job_data import SAMPLE_KINDS, SampleKind
+from reef.protocol.training.job_data import SAMPLE_KINDS, SampleKind
 
 
 def register_sample_reads(app: web.Application, *, request_handling: RequestHandling) -> None:

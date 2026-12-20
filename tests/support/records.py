@@ -6,7 +6,7 @@ open the record items of one scenario in a data store.
 
 from __future__ import annotations
 
-from reef.core import AgentRecord, RequestType
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.record_items import ItemRecordStore

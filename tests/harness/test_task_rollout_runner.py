@@ -16,7 +16,7 @@ from tests.support.provider_streams import STREAMS, events, folded
 from tests.support.stand_in_reef import StandInReef
 
 from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutScore
-from reef.core.records_types import ROLLOUT_HEADER
+from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.tasks import HarborTask, TaskSplit, read_split_manifest, write_harbor_task, write_split_manifest
 from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages
 from reef.execution.sandbox.task_environment import (

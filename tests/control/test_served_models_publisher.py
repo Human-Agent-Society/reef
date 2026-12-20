@@ -13,8 +13,15 @@ from reef.control.workers.served_models import (
     wait_for_control_lease,
 )
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.served_models import CACHE_SECONDS, ScheduledStop, ServedArtifact, ServedBesideArtifact
-from reef.core.work.inference import AUTOMATIC_RETRIES, SERVING_KIND, SERVING_QUEUE
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import (
+    AUTOMATIC_RETRIES,
+    CACHE_SECONDS,
+    SERVING_KIND,
+    SERVING_QUEUE,
+    ScheduledStop,
+    ServedBesideArtifact,
+)
 from reef.storage.coordination.store import Coordination
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase

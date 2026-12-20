@@ -13,8 +13,8 @@ from typing import Any
 from reef.artifact.artifact import Artifact, ArtifactError, ArtifactNotFoundError, SnapshotRef
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.served_models import ServedBesideArtifact
 from reef.core.snapshot import RootSource
+from reef.core.work.inference import ServedBesideArtifact
 from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore
 

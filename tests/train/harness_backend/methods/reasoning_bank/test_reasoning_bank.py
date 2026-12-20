@@ -17,11 +17,11 @@ from tests.support.harness_jobs import MODEL, PI_SEED, job_services
 from tests.support.harness_methods import QueueChat
 from tests.support.trajectories import recorded_trajectory
 
-from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, TreePatch, validate_tree
+from reef.protocol.training.job_data import TrajectorySample
 from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.methods.reasoning_bank import ReasoningBank
 from reef.train.harness_backend.methods.reasoning_bank.algorithm import FOCUS

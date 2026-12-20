@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Self
 
-from reef.core.records_types import AgentRecord
 from reef.core.trajectory.index import RecordLink
+from reef.protocol.records import AgentRecord
 from reef.samples import Samples
 from reef.samples.base import NoSamples, NoStage, SampleStage
 from reef.samples.context import PipelineContext

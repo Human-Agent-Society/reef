@@ -30,12 +30,12 @@ from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 from reef.inference.http import InferenceProxyRuntime
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.train.component import TrainingBackendFacts

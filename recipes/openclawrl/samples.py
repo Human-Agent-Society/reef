@@ -52,10 +52,10 @@ from recipes.openclawrl.turns import (
 )
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
-from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import declared_parent
 from reef.core.trajectory.rendering import TeacherRequest, trajectory_tools
+from reef.protocol.records import AgentRecord
 from reef.samples import TrajectorySamples
 from reef.samples.context import PipelineContext
 from reef.samples.trajectories import TrajectorySet

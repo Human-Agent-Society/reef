@@ -3,7 +3,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from reef.core import AgentRecord, RequestType
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.observer import ObservedRecordStore
 from reef.storage.scenario.record_items import ItemRecordStore

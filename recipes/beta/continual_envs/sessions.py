@@ -22,8 +22,8 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.reports import report_score
 
 #: The file of a session in its record folder.

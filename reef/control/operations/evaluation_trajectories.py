@@ -17,10 +17,10 @@ from typing import Any, cast, overload
 from reef_client.serve import has_tools
 
 from reef.core.evaluation import Caller, EvaluationCall
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.atif import TrajectoryBuilder
 from reef.core.trajectory.index import RequestValues, TrajectoryIndex
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, EvaluationRollout, rollout_of
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.items import StoredItem

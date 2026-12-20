@@ -21,12 +21,12 @@ from typing import Any
 
 from tests.support.harness_jobs import harness_backend, head_of
 
-from reef.core.job_data import TrajectorySample
 from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness import NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.tree import HarnessTree, ValidationResult, validate_tree
+from reef.protocol.training.job_data import TrajectorySample
 from reef.train.harness_backend import AgentOutcome, HarnessAlgorithm, Services, Trace, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.calls import JobCalls

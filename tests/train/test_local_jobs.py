@@ -15,7 +15,7 @@ from tests.support.polling import wait_until
 from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
-from reef.core.job_data import JobData
+from reef.protocol.training.job_data import JobData
 from reef.storage.durable_files import write_json
 from reef.train import local_jobs
 from reef.train.component import JobFailedWithMetricsError, SavedCheckpoint, ScenarioRoot, TrainingJob

@@ -8,10 +8,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from reef.core.job_data import JobData
 from reef.core.training_request import SourceCounts
 from reef.core.work.jobs import JobPayload, JobRequestSummary, JobSource
 from reef.protocol.training import JobDataKind
+from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import JobDataRef
 
 

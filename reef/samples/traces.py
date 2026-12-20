@@ -16,10 +16,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Self
 
-from reef.core.job_data import TrajectorySample
 from reef.core.plugins import NoSettings
-from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif import make_trajectory, prompt_of, reply_of
+from reef.protocol.records import AgentRecord
+from reef.protocol.training.job_data import TrajectorySample
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.trajectories import TrajectorySamples, TrajectorySet

@@ -24,7 +24,7 @@ from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from reef_client.serve import CapturedTurn, CaptureStore, ServeConfig, build_handler
 
 from reef.core.errors import InternalError, inference_aborted
-from reef.core.records_types import ROLLOUT_HEADER
+from reef.core.http.wire import ROLLOUT_HEADER
 
 
 class CaptureError(InternalError):

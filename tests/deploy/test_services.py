@@ -60,7 +60,6 @@ from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
 from reef.control.workers.work_retention import EndedWorkSweeper
-from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
 from reef.core.work.training import JOBS_QUEUE
@@ -75,6 +74,7 @@ from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
+from reef.protocol.training.job_data import JobData
 from reef.samples.service import RECORD_SELECTION_KIND, SAMPLES_QUEUE, SamplesWorker, request_selection
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination

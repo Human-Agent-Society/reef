@@ -1,3 +1,6 @@
+"""The HTTP apps of control and of the harness service: ``create_app`` builds the app of a Reef deployment around a
+dispatcher, and ``create_harness_app`` the app of the harness service alone."""
+
 from __future__ import annotations
 
 import asyncio
@@ -50,7 +53,8 @@ from reef.routing.preview import PreviewSettings, RoutingPreviewClient
 from reef.storage.scenario.records import RecordRetention
 
 logger = logging.getLogger(__name__)
-_RECORD_RETENTION_INTERVAL_SECONDS = 60.0
+#: How often an app with record retention calls ``Dispatcher.prune_record_archives``.
+RECORD_RETENTION_SECONDS = 60.0
 #: How often the data service calls ``DataStore.maintain``.
 DATA_STORE_MAINTENANCE_SECONDS = 300.0
 REQUEST_HANDLING_KEY = web.AppKey("reef_request_handling", RequestHandling)
@@ -98,20 +102,6 @@ async def routed_routes_only(
     if (request.method, request.path) not in ROUTED_PUBLIC_ROUTES:
         raise web.HTTPNotFound(text=f"{request.method} {request.path} is not served by a routed deployment")
     return await handler(request)
-
-
-async def _maintain_records(dispatcher: Dispatcher, retention: RecordRetention, stopped: asyncio.Event) -> None:
-    while not stopped.is_set():
-        try:
-            purged = await asyncio.to_thread(dispatcher.prune_record_archives, retention)
-            if purged:
-                logger.warning("record capacity limit evicted %d bodies; training data may be incomplete", purged)
-        except Exception:
-            logger.exception("record retention failed; will retry on the next sweep")
-        try:
-            await asyncio.wait_for(stopped.wait(), timeout=_RECORD_RETENTION_INTERVAL_SECONDS)
-        except TimeoutError:
-            continue
 
 
 class RoutingPublication(RoutingPublisher):
@@ -240,6 +230,164 @@ def register_routed_chat(app: web.Application, *, request_handling: RequestHandl
     app.router.add_post("/v1/chat/completions", chat)
 
 
+def check_routing_settings(
+    dispatcher: Dispatcher,
+    accepted_tokens: frozenset[str],
+    routing: RoutingAdapter | None,
+    lifecycle: LifecycleSettings | None,
+    preview: PreviewSettings | None,
+) -> None:
+    """Check that the routing arguments of ``create_app`` agree. ``ValueError`` when they do not.
+
+    A routed app needs a service token, a dispatcher that trains nothing, and ``preview``; an app without routing
+    takes no ``preview``. A managed app (``lifecycle``) needs the routing snapshot and router runtime that
+    ``lifecycle`` names. An unmanaged routed app needs a verified router runtime hash."""
+    if routing is not None:
+        if not accepted_tokens:
+            raise ValueError("routing requires a service token")
+        if dispatcher.live.training_facts is not None or dispatcher.live.harness_facts is not None:
+            raise ValueError(
+                "routing requires a deployment that trains nothing: no training.backend and no harness section"
+            )
+        if preview is None:
+            raise ValueError("routing requires the Semantic Router preview settings")
+    elif preview is not None:
+        raise ValueError("Semantic Router preview settings require a routing manifest")
+    if lifecycle is not None and (
+        routing is None
+        or lifecycle.snapshot_version != routing.snapshot.version
+        or (lifecycle.router_config_hash or None) != routing.router_config_hash
+    ):
+        raise ValueError("managed lifecycle requires its exact routing snapshot and router runtime")
+    if lifecycle is None and routing is not None and routing.router_config_hash is None:
+        raise ValueError("an unmanaged routed app needs a verified router runtime hash")
+
+
+def serve_managed_lifecycle(
+    app: web.Application, request_handling: RequestHandling, lifecycle: LifecycleSettings, writes: PendingWrites
+) -> None:
+    """Make ``app`` a managed child: it admits requests only while its owner keeps admission open.
+
+    It adds the acceptance middleware and the admission routes, and stores the control application under
+    ``CONTROL_APPLICATION``. When ``REEF_ROUTING_OWNER_FD`` is set, it watches the owner through that file
+    descriptor. On shutdown, it waits up to ``lifecycle.finalization_timeout_seconds`` for ``writes`` to finish,
+    and logs an error when they do not."""
+    managed = RequestAcceptance(lifecycle, writes, publisher=RoutingPublication(request_handling))
+    # Inside authentication, outside error translation, so generated error
+    # responses for admitted requests also complete within their root lease.
+    app.middlewares.insert(len(app.middlewares) - 1, create_acceptance_middleware(managed))
+    register_admission(app, managed)
+    app[CONTROL_APPLICATION] = create_control_app(managed)
+    owner_fd = os.environ.get("REEF_ROUTING_OWNER_FD")
+    if owner_fd is not None:
+        configure_owner_watch(app, managed, int(owner_fd))
+
+    async def finalize_requests(app: web.Application) -> None:
+        managed.owner_lost()
+        if not await writes.wait(lifecycle.finalization_timeout_seconds):
+            logger.error("managed request finalization deadline exceeded with %d pending writes", len(writes.tasks))
+
+    app.on_shutdown.append(finalize_requests)
+
+
+def run_routing_selection(
+    app: web.Application, routing: RoutingAdapter, selector: RoutingPreviewClient, *, managed: bool
+) -> None:
+    """While ``app`` runs, keep ``selector`` started; close it after the requests drain.
+
+    An unmanaged app checks ``routing`` and ``selector`` at startup, and a failed check stops the startup. A managed
+    child (``managed``) checks both later, before each open, under the runtime that its owner publishes."""
+
+    async def run_selection(app: web.Application) -> AsyncIterator[None]:
+        await selector.start()
+        try:
+            if not managed:
+                await routing.check_ready()
+                await selector.check_ready(routing)
+            yield
+        finally:
+            await selector.close()
+
+    app.cleanup_ctx.append(run_selection)
+
+
+def open_while_app_runs(app: web.Application, runner: ArtifactEvaluations | RecipeCallRunner) -> None:
+    """Call ``runner.open()`` when ``app`` starts, and ``runner.close()`` in a worker thread when it stops."""
+
+    async def run(app: web.Application) -> AsyncIterator[None]:
+        runner.open()
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(runner.close)
+
+    app.cleanup_ctx.append(run)
+
+
+def maintain_records(app: web.Application, dispatcher: Dispatcher, retention: RecordRetention) -> None:
+    """While ``app`` runs, call ``Dispatcher.prune_record_archives`` with ``retention`` when it starts and every
+    ``RECORD_RETENTION_SECONDS`` after that. A failed call is logged, and the next call tries again. A call that
+    evicts record bodies logs a warning."""
+
+    async def maintain(app: web.Application) -> AsyncIterator[None]:
+        stopped = asyncio.Event()
+
+        async def run() -> None:
+            while not stopped.is_set():
+                try:
+                    purged = await asyncio.to_thread(dispatcher.prune_record_archives, retention)
+                    if purged:
+                        logger.warning(
+                            "record capacity limit evicted %d bodies; training data may be incomplete", purged
+                        )
+                except Exception:
+                    logger.exception("record retention failed; will retry on the next sweep")
+                try:
+                    await asyncio.wait_for(stopped.wait(), timeout=RECORD_RETENTION_SECONDS)
+                except TimeoutError:
+                    continue
+
+        task = asyncio.create_task(run())
+        try:
+            yield
+        finally:
+            # Let an in-flight retention sweep finish before closing the dispatcher.
+            stopped.set()
+            await task
+
+    app.cleanup_ctx.append(maintain)
+
+
+def open_local_cycles_once_listening(app: web.Application, dispatcher: Dispatcher, address: str) -> None:
+    """When ``app`` starts, wait until ``address`` accepts a connection, then open the held local cycles of
+    ``dispatcher`` (``Dispatcher.open_local_cycles``). The wait stops when the app stops."""
+    parts = urlsplit(address)
+    host, port = parts.hostname or "127.0.0.1", parts.port or 80
+
+    async def open_local_cycles(app: web.Application) -> AsyncIterator[None]:
+        async def once_listening() -> None:
+            while True:
+                try:
+                    _reader, writer = await asyncio.open_connection(host, port)
+                except OSError:
+                    await asyncio.sleep(0.1)
+                    continue
+                writer.close()
+                break
+            await asyncio.to_thread(dispatcher.open_local_cycles)
+
+        # on_startup runs before the site listens: wait for the socket, off the startup path.
+        task = asyncio.create_task(once_listening())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    app.cleanup_ctx.append(open_local_cycles)
+
+
 def create_app(
     dispatcher: Dispatcher,
     *,
@@ -290,8 +438,8 @@ def create_app(
     ``harness_inference_url`` is ``harness.inference_url``: where a client's harness layer sends its model calls.
     ``max_task_archive_bytes`` is ``data.max_task_archive_bytes``: the most bytes of the body of a task archive, when
     the app serves the data routes.
-    ``record_retention`` runs ``Dispatcher.prune_record_archives`` with it when the app starts and every 60 seconds
-    after that; None runs no record retention.
+    ``record_retention`` runs ``Dispatcher.prune_record_archives`` with it when the app starts and every
+    ``RECORD_RETENTION_SECONDS`` after that (``maintain_records``); None runs no record retention.
 
     Without routing, the app serves control's routes and the routes of each other service that ``dispatcher`` runs
     (``register_routes``). When it runs the inference service, the model routes answer through the replica of
@@ -302,29 +450,10 @@ def create_app(
     """
     # Read ``tokens`` once: an iterator is empty after one pass, and no tokens would turn authentication off.
     accepted_tokens = normalize_tokens(tokens)
-    if routing is not None:
-        if not accepted_tokens:
-            raise ValueError("routing requires a service token")
-        if dispatcher.live.training_facts is not None or dispatcher.live.harness_facts is not None:
-            raise ValueError(
-                "routing requires a deployment that trains nothing: no training.backend and no harness section"
-            )
-        if preview is None:
-            raise ValueError("routing requires the Semantic Router preview settings")
-    elif preview is not None:
-        raise ValueError("Semantic Router preview settings require a routing manifest")
-    if lifecycle is not None and (
-        routing is None
-        or lifecycle.snapshot_version != routing.snapshot.version
-        or (lifecycle.router_config_hash or None) != routing.router_config_hash
-    ):
-        raise ValueError("managed lifecycle requires its exact routing snapshot and router runtime")
-    if lifecycle is None and routing is not None and routing.router_config_hash is None:
-        raise ValueError("an unmanaged routed app needs a verified router runtime hash")
+    check_routing_settings(dispatcher, accepted_tokens, routing, lifecycle, preview)
     writes = None if lifecycle is None else PendingWrites()
     selector = None if preview is None else RoutingPreviewClient(preview)
-    publisher = dispatcher.publisher
-    if publisher is None:
+    if dispatcher.publisher is None:
         raise ValueError("the Reef app runs control: build its dispatcher with the control service")
     request_handling = RequestHandling(
         dispatcher,
@@ -342,145 +471,68 @@ def create_app(
         async def stop_taking_work(app: web.Application) -> None:
             # The first shutdown hook, before any later hook waits, such as the finalization of managed requests:
             # the workers take no new work from now on, and a stop deadline starts here.
-            app[REQUEST_HANDLING_KEY].dispatcher.workers.begin_stop()
+            dispatcher.workers.begin_stop()
 
         app.on_shutdown.append(stop_taking_work)
     if routing is not None:
         app.middlewares.insert(1, routed_routes_only)
         app.cleanup_ctx.append(request_handling.routed.connections.while_app_runs)
     if lifecycle is not None and writes is not None:
-        managed = RequestAcceptance(lifecycle, writes, publisher=RoutingPublication(request_handling))
-        # Inside authentication, outside error translation, so generated error
-        # responses for admitted requests also complete within their root lease.
-        app.middlewares.insert(len(app.middlewares) - 1, create_acceptance_middleware(managed))
-        register_admission(app, managed)
-        app[CONTROL_APPLICATION] = create_control_app(managed)
-        owner_fd = os.environ.get("REEF_ROUTING_OWNER_FD")
-        if owner_fd is not None:
-            configure_owner_watch(app, managed, int(owner_fd))
-
-        async def finalize_requests(app: web.Application) -> None:
-            managed.owner_lost()
-            if not await writes.wait(lifecycle.finalization_timeout_seconds):
-                logger.error(
-                    "managed request finalization deadline exceeded with %d pending writes", len(writes.tasks)
-                )
-
-        app.on_shutdown.append(finalize_requests)
+        serve_managed_lifecycle(app, request_handling, lifecycle, writes)
     configure_browser_access(app, console_origins)
+
+    # The routes: control's and those of the other services that the dispatcher runs, or the routed ones only.
     artifact_evaluations = ArtifactEvaluations(dispatcher) if evaluations is None else evaluations
     if routing is None:
+        if dispatcher.services.runs_inference:
+            replica = deployment_replica(
+                dispatcher.coordination.served_models,
+                dispatcher.record_storage,
+                dispatcher.live.runtime,
+                upstream_api_key=upstream_api_key,
+                inference_timeout_s=inference_timeout_s,
+                for_codex=harness_adapter(dispatcher.live) == "codex",
+                inference_handler=inference_handler,
+                connection_limit=inference_connection_limit,
+            )
+        else:
+            replica = None
+        if artifact_imports is None:
+            imports = ArtifactImports(
+                ArtifactSources.from_setting(()), Path(tempfile.gettempdir()) / "reef-artifact-imports"
+            )
+        else:
+            imports = artifact_imports
         register_routes(
             app,
             request_handling=request_handling,
-            replica=(
-                deployment_replica(
-                    dispatcher.coordination.served_models,
-                    dispatcher.record_storage,
-                    dispatcher.live.runtime,
-                    upstream_api_key=upstream_api_key,
-                    inference_timeout_s=inference_timeout_s,
-                    for_codex=harness_adapter(dispatcher.live) == "codex",
-                    inference_handler=inference_handler,
-                    connection_limit=inference_connection_limit,
-                )
-                if dispatcher.services.runs_inference
-                else None
-            ),
+            replica=replica,
             evaluations=artifact_evaluations,
             evaluation_reads=EvaluationReads(dispatcher, artifact_evaluations.results),
-            imports=(
-                ArtifactImports(
-                    ArtifactSources.from_setting(()), Path(tempfile.gettempdir()) / "reef-artifact-imports"
-                )
-                if artifact_imports is None
-                else artifact_imports
-            ),
+            imports=imports,
             max_task_archive_bytes=max_task_archive_bytes,
         )
     else:
         register_routed_chat(app, request_handling=request_handling)
         register_record_routes(app, request_handling=request_handling)
+
+    # The work that runs while the app runs. The cleanup contexts stop in the reverse order.
     if routing is not None and selector is not None:
-
-        async def run_selection(app: web.Application) -> AsyncIterator[None]:
-            # One selector for the app's lifetime, closed after requests have drained.
-            await selector.start()
-            try:
-                if lifecycle is None:
-                    await routing.check_ready()
-                    await selector.check_ready(routing)
-                # A managed child checks both later, before each open, under the runtime its owner publishes.
-                yield
-            finally:
-                await selector.close()
-
-        app.cleanup_ctx.append(run_selection)
-
-    async def evaluate_new_artifacts(app: web.Application):
-        artifact_evaluations.open()
-        try:
-            yield
-        finally:
-            await asyncio.to_thread(artifact_evaluations.close)
-
-    app.cleanup_ctx.append(evaluate_new_artifacts)
+        run_routing_selection(app, routing, selector, managed=lifecycle is not None)
+    open_while_app_runs(app, artifact_evaluations)
     if recipe_calls is not None:
         app[RECIPE_CALLS_KEY] = recipe_calls
-
-        async def make_recipe_calls(app: web.Application):
-            recipe_calls.open()
-            try:
-                yield
-            finally:
-                await asyncio.to_thread(recipe_calls.close)
-
-        app.cleanup_ctx.append(make_recipe_calls)
-    maintain_data_store(app, request_handling.dispatcher)
+        open_while_app_runs(app, recipe_calls)
+    maintain_data_store(app, dispatcher)
     if record_retention is not None:
-
-        async def maintain_records(app: web.Application):
-            stopped = asyncio.Event()
-            task = asyncio.create_task(_maintain_records(request_handling.dispatcher, record_retention, stopped))
-            try:
-                yield
-            finally:
-                # Let an in-flight retention sweep finish before closing the dispatcher.
-                stopped.set()
-                await task
-
-        app.cleanup_ctx.append(maintain_records)
+        maintain_records(app, dispatcher, record_retention)
     if open_local_cycles_at is not None:
-        address = urlsplit(open_local_cycles_at)
-        host, port = address.hostname or "127.0.0.1", address.port or 80
-
-        async def open_local_cycles(app: web.Application):
-            async def once_listening() -> None:
-                while True:
-                    try:
-                        _reader, writer = await asyncio.open_connection(host, port)
-                    except OSError:
-                        await asyncio.sleep(0.1)
-                        continue
-                    writer.close()
-                    break
-                await asyncio.to_thread(app[REQUEST_HANDLING_KEY].dispatcher.open_local_cycles)
-
-            # on_startup runs before the site listens: wait for the socket, off the startup path.
-            task = asyncio.create_task(once_listening())
-            try:
-                yield
-            finally:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-
-        app.cleanup_ctx.append(open_local_cycles)
+        open_local_cycles_once_listening(app, dispatcher, open_local_cycles_at)
     if close_dispatcher:
 
         async def stop_local_cycles(app: web.Application) -> None:
             # The listening socket is closed by now: a harness cycle's calls through Reef fail from here on.
-            app[REQUEST_HANDLING_KEY].dispatcher.stop_local_cycles()
+            dispatcher.stop_local_cycles()
 
         app.on_shutdown.append(stop_local_cycles)
         own_dispatcher(app, dispatcher)

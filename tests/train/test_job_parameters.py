@@ -12,9 +12,9 @@ import pytest
 from tests.support.runtime_stubs import StubTrainingComponent
 
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.core.job_data import JobData, TaskSample, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
+from reef.protocol.training.job_data import JobData, TaskSample, TrajectorySample
 from reef.samples.context import PipelineContext
 from reef.train.jobs import DistillJobData
 

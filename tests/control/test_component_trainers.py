@@ -64,7 +64,6 @@ from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.workers.work_retention import EndedWorkSweeper
-from reef.core import AgentRecord, RequestType
 from reef.core.components import RECORDS_COMPONENT
 from reef.core.errors import ReefError
 from reef.core.requirements import required_by
@@ -73,6 +72,7 @@ from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.execution.jobs import SupportsReceipt
 from reef.execution.listener import bind_listener
 from reef.execution.workers import SERVICE_NAMES
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples

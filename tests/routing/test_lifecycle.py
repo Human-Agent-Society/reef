@@ -42,10 +42,10 @@ from reef.config.settings import ServiceSettings
 from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.api.request_handling import RequestHandling
 from reef.control.scenario.factory import ModelStart
-from reef.core import AgentRecord
 from reef.core.http.auth import create_authentication_middleware
 from reef.core.http.payload import read_object
 from reef.execution.listener import bind_listener
+from reef.protocol.records import AgentRecord
 from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.lifecycle import (
     INFERENCE_FINALIZATION,

@@ -34,7 +34,7 @@ from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
 from reef.core.messages import MessageError
 from reef.core.model_calls import reply_summary
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.values import JsonValue
 from reef.core.work import evaluation as evaluation_queues
@@ -54,7 +54,6 @@ from reef.core.work.evaluation import (
 from reef.core.work.inference import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service import calls as service_calls
-from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
 from reef.evaluation.service.calls import (
     ModelCallRefusal,
     PendingCalls,
@@ -62,7 +61,12 @@ from reef.evaluation.service.calls import (
     evaluation_call,
     verifier_output,
 )
-from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints, LocalCandidateEndpoints
+from reef.evaluation.service.endpoints import (
+    CandidateArtifacts,
+    CandidateEndpoint,
+    CandidateEndpoints,
+    LocalCandidateEndpoints,
+)
 from reef.evaluation.service.harnesses import (
     AGENT_TIMEOUT_ENV,
     AGENT_TIMEOUT_MULTIPLIER_ENV,

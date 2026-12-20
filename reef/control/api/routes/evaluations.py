@@ -1,3 +1,6 @@
+"""HTTP routes of the artifact evaluations: the reads of stored evaluations, their rollouts and calls, and the
+writes that start, cancel, retry and resume an evaluation."""
+
 from __future__ import annotations
 
 import asyncio
@@ -24,6 +27,27 @@ def caller_query(request: web.Request) -> Caller:
 
 def register_evaluation_reads(app: web.Application, *, evaluation_reads: EvaluationReads) -> None:
     """The reads of stored evaluations and their rollouts."""
+    register_evaluation_list_reads(app, evaluation_reads=evaluation_reads)
+    register_rollout_reads(app, evaluation_reads=evaluation_reads)
+    register_rollout_call_reads(app, evaluation_reads=evaluation_reads)
+
+
+def register_evaluation_list_reads(app: web.Application, *, evaluation_reads: EvaluationReads) -> None:
+    """The routes that list the newest evaluations of a scenario, and read one evaluation."""
+
+    async def newest(request: web.Request) -> web.Response:
+        scenario = request.match_info["scenario"]
+        # A limit that is not a positive integer is a ValueError, which answers HTTP 400.
+        limit = int(request.query.get("limit", "50"))
+        if request.query.get("summary") == "true":
+            views = await asyncio.to_thread(evaluation_reads.summaries_json, scenario, limit=limit)
+        else:
+            listed = await asyncio.to_thread(evaluation_reads.newest_for_list, scenario, limit=limit)
+            views = await asyncio.to_thread(evaluation_reads.status_json, scenario, listed)
+        return web.json_response(
+            {"scenario": scenario, "evaluations": views},
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def evaluation(request: web.Request) -> web.Response:
         evaluation_id = request.match_info["evaluation_id"]
@@ -43,6 +67,13 @@ def register_evaluation_reads(app: web.Application, *, evaluation_reads: Evaluat
             include_task_digests=True,
         )
         return web.json_response(view, headers={"Cache-Control": "no-store"})
+
+    add_public_route(app, "evaluations.get_newest", newest)
+    add_public_route(app, "evaluations.get_evaluation", evaluation)
+
+
+def register_rollout_reads(app: web.Application, *, evaluation_reads: EvaluationReads) -> None:
+    """The routes that read the rollouts of an evaluation, as a JSON list or page, or as an export of trajectories."""
 
     async def rollouts(request: web.Request) -> web.Response:
         scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
@@ -81,6 +112,33 @@ def register_evaluation_reads(app: web.Application, *, evaluation_reads: Evaluat
             {"scenario": scenario, "evaluation_id": evaluation_id, **page},
             headers={"Cache-Control": "no-store"},
         )
+
+    async def export(request: web.Request) -> web.StreamResponse:
+        scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
+        attempts = request.query.get("attempts")
+        if attempts not in (None, "all"):
+            raise ValueError("attempts is 'all', or absent for the scored attempt of each rollout")
+        items = await asyncio.to_thread(evaluation_reads.exported_rollouts, scenario, evaluation_id)
+        if items is None:
+            raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
+        response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"})
+        await response.prepare(request)
+        # One rollout's calls at a time, so the memory of an export does not grow with the evaluation.
+        for item in items:
+            lines = await asyncio.to_thread(
+                evaluation_reads.rollout_trajectories, scenario, evaluation_id, item, every_attempt=attempts == "all"
+            )
+            for trajectory in lines:
+                await response.write(json.dumps(trajectory, ensure_ascii=False).encode() + b"\n")
+        await response.write_eof()
+        return response
+
+    add_public_route(app, "evaluations.get_rollouts", rollouts)
+    add_public_route(app, "evaluations.get_export", export)
+
+
+def register_rollout_call_reads(app: web.Application, *, evaluation_reads: EvaluationReads) -> None:
+    """The routes that read the model calls and the trajectories of one rollout."""
 
     async def calls(request: web.Request) -> web.Response:
         scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
@@ -135,47 +193,9 @@ def register_evaluation_reads(app: web.Application, *, evaluation_reads: Evaluat
             headers={"Cache-Control": "no-store"},
         )
 
-    async def export(request: web.Request) -> web.StreamResponse:
-        scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
-        attempts = request.query.get("attempts")
-        if attempts not in (None, "all"):
-            raise ValueError("attempts is 'all', or absent for the scored attempt of each rollout")
-        items = await asyncio.to_thread(evaluation_reads.exported_rollouts, scenario, evaluation_id)
-        if items is None:
-            raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")
-        response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"})
-        await response.prepare(request)
-        # One rollout's calls at a time, so the memory of an export does not grow with the evaluation.
-        for item in items:
-            lines = await asyncio.to_thread(
-                evaluation_reads.rollout_trajectories, scenario, evaluation_id, item, every_attempt=attempts == "all"
-            )
-            for trajectory in lines:
-                await response.write(json.dumps(trajectory, ensure_ascii=False).encode() + b"\n")
-        await response.write_eof()
-        return response
-
-    async def newest(request: web.Request) -> web.Response:
-        scenario = request.match_info["scenario"]
-        # A limit that is not a positive integer is a ValueError, which answers HTTP 400.
-        limit = int(request.query.get("limit", "50"))
-        if request.query.get("summary") == "true":
-            views = await asyncio.to_thread(evaluation_reads.summaries_json, scenario, limit=limit)
-        else:
-            listed = await asyncio.to_thread(evaluation_reads.newest_for_list, scenario, limit=limit)
-            views = await asyncio.to_thread(evaluation_reads.status_json, scenario, listed)
-        return web.json_response(
-            {"scenario": scenario, "evaluations": views},
-            headers={"Cache-Control": "no-store"},
-        )
-
-    add_public_route(app, "evaluations.get_newest", newest)
-    add_public_route(app, "evaluations.get_evaluation", evaluation)
-    add_public_route(app, "evaluations.get_rollouts", rollouts)
     add_public_route(app, "evaluations.get_calls", calls)
     add_public_route(app, "evaluations.get_call", call)
     add_public_route(app, "evaluations.get_trajectories", trajectories)
-    add_public_route(app, "evaluations.get_export", export)
 
 
 def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEvaluations) -> None:

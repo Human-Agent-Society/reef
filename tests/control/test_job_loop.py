@@ -23,11 +23,11 @@ from reef.artifact import Artifact
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, RequestType
 from reef.core.errors import CommitPendingError, ReefError, TrainingStartRefusedError
-from reef.core.job_data import JobOutcome
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples import ReportStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.data.items import NewItem

@@ -25,11 +25,11 @@ from reef.core.evaluation import (
     RolloutScores,
     VersionScores,
 )
-from reef.core.job_data import JobData, Sample, SampleKind
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
 from reef.protocol.reports import Report
+from reef.protocol.training.job_data import JobData, Sample, SampleKind
 from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, SkippedReport
 from reef.samples.context import PipelineContext
 from reef.testing import OfflinePipeline

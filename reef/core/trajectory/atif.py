@@ -13,11 +13,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.core.job_data import TrajectorySample
-from reef.core.records_types import AgentRecord
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
 from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, canonical_json, message_entry
+from reef.protocol.records import AgentRecord
+from reef.protocol.training.job_data import TrajectorySample
 
 
 def source_record_id(item: TrajectorySample) -> str:

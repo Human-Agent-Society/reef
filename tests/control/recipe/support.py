@@ -15,9 +15,9 @@ from tests.support.task_service_stubs import StandInGenerator, task_for
 from reef.artifact import SnapshotRef
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
-from reef.core.job_data import JobOutcome
 from reef.core.tasks import HarborTask
 from reef.execution.jobs import Failed
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
     DeliveryJob,

@@ -21,10 +21,10 @@ from dataclasses import dataclass
 from typing import Any, Self
 
 from reef.core.config import config_option
-from reef.core.job_data import JobData, Sample, TrajectorySample, trajectories
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import trajectory_reward
 from reef.core.trajectory.rendering import TeacherRequest
+from reef.protocol.training.job_data import JobData, Sample, TrajectorySample, trajectories
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.samples.grid import GridSamples

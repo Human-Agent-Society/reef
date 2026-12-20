@@ -29,14 +29,14 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import RuntimeConfigError, UpstreamStatusError
 from reef.core.evaluation import PolicyModel
-from reef.core.job_data import JobData, TrajectorySample
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.deploy import orchestrator
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.training import local_model_required
 from reef.inference.tinker import TINKER_URL, TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
+from reef.protocol.training.job_data import JobData, TrajectorySample
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout, TrainingJob, job_id_for
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
@@ -1001,7 +1001,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
     from reef.control.dispatcher import Dispatcher
     from reef.control.recipe.base import WeightTrainingRecipe
     from reef.control.recipe.stages import PipelineSpec
-    from reef.core import AgentRecord, RequestType
+    from reef.protocol.records import AgentRecord, RequestType
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     @dataclass(frozen=True)

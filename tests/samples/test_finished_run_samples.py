@@ -11,9 +11,9 @@ from tests.support.harness_jobs import PI_SEED
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
 from reef.core.trajectory.atif import make_trajectory, source_record_id
 from reef.harness.adapters import get_adapter
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.train.harness_backend import Workspace
 from reef.train.harness_backend.methods.reasoning_bank import ReasoningBank

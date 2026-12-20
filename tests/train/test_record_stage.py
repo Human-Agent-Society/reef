@@ -24,11 +24,11 @@ from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, RequestType
-from reef.core.job_data import JobOutcome
 from reef.core.tasks import write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples import (
     GroupDecision,
     NoSamples,

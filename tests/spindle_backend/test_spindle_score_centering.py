@@ -13,8 +13,8 @@ from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, Spin
 
 from reef.core.errors import DeployConfigError
 from reef.core.evaluation import RolloutScore, RolloutScores
-from reef.core.job_data import JobData, TaskSample, TrajectorySample
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
+from reef.protocol.training.job_data import JobData, TaskSample, TrajectorySample
 from reef.train.component import TrainingJob
 from reef.train.objectives import TrainingSignal, class_reference
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent

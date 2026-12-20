@@ -2,7 +2,7 @@
 
 import pytest
 
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.execution.executor.failure import ExecutorFailureListener
 from reef.inference.contracts import AdapterEngine, InferenceBackend, InferenceEngine, InferenceRuntime
 from reef.inference.engines.recovery import InferenceEngineGroup

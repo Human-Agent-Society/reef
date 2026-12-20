@@ -25,9 +25,8 @@ from tests.support.task_service_stubs import generator_state
 
 from recipes.beta.spade import SpadeTaskGenerator
 from reef.config.parsing import service_config_from_mapping
-from reef.core import AgentRecord, RequestType
-from reef.core.served_models import ACTIVE
 from reef.core.tasks import HarborTask, read_harbor_task
+from reef.core.work.inference import ACTIVE
 from reef.deploy.generator import GeneratorSettings
 from reef.deploy.generator_process import generator_server
 from reef.deploy.orchestrator import resolve_deployment_config
@@ -39,6 +38,7 @@ from reef.execution.sandbox.task_environment import (
     ModuleProbe,
 )
 from reef.harness.harbor.rollouts import ReefEvalLab, RolloutTurn, TaskRollout, TaskRolloutRunner, rewards_of
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.generated_tasks.results import TaskRolloutResult
 from reef.samples.generator import (
     Designer,

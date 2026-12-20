@@ -27,10 +27,10 @@ from typing import Any
 from reef.artifact.artifact import Artifact
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.training_slot import TrainingSlot
-from reef.core.job_data import JobData, JobOutcome
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.values import deep_merge
 from reef.core.work.jobs import job_id_for
+from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.storage.data.job_data import JobDataRef, job_data_key
 from reef.storage.data.store import DataStore
 from reef.train.component import TrainingComponent, TrainingJob

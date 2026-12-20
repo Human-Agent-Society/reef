@@ -10,9 +10,9 @@ from typing import Any
 import pytest
 
 from reef.control.recipe import Recipe, WeightTrainingRecipe, load_recipe
-from reef.core.job_data import JobData, Sample, trajectories
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.reports import Report, ReportValidationError
+from reef.protocol.training.job_data import JobData, Sample, trajectories
 from reef.samples import ReportContext, ReportSamples, SkippedReport
 from reef.testing import OfflineJob, OfflinePipeline
 from reef.train.jobs import DistillJobData

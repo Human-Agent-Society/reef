@@ -80,7 +80,7 @@ def test_student_does_not_flag_inline_math_or_asterisk_multiplication() -> None:
 def _judged_turns(processor, judge: ScriptedJudge, artifact_ids: list[str], score: float = 1.0) -> None:
     """One single-turn session per producing artifact entry, judged with ``score``."""
     from recipes.openclawrl.turns import TurnJudgment
-    from reef.core.records_types import AgentRecord, RequestType
+    from reef.protocol.records import AgentRecord, RequestType
 
     for index, artifact_id in enumerate(artifact_ids):
         judge.answer(

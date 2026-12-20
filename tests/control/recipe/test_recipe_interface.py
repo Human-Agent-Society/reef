@@ -56,11 +56,11 @@ from reef.control.recipe.interface import (
 )
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel, RolloutScore, RolloutScores
-from reef.core.job_data import JobOutcome
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.generated_tasks.results import TaskRolloutResult
 from reef.samples.generated_tasks.settings import GenerationSettings
 from reef.samples.generated_tasks.training import TaskToStore

@@ -12,9 +12,9 @@ from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import StandInGenerator, generator_state, task_for
 
 from recipes.beta.spade import SpadeTaskGenerator
-from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import read_harbor_task, write_harbor_task
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generated_tasks.generation import GenerationJob

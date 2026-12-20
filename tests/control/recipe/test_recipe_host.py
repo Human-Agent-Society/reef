@@ -32,7 +32,7 @@ from reef.control.recipe.interface import RecordArrived
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
-from reef.core.records_types import AgentRecord, RequestType
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import Samples
 from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext, RecordReader

@@ -35,12 +35,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from reef.core import AgentRecord
-from reef.core.job_data import TaskSample, sample_from_dict, sample_to_dict
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.tasks.split import TaskSplit, TaskSplitConflictError, extend_split_by_source
 from reef.core.values import require_integer
 from reef.execution.jobs import Failed, SupportsReceipt
+from reef.protocol.records import AgentRecord
+from reef.protocol.training.job_data import TaskSample, sample_from_dict, sample_to_dict
 from reef.samples.generated_tasks.generator import GeneratedTaskResult, HeldOutTask, RejectedTask, TaskGenerator
 from reef.samples.generated_tasks.results import (
     TaskRolloutResult,

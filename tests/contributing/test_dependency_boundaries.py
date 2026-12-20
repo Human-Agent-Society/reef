@@ -297,17 +297,23 @@ def test_http_app_requires_dispatcher_without_selecting_storage() -> None:
 def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> None:
     allowed_domains = {
         "reef.storage.scenario.commits": ("reef.core",),
-        "reef.storage.data.tasks": ("reef.core",),
+        "reef.storage.data.tasks": ("reef.core", "reef.protocol.training.job_data"),
         "reef.storage.durable_files": (),
         "reef.storage.data.segments": ("reef.core", "reef.storage.durable_files"),
         "reef.storage.scenario.samples": (
             "reef.core",
+            "reef.protocol.training.job_data",
             "reef.storage.data.items",
             "reef.storage.data.queries",
             "reef.storage.data.store",
             "reef.storage.data.tasks",
         ),
-        "reef.storage.data.item_kinds": ("reef.core", "reef.storage.data.tasks"),
+        "reef.storage.data.item_kinds": (
+            "reef.core",
+            "reef.protocol.records",
+            "reef.protocol.training.job_data",
+            "reef.storage.data.tasks",
+        ),
         "reef.storage.data.job_data": (
             "reef.core",
             "reef.protocol.training.JobDataKind",
@@ -315,8 +321,8 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.segments",
         ),
         "reef.storage.data.training_job": (
-            "reef.core.job_data",
             "reef.protocol.training.JobDataKind",
+            "reef.protocol.training.job_data",
             "reef.core.training_request.SourceCounts",
             "reef.core.work.jobs",
             "reef.storage.data.job_data",
@@ -340,12 +346,14 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         "reef.storage.data.queries": (
             "reef.core",
             "reef.core.work.data",
+            "reef.protocol.records",
             "reef.storage.data.metadata",
             "reef.storage.data.sets",
         ),
         "reef.storage.data.job_directories": (
             "reef.core",
             "reef.core.work.jobs",
+            "reef.protocol.training.job_data",
             "reef.storage.data.job_data",
             "reef.storage.data.segments",
             "reef.storage.data.tasks",
@@ -357,6 +365,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         "reef.storage.data.record_retention": ("reef.core.records_types",),
         "reef.storage.data.store": (
             "reef.core",
+            "reef.protocol.training.job_data",
             "reef.storage.data.call_totals",
             "reef.storage.data.deleted_items",
             "reef.storage.data.item_kinds",
@@ -733,6 +742,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
         "storage": (
             "reef.core",
             "reef.protocol.base",
+            "reef.protocol.records",
             "reef.protocol.training.JobDataKind",
             "reef.protocol.training.job_data",
             "reef.storage",
@@ -940,12 +950,13 @@ def test_record_to_sample_stage_depends_only_on_contracts_below_training() -> No
     allowed = (
         "reef.core",
         "reef.execution.jobs",
+        "reef.protocol.records",
         "reef.protocol.reports",
         "reef.protocol.samples.Sample",
         "reef.protocol.samples.SampleResult",
         "reef.protocol.samples.SampleStatus",
         "reef.protocol.samples.TrajectorySample",
-        "reef.protocol.training.job_data.JobOutcome",
+        "reef.protocol.training.job_data",
         "reef.samples.context",
         "reef.samples",
     )
@@ -967,7 +978,9 @@ def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
     allowed = (
         "reef.core",
         "reef.observability",
+        "reef.protocol.records",
         "reef.protocol.reports",
+        "reef.protocol.training.job_data",
         "reef.samples.context",
         "reef.samples",
         "reef.storage.scenario.samples",

@@ -6,7 +6,6 @@ import pytest
 from tests.support.job_data import job_data_ref
 
 from reef.core import training_jobs as progress
-from reef.core.job_data import JobData
 from reef.core.messages import Message, MessageError
 from reef.core.work import jobs
 from reef.core.work import training as queues
@@ -34,6 +33,7 @@ from reef.core.work.training import (
     job_kind,
 )
 from reef.observability.base import ExperimentRun
+from reef.protocol.training.job_data import JobData
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore

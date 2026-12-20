@@ -63,7 +63,7 @@ from typing import Any
 
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.sources import model_directory
-from reef.core.job_data import TaskSample
+from reef.protocol.training.job_data import TaskSample
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import ScenarioRoot, TrainingJob
 from reef.train.local_jobs import LocalJobComponent, saved_checkpoints

@@ -21,9 +21,9 @@ from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.components import RECORDS_COMPONENT
-from reef.core.job_data import SampleKind
 from reef.observability import ExperimentLogger
 from reef.protocol.reports import Report
+from reef.protocol.training.job_data import SampleKind
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.service import QueuedGenerations, QueuedSampleSets
 from reef.samples.service.records import ServiceRecordReader

@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from reef.core.config import config_option
-from reef.core.job_data import TrajectorySample
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.atif import atif_messages, make_trajectory
 from reef.core.trajectory.rendering import (
@@ -30,6 +29,7 @@ from reef.core.trajectory.rendering import (
     normalize_messages_for_template,
     trajectory_tools,
 )
+from reef.protocol.training.job_data import TrajectorySample
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import ReportContext, ReportSamples
 

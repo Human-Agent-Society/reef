@@ -7,10 +7,10 @@ from typing import Any, Literal
 
 from reef.control.recipe.interface import RecipeAlgorithm, RecipeFacts, SampleOrigin, SampleSummary
 from reef.control.trainers.pipeline_job_data import PipelineQueriesBase
-from reef.core.job_data import SampleKind
-from reef.core.records_types import AgentRecord
 from reef.core.training_request import TrainingRequest
 from reef.core.values import JsonValue
+from reef.protocol.records import AgentRecord
+from reef.protocol.training.job_data import SampleKind
 from reef.samples.context import PipelineContext
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.scenario.samples import ListedSample, StoredSample, TrainerSamples

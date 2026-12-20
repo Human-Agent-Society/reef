@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
-from reef.core.job_data import TrajectorySample
+from reef.protocol.training.job_data import TrajectorySample
 from reef.train.objectives import WeightAlgorithm
 from reef.train.types.rows import policy_row_violation
 
