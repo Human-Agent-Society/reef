@@ -138,6 +138,23 @@ def test_message_field_spec_invariants_checked_at_construction() -> None:
         MessageFieldSpec(attr="x", json_key="x", kind="text", default_mode="other")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="omit_none applies only"):
         MessageFieldSpec(attr="x", json_key="x", kind="text", omit_none=True)
+    with pytest.raises(ValueError, match="non-None default or default_factory"):
+        MessageFieldSpec(
+            attr="x",
+            json_key="x",
+            kind="optional_int",
+            default_mode="value",
+            default=10,
+            omit_none=True,
+        )
+    with pytest.raises(ValueError, match="non-None default or default_factory"):
+        MessageFieldSpec(
+            attr="x",
+            json_key="x",
+            kind="optional_int",
+            default_mode="factory",
+            omit_none=True,
+        )
     with pytest.raises(ValueError, match="omit_default requires a default or default_factory"):
         MessageFieldSpec(attr="x", json_key="x", kind="text", omit_default=True)
     with pytest.raises(ValueError, match="default must be None unless default_mode is 'value'"):
@@ -166,6 +183,19 @@ def test_message_field_spec_invariants_checked_at_construction() -> None:
     with pytest.raises(ValueError, match="without a dataclass factory"):
         message_field_specs(MismatchedFactory)
 
+    @dataclass(frozen=True)
+    class BaseDuplicate(DeclarativeMessage):
+        first: str = message_field("name", kind="text")
+
+    @dataclass(frozen=True)
+    class ChildDuplicate(BaseDuplicate):
+        second: str = message_field("name", kind="text")
+
+    with pytest.raises(ValueError, match="duplicate json_key 'name'"):
+        ChildDuplicate(first="a", second="b")
+    with pytest.raises(ValueError, match="duplicate json_key 'name'"):
+        message_field_specs(ChildDuplicate)
+
 
 @pytest.mark.unit
 def test_declared_defaults_apply_only_for_missing_keys() -> None:
@@ -190,6 +220,8 @@ def test_declared_defaults_apply_only_for_missing_keys() -> None:
 
     explicit_null_optional = DefaultsMessage.from_json({"limit": None})
     assert explicit_null_optional.limit is None
+    assert explicit_null_optional.to_json()["limit"] is None
+    assert DefaultsMessage.from_json(explicit_null_optional.to_json()).limit is None
 
     for key in ("role", "labels", "config"):
         with pytest.raises(MessageError) as exc_info:

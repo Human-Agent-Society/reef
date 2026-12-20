@@ -207,7 +207,8 @@ class MessageFieldSpec:
     - ``kind`` is one of ``MESSAGE_FIELD_KINDS``.
     - ``minimum`` is an integer (not ``bool``); it must be ``0`` unless ``kind`` is ``int`` or ``optional_int``.
     - ``omit_none`` and ``omit_default`` are booleans.
-    - ``omit_none`` may be true only for optional kinds (``optional_*``).
+    - ``omit_none`` may be true only for optional kinds (``optional_*``) when ``default_mode`` is ``"none"`` or
+      ``default_mode`` is ``"value"`` with ``default is None``.
     - ``default_mode`` is ``"none"``, ``"value"``, or ``"factory"``.
     - ``omit_default`` may be true only when ``default_mode`` is not ``"none"``.
     - When ``default_mode`` is ``"none"`` or ``"factory"``, ``default`` must be ``None`` (a factory lives on the
@@ -253,6 +254,10 @@ class MessageFieldSpec:
             raise TypeError("doc_type and description must be strings")
         if self.omit_none and not self.kind.startswith("optional_"):
             raise ValueError(f"omit_none applies only to optional kinds, got {self.kind!r}")
+        if self.omit_none and (
+            self.default_mode == "factory" or (self.default_mode == "value" and self.default is not None)
+        ):
+            raise ValueError("omit_none cannot be combined with a non-None default or default_factory")
         if self.omit_default and self.default_mode == "none":
             raise ValueError("omit_default requires a default or default_factory")
         if self.default_mode != "value":
@@ -328,9 +333,15 @@ def declared_message_fields(cls: type[Message]) -> tuple[tuple[dataclasses.Field
     if not dataclasses.is_dataclass(cls):
         return ()
     pairs: list[tuple[dataclasses.Field[Any], MessageFieldSpec]] = []
+    seen_keys: dict[str, str] = {}
     for item in dataclasses.fields(cls):
         raw = item.metadata.get(MESSAGE_FIELD_METADATA)
         if isinstance(raw, MessageFieldSpec):
+            if raw.json_key in seen_keys:
+                raise ValueError(
+                    f"duplicate json_key {raw.json_key!r} on fields {seen_keys[raw.json_key]!r} and {item.name!r}"
+                )
+            seen_keys[raw.json_key] = item.name
             if raw.default_mode == "factory" and item.default_factory is dataclasses.MISSING:
                 raise ValueError(f"field {item.name!r} declares default_mode='factory' without a dataclass factory")
             pairs.append((item, dataclasses.replace(raw, attr=item.name)))
