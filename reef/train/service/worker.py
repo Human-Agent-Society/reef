@@ -397,9 +397,9 @@ class JobQueueComponent(TrainingComponent):
 
     Each member, with ``component`` the backend's component of the same settings:
 
-    - ``start_files`` is ``facts.start_files``. ``root_start(root)`` raises as ``component.root_start(root)`` does
-      (``facts.check_root_start`` of ``root`` with ``files`` set to ``start_files``, so only those files are made
-      local). Otherwise it returns the name of the root snapshot, ``SnapshotStart(revision, root.source).to_text()``.
+    - ``root_start(root)`` raises as ``component.root_start(root)`` does (``facts.check_root_start`` of ``root``
+      with ``files`` set to ``facts.start_files``, so only those files are made local). Otherwise it returns the
+      name of the root snapshot, ``SnapshotStart(revision, root.source).to_text()``.
       ``snapshot_start(artifact)`` raises as ``component.snapshot_start(artifact)`` does
       (``facts.check_import_start``), else returns ``SnapshotStart(revision).to_text()``. The training service
       makes the component's start of the snapshot when it takes a job that names it (``resolved_job``).
@@ -431,10 +431,6 @@ class JobQueueComponent(TrainingComponent):
             raise ValueError("answer_seconds is positive")
         self.queue = queue
         self.answer_seconds = answer_seconds
-
-    @property
-    def start_files(self) -> tuple[str, ...] | None:
-        return self.facts.start_files
 
     def root_start(self, root: ScenarioRoot) -> str:
         self.facts.check_root_start(replace(root, files=self.facts.start_files))

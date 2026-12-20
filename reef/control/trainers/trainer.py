@@ -1097,9 +1097,9 @@ class Trainer:
 
     @property
     def start_files(self) -> tuple[str, ...] | None:
-        """The files of a start that ``import_start`` reads (``TrainingComponent.start_files``); None for all of
-        them, and for a trainer that trains nothing."""
-        return None if self._job_loop is None else self._job_loop.component.start_files
+        """The files of a start that ``import_start`` reads (``TrainingBackendFacts.start_files`` of the trainer's
+        component); None for all of them, and for a trainer that trains nothing."""
+        return None if self._job_loop is None else self._job_loop.component.facts.start_files
 
     def import_start(self, artifact: Artifact) -> str:
         """The start of a job that trains from ``artifact``, the trainer's component of a snapshot, local with at

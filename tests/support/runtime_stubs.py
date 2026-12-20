@@ -111,10 +111,9 @@ class StubTrainingComponent(TrainingComponent):
         """Every scenario root starts a stub's jobs at ``base_start``; a train-from goes through ``import_start``."""
         return self.base_start
 
-    @property
-    def start_files(self) -> tuple[str, ...] | None:
-        """The stub's checks read no file of a start; a subclass whose checks read some names them."""
-        return ()
+    #: The ``start_files`` that the stub's facts state: its checks read no file of a start. A subclass whose
+    #: checks read some names them.
+    stub_start_files: tuple[str, ...] | None = ()
 
     def check_import_start(self, artifact_dir: Path) -> None:
         """Raise ``ValueError`` for a snapshot that the stub cannot start from; the stub's facts ask it too. A stub
@@ -296,8 +295,8 @@ class StubInferenceRuntime(InferenceRuntime):
 class StubFacts(TrainingBackendFacts):
     """The facts of the test component ``component``: each member answers from the settings of the component.
 
-    The data members are the component's constructor arguments, and ``start_files`` its ``start_files``, when the
-    value is made; ``concurrent_jobs`` is False. ``job_defaults`` are the component's ``job_defaults`` argument and
+    The data members are the component's constructor arguments, and ``start_files`` its ``stub_start_files``, when
+    the value is made; ``concurrent_jobs`` is False. ``job_defaults`` are the component's ``job_defaults`` argument and
     ``parameters_schema`` is ``component.stub_parameters_schema``. ``default_start`` is
     ``component.stub_default_start()``, ``check_root_start`` raises exactly when ``component.root_start`` raises,
     and ``check_import_start`` exactly when ``component.import_start`` raises. ``component_spec()`` is ``spec``.
@@ -317,7 +316,7 @@ class StubFacts(TrainingBackendFacts):
         self.concurrent_jobs = False
         self.algorithm_backend = component.algorithm_backend
         self.builtin_algorithms = component.builtin_algorithms
-        self.start_files = component.start_files
+        self.start_files = component.stub_start_files
 
     def component_spec(self) -> ComponentSpec:
         """The component that ``spec`` declares; the default declares none of its parts."""
