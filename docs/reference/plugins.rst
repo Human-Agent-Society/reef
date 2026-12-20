@@ -210,15 +210,15 @@ Import from ``reef.plugins.harness``.
 
 **Functions**
 
-``get_adapter``, ``headless_argv``, ``headless_env``, ``render_tree``, ``trial_directory``, ``trial_exception_type``, ``validate_tree``, ``write_rendered``.
+``get_adapter``, ``headless_argv``, ``headless_env``, ``render_tree``, ``tree_agent``, ``trial_directory``, ``trial_exception_type``, ``validate_tree``, ``write_rendered``.
 
 **Other classes and values**
 
-``AdapterDescriptor``, ``AgentGateway``, ``CallWriters``, ``HarnessTree``, ``ModelBinding``, ``RolloutRow``, ``RunCalls``, ``TaskRolloutRunner``.
+``AdapterDescriptor``, ``AgentGateway``, ``CallWriters``, ``HarnessTree``, ``ModelBinding``, ``RolloutRow``, ``RunCalls``, ``TaskRolloutRunner``, ``TreeAgent``.
 
 **Constants**
 
-``DEFAULT_CONTEXT_WINDOW``, ``DEFAULT_MAX_OUTPUT_TOKENS``, ``PLACEHOLDER``.
+``CONTAINER_ROOT``, ``DEFAULT_CONTEXT_WINDOW``, ``DEFAULT_MAX_OUTPUT_TOKENS``, ``PLACEHOLDER``.
 
 **Errors**
 

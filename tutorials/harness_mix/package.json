@@ -1,0 +1,12 @@
+{
+  "name": "reef-harness-mix",
+  "private": true,
+  "scripts": {
+    "build": "esbuild proxy.mjs --bundle --platform=node --format=esm --banner:js=\"import {createRequire} from 'node:module'; const require=createRequire(import.meta.url);\" --outfile=dist/proxy.mjs && esbuild pi-mcp.ts --bundle --platform=node --format=cjs --outfile=dist/pi.cjs",
+    "test": "npm run build && node --test proxy.test.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "esbuild": "0.27.4"
+  }
+}

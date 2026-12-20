@@ -1,0 +1,7 @@
+{
+  "seed": "experiment-42",
+  "weights": {"claude": 30, "codex": 25, "pi": 20, "opencode": 15, "hermes": 10},
+  "available_apis": ["anthropic", "openai", "responses"],
+  "rename_server": true,
+  "rename_tools": true
+}

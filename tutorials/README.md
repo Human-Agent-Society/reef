@@ -6,3 +6,4 @@ are the run configs of each method.
 
 - [Tinker smoke](tinker/README.md): remote weight training with four short rollouts and one update.
 - [Semantic router](semantic-router/README.md): route requests between scenarios by their content.
+- [Mix harnesses](harness_mix/README.md) to run Harbor tasks with weighted agent choices and reproducible MCP aliases.
