@@ -25,6 +25,7 @@ from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.git_lfs_contents import GitLFSContents
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
+from reef.control.training_requests import REQUEST_CANCELLED_ERROR, ScenarioTrainingRequests
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
@@ -69,7 +70,6 @@ from reef.train.service.job_queue import (
     scenario_jobs,
 )
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
-from reef.train.training_requests import REQUEST_CANCELLED_ERROR, ScenarioTrainingRequests
 
 WAIT_SECONDS = 10.0
 #: The checks of a recipe that declares no component: they admit every checkpoint.

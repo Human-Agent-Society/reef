@@ -64,6 +64,7 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.trainers.trainer import Trainer
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest, TrainingSource
 from reef.core.trajectory.atif import source_record_id
@@ -80,7 +81,6 @@ from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs import Jobs
 from reef.train.manager import MANAGER_REQUEST_PREFIX, MANAGER_SESSION, Train, TrainFrom, TrainingManager
 from reef.train.service.job_queue import scenario_jobs
-from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample
 
 

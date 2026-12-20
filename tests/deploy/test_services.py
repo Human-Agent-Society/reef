@@ -53,6 +53,7 @@ from reef.control.scenario.live_objects import (
     scenario_components,
 )
 from reef.control.trainers.job_loop import JobLoopState
+from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker
 from reef.control.workers.recipe_commands import RecipeCommandWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
@@ -84,7 +85,6 @@ from reef.train.service.job_queue import JobQueueComponent
 from reef.train.service.worker import TrainingJobWorker
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerComponentFactory
-from reef.train.training_requests import TrainingRequestQueue
 
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 TOKEN = "service-token"

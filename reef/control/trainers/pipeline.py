@@ -19,7 +19,7 @@ decision interface (``reef.control.recipe.interface``):
 The pipeline owns what is the same for every recipe: the sample store, the untrained samples that the trainer can
 train, the data of the one job that it hands out until the trainer acknowledges or releases it, the training modes,
 and the training requests, which the scenario gives it from the training request queue
-(``reef.train.training_requests``). ``ready`` and ``build_job_data`` take a sample count: the trainer asks for its
+(``reef.control.training_requests``). ``ready`` and ``build_job_data`` take a sample count: the trainer asks for its
 jobs class's ``job_samples``, and a test or a tool may ask for another count. Automatic job data holds at least that
 many samples. It takes whole groups, so it can hold more.
 

@@ -20,6 +20,7 @@ from reef.control.scenario.live_objects import root_model
 from reef.control.trainers.procedure import StaleProcedureError
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.trainers.trainer_types import committed_jobs
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT
@@ -40,7 +41,6 @@ from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord, a
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.store import ScenarioStore, recipe_sha256
 from reef.train.component import TrainingComponent
-from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import TrainingCommit
 
 #: The keys of a ``Scenario.harness_snapshot_rows`` row that hold private storage locators.

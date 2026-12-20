@@ -1,7 +1,7 @@
 """Validate records, training requests, uploaded trajectories and uploaded tasks of one loaded scenario.
 
 The dispatcher calls these functions under the scenario's lock. They append records, uploaded trajectories and
-uploaded Harbor tasks durably, queue training requests (``reef.train.training_requests``), and count the ``ingest/*``
+uploaded Harbor tasks durably, queue training requests (``reef.control.training_requests``), and count the ``ingest/*``
 metrics of records and requests. They do not start training: the caller wakes the trainers after new data lands.
 """
 
@@ -16,7 +16,7 @@ from reef.control.trainers.recipe_calls import RecipeCall
 from reef.control.trainers.trainer import Trainer
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
-from reef.core.work.requests import request_of
+from reef.core.work.training_requests import request_of
 from reef.harness.tree.checks import directive_shaped, secret_shaped
 from reef.protocol.reports import ReportValidationError, validate_report_payload
 from reef.protocol.training import TrainingSource

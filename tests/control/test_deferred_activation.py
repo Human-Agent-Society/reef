@@ -12,6 +12,7 @@ from tests.support.stored_checkpoints import store_checkpoints
 
 from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
+from reef.control.training_requests import TrainingRequestQueue
 from reef.core.served_models import ScenarioModel, ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
@@ -19,7 +20,6 @@ from reef.observability import NullExperimentTracker
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
-from reef.train.training_requests import TrainingRequestQueue
 
 
 @pytest.fixture

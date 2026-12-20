@@ -31,12 +31,12 @@ from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, S
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.control.scenario.registry_settings import ScenarioRegistrySettingsMixin
 from reef.control.scenario.scenario import Scenario
+from reef.control.training_requests import TrainingRequestQueue
 from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import ExperimentReportQueue
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.store import ScenarioStorage, recipe_sha256
-from reef.train.training_requests import TrainingRequestQueue
 
 logger = logging.getLogger(__name__)
 

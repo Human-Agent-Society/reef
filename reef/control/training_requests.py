@@ -21,7 +21,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from reef.core.training_request import TrainingRequest
-from reef.core.work.requests import (
+from reef.core.work.training_requests import (
     REQUEST_CANCELLED_ERROR,
     REQUEST_FAILURE_KEY,
     TRAINING_REQUEST_KIND_CONTRACT,

@@ -35,10 +35,10 @@ from reef.core.work.inference import (
     SERVING_QUEUE,
     STOP_SERVING_KIND,
 )
-from reef.core.work.requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
 from reef.core.work.samples import GENERATE_TASKS_KIND, MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE
 from reef.core.work.training import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
+from reef.core.work.training_requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
 from reef.protocol.base import JsonValue, require_text
 
 

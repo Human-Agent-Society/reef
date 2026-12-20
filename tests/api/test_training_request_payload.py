@@ -7,7 +7,7 @@ import pytest
 from reef.core import training_request as requests
 from reef.core.messages import Message, MessageError
 from reef.core.training_request import TrainingRequest
-from reef.core.work import requests as work_requests
+from reef.core.work import training_requests as work_requests
 from reef.core.work.queue import WorkItem
 from reef.protocol.training import TrainingSource
 from reef.protocol.training import requests as learning

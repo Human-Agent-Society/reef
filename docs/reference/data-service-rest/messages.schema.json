@@ -1371,7 +1371,7 @@
         "consumed"
       ],
       "additionalProperties": false,
-      "x-source": "reef/core/work/requests.py#L33"
+      "x-source": "reef/core/work/training_requests.py#L33"
     },
     "JobRequestSummary": {
       "type": "object",

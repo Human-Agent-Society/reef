@@ -33,6 +33,7 @@ from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline_decisions import RECIPE_STATE_STORE_NAME
 from reef.control.trainers.procedure import ProcedureCommitGuard, ProcedureTransitions, read_receipt
 from reef.control.training_errors import TrainingErrors
+from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import ItemSync
 from reef.control.workers.recipe_commands import CommandTarget, RecipeCommandWorker
 from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
@@ -56,7 +57,6 @@ from reef.storage.scenario.records import RecordAccess
 from reef.storage.scenario.store import ScenarioStorage
 from reef.train.manager import TrainingManager
 from reef.train.service.job_queue import JobExperimentRecorder, JobQueueComponent
-from reef.train.training_requests import TrainingRequestQueue
 
 logger = logging.getLogger(__name__)
 

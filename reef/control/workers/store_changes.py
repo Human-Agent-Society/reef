@@ -19,9 +19,9 @@ from abc import ABC, abstractmethod
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.core.work.inference import SERVE_KIND_CONTRACT, SERVING_KIND, SERVING_QUEUE
-from reef.core.work.requests import TRAINING_REQUESTS_QUEUE
 from reef.core.work.samples import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE
 from reef.core.work.training import JOBS_QUEUE
+from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.execution.workers import ServiceWorker
 from reef.storage.coordination.work_queue import WorkQueue
 
