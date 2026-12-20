@@ -14,7 +14,6 @@ refused (``ArtifactEndpoint.answer``). The endpoints of one process share the wa
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import logging
 import math
 import random
@@ -23,8 +22,7 @@ import time
 import weakref
 from collections.abc import Mapping
 from http.client import IncompleteRead
-from http.server import ThreadingHTTPServer
-from typing import Any
+from typing import Any, Self
 
 import aiohttp
 
@@ -34,10 +32,10 @@ from reef.core.serving import ServedArtifact
 from reef.evaluation.service.artifact_endpoint_server import (
     CLOSED_ERROR,
     REFUSAL_STATUSES,
-    ArtifactEndpointServerMixin,
+    ArtifactCallResponder,
+    ArtifactEndpointServer,
     OpenedStream,
 )
-from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import (
     REQUEST_SESSION_KEY,
     InferenceAdmissionHandle,
@@ -165,7 +163,7 @@ class ProviderCooldowns:
                 self.until[key] = (weakref.ref(handler), until)
 
 
-class ArtifactEndpoint(ArtifactEndpointServerMixin):
+class ArtifactEndpoint(ArtifactCallResponder):
     """An OpenAI endpoint on loopback that answers every call from ``artifact`` with ``runtime``'s handler.
 
     Values: ``runtime`` is an ``InferenceRuntime`` that serves artifacts on request, and ``artifact``
@@ -178,11 +176,12 @@ class ArtifactEndpoint(ArtifactEndpointServerMixin):
     With ``log_probs``, each call asks the engine for log probabilities and token IDs (``log_prob_request``); the engine
     must accept those fields, as Reef's token-native handlers and SGLang's and vLLM's OpenAI servers do.
     ``cooldowns`` holds the rate-limit waits that this endpoint shares with others, or its own when None.
-    ``session_key`` is the session key of every call, which the handler reads (``REQUEST_SESSION_KEY``), or None. ``closed`` is
-    set from the exit on, so that no call waits or is sent after its rollout ended. Purpose: the artifact
-    evaluation service points its rollouts at ``url``. Use it as a context manager: it binds its loopback port and sets
-    ``url`` when it is entered, and closes the port when it exits. Raise ``ValueError`` at construction when the
-    runtime cannot serve ``artifact`` on request.
+    ``session_key`` is the session key of every call, which the handler reads (``REQUEST_SESSION_KEY``), or None.
+    ``closed`` is set from the exit on, so that no call waits or is sent after its rollout ended. ``server`` is the
+    ``ArtifactEndpointServer`` that owns the loopback socket, event loop, connection pool, and in-flight tracking.
+    Purpose: the artifact evaluation service points its rollouts at ``url``. Use it as a context manager: it binds its
+    loopback port and sets ``url`` when it is entered, and closes the port when it exits. Raise ``ValueError`` at
+    construction when the runtime cannot serve ``artifact`` on request.
     """
 
     def __init__(
@@ -203,22 +202,19 @@ class ArtifactEndpoint(ArtifactEndpointServerMixin):
         self.log_probs = log_probs
         self.cooldowns = ProviderCooldowns() if cooldowns is None else cooldowns
         self.session_key = session_key
-        self.server: ThreadingHTTPServer | None = None
-        #: The event loop that runs every call, and its thread, from the entry to the exit; else None.
-        self.loop: asyncio.AbstractEventLoop | None = None
-        self.loop_thread: threading.Thread | None = None
-        self.connections = ProviderConnections()
-        #: Guards ``closed`` against a new call, the in-flight counts, and each call's ``reply_started``.
-        self.inflight_lock = threading.Lock()
-        #: The calls that the server threads hold (``begin_call`` to ``end_call``), their futures on ``loop``, and
-        #: the tasks that run them. ``inflight_done`` is set when ``inflight_count`` is 0.
-        self.inflight_count = 0
-        self.inflight_futures: set[concurrent.futures.Future[Any]] = set()
-        self.inflight_tasks: set[asyncio.Task[Any]] = set()
-        self.inflight_done = threading.Event()
-        self.inflight_done.set()
-        self.url = ""
         self.closed = threading.Event()
+        self.server = ArtifactEndpointServer(self)
+
+    @property
+    def url(self) -> str:
+        return self.server.url
+
+    def __enter__(self) -> Self:
+        self.server.start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.server.close()
 
     async def answer(self, path: str, payload: dict[str, Any]) -> tuple[int, Mapping[str, Any] | OpenedStream]:
         """The status and the body that answer the call ``payload`` to ``path``: for a call that asks for a stream,
