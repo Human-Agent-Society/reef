@@ -452,8 +452,11 @@ def test_worker_metadata_rejects_control_decided_stop_keys() -> None:
     item = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 0, 0))
     assert item is not None
     for key, val in ((DECIDED_STOP_BYPASS_METADATA, True), (RETRY_STOP_REASON_METADATA, "decided_stop")):
-        with pytest.raises(ValueError, match="not a worker annotation"):
-            checked_metadata(EVALUATIONS_CONTRACT, item, {"metadata": {key: val}})
+        with pytest.raises(ValueError, match=f"metadata key {key!r} is not a worker annotation"):
+            checked_metadata(EVALUATIONS_CONTRACT, item, {key: val})
+        assert checked_metadata(EVALUATIONS_CONTRACT, item, {key: val}, allow_control_keys=True) == {key: val}
+    with pytest.raises(ValueError):
+        checked_metadata(EVALUATIONS_CONTRACT, item, {DECIDED_STOP_BYPASS_METADATA: "yes"}, allow_control_keys=True)
 
 
 @pytest.mark.unit

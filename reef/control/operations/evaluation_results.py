@@ -729,7 +729,9 @@ class EvaluationResults:
                 )
                 self.keep_progress(scenario, current.store.evaluations, stopped)
                 return
-            decided_stop_bypassed = any(item.metadata.get(DECIDED_STOP_BYPASS_METADATA) for item in items)
+            decided_stop_bypassed = any(
+                item.metadata.get(DECIDED_STOP_BYPASS_METADATA) for item in (*items, *templates.values())
+            )
             if not decided_stop_bypassed and request.stop_when_decided and 0 < len(ended) < total:
                 rule = current.activation_rule
                 if type(rule) is EvaluatedActivation:

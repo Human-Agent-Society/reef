@@ -72,29 +72,32 @@ from reef.storage.coordination.work_queue import (
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
-def checked_metadata(contract: QueueContract, item: WorkItem, value: object) -> dict[str, JsonValue]:
-    """Validate registered worker annotations without granting producer or assignment authority."""
+def checked_metadata(
+    contract: QueueContract, item: WorkItem, value: object, *, allow_control_keys: bool = False
+) -> dict[str, JsonValue]:
+    """Validate registered metadata annotations. Control-only keys require ``allow_control_keys=True``."""
     updates = object_value(value, "metadata")
+    control_only = {DECIDED_STOP_BYPASS_METADATA, RETRY_STOP_REASON_METADATA}
     for key, entry in updates.items():
         dynamic_trigger = contract.name == SAMPLES_QUEUE and key in TRIGGER_METADATA_KEYS
-        if key in {
-            RUN_SCOPE,
-            RECOVERY,
-            AGENT_CALLS_METADATA,
-            DECIDED_STOP_BYPASS_METADATA,
-            RETRY_STOP_REASON_METADATA,
-            TRIGGER_METADATA_PATTERN,
-        } or (key not in contract.metadata and not dynamic_trigger):
+        if (
+            key in {RUN_SCOPE, RECOVERY, AGENT_CALLS_METADATA, TRIGGER_METADATA_PATTERN}
+            or (key in control_only and not allow_control_keys)
+            or (key not in contract.metadata and not dynamic_trigger)
+        ):
             raise ValueError(f"metadata key {key!r} is not a worker annotation of {contract.name}")
         if dynamic_trigger or key in {ASKED_AT_KEY, BACKGROUND_POLL_METADATA_KEY}:
             read_number({key: entry}, key)
         elif key in {AUTOMATIC_RETRIES, SANDBOX_REQUEUE_COUNT_METADATA}:
             read_int({key: entry}, key)
-        elif key in {ANSWER_READ_KEY, RETRY_WAIT_METADATA}:
+        elif key in {ANSWER_READ_KEY, DECIDED_STOP_BYPASS_METADATA, RETRY_WAIT_METADATA}:
             read_bool({key: entry}, key)
         elif key == RETRY_STOP_METADATA:
             if entry is not False:
                 read_int({key: entry}, key)
+        elif key == RETRY_STOP_REASON_METADATA:
+            if entry is not False:
+                read_text({key: entry}, key)
         elif key == REQUEST_FAILURE_KEY:
             read_text({key: entry}, key)
         elif key == STORED_CONTENT_KEY:
