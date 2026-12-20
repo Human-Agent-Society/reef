@@ -23,7 +23,8 @@ from aiohttp import web
 from reef.artifact.backend import ArtifactBackend, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
 from reef.config.parsing import mounted_recipe_settings
-from reef.config.settings import RecipeSettings, ServiceSettings
+from reef.config.recipe_settings import RecipeSettings
+from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for, training_recipe_config
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher

@@ -275,7 +275,8 @@ def test_selected_runtime_help_works_without_optional_gpu_modules(tmp_path):
 
 
 def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extension, monkeypatch):
-    from reef.config.settings import RecipeSettings, ServiceSettings
+    from reef.config.recipe_settings import RecipeSettings
+    from reef.config.settings import ServiceSettings
     from reef.deploy.server import startup as assembly
 
     resolved = []

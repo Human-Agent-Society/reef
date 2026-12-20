@@ -21,13 +21,8 @@ from reef.config.layout import (
     translate_layout,
 )
 from reef.config.loading import interpolate_config, interpolate_config_values
-from reef.config.settings import (
-    RecipeSettings,
-    ServiceSettings,
-    recipe_config_arguments,
-    recipe_owned_config,
-    service_config_arguments,
-)
+from reef.config.recipe_settings import RecipeSettings, recipe_config_arguments
+from reef.config.settings import ServiceSettings, recipe_owned_config, service_config_arguments
 from reef.core.config import ConfigArgument, parse_config_values
 from reef.core.http.origins import console_origins
 from reef.routing.managed.settings import routing_deployment_settings
