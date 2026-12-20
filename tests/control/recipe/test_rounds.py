@@ -5,10 +5,11 @@ from typing import Any
 
 import pytest
 
-from reef.control.recipe.procedure import Finish, Step, StepRejectedError
+from reef.control.recipe.context import Finish, StepRejectedError
 from reef.control.recipe.rounds import Rounds
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue
+from reef.protocol.recipe import Step
 
 HARNESS = {"name": "terminus-2"}
 CONFIG: dict[str, Any] = {

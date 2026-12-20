@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Self
 
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.context import Finish
 from reef.control.recipe.interface import (
     ControlQueries,
     PutState,
@@ -14,14 +16,15 @@ from reef.control.recipe.interface import (
     RecipeFacts,
     RecipeProgress,
 )
-from reef.control.recipe.procedure import Finish, Procedure, RunState, Step
+from reef.control.recipe.run_state import RunState
 from reef.core.job_data import Sample, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
+from reef.protocol.recipe import Step
 
 
-class ListedSteps(Procedure):
+class ListedSteps(Recipe):
     """Takes the steps of its config ``steps``, a list of ``{kind, request}``, in order, and then finishes. Its state
     is the list of the results of the steps that ended."""
 

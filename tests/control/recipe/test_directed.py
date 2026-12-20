@@ -12,7 +12,8 @@ from reef.control.recipe.interface import (
     StartEvaluation,
     TimePassed,
 )
-from reef.control.recipe.procedure import RunState, StepRunner
+from reef.control.recipe.run_state import RunState
+from reef.control.recipe.runs import StepRunner
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 

@@ -36,9 +36,10 @@ from reef.control.workers.scenario_deletes import DELETES_QUEUE, request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core import ScenarioNotFoundError
 from reef.core.errors import ReefError, ScenarioDeletedError
-from reef.core.reports import Report, ScoredRolloutReport
+from reef.core.reports import ScoredRolloutReport
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.inference.http import InferenceProxyRuntime
+from reef.protocol.reports import Report
 from reef.samples.service import SAMPLES_QUEUE
 from reef.storage.coordination.work_queue import NewWork
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination

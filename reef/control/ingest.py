@@ -15,10 +15,10 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.recipe_calls import RecipeCall
 from reef.control.trainers.trainer import Trainer
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import ReportValidationError, validate_report_payload
 from reef.core.training_request import TrainingRequest
 from reef.core.work.requests import request_of
 from reef.harness.tree.checks import directive_shaped, secret_shaped
+from reef.protocol.reports import ReportValidationError, validate_report_payload
 from reef.protocol.training import TrainingSource
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.items import ItemUse

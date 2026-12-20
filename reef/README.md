@@ -98,7 +98,7 @@ Shared building blocks that the layers above use.
     It also provides web server setup, authentication, CORS and error responses.
   - `work/`: internal messages and queue declarations, grouped by domain. `queue.py` defines work items,
     kinds and contracts. Data and the service reference share the index in `catalog.py`.
-  - `reports/`: shared report subclasses and loading of configured reports.
+  - `reports/`: shared report subclasses.
   - `tasks/`: data types of Harbor tasks.
   - `recipe_rounds/`: a recipe directory in the format `reef.recipe/1`: its manifest, the Harbor task of one round,
     and the result of the round's tests.

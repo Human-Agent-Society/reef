@@ -38,8 +38,8 @@ from reef.control.recipe.stages import PipelineSettings, stage_class_name
 from reef.core.errors import InternalError, ReefError
 from reef.core.job_data import TrajectorySample, sample_to_dict
 from reef.core.plugins import import_plugin_class
-from reef.core.reports import Report
 from reef.core.values import JsonValue
+from reef.protocol.reports import Report
 from reef.samples import Samples
 from reef.samples.context import PipelineContext, RecordReader
 from reef.storage.data.tasks import TaskStoreError

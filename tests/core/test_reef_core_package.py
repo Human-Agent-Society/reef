@@ -29,11 +29,10 @@ def test_core_package_exports_protocol_and_record_types() -> None:
 
 @pytest.mark.unit
 def test_extension_types_are_identical_at_runtime_and_in_author_imports() -> None:
-    from reef.core import evaluation, reports
+    from reef.core import evaluation
     from reef.core import training_jobs as jobs
     from reef.core import weight_layout
     from reef.core.evaluation import selection
-    from reef.core.reports import base
     from reef.inference import contracts
     from reef.protocol import reports as report_types
     from reef.protocol import samples
@@ -42,7 +41,7 @@ def test_extension_types_are_identical_at_runtime_and_in_author_imports() -> Non
     from reef.samples import base as stage
     from reef.train import component
 
-    assert reef.Report is reports.Report is base.Report is report_types.Report
+    assert reef.Report is report_types.Report
     assert reef.ReportValidationError is report_types.ReportValidationError
     assert evaluation.Evaluation is selection.Evaluation is rules.Evaluation
     assert evaluation.VersionScores is rules.VersionScores

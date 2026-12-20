@@ -10,9 +10,10 @@ shared identities and wire types defined here.
 
 The admission bar is concrete: a type belongs here only when at least two
 packages that do not depend on each other need it, and it carries no I/O.
-``job_data`` and ``evaluation`` hold the values and candidate contracts shared
-by runtimes and training; ``weight_layout`` defines saved weights, ``training_jobs`` defines checkpoint progress,
-and ``serving`` defines model routes and startup phases. ``requirements`` reads requirements across a snapshot chain.
+``evaluation`` holds the candidate contracts shared by runtimes and training.
+Job data values are defined in ``reef.protocol.training.job_data``. ``reports/`` holds the shared concrete
+reports; their base class ``Report`` is defined in ``reef.protocol.reports``.
+``weight_layout`` defines saved weights, ``training_jobs`` defines checkpoint progress, and ``serving`` defines model routes and startup phases. ``requirements`` reads requirements across a snapshot chain.
 ``training_request`` adds resolved sample IDs and client context to a learning request.
 ``messages`` defines the service message base and field readers.
 ``recipe_rounds/`` reads a recipe directory, writes the Harbor task of one round and reads its tests' result.
@@ -35,15 +36,12 @@ so storage locators can be shared without pulling in backend implementations, an
 """
 
 from reef.core.errors import ReefError, ScenarioNotFoundError
-from reef.core.reports import Report, ReportValidationError
 from reef.core.snapshot import SnapshotRef
 from reef.protocol.records import AgentRecord, RequestType
 
 __all__ = [
     "AgentRecord",
     "ReefError",
-    "Report",
-    "ReportValidationError",
     "RequestType",
     "ScenarioNotFoundError",
     "SnapshotRef",

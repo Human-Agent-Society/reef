@@ -31,7 +31,7 @@ weights or the harness*. This package holds everything a method binds to:
 - ``context`` — holds the private inputs and progress of one invocation.
 - ``program`` — deterministic replay and ``Sequence``, a recipe with a fixed list of calls.
 - ``runs`` — ``StepRunner`` runs all recipes on one trainer. It checks permissions and stores run history.
-  ``triggers`` chooses when a runtime starts a configured recipe. ``procedure`` keeps existing imports working.
+  ``triggers`` chooses when a runtime starts a configured recipe.
 - ``training`` — a weight recipe trains one job with its configured objective and parameters.
 - ``research`` — ``AutoResearcher`` compares candidates from one start on the same evaluation tasks.
 - ``rounds`` — ``Rounds`` improves an artifact in rounds of rollouts, processing, training and scoring.
@@ -84,7 +84,7 @@ from reef.control.recipe.loading import build_recipe, load_recipe
 from reef.control.recipe.registry import recipe_class_for
 from reef.core.activation import ActivationRule
 from reef.core.evaluation import Evaluation, VersionScores
-from reef.core.reports import Report
+from reef.protocol.reports import Report
 from reef.samples import ReportSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.jobs import Jobs

@@ -42,9 +42,9 @@ from reef.control.trainers.trainer_types import PendingTrainingResult
 from reef.core import AgentRecord, RequestType
 from reef.core.errors import TrainingStartRefusedError
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import ReportValidationError
 from reef.core.trajectory.atif import call_summary, source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
+from reef.protocol.reports import ReportValidationError
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.samples.service import ProducedSamples
 from reef.samples.trajectories import TrajectorySamples

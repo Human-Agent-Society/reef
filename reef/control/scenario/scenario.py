@@ -25,7 +25,6 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT
 from reef.core.errors import ReefError
 from reef.core.records_types import AgentRecord
-from reef.core.reports import Report
 from reef.core.served_models import ScenarioModel, ServedBesideArtifact
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity, RootSource
@@ -34,6 +33,7 @@ from reef.core.work.samples import ProducedSamples
 from reef.inference.contracts import InferenceRuntime
 from reef.observability.commits import CommitExperimentObserver
 from reef.observability.operations import OperationMetrics
+from reef.protocol.reports import Report
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord, active_record

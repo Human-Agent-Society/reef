@@ -22,9 +22,9 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.core import AgentRecord, RequestType
 from reef.core.job_data import TaskSample
-from reef.core.reports import ReportValidationError
 from reef.core.tasks import write_harbor_task
 from reef.core.trajectory.atif import recorded_payload, recorded_payloads, source_record_id
+from reef.protocol.reports import ReportValidationError
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import InferenceSamples

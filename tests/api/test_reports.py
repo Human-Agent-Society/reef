@@ -21,15 +21,9 @@ from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core import AgentRecord, RequestType
-from reef.core.reports import (
-    GridRolloutReport,
-    Report,
-    ReportValidationError,
-    ScoredRolloutReport,
-    TeacherContextReport,
-)
+from reef.core.reports import GridRolloutReport, ScoredRolloutReport, TeacherContextReport
 from reef.core.reports.any_component import AnyComponentReport, any_component_report
-from reef.core.reports.base import JSON_SCHEMA_DIALECT
+from reef.protocol.reports import JSON_SCHEMA_DIALECT, Report, ReportValidationError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import PipelineContext
@@ -55,7 +49,7 @@ def test_fields_need_no_wire_location_by_default() -> None:
     # metadata.<name>.
     from dataclasses import dataclass
 
-    from reef.core.reports import Report
+    from reef.protocol.reports import Report
 
     @dataclass(frozen=True)
     class _Outcome(Report):

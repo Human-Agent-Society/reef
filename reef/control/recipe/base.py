@@ -23,10 +23,10 @@ from reef.core.config import Settings
 from reef.core.evaluation import Evaluation
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
-from reef.core.reports import Report
 from reef.core.values import JsonValue
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
 from reef.protocol.recipe import Await, Step
+from reef.protocol.reports import Report
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import DistillJobData, Jobs, NoJobData
 from reef.train.objectives import AlgorithmDeclaration, declared_classes, declared_max_artifact_lag, job_objective

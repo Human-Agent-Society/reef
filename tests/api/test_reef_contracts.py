@@ -1344,7 +1344,7 @@ def test_a_report_references_only_the_last_call_of_each_trajectory() -> None:
     from tests.support.conversations import conversation
 
     from reef.core import AgentRecord
-    from reef.core.reports import ReportValidationError
+    from reef.protocol.reports import ReportValidationError
 
     with closing(
         build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
@@ -1375,7 +1375,7 @@ def test_ingest_metrics_distinguish_new_records_retries_rejections_and_write_fai
     from dataclasses import replace
 
     from reef.core import AgentRecord
-    from reef.core.reports import ReportValidationError
+    from reef.protocol.reports import ReportValidationError
     from reef.storage.scenario.records import RecordConflictError
 
     with closing(

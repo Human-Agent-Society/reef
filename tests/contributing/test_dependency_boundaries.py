@@ -254,7 +254,6 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
             target == contract or target.startswith(contract + ".")
             for contract in (
                 "reef.storage.data.artifact_items",
-                "reef.storage.coordination.contracts",
                 "reef.storage.coordination.control_lease",
                 "reef.storage.coordination.store",
                 "reef.storage.data.store",
@@ -941,6 +940,7 @@ def test_record_to_sample_stage_depends_only_on_contracts_below_training() -> No
     allowed = (
         "reef.core",
         "reef.execution.jobs",
+        "reef.protocol.reports",
         "reef.protocol.samples.Sample",
         "reef.protocol.samples.SampleResult",
         "reef.protocol.samples.SampleStatus",
@@ -967,6 +967,7 @@ def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
     allowed = (
         "reef.core",
         "reef.observability",
+        "reef.protocol.reports",
         "reef.samples.context",
         "reef.samples",
         "reef.storage.scenario.samples",

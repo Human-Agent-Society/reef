@@ -13,13 +13,13 @@ import yaml
 
 from reef.control.dispatcher import Dispatcher
 from reef.core.http.auth import QUEUE_ROUTES
+from reef.core.http.resources import RESOURCES
 from reef.core.http.web import service_application
 from reef.core.messages import EmptyMessage, Message
 from reef.core.recipe_commands import RecipeCommand, RecipeCommandResult
 from reef.core.training_request import TrainingRequest
 from reef.core.work import catalog
 from reef.data.contracts import QUEUES, SERVICES
-from reef.data.resources import RESOURCES
 from reef.data.routes import register_internal_routes
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase

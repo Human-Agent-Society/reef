@@ -48,9 +48,9 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario import Scenario
 from reef.core import AgentRecord, RequestType
-from reef.core.reports import Report
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
+from reef.protocol.reports import Report
 from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.train.harness_backend.settings import EvolutionSettings
