@@ -34,6 +34,7 @@ from reef.train.slime_backend.rollouts import (
     TaskPrompts,
 )
 
+CURSOR_STATE_JOB_ID_KEY = "reef_cursor_job_id"
 CURSOR_STATE_METADATA_KEY = "reef_cursor_state"
 
 
@@ -59,6 +60,7 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         self.record_path = save_root(args.save_hf) / DATASET_FILE
         # The token of the driver whose job this source serves.
         self.token: str | None = None
+        self.job_id: str | None = None
         self.tokenizer: Any = None
         self.processor: Any = None
         self.cursor_state: RolloutCursorState | None = None
@@ -144,6 +146,8 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         if args.rollout_shuffle:
             self.dataset.shuffle(self.epoch_id)
         self.token = record["token"]
+        record_job_id = record.get("job_id")
+        self.job_id = record_job_id if isinstance(record_job_id, str) and record_job_id else None
 
     def get_samples(self, num_samples: int) -> list[list[Any]]:
         """Read up to ``num_samples`` prompt groups (a nonnegative count) from the current job.
@@ -214,19 +218,24 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         metadata = dict(metadata_raw) if isinstance(metadata_raw, Mapping) else {}
         if self.cursor_state is not None:
             metadata[CURSOR_STATE_METADATA_KEY] = self.cursor_state.to_record()
+            if self.job_id is not None:
+                metadata[CURSOR_STATE_JOB_ID_KEY] = self.job_id
             state["epoch_id"] = self.cursor_state.epoch
             state["sample_offset"] = self.cursor_state.dataset_cursor
         else:
             metadata.pop(CURSOR_STATE_METADATA_KEY, None)
+            metadata.pop(CURSOR_STATE_JOB_ID_KEY, None)
         state["metadata"] = metadata
         return state
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Restore Slime's data-source checkpoint and validate ``cursor_state`` before mutating live state.
 
-        Bind the current job record before applying checkpoint state when ``token`` is still None so the first
-        ``refresh()`` does not overwrite the restored cursor. Keep an active cursor when a legacy checkpoint omits
-        ``reef_cursor_state``; clear it only when the key is explicitly None.
+        Bind the current job record before applying an active cursor when ``token`` is still None so the first
+        ``refresh()`` does not overwrite the restored cursor. Defer ``refresh()`` for legacy checkpoints without a
+        cursor so cold restore does not require a published record. Reject checkpoints whose ``reef_cursor_job_id``
+        does not match the active job. Keep an active cursor when a legacy checkpoint omits ``reef_cursor_state``;
+        clear it only when the key is explicitly None.
         """
         if not isinstance(state, Mapping):
             raise ValueError("state must be a mapping")
@@ -234,6 +243,13 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         if metadata_raw is not None and not isinstance(metadata_raw, Mapping):
             raise ValueError("state metadata must be a mapping or None")
         metadata = dict(metadata_raw) if isinstance(metadata_raw, Mapping) else {}
+        saved_job_id: str | None = None
+        if CURSOR_STATE_JOB_ID_KEY in metadata:
+            raw_job_id = metadata.pop(CURSOR_STATE_JOB_ID_KEY)
+            if raw_job_id is not None:
+                if not isinstance(raw_job_id, str) or not raw_job_id:
+                    raise ValueError("reef_cursor_job_id must be a non-empty string or None")
+                saved_job_id = raw_job_id
         has_cursor_key = CURSOR_STATE_METADATA_KEY in metadata
         parsed_cursor: RolloutCursorState | None = None
         if has_cursor_key:
@@ -247,9 +263,10 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
                     raise ValueError(f"invalid reef_cursor_state: {exc}") from exc
         clean_state = dict(state)
         clean_state["metadata"] = metadata
-        was_uninitialized = self.token is None
+        should_refresh = self.token is None and has_cursor_key and parsed_cursor is not None
         prior_state = (
             self.token,
+            self.job_id,
             self.dataset,
             self.buffer,
             self.cursor_state,
@@ -257,14 +274,17 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
             self.sample_offset,
         )
         try:
-            if was_uninitialized:
+            if should_refresh:
                 self.refresh()
+            if saved_job_id is not None and parsed_cursor is not None and saved_job_id != self.job_id:
+                raise ValueError(f"reef_cursor_job_id {saved_job_id!r} does not match active job {self.job_id!r}")
             refreshed_epoch = self.epoch_id
             super().load_state_dict(clean_state)
         except Exception:
-            if was_uninitialized:
+            if should_refresh:
                 (
                     self.token,
+                    self.job_id,
                     self.dataset,
                     self.buffer,
                     self.cursor_state,
@@ -289,4 +309,4 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         return len(self.dataset)
 
 
-__all__ = ["CURSOR_STATE_METADATA_KEY", "ReefDatasetSource"]
+__all__ = ["CURSOR_STATE_JOB_ID_KEY", "CURSOR_STATE_METADATA_KEY", "ReefDatasetSource"]
