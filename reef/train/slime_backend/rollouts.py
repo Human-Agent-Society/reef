@@ -147,8 +147,14 @@ class TaskJobSource:
     non-empty tuple of ``(name, path)`` pairs in the job's order, with distinct names and absolute paths.
     ``harbor`` is how to run the rollouts. ``job_directory`` is the job's absolute directory.
     ``timeout_seconds`` is a positive bound on one model call. ``skip_rollouts`` is a non-negative int, the job's
-    Slime rollouts that trained before this driver. Purpose: the driver makes it; ``ReefDatasetSource`` and
-    ``task_session`` read it from the record in the rollout manager's process.
+    Slime rollouts that trained before this driver. ``cursor_state`` is an optional ``RolloutCursorState`` (None by
+    default) that tracks the epoch, prompt offset, and pending incomplete rollouts over the ``TaskPrompts`` ordering
+    defined by ``tasks``, ``rollout_seed``, and ``rollout_shuffle``. When ``cursor_state`` is present, it is the
+    authoritative resume position and ``ReefDatasetSource.refresh()`` ignores ``skip_rollouts``; when it is None,
+    ``refresh()`` resumes after ``skip_rollouts * rollout_batch_size`` prompts. ``to_record()`` omits
+    ``"cursor_state"`` when it is None to keep legacy records byte-compatible, and ``from_record()`` maps a missing
+    or None field to None. Purpose: the driver makes it; ``ReefDatasetSource`` and ``task_session`` read it from the
+    record in the rollout manager's process.
     """
 
     job_id: str

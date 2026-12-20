@@ -48,6 +48,7 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
     Their count is a positive multiple of ``rollout_batch_size``.
     A task job has one prompt per recorded task and can have a partially filled last batch.
     The inherited cursor and buffer track Slime's position and pending sample groups for the loaded job.
+    When a task job records ``cursor_state``, it tracks pending incomplete prompts and is the authoritative cursor.
     """
 
     def __init__(self, args: Any) -> None:
@@ -100,8 +101,9 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
     def refresh(self) -> None:
         """Load the job's prompts when its recorded driver token changes.
 
-        Reset Slime's buffer and position the cursor after ``skip_rollouts * rollout_batch_size`` prompts.
-        Shuffle for that cursor's epoch if Slime enables shuffling.
+        Reset Slime's buffer. For a task job with ``cursor_state``, restore ``epoch_id`` and ``sample_offset`` from
+        that cursor and ignore ``skip_rollouts``. Otherwise position the cursor after
+        ``skip_rollouts * rollout_batch_size`` prompts. Shuffle for that cursor's epoch if Slime enables shuffling.
         Raise RuntimeError for a missing record and propagate errors from loading the recorded job.
         """
         record = read_json(self.record_path)
@@ -144,8 +146,9 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         """Read up to ``num_samples`` prompt groups (a nonnegative count) from the current job.
 
         For tasks, return exactly that many groups in Slime's source order. Each group has
-        ``n_samples_per_prompt`` samples. When ``cursor_state`` is active, pending incomplete prompts
-        are emitted before advancing the cursor and each sample carries ``metadata["prompt_id"]``.
+        ``n_samples_per_prompt`` samples sharing one ``group_index``, and each sample receives a distinct ``index``.
+        When ``cursor_state`` is active, pending incomplete prompts are emitted before advancing the cursor and each
+        sample carries ``metadata["prompt_id"]``.
         For dataset jobs, return the groups from one call to Slime's data source.
         """
         self.refresh()
@@ -165,7 +168,11 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
                     metadata = dict(sample.metadata) if isinstance(sample.metadata, dict) else {}
                     metadata["prompt_id"] = prompt_id
                     sample.metadata = metadata
+                    sample.group_index = self.sample_group_index
+                    sample.index = self.sample_index
+                    self.sample_index += 1
                     group.append(sample)
+                self.sample_group_index += 1
                 cursor_groups.append(group)
             self.epoch_id = self.cursor_state.epoch
             self.sample_offset = self.cursor_state.dataset_cursor

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib
 import json
 import sys
 import types
 from argparse import Namespace
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,8 @@ class StubSample:
         self.prompt = prompt
         self.generate_function_path = generate_function_path
         self.metadata = {} if metadata is None else metadata
+        self.index: int | None = None
+        self.group_index: int | None = None
 
 
 class StubDataSourceWithBuffer:
@@ -31,6 +35,8 @@ class StubDataSourceWithBuffer:
         self.dataset: Any = None
         self.buffer: list[Any] = []
         self.epoch_id = 0
+        self.sample_group_index = 0
+        self.sample_index = 0
         self.sample_offset = 0
 
     def get_samples(self, num_samples: int) -> list[list[Any]]:
@@ -43,12 +49,21 @@ class StubDataSourceWithBuffer:
                     self.dataset.shuffle(self.epoch_id)
             prompt = self.dataset.samples[self.sample_offset]
             self.sample_offset += 1
-            groups.append([copy.deepcopy(prompt) for _ in range(self.args.n_samples_per_prompt)])
+            group: list[Any] = []
+            for _ in range(self.args.n_samples_per_prompt):
+                sample = copy.deepcopy(prompt)
+                sample.group_index = self.sample_group_index
+                sample.index = self.sample_index
+                self.sample_index += 1
+                group.append(sample)
+            self.sample_group_index += 1
+            groups.append(group)
         return groups
 
 
-def load_dataset_source_module(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Import ``reef.train.slime_backend.dataset_source`` with minimal Slime stubs."""
+@contextlib.contextmanager
+def load_dataset_source_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Import ``reef.train.slime_backend.dataset_source`` with minimal Slime stubs and restore module caches on exit."""
     slime = types.ModuleType("slime")
     data_pkg = types.ModuleType("slime.data")
     data_source_mod = types.ModuleType("slime.data.data_source")
@@ -73,9 +88,26 @@ def load_dataset_source_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     ):
         monkeypatch.setitem(sys.modules, name, module)
 
-    module_name = "reef.train.slime_backend.dataset_source"
-    monkeypatch.delitem(sys.modules, module_name, raising=False)
-    return importlib.import_module(module_name)
+    parent_pkg = importlib.import_module("reef.train.slime_backend")
+    attr_name = "dataset_source"
+    module_name = f"reef.train.slime_backend.{attr_name}"
+    previous_module = sys.modules.get(module_name)
+    had_attr = attr_name in parent_pkg.__dict__
+    previous_attr = parent_pkg.__dict__.get(attr_name)
+
+    sys.modules.pop(module_name, None)
+    parent_pkg.__dict__.pop(attr_name, None)
+    try:
+        yield importlib.import_module(module_name)
+    finally:
+        if previous_module is None:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = previous_module
+        if had_attr:
+            setattr(parent_pkg, attr_name, previous_attr)
+        else:
+            parent_pkg.__dict__.pop(attr_name, None)
 
 
 def make_task_source(tmp_path: Path, *, token: str, cursor_state: RolloutCursorState | None = None) -> TaskJobSource:
@@ -149,82 +181,105 @@ def test_task_job_source_cursor_state_round_trip_and_legacy_omission(tmp_path: P
 def test_dataset_source_resumes_pending_prompts_without_drops_or_duplicates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dataset_source = load_dataset_source_module(monkeypatch)
-    root = tmp_path / "save"
-    root.mkdir()
-    record_path = root / DATASET_FILE
+    parent_pkg = importlib.import_module("reef.train.slime_backend")
+    module_name = "reef.train.slime_backend.dataset_source"
+    prior_module = sys.modules.get(module_name)
+    had_attr = "dataset_source" in parent_pkg.__dict__
+    prior_attr = parent_pkg.__dict__.get("dataset_source")
 
-    source_record = make_task_source(tmp_path, token="tok-1", cursor_state=RolloutCursorState())
-    record_path.write_text(json.dumps(source_record.to_record()))
+    with load_dataset_source_module(monkeypatch) as dataset_source:
+        root = tmp_path / "save"
+        root.mkdir()
+        record_path = root / DATASET_FILE
 
-    reader = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
-    batch1 = reader.get_samples(2)
-    assert len(batch1) == 2
-    assert [[s.prompt for s in group] for group in batch1] == [["t0", "t0"], ["t1", "t1"]]
-    assert [[s.metadata["prompt_id"] for s in group] for group in batch1] == [
-        ["e0-c0", "e0-c0"],
-        ["e0-c1", "e0-c1"],
-    ]
-    assert reader.get_samples(0) == []
+        source_record = make_task_source(tmp_path, token="tok-1", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(source_record.to_record()))
 
-    # Complete first prompt, record progress on second, snapshot cursor, and simulate restart.
-    assert reader.finish_prompt("e0-c0", status="completed").status == "completed"
-    assert reader.advance_prompt_turns("e0-c1", 2).completed_turns == 2
-    snapshot = reader.cursor_snapshot()
-    assert snapshot is not None
+        reader = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        batch1 = reader.get_samples(2)
+        assert len(batch1) == 2
+        assert [[s.prompt for s in group] for group in batch1] == [["t0", "t0"], ["t1", "t1"]]
+        assert [[s.metadata["prompt_id"] for s in group] for group in batch1] == [
+            ["e0-c0", "e0-c0"],
+            ["e0-c1", "e0-c1"],
+        ]
+        assert [[s.group_index for s in group] for group in batch1] == [[0, 0], [1, 1]]
+        assert [[s.index for s in group] for group in batch1] == [[0, 1], [2, 3]]
+        assert (reader.sample_group_index, reader.sample_index) == (2, 4)
+        assert reader.get_samples(0) == []
 
-    resumed_cursor = RolloutCursorState.from_record(json.loads(json.dumps(snapshot)))
-    resumed_record = make_task_source(tmp_path, token="tok-2", cursor_state=resumed_cursor)
-    record_path.write_text(json.dumps(resumed_record.to_record()))
+        # Complete first prompt, record progress on second, snapshot cursor, and simulate restart.
+        assert reader.finish_prompt("e0-c0", status="completed").status == "completed"
+        assert reader.advance_prompt_turns("e0-c1", 2).completed_turns == 2
+        snapshot = reader.cursor_snapshot()
+        assert snapshot is not None
 
-    restarted = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
-    batch2 = restarted.get_samples(2)
-    assert [[s.prompt for s in group] for group in batch2] == [["t1", "t1"], ["t2", "t2"]]
-    assert [[s.metadata["prompt_id"] for s in group] for group in batch2] == [
-        ["e0-c1", "e0-c1"],
-        ["e0-c2", "e0-c2"],
-    ]
-    restarted.finish_prompt("e0-c1", status="completed")
-    restarted.finish_prompt("e0-c2", status="aborted")
+        resumed_cursor = RolloutCursorState.from_record(json.loads(json.dumps(snapshot)))
+        resumed_record = make_task_source(tmp_path, token="tok-2", cursor_state=resumed_cursor)
+        record_path.write_text(json.dumps(resumed_record.to_record()))
 
-    # Epoch rollover keeps unshuffled order when rollout_shuffle=False.
-    batch3 = restarted.get_samples(2)
-    assert [[s.prompt for s in group] for group in batch3] == [["t0", "t0"], ["t1", "t1"]]
-    assert [[s.metadata["prompt_id"] for s in group] for group in batch3] == [
-        ["e1-c0", "e1-c0"],
-        ["e1-c1", "e1-c1"],
-    ]
+        restarted = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        batch2 = restarted.get_samples(2)
+        assert [[s.prompt for s in group] for group in batch2] == [["t1", "t1"], ["t2", "t2"]]
+        assert [[s.metadata["prompt_id"] for s in group] for group in batch2] == [
+            ["e0-c1", "e0-c1"],
+            ["e0-c2", "e0-c2"],
+        ]
+        assert [[s.group_index for s in group] for group in batch2] == [[0, 0], [1, 1]]
+        assert [[s.index for s in group] for group in batch2] == [[0, 1], [2, 3]]
+        restarted.finish_prompt("e0-c1", status="completed")
+        restarted.finish_prompt("e0-c2", status="aborted")
+
+        # Epoch rollover keeps unshuffled order when rollout_shuffle=False and advances Slime counters.
+        batch3 = restarted.get_samples(2)
+        assert [[s.prompt for s in group] for group in batch3] == [["t0", "t0"], ["t1", "t1"]]
+        assert [[s.metadata["prompt_id"] for s in group] for group in batch3] == [
+            ["e1-c0", "e1-c0"],
+            ["e1-c1", "e1-c1"],
+        ]
+        assert [[s.group_index for s in group] for group in batch3] == [[2, 2], [3, 3]]
+        assert [[s.index for s in group] for group in batch3] == [[4, 5], [6, 7]]
+        assert (restarted.sample_group_index, restarted.sample_index) == (4, 8)
+
+    assert sys.modules.get(module_name) is prior_module
+    assert ("dataset_source" in parent_pkg.__dict__) is had_attr
+    if had_attr:
+        assert parent_pkg.__dict__["dataset_source"] is prior_attr
 
 
 @pytest.mark.unit
 def test_dataset_source_respects_shuffle_and_legacy_skip_rollouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dataset_source = load_dataset_source_module(monkeypatch)
-    root = tmp_path / "save"
-    root.mkdir()
-    record_path = root / DATASET_FILE
+    with load_dataset_source_module(monkeypatch) as dataset_source:
+        root = tmp_path / "save"
+        root.mkdir()
+        record_path = root / DATASET_FILE
 
-    shuffled_record = make_task_source(tmp_path, token="tok-shuffle", cursor_state=RolloutCursorState())
-    record_path.write_text(json.dumps(shuffled_record.to_record()))
-    shuffled = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=True))
-    groups = shuffled.get_samples(3)
-    assert sorted(group[0].prompt for group in groups) == ["t0", "t1", "t2"]
-    assert [group[0].metadata["prompt_id"] for group in groups] == ["e0-c0", "e0-c1", "e0-c2"]
+        shuffled_record = make_task_source(tmp_path, token="tok-shuffle", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(shuffled_record.to_record()))
+        shuffled = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=True))
+        groups = shuffled.get_samples(3)
+        assert sorted(group[0].prompt for group in groups) == ["t0", "t1", "t2"]
+        assert [group[0].metadata["prompt_id"] for group in groups] == ["e0-c0", "e0-c1", "e0-c2"]
+        assert [[s.group_index for s in group] for group in groups] == [[0, 0], [1, 1], [2, 2]]
+        assert [[s.index for s in group] for group in groups] == [[0, 1], [2, 3], [4, 5]]
 
-    legacy = TaskJobSource(
-        job_id="job-legacy",
-        token="tok-legacy",
-        tasks=tuple((name, str(tmp_path / "tasks" / name)) for name in ("t0", "t1", "t2")),
-        harbor=HarborSettings(agent=None, concurrency=2),
-        job_directory=str(tmp_path / "job"),
-        timeout_seconds=30.0,
-        skip_rollouts=1,
-    )
-    record_path.write_text(json.dumps(legacy.to_record()))
-    legacy_reader = dataset_source.ReefDatasetSource(make_args(root, rollout_batch_size=1, rollout_shuffle=False))
-    legacy_groups = legacy_reader.get_samples(2)
-    assert [[s.prompt for s in group] for group in legacy_groups] == [["t1", "t1"], ["t2", "t2"]]
-    assert legacy_reader.cursor_snapshot() is None
-    assert legacy_reader.finish_prompt("e0-c0", status="completed") is None
-    assert legacy_reader.advance_prompt_turns("e0-c0", 1) is None
+        legacy = TaskJobSource(
+            job_id="job-legacy",
+            token="tok-legacy",
+            tasks=tuple((name, str(tmp_path / "tasks" / name)) for name in ("t0", "t1", "t2")),
+            harbor=HarborSettings(agent=None, concurrency=2),
+            job_directory=str(tmp_path / "job"),
+            timeout_seconds=30.0,
+            skip_rollouts=1,
+        )
+        record_path.write_text(json.dumps(legacy.to_record()))
+        legacy_reader = dataset_source.ReefDatasetSource(make_args(root, rollout_batch_size=1, rollout_shuffle=False))
+        legacy_groups = legacy_reader.get_samples(2)
+        assert [[s.prompt for s in group] for group in legacy_groups] == [["t1", "t1"], ["t2", "t2"]]
+        assert [[s.group_index for s in group] for group in legacy_groups] == [[0, 0], [1, 1]]
+        assert [[s.index for s in group] for group in legacy_groups] == [[0, 1], [2, 3]]
+        assert legacy_reader.cursor_snapshot() is None
+        assert legacy_reader.finish_prompt("e0-c0", status="completed") is None
+        assert legacy_reader.advance_prompt_turns("e0-c0", 1) is None
