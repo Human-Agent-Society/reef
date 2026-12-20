@@ -6,11 +6,10 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef.core import AgentRecord
-from reef.core.job_data import JobOutcome, TaskSample
 from reef.execution.jobs import Failed
-from reef.samples import ReportStage
-from reef.samples.context import SampleListing
+from reef.protocol.records import AgentRecord
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.generated_tasks.generation import (
     DELIVERY_RECEIPT,
     DeliveryJob,
@@ -28,7 +27,9 @@ from reef.samples.generated_tasks.generation import (
 from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
 from reef.samples.generated_tasks.settings import RoundResult, SourceSession, TaskGenerationRound
 from reef.samples.generated_tasks.training import TaskItem, TaskToStore, sample_name
+from reef.samples.reports import ReportStage
 from reef.storage.data.tasks import TaskStoreError, TaskStoreReads
+from reef.storage.scenario.samples import SampleListing
 
 logger = logging.getLogger(__name__)
 
