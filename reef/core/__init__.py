@@ -15,7 +15,6 @@ by runtimes and training; ``weight_layout`` defines saved weights, ``training_jo
 and ``serving`` defines model routes and startup phases. ``requirements`` reads requirements across a snapshot chain.
 ``training_request`` adds resolved sample IDs and client context to a learning request.
 ``messages`` defines the service message base and field readers.
-``task_document`` encodes task files for Harbor digests and the generator API.
 ``recipe_rounds/`` reads a recipe directory, writes the Harbor task of one round and reads its tests' result.
 ``reasoning`` splits a sampled reply into its
 reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tinker.sampling``;

@@ -18,8 +18,10 @@ from urllib.parse import urlencode
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
-from reef.core.http.downloads import MAX_DOWNLOAD_URL_SECONDS
 from reef.protocol.base import canonical_json
+
+#: The most seconds that a signed download URL stays valid.
+MAX_DOWNLOAD_URL_SECONDS = 24 * 3600
 
 
 def normalize_tokens(tokens: str | Iterable[str] | None) -> frozenset[str]:
@@ -408,6 +410,7 @@ def create_authentication_middleware(
 
 __all__ = [
     "EVALUATION_ROUTES",
+    "MAX_DOWNLOAD_URL_SECONDS",
     "PAGE_KEY_CONTEXT",
     "PAGE_ROUTES",
     "ROUND_ROUTES",

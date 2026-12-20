@@ -30,10 +30,9 @@ from pathlib import Path, PurePosixPath
 import tomli_w
 from harbor.models.task.task import Task as HarborTaskLoader
 
-from reef.core import task_document as documents
 from reef.core.errors import ReefError
+from reef.core.http.generator import task_document
 
-BINARY_FILE_KEY = documents.BINARY_FILE_KEY
 
 #: The ``version`` every task.toml under ``recipes/`` declares; Harbor reads it as ``schema_version``.
 TASK_CONFIG_VERSION = "1.0"
@@ -134,7 +133,7 @@ class HarborTask:
 
         A text file is its string. A binary file is ``{BINARY_FILE_KEY: <its bytes, base64 encoded>}``.
         """
-        return documents.task_document(self.name, self.files, self.config, self.metadata, self.source_agent_record_ids)
+        return task_document(self.name, self.files, self.config, self.metadata, self.source_agent_record_ids)
 
     @property
     def digest(self) -> str:

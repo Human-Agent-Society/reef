@@ -58,11 +58,10 @@ from reef.storage.coordination.work_queue import (
     is_finite_time,
 )
 from reef.storage.sql.coordination.database import WORK_SEQUENCE, CoordinationDatabase, TransactionCoordinationDatabase
-from reef.storage.sql.coordination.work_queue_parts import (
-    SQLWorkLogs,
-    SQLWorkMaintenance,
-    WorkRequestConflictError,
-    _SQLWorkQueueBase,
+from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
+from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
+from reef.storage.sql.coordination.work_queue_rows import (
+    SQLWorkQueueBase,
     item_columns,
     item_from_row,
     queue_operation,
@@ -71,7 +70,11 @@ from reef.storage.sql.setup import prefix_range
 from reef.storage.sql.tables import batches
 
 
-class SQLWorkQueue(_SQLWorkQueueBase):
+class WorkRequestConflictError(WorkConflictError):
+    """An idempotency key in one principal/method/path scope names another request fingerprint."""
+
+
+class SQLWorkQueue(SQLWorkQueueBase):
     """Work queues in a coordination database.
 
     Every numbered change holds the ``WORK_SEQUENCE`` counter row, so those changes across all queues are serialized:
@@ -908,4 +911,4 @@ class SQLWorkQueue(_SQLWorkQueueBase):
         return counts
 
 
-__all__ = ["SQLWorkQueue"]
+__all__ = ["SQLWorkQueue", "WorkRequestConflictError"]

@@ -756,7 +756,7 @@ examples above are copied from those validated fragments.
 .. _DataImportRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L100
 .. _DataSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L296
 .. _EmptyMessage: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/messages.py#L36
-.. _EvaluationRollout: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L56
+.. _EvaluationRollout: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L145
 .. _ExportResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L268
 .. _GeneratedTasks: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L364
 .. _HarnessSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/harness.py#L110
@@ -768,7 +768,7 @@ examples above are copied from those validated fragments.
 .. _ProducedSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L537
 .. _RecordSelection: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L433
 .. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/requests.py#L33
-.. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L298
+.. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L387
 .. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L112
 .. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/recipe_commands.py#L102
 .. _RecipeCommandResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/recipe_commands.py#L162
@@ -780,6 +780,6 @@ examples above are copied from those validated fragments.
 .. _ServeResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L330
 .. _StartupReport: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L363
 .. _StoredCheckpoint: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L251
-.. _TaskTemplateResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L375
+.. _TaskTemplateResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L489
 .. _TaskWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L281
 .. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/training_request.py#L132

@@ -14,10 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.evaluation import PolicyHarness
-from reef.core.work.evaluation import EvaluationRollout
-from reef.core.work.harnesses import (
+from reef.core.work.evaluation import (
     AGENT_TIMEOUT_ENV,
     AGENT_TIMEOUT_MULTIPLIER_ENV,
+    EvaluationRollout,
     TreeHarnessSpec,
     agent_timeout_multiplier,
     agent_timeout_seconds,

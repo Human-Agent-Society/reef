@@ -46,11 +46,11 @@ from reef.core.work.evaluation import (
     EvaluationRollout,
     RolloutResult,
     TaskTemplateResult,
+    TreeHarnessSpec,
     item_position,
     rollout_item_id,
     template_item_id,
 )
-from reef.core.work.harnesses import TreeHarnessSpec
 from reef.core.work.inference import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service import calls as service_calls

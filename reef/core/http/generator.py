@@ -1,4 +1,8 @@
-"""The JSON forms the generator and its client exchange: tasks, oracle results and rollouts."""
+"""The JSON forms the generator and its client exchange: tasks, oracle results and rollouts.
+
+``task_document`` is also the document of a Harbor task's digest. It reads plain fields, so a client needs no Harbor
+loader.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +14,6 @@ from typing import TypedDict
 
 from reef.core.http.routes import Route, check_routes
 from reef.core.records_types import stored_record_artifact_id
-from reef.core.task_document import BINARY_FILE_KEY
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples.generator import (
@@ -20,6 +23,30 @@ from reef.protocol.samples.generator import (
     TaskGenerationRequest,
     TaskRollout,
 )
+
+#: In ``HarborTask.document()``, a binary file is ``{BINARY_FILE_KEY: <its bytes, base64 encoded>}``.
+BINARY_FILE_KEY = "base64"
+
+
+def task_document(
+    name: str,
+    files: Mapping[str, str | bytes],
+    config: Mapping[str, object],
+    metadata: Mapping[str, object],
+    source_agent_record_ids: tuple[str, ...],
+) -> dict[str, object]:
+    """Encode the fields used by the generator and task digest, including tagged binary files."""
+    return {
+        "name": name,
+        "files": {
+            path: content if isinstance(content, str) else {BINARY_FILE_KEY: base64.b64encode(content).decode()}
+            for path, content in files.items()
+        },
+        "config": dict(config),
+        "metadata": dict(metadata),
+        "source_agent_record_ids": list(source_agent_record_ids),
+    }
+
 
 HEALTH = Route("GET", "/healthz")
 PROPOSE = Route("POST", "/proposals")

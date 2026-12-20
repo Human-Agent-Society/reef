@@ -12,7 +12,7 @@ from typing import Any
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.files import DirectoryFiles
 from reef.control.dispatcher import Dispatcher
-from reef.core.http.downloads import MAX_DOWNLOAD_URL_SECONDS
+from reef.core.http.auth import MAX_DOWNLOAD_URL_SECONDS
 
 
 def artifact_directory(dispatcher: Dispatcher, scenario: str, artifact_id: str, component: str | None) -> Path:
