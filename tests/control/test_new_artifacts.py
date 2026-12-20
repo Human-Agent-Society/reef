@@ -554,3 +554,81 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
         evaluations.automatic, "supersede_older_automatic", lambda s, a: (_ for _ in ()).throw(RuntimeError("boom"))
     )
     assert evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3")) is next_eval
+
+
+@pytest.mark.unit
+def test_supersede_does_not_restore_released_automatic_evaluation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.core.evaluation import ArtifactEvaluationRequest
+    from reef.storage.scenario.evaluations import StoredEvaluation
+
+    def make_eval(eval_id: str, created_at: float, *, state: str) -> StoredEvaluation:
+        return StoredEvaluation(
+            evaluation_id=eval_id,
+            owner="evaluations-queue",
+            request=ArtifactEvaluationRequest(
+                artifact_id=f"art:{eval_id}",
+                component="model",
+                harness={"name": "terminus-2"},
+                model=None,
+                task_names=(),
+                rollouts_per_task=1,
+                sandbox="docker",
+            ),
+            state=state,  # type: ignore[arg-type]
+            created_at=created_at,
+            finished_at=None,
+            result=None,
+            error=None,
+            stop_reason=None,
+        )
+
+    released_active = make_eval("released-active", 1.0, state="running")
+    released_failing = make_eval("released-failing", 2.0, state="queued")
+    untracked_failing = make_eval("untracked-failing", 3.0, state="queued")
+    newest = make_eval("new", 10.0, state="queued")
+    by_id = {
+        released_active.evaluation_id: released_active,
+        released_failing.evaluation_id: released_failing,
+        untracked_failing.evaluation_id: untracked_failing,
+        newest.evaluation_id: newest,
+    }
+
+    class EvalStore:
+        def read(self, evaluation_id: str) -> StoredEvaluation | None:
+            return by_id.get(evaluation_id)
+
+        def active(self) -> tuple[StoredEvaluation, ...]:
+            return tuple(by_id.values())
+
+    class Current:
+        store = SimpleNamespace(evaluations=EvalStore())
+
+    class Dispatcher:
+        queue = SimpleNamespace()
+
+        @contextlib.contextmanager
+        def locked_scenario(self, scenario: str) -> Iterator[Current]:
+            yield Current()
+
+    evaluations = ArtifactEvaluations(Dispatcher())  # type: ignore[arg-type]
+    key = ("s", "model")
+    evaluations.automatic.automatic_evaluations[key] = {"released-active", "released-failing", "new"}
+
+    def release_during_cleanup(scenario: str, component: str) -> tuple[set[str], set[str]]:
+        evaluations.automatic.release_automatic_ownership(scenario, component, "released-active")
+        return set(), set()
+
+    def cancel_with_release_and_failure(scenario: str, eval_id: str) -> None:
+        if eval_id == "released-failing":
+            evaluations.automatic.release_automatic_ownership(scenario, "model", eval_id)
+            raise RuntimeError("cancel failed after release")
+        if eval_id == "untracked-failing":
+            raise RuntimeError("cancel failed for untracked queued run")
+        raise AssertionError(f"unexpected cancel for {eval_id}")
+
+    monkeypatch.setattr(evaluations.automatic, "retry_pending_cancel_cleanup", release_during_cleanup)
+    monkeypatch.setattr(evaluations, "cancel", cancel_with_release_and_failure)
+
+    evaluations.automatic.supersede_older_automatic("s", newest)
+
+    assert evaluations.automatic.automatic_evaluations[key] == {"new", "untracked-failing"}

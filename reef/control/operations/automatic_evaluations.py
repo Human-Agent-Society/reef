@@ -342,9 +342,12 @@ class AutomaticEvaluations:
                 self.unresolved_cancels.setdefault(key, set()).update(uninspected_cancels)
             current_tracked = self.automatic_evaluations.get(key)
             if current_tracked is not None:
-                # Keep IDs added after ``tracked`` was read and retry IDs whose cancel failed.
+                # Keep IDs added after ``tracked`` was read, exclude IDs released since the snapshot,
+                # and retry IDs whose cancel failed unless they were released.
                 seen_inactive = tracked - active_tracked
-                updated = ((current_tracked - seen_inactive - cleaned_up) | active_tracked | failed_cancel) - cancelled
+                released = tracked - current_tracked
+                restored = (active_tracked | failed_cancel) - released
+                updated = ((current_tracked - seen_inactive - cleaned_up) | restored) - cancelled
                 if updated:
                     self.automatic_evaluations[key] = updated
                 else:
