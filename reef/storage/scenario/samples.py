@@ -480,6 +480,20 @@ class TrainerSamples:
         """The samples that the trainer reads: its own, and the uploads and imported tasks (``SampleStore.page``)."""
         return self.store.page(after_sequence=after_sequence, limit=limit, kind=kind, trainer=self.trainer)
 
+    def listing(
+        self, *, after_sequence: int = 0, limit: int = 256, kind: SampleKind | None = None
+    ) -> tuple[ListedSample, ...]:
+        """The listings of the samples that the trainer reads, without content: its own, and the uploads and imported
+        tasks (``SampleStore.listing``)."""
+        while listed := self.store.listing(
+            after_sequence=after_sequence, limit=min(limit, MAX_QUERY_LIMIT), kind=kind
+        ):
+            found = tuple(entry for entry in listed if entry.component in (None, self.trainer))
+            if found:
+                return found
+            after_sequence = listed[-1].sequence
+        return ()
+
     def read(self, sample_ids: Sequence[str]) -> tuple[StoredSample, ...]:
         return self.store.read(sample_ids)
 

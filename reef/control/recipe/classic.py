@@ -229,6 +229,11 @@ class ClassicRecipe(RecipeAlgorithm):
             if consumed:
                 self.stage.release_records(frozenset(consumed))
                 self.skipped -= consumed
+        job_decisions: list[RecipeDecision] = []
+        if isinstance(event, TrainingRequested):
+            job_decisions.append(self.request_job(event.request, control))
+        elif isinstance(event, JobSlotFree):
+            job_decisions.extend(self.automatic_job(event, control))
         decisions.extend(self.made_samples())
         sent = self.stage.requests.take_sent()
         if sent:
@@ -248,10 +253,7 @@ class ClassicRecipe(RecipeAlgorithm):
             if published:
                 decisions.append(StorePublishedTasks(published))
             decisions.extend(GenerateTasks(job.receipt, job_to_json(job)) for job in self.stage.take_generation_jobs())
-        if isinstance(event, TrainingRequested):
-            decisions.append(self.request_job(event.request, control))
-        elif isinstance(event, JobSlotFree):
-            decisions.extend(self.automatic_job(event, control))
+        decisions.extend(job_decisions)
         decisions.extend(LogMetrics(namespace, values) for namespace, values in self.jobs.take_metrics())
         return tuple(decisions)
 
