@@ -27,9 +27,11 @@ logger = logging.getLogger(__name__)
 class ScenarioProcedureGuard(ProcedureCommitGuard):
     """Serializes the procedure commits of one scenario instance with the registry's replacement of it.
 
-    Values: ``lock`` is the registry's procedure lock of the scenario's name; ``is_current`` is true while the
-    registry holds ``scenario`` as the current instance of its name. Purpose: ``Dispatcher.bind_procedures`` gives
-    one to each trainer's ``ProcedureTransitions``.
+    Values: a guard holds ``registry: ScenarioRegistry``, ``scenario: Scenario``, and
+    ``procedure_lock: Lock`` with ``procedure_lock is registry.procedure_lock(scenario.name)``.
+    ``lock`` returns ``procedure_lock``; ``is_current()`` returns ``True`` if and only if
+    ``registry.instance_state(scenario) is InstanceState.CURRENT``.
+    Purpose: ``Dispatcher.bind_procedures`` passes one guard to each trainer's ``ProcedureTransitions``.
     """
 
     def __init__(self, registry: ScenarioRegistry, scenario: Scenario) -> None:
@@ -46,10 +48,26 @@ class ScenarioProcedureGuard(ProcedureCommitGuard):
 
 
 class _DispatcherCommandsBase:
-    """Dispatcher attributes and hooks that ``DispatcherCommandsMixin`` requires.
+    """Dispatcher state and hook contract required by ``DispatcherCommandsMixin``.
 
-    ``Dispatcher`` supplies every concrete attribute and hook below. The stubs stay pure
-    ``raise NotImplementedError`` hooks and are never placed ahead of concrete implementations in MRO.
+    Values: a valid instance binds all five attributes before any mixin method runs:
+
+    - ``registry``: the ``ScenarioRegistry`` that owns scenario locks, current instances, and reloads.
+    - ``local_workers``: ``LocalTrainingWorkers`` bound to the same ``registry`` so ``wake(current)``
+      wakes trainers of instances loaded by ``registry``.
+    - ``coordination``: the ``Coordination`` store whose ``served_models`` is passed to ``registry``
+      and whose ``control_lease`` governs command ownership and procedure transitions.
+    - ``publisher``: the ``ServedModelsPublisher`` holding this process's control lease
+      (``instance_id``, ``lease_number``), or ``None`` when this process does not run control.
+      When ``publisher is None``, ``bind_procedures`` is a no-op and ``check_command_owner`` raises
+      ``WorkerStoppedError``.
+    - ``lease_lost``: an ``Event`` set once another control instance takes the lease. While set,
+      ``check_command_owner`` raises ``WorkerStoppedError`` regardless of ``publisher`` or lease state.
+
+    Required hook: ``request_samples(current, trigger)`` queues a record selection for each trainer
+    of ``current`` that trains for ``trigger`` (called with ``"commit"`` after a command commits).
+    Concrete subclasses supply every attribute and override ``request_samples`` ahead of this base
+    in the MRO; this stub stays a pure ``raise NotImplementedError`` hook.
     """
 
     registry: ScenarioRegistry
@@ -63,7 +81,36 @@ class _DispatcherCommandsBase:
 
 
 class DispatcherCommandsMixin(_DispatcherCommandsBase):
-    """Recipe command handling, procedure binding, and invocation run reads for ``Dispatcher``."""
+    """Recipe command handling, procedure binding, and invocation run reads for ``Dispatcher``.
+
+    Values: shares the exact membership condition of ``_DispatcherCommandsBase`` and adds no fields.
+    An instance is valid if and only if its concrete subclass satisfies the five attribute invariants
+    and implements ``request_samples`` before calling any method below.
+    ``Dispatcher.__init__`` establishes these invariants in order: it creates ``registry`` (with
+    ``coordination.served_models``), ``local_workers`` (bound to ``registry``), ``lease_lost`` (unset
+    ``Event``), and ``publisher`` (via ``assemble_control_publisher``, staying ``None`` outside control
+    processes and until assignment completes) before constructing ``command_worker`` or calling ``start()``.
+    ``Dispatcher`` inherits this mixin ahead of ABC bases and supplies ``request_samples`` directly.
+
+    Operations:
+    - ``give_recipe_command``: under ``registry.lock_for(scenario)``, runs the scenario command,
+      reloads on exception if any trainer's ``pipeline.needs_reload`` is true, wakes/requests samples,
+      and returns the serialized ``CommandReply``.
+    - ``recipe_command_applied``: wakes ``local_workers`` for ``current``, then calls
+      ``request_samples(current, "commit")``, logging any exception so committed commands stay committed.
+    - ``bind_procedures``: no-op if ``publisher is None`` or ``scenario.recipe_sha256 is None``;
+      otherwise binds ``ProcedureTransitions`` with ``ScenarioProcedureGuard(registry, scenario)`` on
+      each trainer whose pipeline has a procedure and non-``None`` ``task_storage``.
+    - ``check_command_owner``: raises ``WorkerStoppedError`` if ``lease_lost`` is set,
+      ``publisher is None``, ``control_lease.current()`` is ``None``, lease identity/number mismatches
+      ``publisher``, or ``current.expires_at <= time.time()``.
+    - ``apply_recipe_command``: under ``registry.lock_for(item.scenario)``, checks ownership, returns
+      any existing receipt, rejects ambiguous or unmounted components, runs the trainer command
+      (reloading on exception), calls ``recipe_command_applied`` if ``result.result is not None``,
+      and otherwise re-checks ownership.
+    - ``read_recipe_run``: under ``registry.lock_for(scenario)``, rejects an omitted component when
+      ``len(current.trainers) > 1``, and reads the invocation tree from the selected trainer.
+    """
 
     def give_recipe_command(
         self, scenario: str, command: str, arguments: Mapping[str, JsonValue], component: str | None = None
