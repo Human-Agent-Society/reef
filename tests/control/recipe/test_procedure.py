@@ -51,7 +51,7 @@ PROCESSED = {"set": "round-1", "read": 8, "kept": 5}
 def test_a_runner_takes_a_procedure_through_its_steps_and_finishes() -> None:
     control, inner = StateOnly(), NoRecipe()
     runner = StepRunner(inner, OneRound())
-    assert runner.describe().commands == {"retry", "stop", "restart"}
+    assert runner.facts.commands == {"retry", "stop", "restart"}
     assert runner.status() == {"inner": True, "procedure": None}
 
     assert runner.progress().background_work, "control gives a procedure that has not started the time"
@@ -228,7 +228,7 @@ class Asked(Procedure):
 def test_a_waiting_procedure_takes_its_next_step_from_a_command_of_its_own() -> None:
     control = StateOnly()
     runner = StepRunner(NoRecipe(), Asked())
-    assert runner.describe().commands == {"retry", "stop", "restart", "go", "end"}
+    assert runner.facts.commands == {"retry", "stop", "restart", "go", "end"}
     assert control.give(runner, TimePassed(1.0)) == [], "the procedure waits for its first step"
     waiting = run_of(control)
     assert (waiting.status, waiting.reason, waiting.step, waiting.number) == ("waiting", "waits for a client", None, 0)

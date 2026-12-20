@@ -284,7 +284,7 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
 def check_source_recipes(recipe: Recipe, live: LiveObjects, scenario: str) -> None:
     """Check each recipe of ``recipe`` (``component_recipes``) whose stages come from a recipe source
     (``PipelineSettings.source``), by starting it once in a recipe process for ``scenario`` and reading what it
-    reports (``RecipeAlgorithm.describe``).
+    reports (``RecipeAlgorithm.facts``).
 
     Control never imports a source's classes, so this is the check that they import, inherit their bases and take
     their config. The recipe must be a weight recipe, ``live.recipe_host`` a ``ProcessHost`` that keeps the source,
@@ -321,7 +321,7 @@ def check_source_recipes(recipe: Recipe, live: LiveObjects, scenario: str) -> No
         try:
             started = host.start(stages, context)
             try:
-                facts = started.describe()
+                facts = started.facts
             finally:
                 started.close()
         except ReefError as exc:

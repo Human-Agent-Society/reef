@@ -29,7 +29,7 @@ TRAIN = {"text": "round 1", "session": "", "artifact_id": "", "sets": [{"name": 
 def test_a_client_gives_each_step_and_the_state_keeps_its_note_and_its_result() -> None:
     control = StateOnly()
     runner = StepRunner(NoRecipe(), Directed.from_config({"max_steps": 2, "max_concurrent_rollouts": 16}))
-    assert runner.describe().commands == {"retry", "stop", "restart", "step", "finish"}
+    assert runner.facts.commands == {"retry", "stop", "restart", "step", "finish"}
     control.give(runner, TimePassed(1.0))
     assert (run_of(control).status, run_of(control).procedure) == ("waiting", {"steps": []})
 

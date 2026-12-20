@@ -10,7 +10,6 @@ from reef.control.recipe.interface import (
     RecipeAlgorithm,
     RecipeDecision,
     RecipeEvent,
-    RecipeFacts,
     RecipeProgress,
 )
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -25,9 +24,7 @@ class PausedRecipe(RecipeAlgorithm):
     def __init__(self, inner: RecipeAlgorithm) -> None:
         self.inner = inner
         self.given: JsonValue = None
-
-    def describe(self) -> RecipeFacts:
-        return replace(self.inner.describe(), commands=frozenset({"retry", "stop"}))
+        self.facts = replace(inner.facts, commands=frozenset({"retry", "stop"}))
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         if isinstance(event, CommandGiven):
@@ -54,4 +51,4 @@ class PausedRecipe(RecipeAlgorithm):
 def use_recipe(pipeline: TrainingPipeline, recipe: RecipeAlgorithm) -> None:
     """Have ``pipeline`` run ``recipe``, as a pipeline that was built with it does."""
     pipeline.recipe = recipe
-    pipeline.facts = recipe.describe()
+    pipeline.facts = recipe.facts

@@ -88,7 +88,7 @@ class RecipeFacts:
     (``Jobs.task_jobs_only``); control reads it of a jobs class that it does not import, one of a recipe source.
     ``commands`` is the set of the non-empty names of the commands that a client can give the recipe
     (``CommandGiven``); control refuses every other command.
-    Purpose: ``RecipeAlgorithm.describe`` gives it, so that control reads no object of the recipe (RFC #1861
+    Purpose: ``RecipeAlgorithm.facts`` holds it, so that control reads no object of the recipe (RFC #1861
     step 2).
     """
 
@@ -273,9 +273,12 @@ class ControlQueries(ABC):
 class RecipeAlgorithm(ABC):
     """A recipe: control's algorithm for one scenario.
 
-    Operations: ``describe()`` gives the recipe's ``RecipeFacts``. ``progress()`` gives its ``RecipeProgress``, and
-    ``status()`` its status for a client. ``automatic_job_samples(control)`` and ``trains_upload(sample_id, sample)`` answer
-    the polls of control without a change of state. ``handle(event, control)`` returns the recipe's decisions for ``event``, a tuple of
+    Data: ``facts`` is the recipe's ``RecipeFacts``. A subclass sets it when a value is made. It does not change
+    while the recipe runs, and control reads it once, when it mounts the recipe.
+
+    Operations: ``progress()`` gives the recipe's ``RecipeProgress``, and ``status()`` its status for a client.
+    ``automatic_job_samples(control)`` and ``trains_upload(sample_id, sample)`` answer the polls of control without a
+    change of state. ``handle(event, control)`` returns the recipe's decisions for ``event``, a tuple of
     ``RecipeDecision`` in the order control carries them out. It reads the scenario only through ``control``, and it
     acts only through its decisions: it calls no service and opens no store. Control gives the events of one scenario
     one at a time, in order, to the same object.
@@ -283,10 +286,7 @@ class RecipeAlgorithm(ABC):
     Purpose: control mounts one on each scenario (RFC #1861).
     """
 
-    @abstractmethod
-    def describe(self) -> RecipeFacts:
-        """The recipe's facts, which do not change while it runs. Control reads them once, when it mounts the
-        recipe."""
+    facts: RecipeFacts
 
     @abstractmethod
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
