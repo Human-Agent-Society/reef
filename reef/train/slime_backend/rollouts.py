@@ -158,6 +158,7 @@ class TaskJobSource:
     job_directory: str
     timeout_seconds: float
     skip_rollouts: int
+    cursor_state: RolloutCursorState | None = None
 
     def __post_init__(self) -> None:
         if not self.job_id or not self.token:
@@ -171,13 +172,28 @@ class TaskJobSource:
             raise ValueError("TaskJobSource.timeout_seconds must be positive")
         if self.skip_rollouts < 0:
             raise ValueError("TaskJobSource.skip_rollouts must not be negative")
+        if self.cursor_state is not None and not isinstance(self.cursor_state, RolloutCursorState):
+            raise TypeError("TaskJobSource.cursor_state must be a RolloutCursorState or None")
 
     def to_record(self) -> dict[str, Any]:
         """This value as the JSON object of ``DATASET_FILE``, which ``from_record`` reads back."""
-        return {**asdict(self), "tasks": [list(task) for task in self.tasks]}
+        record: dict[str, Any] = {
+            "job_id": self.job_id,
+            "token": self.token,
+            "tasks": [list(task) for task in self.tasks],
+            "harbor": asdict(self.harbor),
+            "job_directory": self.job_directory,
+            "timeout_seconds": self.timeout_seconds,
+            "skip_rollouts": self.skip_rollouts,
+        }
+        if self.cursor_state is not None:
+            record["cursor_state"] = self.cursor_state.to_record()
+        return record
 
     @classmethod
     def from_record(cls, record: Mapping[str, Any]) -> TaskJobSource:
+        raw_cursor = record.get("cursor_state")
+        cursor_state = None if raw_cursor is None else RolloutCursorState.from_record(raw_cursor)
         return cls(
             record["job_id"],
             record["token"],
@@ -186,6 +202,7 @@ class TaskJobSource:
             record["job_directory"],
             record["timeout_seconds"],
             record["skip_rollouts"],
+            cursor_state=cursor_state,
         )
 
 
@@ -354,13 +371,17 @@ class RolloutCursorState:
             status=status,
         )
 
-    def next_batch(self, prompts: TaskPrompts[Prompt], batch_size: int) -> tuple[list[tuple[str, Prompt]], bool]:
+    def next_batch(
+        self, prompts: TaskPrompts[Prompt], batch_size: int, *, shuffle: bool = True
+    ) -> tuple[list[tuple[str, Prompt]], bool]:
         """Return up to ``batch_size`` ``(prompt_id, prompt)`` pairs and whether any were resumed from ``pending``.
 
         Pending incomplete rollouts are emitted first in ``(epoch, dataset_cursor, prompt_id)`` order without
         advancing ``dataset_cursor``. New prompts advance ``dataset_cursor`` and roll over epochs deterministically
-        through ``prompts.shuffle(epoch)``.
+        through ``prompts.shuffle(epoch)`` when ``shuffle`` is true.
         """
+        if not isinstance(shuffle, bool):
+            raise TypeError("shuffle must be a bool")
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
         count = len(prompts)
@@ -372,14 +393,16 @@ class RolloutCursorState:
                 raise ValueError(
                     f"pending record {record.prompt_id!r} cursor {record.dataset_cursor} is out of range for {count}"
                 )
-            prompts.shuffle(record.epoch)
+            if shuffle:
+                prompts.shuffle(record.epoch)
             batch.append((record.prompt_id, prompts.samples[record.dataset_cursor]))
             resumed_partial = True
         while len(batch) < batch_size:
             if self.dataset_cursor >= count:
                 self.epoch += 1
                 self.dataset_cursor = 0
-            prompts.shuffle(self.epoch)
+            if shuffle:
+                prompts.shuffle(self.epoch)
             prompt_id = f"e{self.epoch}-c{self.dataset_cursor}"
             prompt = prompts.samples[self.dataset_cursor]
             if prompt_id in self.pending:
