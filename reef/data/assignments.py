@@ -33,6 +33,7 @@ from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
     DECIDED_STOP_BYPASS_METADATA,
     RETRY_STOP_METADATA,
+    RETRY_STOP_REASON_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_REQUEUE_COUNT_METADATA,
 )
@@ -89,6 +90,9 @@ def checked_metadata(contract: QueueContract, item: WorkItem, value: object) -> 
         elif key == RETRY_STOP_METADATA:
             if entry is not False:
                 read_int({key: entry}, key)
+        elif key == RETRY_STOP_REASON_METADATA:
+            if entry is not False:
+                read_text({key: entry}, key)
         elif key == REQUEST_FAILURE_KEY:
             read_text({key: entry}, key)
         elif key == STORED_CONTENT_KEY:

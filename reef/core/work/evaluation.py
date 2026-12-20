@@ -471,6 +471,8 @@ CAPACITY_WAIT_ERROR = "waiting for capacity"
 RETRY_STOP_METADATA = "retry_stopped"
 #: True on rollout items of an evaluation after an explicit resume overrode a decided early stop.
 DECIDED_STOP_BYPASS_METADATA = "decided_stop_bypassed"
+#: The stop reason that left unstarted rollouts waiting for a resume after a retry (``RETRY_STOP_METADATA``).
+RETRY_STOP_REASON_METADATA = "retry_stop_reason"
 #: The metadata key of the number of attempts that the worker handed back at the sandbox service's request
 #: (``sandbox_requeue_metadata``). Each later attempt gives it to the handoff.
 SANDBOX_REQUEUE_COUNT_METADATA = "sandbox_requeue_count"
@@ -511,6 +513,10 @@ EVALUATIONS_CONTRACT = QueueContract(
         "otherwise. Control writes it, reads it, and sets it to false on a resume.",
         DECIDED_STOP_BYPASS_METADATA: "true on the first rollout item and each resumed rollout item after an "
         "explicit resume overrode a decided early stop, else false or missing. Control writes and reads it.",
+        RETRY_STOP_REASON_METADATA: "on the first rollout item and each rollout item that a retry of a decided "
+        "stop ran again, the stop reason that left unstarted rollouts waiting for a resume; false or missing "
+        "otherwise (defaults to failure_stop when RETRY_STOP_METADATA is set). Control writes it, reads it, and "
+        "sets it to false on a resume.",
         FAILURE_CAUSE_METADATA: "{attempt, cause}: the last attempt, from 1, that failed with a known cause, and the "
         "cause, a name of ROLLOUT_FAILURE_CAUSES; the evaluation worker sets it in the change that fails the "
         "attempt, and control reads it for a failed rollout whose last attempt is that attempt and that control did "

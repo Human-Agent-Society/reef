@@ -45,6 +45,7 @@ from reef.core.work.evaluation import (
     EVALUATIONS_QUEUE,
     FAILURE_CAUSE_METADATA,
     RETRY_STOP_METADATA,
+    RETRY_STOP_REASON_METADATA,
     RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND,
     TASK_TEMPLATE_KIND_CONTRACT,
@@ -698,6 +699,14 @@ class EvaluationResults:
                 ),
                 0,
             )
+            unstarted_stop_reason = next(
+                (
+                    cast(str, item.metadata[RETRY_STOP_REASON_METADATA])
+                    for item in items
+                    if item.metadata.get(RETRY_STOP_REASON_METADATA)
+                ),
+                "failure_stop",
+            )
             waits_for_resume = bool(cancelled or unstarted_at_stop)
             ended = [item for item in items if rollout_ended(item) and not rollout_cancelled(item)]
             failed = sum(rollout_failed(item) for item in ended)
@@ -844,8 +853,12 @@ class EvaluationResults:
             elif unstarted_at_stop:
                 # An older marker was true and kept no count.
                 count = len(missing) if unstarted_at_stop is True else unstarted_at_stop
-                end_error = f"{FAILURE_STOP_PREFIX} {count} unstarted rollouts wait for a resume"
-                end_reason = "failure_stop"
+                if unstarted_stop_reason == "decided_stop":
+                    end_error = f"{DECIDED_STOP_PREFIX} {count} unstarted rollouts wait for a resume"
+                    end_reason = "decided_stop"
+                else:
+                    end_error = f"{FAILURE_STOP_PREFIX} {count} unstarted rollouts wait for a resume"
+                    end_reason = "failure_stop"
                 result = None
             else:
                 first = rollout_of(seed or items[0])

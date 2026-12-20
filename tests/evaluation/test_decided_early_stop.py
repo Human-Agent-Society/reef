@@ -29,6 +29,8 @@ from reef.core.evaluation import (
 from reef.core.work.evaluation import (
     DECIDED_STOP_BYPASS_METADATA,
     EVALUATIONS_QUEUE,
+    RETRY_STOP_METADATA,
+    RETRY_STOP_REASON_METADATA,
     EvaluationRollout,
     RolloutResult,
     rollout_item_id,
@@ -343,6 +345,99 @@ def test_resume_bypasses_decided_stop() -> None:
         assert remaining is not None
         assert remaining.state == "queued"
         assert remaining.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
+
+
+@pytest.mark.unit
+def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> None:
+    evaluation_id = "eval-decided-concurrency"
+    request = ArtifactEvaluationRequest(
+        artifact_id="art-1",
+        component="weights",
+        model="m",
+        task_names=("t1", "t2", "t3", "t4"),
+        rollouts_per_task=1,
+        sandbox="docker",
+        max_concurrent_rollouts=1,
+        stop_when_decided=True,
+    )
+    stored = StoredEvaluation(
+        evaluation_id=evaluation_id,
+        owner="owner-1",
+        request=request,
+        state="running",
+        created_at=0.0,
+    )
+    eval_store = FakeEvalStore(stored=stored)
+    coordination = memory_coordination()
+    queue = coordination.work_queue
+    scenario = SimpleNamespace(
+        name="s1",
+        activation_rule=EvaluatedActivation(min_mean_score=0.5, min_scored_share=1.0),
+        store=SimpleNamespace(evaluations=eval_store),
+    )
+    dispatcher = SimpleNamespace(
+        queue=queue,
+        locked_scenario=lambda name: FakeLockedContext(scenario),
+        has_scenario=lambda name: True,
+    )
+    results = EvaluationResults(cast(Dispatcher, dispatcher))
+    first_rollout = EvaluationRollout(
+        scenario="s1",
+        evaluation_id=evaluation_id,
+        artifact_id="art-1",
+        component="weights",
+        task_index=0,
+        task_name="t1",
+        repeat=0,
+        model=PolicyModel("m"),
+        agent={"name": "nop"},
+        sandbox="docker",
+        selection={"weights": "art-1"},
+    )
+    queue.append(rollout_work(first_rollout))
+
+    claimed = queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"])
+    assert claimed is not None and claimed.id == rollout_item_id(evaluation_id, 0, 0)
+    queue.finish(EVALUATIONS_QUEUE, claimed.id, "worker-1", RolloutResult(RolloutScore.failed()).to_json())
+    results.settle("s1", evaluation_id)
+    assert eval_store.stored.state == "failed"
+    assert eval_store.stored.stop_reason == "decided_stop"
+    assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 1, 0)) is None
+
+    evaluations = ArtifactEvaluations.__new__(ArtifactEvaluations)
+    evaluations.dispatcher = cast(Dispatcher, dispatcher)
+    evaluations.queue = queue
+    evaluations.results = results
+    evaluations._release_automatic_ownership = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
+
+    retried = evaluations.retry("s1", evaluation_id)
+    assert retried is not None and retried.state == "running"
+    item0 = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 0, 0))
+    assert item0 is not None
+    assert item0.metadata.get(RETRY_STOP_METADATA) == 3
+    assert item0.metadata.get(RETRY_STOP_REASON_METADATA) == "decided_stop"
+    assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 1, 0)) is None
+
+    # After the retried rollout succeeds, unstarted rollouts still wait for resume with decided_stop.
+    claimed_retry = queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"])
+    assert claimed_retry is not None and claimed_retry.id == rollout_item_id(evaluation_id, 0, 0)
+    queue.finish(EVALUATIONS_QUEUE, claimed_retry.id, "worker-1", RolloutResult(RolloutScore.scored(1.0)).to_json())
+    results.settle("s1", evaluation_id)
+    assert eval_store.stored.state == "failed"
+    assert eval_store.stored.stop_reason == "decided_stop"
+    assert (eval_store.stored.error or "").startswith(DECIDED_STOP_PREFIX)
+    assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 1, 0)) is None
+
+    # Explicit resume clears the stop markers, sets bypass, and admits the next unstarted rollout.
+    resumed = evaluations.resume("s1", evaluation_id)
+    assert resumed is not None and resumed.state == "running"
+    item0_after = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 0, 0))
+    assert item0_after is not None
+    assert item0_after.metadata.get(RETRY_STOP_METADATA) is False
+    assert item0_after.metadata.get(RETRY_STOP_REASON_METADATA) is False
+    assert item0_after.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
+    assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 1, 0)) is not None
 
 
 @pytest.mark.unit

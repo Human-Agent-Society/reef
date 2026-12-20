@@ -74,6 +74,7 @@ from reef.core.work.evaluation import (
     DECIDED_STOP_BYPASS_METADATA,
     EVALUATIONS_QUEUE,
     RETRY_STOP_METADATA,
+    RETRY_STOP_REASON_METADATA,
     RETRY_WAIT_METADATA,
     EvaluationRollout,
     candidate_work,
@@ -842,14 +843,18 @@ class ArtifactEvaluations:
                 for item in items:
                     if item.metadata.get(RETRY_STOP_METADATA):
                         self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_STOP_METADATA, False)
-                if evaluation_stop_reason(stored) == "decided_stop" or any(
-                    item.error == DECIDED_ERROR for item in items
+                    if item.metadata.get(RETRY_STOP_REASON_METADATA):
+                        self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_STOP_REASON_METADATA, False)
+                if (
+                    evaluation_stop_reason(stored) == "decided_stop"
+                    or any(item.error == DECIDED_ERROR for item in items)
+                    or any(item.metadata.get(RETRY_STOP_REASON_METADATA) == "decided_stop" for item in items)
                 ):
                     # Persist the override on retained and resumed items so settlement skips early stop after restart.
                     for item_id in dict.fromkeys(item.id for item in (*items[:1], *again)):
                         self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, DECIDED_STOP_BYPASS_METADATA, True)
             elif (
-                evaluation_stop_reason(stored) == "failure_stop"
+                (stop_reason := evaluation_stop_reason(stored)) in ("failure_stop", "decided_stop")
                 and len(items) < total
                 and not any(rollout_cancelled(item) for item in items)
             ):
@@ -857,6 +862,8 @@ class ArtifactEvaluations:
                 # also retain the stop if queue retention removes an older completed item during the retry.
                 for item_id in dict.fromkeys(item.id for item in (items[0], *again)):
                     self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_STOP_METADATA, total - len(items))
+                    if stop_reason == "decided_stop":
+                        self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_STOP_REASON_METADATA, stop_reason)
             # An ended evaluation runs before its rollouts change, so the settle that follows each change sees it
             # running.
             reopened = current.store.evaluations.reopen(evaluation_id) if ended else stored
