@@ -579,7 +579,7 @@ def run_service(config_path: str | Path | None = None) -> int:
     import asyncio
 
     from reef.control.api.app import CONTROL_APPLICATION
-    from reef.routing.lifecycle import serve_managed
+    from reef.routing.lifecycle_app import serve_managed
 
     # Private control on its Unix socket first, then the public listener; requests cancel on disconnect.
     asyncio.run(

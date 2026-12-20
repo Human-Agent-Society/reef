@@ -20,7 +20,7 @@ from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
 from reef.deploy import orchestrator
 from reef.deploy.stack import _Stack
-from reef.routing.lifecycle import REQUEST_ACCEPTANCE
+from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
 from reef.routing.managed.containers import ContainerEvent
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
 from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
