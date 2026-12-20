@@ -732,7 +732,8 @@ class ScenarioFactory:
                 store,
                 repository,
                 components=components,
-                root=ScenarioRoot(repository.snapshot(start_artifact), root_source),
+                start_artifact=start_artifact,
+                root_source=root_source,
                 root_artifacts=root_artifacts,
                 records=records,
                 recovered_states=recovered_states,
@@ -859,7 +860,8 @@ class ScenarioFactory:
         repository: Repository,
         *,
         components: ScenarioComponents,
-        root: ScenarioRoot,
+        start_artifact: SnapshotRef,
+        root_source: RootSource,
         root_artifacts: ArtifactSelection,
         records: tuple[CommitRecord, ...],
         recovered_states: Mapping[str, RecoveredTrainerState],
@@ -869,7 +871,9 @@ class ScenarioFactory:
 
         Each trainer starts with the algorithm state of its own last training commit (``recovered_states``). The
         recipe takes the scenario's own samples keys (``with_samples_configs``). The experiment logger names the
-        training starts that ``records`` leave, from the root's selection ``root_artifacts`` on.
+        training starts that ``records`` leave, from the root's selection ``root_artifacts`` on. The root snapshot is
+        ``start_artifact`` of ``repository``, made from ``root_source``; it is read after the trainer specs, so a
+        config error comes before a failed read of the root.
 
         Raise the ``PluginConfigError`` of a samples config that does not load (``with_samples_configs``). Raise
         ``RecipeConfigError`` for trainers that do not build: a ``PluginConfigError`` of ``read_trainer_specs`` or
@@ -902,8 +906,8 @@ class ScenarioFactory:
                 data_service=data_service,
                 artifacts=ScenarioArtifactFiles(name=name, store=store, repository=repository, components=components),
                 samples=self._storage.sample_store(name, store),
-                root=root,
-                model=root_model(root.source.inputs),
+                root=ScenarioRoot(repository.snapshot(start_artifact), root_source),
+                model=root_model(root_source.inputs),
             )
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
