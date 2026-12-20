@@ -66,7 +66,7 @@ class RecordReader(ABC):
 class PipelineContext:
     """What the training pipeline and its stages read for one scenario: its report contract, logger, and mode.
     It holds no store: the stages read through ``task_reads``, ``sample_listing`` and ``records``, and control writes
-    the stores (``reef.control.trainers.pipeline.PipelineStores``).
+    the stores (``reef.control.trainers.pipeline_job_data.PipelineStores``).
 
     Values: ``training_mode`` is ``auto`` or ``manual``. ``job_parameters``
     maps a subset of the sample kinds to mappings that encode as JSON; the
