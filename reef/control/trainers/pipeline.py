@@ -1020,17 +1020,18 @@ class TrainingPipeline:
         self.count_request_entries(request, all_stored=True)
 
     def next_job_listing(self) -> tuple[Mapping[str, Any], ...]:
-        """The samples of the next automatic job (``auto_entries``) as JSON: ``sample_id``, ``kind``, ``group``,
-        ``component`` and ``train_count`` of this trainer."""
+        """The samples of the next automatic job (``auto_sample_ids``) as JSON: ``sample_id``, ``kind``, ``group``,
+        ``component`` and ``train_count`` of this trainer, read from held metadata without reading content."""
         return tuple(
             {
-                "sample_id": stored.sample_id,
-                "kind": stored.kind,
-                "group": stored.group,
-                "component": stored.component,
-                "train_count": stored.train_count(self.store.trainer),
+                "sample_id": listed.sample_id,
+                "kind": listed.kind,
+                "group": listed.group,
+                "component": listed.component,
+                "train_count": listed.train_counts.get(self.store.trainer, 0),
             }
-            for stored, _ in self.auto_entries()
+            for sample_id in self.auto_sample_ids()
+            if (listed := self.held.get(sample_id)) is not None
         )
 
     def advance(self) -> None:
@@ -1368,7 +1369,7 @@ class TrainingPipeline:
         The stages add terminal outcomes that can never train, so a bounded
         external wait can fail explicitly.
         """
-        state = {"ready_samples": len(self.auto_entries()), "buffer_size": self.buffer_size}
+        state = {"ready_samples": len(self.auto_sample_ids()), "buffer_size": self.buffer_size}
         return {**state, **self.recipe.status()}
 
     def close(self) -> None:
