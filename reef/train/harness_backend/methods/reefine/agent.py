@@ -53,15 +53,14 @@ from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.train.harness_backend import AgentExecution, Services, Workspace
 from reef.train.harness_backend.agent.run import agent_env
 from reef.train.harness_backend.methods.reefine.agent_gateway import ReefineGateway
-from reef.train.harness_backend.methods.reefine.answer import (
+from reef.train.harness_backend.methods.reefine.answer import Answer, review_answer
+from reef.train.harness_backend.methods.reefine.answer_formatting import (
     EXTENSION_ADAPTER,
     PI_EXTENSION_API,
-    Answer,
     client_text,
     failures_section,
     kept_design,
     request_parts,
-    review_answer,
     screened_requires,
     undeclared_env,
 )

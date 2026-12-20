@@ -30,7 +30,8 @@ from reef.harness.tree import HarnessTree, ValidationResult, validate_tree
 from reef.train.harness_backend import AgentOutcome, HarnessAlgorithm, Services, Trace, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.calls import JobCalls
-from reef.train.harness_backend.methods.reefine.answer import EXTENSION_ADAPTER, Answer, answer_request
+from reef.train.harness_backend.methods.reefine.answer import Answer, answer_request
+from reef.train.harness_backend.methods.reefine.answer_formatting import EXTENSION_ADAPTER
 from reef.train.harness_backend.state import HarnessState
 from reef.train.types import JobData, TrainingCommit
 
