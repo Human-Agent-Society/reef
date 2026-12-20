@@ -289,8 +289,7 @@ def test_failed_assembly_stops_workers_before_closing_their_stores(
         dispatchers.append(dispatcher)
         workers.extend(dispatcher.workers.workers)
         publisher = dispatcher.publisher
-        assert publisher is not None and publisher.thread is not None
-        threads.append(publisher.thread)
+        assert publisher is not None and publisher.thread is None
         close_storage = dispatcher.storage.close
 
         def close() -> None:
@@ -304,6 +303,9 @@ def test_failed_assembly_stops_workers_before_closing_their_stores(
 
     def fail_start(worker: DataWorker) -> None:
         workers.append(worker)
+        publisher = dispatchers[0].publisher
+        assert publisher is not None and publisher.thread is not None
+        threads.append(publisher.thread)
         start_data_worker(worker)
         assert worker.thread is not None
         threads.append(worker.thread)

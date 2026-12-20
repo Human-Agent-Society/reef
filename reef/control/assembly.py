@@ -130,12 +130,15 @@ def assemble_control_publisher(
     registry: ScenarioRegistry,
     control_lease: ControlLeaseState | None,
     control_instance: ControlInstance,
+    start: bool = True,
 ) -> ServedModelsPublisher | None:
-    """Take the control lease and start ``ServedModelsPublisher`` when ``services.runs_control`` is true.
+    """Take the control lease and register ``ServedModelsPublisher`` when ``services.runs_control`` is true.
 
-    Return the started publisher so the caller can store it before adding workers (such as ``RecipeCommandWorker``)
-    that check the publisher handle immediately when ``workers`` is already running. Return ``None`` when control is
-    disabled.
+    Return the publisher so the caller can store it before adding workers (such as ``RecipeCommandWorker``) that
+    check the publisher handle immediately when ``workers`` is already running. When ``start`` is true, call
+    ``publisher.start()`` immediately so a slow startup does not let the lease expire. When ``start`` is false,
+    the lease is still taken (or reused from ``control_lease``), while the publisher thread starts only when
+    ``workers.start()`` runs. Return ``None`` when control is disabled.
     """
     if not services.runs_control:
         return None
@@ -155,8 +158,9 @@ def assemble_control_publisher(
         stop_delay_seconds=CACHE_SECONDS + request_timeout_seconds,
     )
     workers.add(publisher)
-    # The publisher extends the lease; it starts now, so a slow start-up does not let the lease expire.
-    publisher.start()
+    if start:
+        # The publisher extends the lease; it starts now, so a slow start-up does not let the lease expire.
+        publisher.start()
     return publisher
 
 

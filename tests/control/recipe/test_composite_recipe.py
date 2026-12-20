@@ -928,7 +928,9 @@ def test_only_a_deployment_of_several_components_evaluates_through_the_service(
 
     def dispatcher(*args: Any, **kwargs: Any) -> SimpleNamespace:
         built.update(live=kwargs["live"], hold=kwargs["hold_local_cycles"])
-        return SimpleNamespace(services=ServiceSet.of(kwargs["components"]))
+        fake = SimpleNamespace(services=ServiceSet.of(kwargs["components"]), close=lambda: None)
+        fake.start = lambda: fake
+        return fake
 
     monkeypatch.setattr(assembly, "deployment_objects", lambda *args, **kwargs: LiveObjects())
     monkeypatch.setattr(assembly, "harness_components", lambda live, *args, **kwargs: live)
