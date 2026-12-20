@@ -236,7 +236,7 @@ class ArtifactEvaluations(EvaluationAdmissionMixin, AutomaticEvaluationsMixin):
                 stored, first_work_json = previous
                 if first_work_json is None or stored.state not in ("queued", "running"):
                     return stored
-                stored = self.results.publish_start(evaluations, stored, first_work_json)
+                stored = self.results.finisher.publish_start(evaluations, stored, first_work_json)
         self.results.settle(scenario, stored.evaluation_id)
         return stored
 
@@ -402,7 +402,7 @@ class ArtifactEvaluations(EvaluationAdmissionMixin, AutomaticEvaluationsMixin):
                 and not items
                 and not templates
                 and (not ended or evaluation_stop_reason(stored) == "cancelled")
-                and not self.results.start_work_expired(stored)
+                and not self.results.finisher.start_work_expired(stored)
                 else None
             )
             if ended and (

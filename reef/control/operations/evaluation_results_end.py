@@ -1,10 +1,11 @@
-"""Evaluation stop, waiting rollout queueing, finalization, and startup recovery mixin for ``EvaluationResults``."""
+"""Evaluation stop, waiting rollout queueing, finalization, and startup recovery for ``EvaluationResults``."""
 
 from __future__ import annotations
 
 import json
 import logging
 import time
+from abc import ABC, abstractmethod
 from collections.abc import Collection, Sequence
 
 from reef.control.dispatcher import Dispatcher
@@ -44,22 +45,32 @@ MAX_STOPPED_EVALUATIONS = 1000
 TEMPLATE_TASKS_AHEAD = 32
 
 
-class _EvaluationResultsEndBase:
-    """Attributes and hooks that ``EvaluationResults`` supplies to ``EvaluationResultsEndMixin``."""
+class EvaluationResultsFinisherHost(ABC):
+    """Attributes and hooks that ``EvaluationResultsFinisher`` uses on its ``EvaluationResults`` host.
+
+    Values: ``dispatcher`` holds the scenarios and activation. ``queue`` is the work queue carrying evaluation
+    rollouts. ``activations`` records and executes pending artifact activations.
+
+    Purpose: decouple ``EvaluationResultsFinisher`` from ``EvaluationResults`` without mixin inheritance.
+    """
 
     dispatcher: Dispatcher
     queue: WorkQueue
     activations: EvaluationActivations
 
+    @abstractmethod
     def clear_wait_marks(self, scenario: str, evaluation_id: str, error: str) -> None:
-        raise NotImplementedError
+        """Clear retry-wait marks on rollouts of ``evaluation_id``."""
 
+    @abstractmethod
     def keep_progress(self, scenario: str, store: EvaluationStore, ended: StoredEvaluation) -> None:
-        raise NotImplementedError
+        """Record final progress for ``ended``."""
 
+    @abstractmethod
     def preparation(self, evaluation_id: str) -> WorkItem | None:
-        raise NotImplementedError
+        """Return the serving preparation work item for ``evaluation_id``, or None."""
 
+    @abstractmethod
     def rollouts(
         self,
         evaluation_id: str,
@@ -68,17 +79,28 @@ class _EvaluationResultsEndBase:
         payload: bool = True,
         states: Collection[str] | None = None,
     ) -> tuple[WorkItem, ...]:
-        raise NotImplementedError
+        """Return the rollout items of ``evaluation_id``."""
 
+    @abstractmethod
     def settle_after(self, scenario: str, evaluation_id: str, due_at: float) -> None:
-        raise NotImplementedError
+        """Schedule a settle pass for ``evaluation_id`` at or after ``due_at``."""
 
+    @abstractmethod
     def templates(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> dict[int, WorkItem]:
-        raise NotImplementedError
+        """Return template items of ``evaluation_id`` by task index."""
 
 
-class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
-    """Stops evaluations, queues waiting rollouts, stores final results, and recovers stopped starts."""
+class EvaluationResultsFinisher:
+    """Stops evaluations, queues waiting rollouts, stores final results, and recovers stopped starts.
+
+    Values: ``host`` is the ``EvaluationResultsFinisherHost`` supplying queue access, scenario locks, rollout
+    queries, progress persistence, and activation tracking.
+
+    Purpose: ``EvaluationResults.finisher``.
+    """
+
+    def __init__(self, host: EvaluationResultsFinisherHost) -> None:
+        self.host = host
 
     def stop(
         self,
@@ -98,10 +120,10 @@ class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
         The rollouts end first, so that a reader that sees the failed evaluation counts them. The caller holds the
         scenario's lock, so no settle adds a rollout to the evaluation meanwhile.
         """
-        self.queue.cancel_items(EVALUATIONS_QUEUE, [item.id for item in items], item_error)
-        self.clear_wait_marks(scenario, evaluation_id, item_error)
+        self.host.queue.cancel_items(EVALUATIONS_QUEUE, [item.id for item in items], item_error)
+        self.host.clear_wait_marks(scenario, evaluation_id, item_error)
         stopped = store.fail(evaluation_id, error=error, finished_at=time.time(), stop_reason=stop_reason)
-        self.keep_progress(scenario, store, stopped)
+        self.host.keep_progress(scenario, store, stopped)
 
     def queue_waiting_rollouts(
         self,
@@ -140,7 +162,7 @@ class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
         if not items and not templates:
             # The first task has no queue row yet. Recover it from the accepted plan, including
             # its pinned task digest and the exact harness that the client selected.
-            work = self.queue.read(SERVING_QUEUE, preparation_id(evaluation_id))
+            work = self.host.queue.read(SERVING_QUEUE, preparation_id(evaluation_id))
             if work is None:
                 raise MessageError("missing the initial work of the evaluation")
             plan = SERVE_ARTIFACT_KIND_CONTRACT.payload_of(work).rollout_seed
@@ -167,7 +189,7 @@ class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
             item.available_at for item in retry_waiting if rollout_parked(item) and item.available_at > now
         ]
         if capacity_waits:
-            self.settle_after(scenario, evaluation_id, min(capacity_waits))
+            self.host.settle_after(scenario, evaluation_id, min(capacity_waits))
         # A retry or a resume can remove the limit while rollouts wait: then each one goes to the queue.
         limit = request.max_concurrent_rollouts
         free = (
@@ -178,7 +200,7 @@ class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
             # One change takes the mark off and queues the rollout, so no reader sees it final and unmarked,
             # and a worker that parks it again at once keeps its new mark. A parked rollout keeps its deferral
             # count; a retry or a resume took that count off the rollouts that it chose.
-            self.queue.retry(
+            self.host.queue.retry(
                 EVALUATIONS_QUEUE,
                 item.id,
                 keep_deferrals=rollout_parked(item),
@@ -198,9 +220,9 @@ class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
                 template = templates.get(index)
                 if template is None:
                     task = planned_rollout(first, request, index, 0)
-                    templates[index] = self.queue.append(template_work(task))
+                    templates[index] = self.host.queue.append(template_work(task))
                 elif rollout_cancelled(template):
-                    templates[index] = self.queue.retry(EVALUATIONS_QUEUE, template.id) or template
+                    templates[index] = self.host.queue.retry(EVALUATIONS_QUEUE, template.id) or template
         batch: list[NewWork] = []
         for position in missing:
             if len(batch) >= free:
@@ -210,9 +232,9 @@ class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
                 continue
             batch.append(rollout_work(planned_rollout(first, request, index, repeat)))
         if len(batch) == 1:
-            self.queue.append(batch[0])
+            self.host.queue.append(batch[0])
         elif batch:
-            self.queue.append_many(batch)
+            self.host.queue.append_many(batch)
 
     def end(
         self,
@@ -271,13 +293,13 @@ class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
                     activation_pending=activates,
                 )
                 if activates:
-                    self.activations.remember_activation_commit(current.name, request, commit_number)
+                    self.host.activations.remember_activation_commit(current.name, request, commit_number)
                 if activates and finished.finished_at is not None:
-                    self.activations.remember_pending_activation(
+                    self.host.activations.remember_pending_activation(
                         current.name, request, evaluation_id, finished.finished_at
                     )
                 try:
-                    self.keep_progress(current.name, evaluations, finished)
+                    self.host.keep_progress(current.name, evaluations, finished)
                 except (ReefError, ValueError) as exc:
                     logger.warning("could not keep progress of evaluation %s: %s", evaluation_id, exc)
             else:
@@ -287,7 +309,7 @@ class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
                     finished_at=time.time(),
                     stop_reason=stop_reason,
                 )
-                self.keep_progress(current.name, evaluations, failed)
+                self.host.keep_progress(current.name, evaluations, failed)
         except InternalError:
             raise
         except (ReefError, ValueError) as exc:
@@ -302,10 +324,10 @@ class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
         Complete each pending keyed start first. An evaluation without initial work after this step lost its queue.
         Load each known scenario once.
         """
-        for row in self.dispatcher.list_scenarios():
+        for row in self.host.dispatcher.list_scenarios():
             scenario = row["scenario"]
             try:
-                with self.dispatcher.locked_scenario(scenario) as current:
+                with self.host.dispatcher.locked_scenario(scenario) as current:
                     evaluations = current.store.evaluations
                     if isinstance(evaluations, KeyedEvaluationStore):
                         for evaluation_id, first_work_json in evaluations.pending_starts():
@@ -318,11 +340,11 @@ class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
                     for stored in evaluations.newest(limit=MAX_STOPPED_EVALUATIONS):
                         if (
                             stored.state in ("queued", "running")
-                            and not self.rollouts(stored.evaluation_id, scenario, payload=False)
-                            and not self.templates(stored.evaluation_id, scenario, payload=False)
+                            and not self.host.rollouts(stored.evaluation_id, scenario, payload=False)
+                            and not self.host.templates(stored.evaluation_id, scenario, payload=False)
                         ):
-                            if self.preparation(stored.evaluation_id) is not None:
-                                self.settle_after(scenario, stored.evaluation_id, time.time())
+                            if self.host.preparation(stored.evaluation_id) is not None:
+                                self.host.settle_after(scenario, stored.evaluation_id, time.time())
                                 continue
                             evaluations.fail(
                                 stored.evaluation_id,
@@ -332,23 +354,31 @@ class EvaluationResultsEndMixin(_EvaluationResultsEndBase):
                             )
             except Exception:
                 logger.exception("could not fail the stopped evaluations of %s", scenario)
-        self.activations.reconcile_pending_activations()
+        self.host.activations.reconcile_pending_activations()
 
     def start_work_expired(self, stored: StoredEvaluation) -> bool:
         """Return whether the queue could already have removed the initial work for this start."""
-        return time.time() - stored.created_at >= self.dispatcher.work_retention_seconds
+        return time.time() - stored.created_at >= self.host.dispatcher.work_retention_seconds
 
     def publish_start(
         self, evaluations: KeyedEvaluationStore, stored: StoredEvaluation, first_work_json: str
     ) -> StoredEvaluation:
         """Publish the pending work under the scenario lock, or fail if the queue could have removed it."""
         work = NewWork(**json.loads(first_work_json))
-        if self.queue.read(work.queue, work.id) is None:
+        if self.host.queue.read(work.queue, work.id) is None:
             if self.start_work_expired(stored):
                 stored = evaluations.fail(
                     stored.evaluation_id, error=STOPPED_ERROR, finished_at=time.time(), stop_reason="service_stopped"
                 )
             else:
-                self.queue.append(work)
+                self.host.queue.append(work)
         evaluations.complete_start(stored.evaluation_id)
         return stored
+
+
+__all__ = [
+    "MAX_STOPPED_EVALUATIONS",
+    "TEMPLATE_TASKS_AHEAD",
+    "EvaluationResultsFinisher",
+    "EvaluationResultsFinisherHost",
+]

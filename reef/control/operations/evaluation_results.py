@@ -35,7 +35,7 @@ from reef.control.operations.evaluation_progress import (
     rollout_work,
     settled_state,
 )
-from reef.control.operations.evaluation_results_end import EvaluationResultsEndMixin
+from reef.control.operations.evaluation_results_end import EvaluationResultsFinisher, EvaluationResultsFinisherHost
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation, RolloutScore, RolloutScores
 from reef.core.work.evaluation import (
@@ -70,15 +70,17 @@ RESULT_POLL_SECONDS = 0.2
 DUE_SETTLE_RETRY_SECONDS = 5.0
 
 
-class EvaluationResults(EvaluationResultsEndMixin):
+class EvaluationResults(EvaluationResultsFinisherHost):
     """Ends the artifact evaluations of a service's scenarios as their rollouts end.
 
     Values: ``dispatcher`` holds the scenarios and the activation of an evaluated artifact; ``queue`` is its work
     queue, which carries the rollouts. ``thread`` runs ``read_results`` between ``open`` and ``close``.
+    ``activations`` records and executes pending activations. ``finisher`` stops evaluations, queues waiting
+    rollouts, stores final results, and recovers stopped starts.
 
     Purpose: ``ArtifactEvaluations`` holds one: it lists an evaluation's rollouts (``rollouts``) and ends an
     evaluation whose rollouts ended before it was stored (``settle``). At ``open``, it fails the evaluations whose
-    rollouts the queue lost (``fail_stopped``).
+    rollouts the queue lost (``finisher.fail_stopped``).
     """
 
     def __init__(self, dispatcher: Dispatcher) -> None:
@@ -91,6 +93,7 @@ class EvaluationResults(EvaluationResultsEndMixin):
         self.due_settles: dict[tuple[str, str], float] = {}
         self.due_settles_lock = threading.Lock()
         self.activations = EvaluationActivations(dispatcher, self.due_settles_lock)
+        self.finisher = EvaluationResultsFinisher(self)
 
     def open(self) -> None:
         """Start the thread that ends evaluations; a second call does nothing."""
@@ -146,7 +149,7 @@ class EvaluationResults(EvaluationResultsEndMixin):
         """Fail the evaluations whose rollouts the queue lost (``fail_stopped``), then settle each evaluation whose
         rollouts changed, and each one whose due settle time came (``due_settles``), until ``close``. A first read of
         the changes reads every item, so a new thread settles each evaluation, and finds the due times again."""
-        self.fail_stopped()
+        self.finisher.fail_stopped()
         sequence = 0
         # The state of each rollout that its evaluation was settled with (``settled_state``). A change that leaves it,
         # such as a lease extension or a progress line, settles nothing: a settle would find what the last one found.
@@ -406,7 +409,7 @@ class EvaluationResults(EvaluationResultsEndMixin):
                 logger.warning(
                     "evaluation %s of %s failed: the queue lost some of its rollouts", evaluation_id, scenario
                 )
-                self.stop(
+                self.finisher.stop(
                     scenario,
                     evaluations,
                     evaluation_id,
@@ -425,7 +428,7 @@ class EvaluationResults(EvaluationResultsEndMixin):
                     f"over the limit of {limit:.0%}"
                 )
                 logger.warning("evaluation %s of %s stopped: %s", evaluation_id, scenario, error)
-                self.stop(
+                self.finisher.stop(
                     scenario,
                     evaluations,
                     evaluation_id,
@@ -455,7 +458,7 @@ class EvaluationResults(EvaluationResultsEndMixin):
                     f"{DECIDED_STOP_PREFIX} cannot reach activation threshold after {len(ended)} of {total} rollouts"
                 )
                 logger.info("evaluation %s of %s stopped early: %s", evaluation_id, scenario, error)
-                self.stop(
+                self.finisher.stop(
                     scenario,
                     evaluations,
                     evaluation_id,
@@ -483,7 +486,7 @@ class EvaluationResults(EvaluationResultsEndMixin):
             waiting = 0 if unstarted_at_stop else len(missing)
             retry_waiting = [item for item in items if rollout_waits(item)]
             if waiting > 0 or retry_waiting:
-                self.queue_waiting_rollouts(
+                self.finisher.queue_waiting_rollouts(
                     scenario,
                     stored,
                     seed,
@@ -514,7 +517,7 @@ class EvaluationResults(EvaluationResultsEndMixin):
             )
             # The end is stored under the lock that the rollouts were read under: a retry that came between the two
             # would queue rollouts again, and the evaluation would end with the scores from before the retry.
-            activates = self.end(
+            activates = self.finisher.end(
                 current, evaluation_id, request, result=result, error=end_error, stop_reason=end_reason
             )
         if activates:
