@@ -49,11 +49,22 @@ from reef.storage.scenario.evaluations import (
 
 logger = logging.getLogger(__name__)
 
+#: The owner that every evaluation of the work queue stores: any service instance reads its rollouts.
 QUEUE_OWNER = "evaluations-queue"
 
 
 class EvaluationAdmissionMixin:
-    """Validation, collection/harness lookup, and rollout admission methods of ``ArtifactEvaluations``."""
+    """The methods of ``ArtifactEvaluations`` that check a new evaluation, store it and queue its first work.
+
+    Values: the fields are those of ``ArtifactEvaluations``, which sets them. ``dispatcher`` holds the scenarios.
+    ``task_sandbox_provider`` is the sandbox of each evaluation whose settings name none. ``sources`` reads the
+    harness tree of an artifact item. ``requires_prepared_templates`` makes each new evaluation on e2b run only from
+    its tasks' prepared templates. If ``pin_task_files`` is true, an evaluation stores the digests of its task files.
+    ``queue`` is the dispatcher's work queue. ``results`` ends each evaluation as its rollouts end.
+
+    Purpose: ``accept`` is the one entry point. ``ArtifactEvaluations.start`` and
+    ``AutomaticEvaluationsMixin.evaluate_new`` call it, and ``ArtifactEvaluations.configure`` calls ``checked``.
+    """
 
     dispatcher: Dispatcher
     task_sandbox_provider: str
@@ -199,6 +210,7 @@ class EvaluationAdmissionMixin:
         A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
         rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
         """
+        # Read the request, the serving settings and the eval split's tasks under the scenario's lock.
         with self.dispatcher.locked_scenario(scenario) as current:
             request, artifact, model, api = self.checked(current, artifact_id, settings)
             runtime = current.runtime
@@ -219,33 +231,9 @@ class EvaluationAdmissionMixin:
             for listed in () if samples is None else samples.listed_imported_tasks():
                 if listed.split == "eval":
                     held.setdefault(listed.sample_id, listed.digest)
-        held_names = frozenset(held)
-        unknown = sorted(set(request.task_names) - held_names)
-        if unknown:
-            raise ValueError(f"the eval split of the imported tasks holds no tasks {unknown}")
-        collection = (
-            None if settings.collection is None else self.held_collection(scenario, settings.collection, held_names)
-        )
-        if collection is not None:
-            collection_names = collection.task_names()
-            names = tuple(name for name in held if name in collection_names)
-        else:
-            names = request.task_names or tuple(held)
-        if not names:
-            raise ValueError("the eval split of the imported tasks holds no task to evaluate on")
-        sampled = settings.sampled_task_names(names, collection)
-        if collection is not None and len(sampled) < len(names):
-            # A stored benchmark contains only the tasks that run.
-            sampled_names = frozenset(sampled)
-            collection = replace(
-                collection,
-                benchmarks=tuple(
-                    (benchmark, kept)
-                    for benchmark, task_names in collection.benchmarks
-                    if (kept := tuple(name for name in task_names if name in sampled_names))
-                ),
-            )
-        names = sampled
+        names, collection = self.evaluated_tasks(scenario, request.task_names, settings, held)
+
+        # Plan the rollouts in task and repeat order.
         evaluation_id = uuid.uuid4().hex
         item = harness_item(request.harness)
         tree = (
@@ -286,56 +274,153 @@ class EvaluationAdmissionMixin:
             for index, name in enumerate(names)
             for repeat in range(request.rollouts_per_task)
         )
+
+        # Store the evaluation and queue its first work.
         dedicated = serving_config.get("dedicated_evaluation") is True
         if start is not None or dedicated:
-            # Store the evaluation before exposing its dedicated server to inference. The first work
-            # holds the plan until control can safely admit the first task.
-            first = next(planned_rollouts)
-            if dedicated:
-                first_work = candidate_work(first)
-            else:
-                first_work = template_work(first) if request.sandbox == "e2b" else rollout_work(first)
-            with self.dispatcher.locked_scenario(scenario) as current:
-                evaluations = current.store.evaluations
-                if start is None:
-                    stored = evaluations.create(
-                        evaluation_id=evaluation_id,
-                        owner=QUEUE_OWNER,
-                        request=request,
-                        created_at=time.time(),
-                        state=state,
-                        recipe_call=recipe_call,
-                    )
-                    try:
-                        self.queue.append(first_work)
-                    except Exception as exc:
-                        evaluations.fail(
-                            evaluation_id, error=f"could not queue evaluation: {exc}", finished_at=time.time()
-                        )
-                        raise
-                else:
-                    if not isinstance(evaluations, KeyedEvaluationStore):
-                        raise NotImplementedError("the scenario store does not support evaluation start IDs")
-                    stored = evaluations.create(
-                        evaluation_id=evaluation_id,
-                        owner=QUEUE_OWNER,
-                        request=request,
-                        created_at=time.time(),
-                        state=state,
-                        recipe_call=recipe_call,
-                        start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
-                    )
+            return self.store_before_first_work(
+                scenario,
+                evaluation_id,
+                request,
+                next(planned_rollouts),
+                state=state,
+                recipe_call=recipe_call,
+                start=start,
+                dedicated=dedicated,
+            )
+        return self.store_after_initial_work(
+            scenario, evaluation_id, request, list(planned_rollouts), state=state, recipe_call=recipe_call
+        )
+
+    def evaluated_tasks(
+        self,
+        scenario: str,
+        requested: tuple[str, ...],
+        settings: ArtifactEvaluationSettings,
+        held: Mapping[str, str],
+    ) -> tuple[tuple[str, ...], EvaluationCollection | None]:
+        """The names of the tasks that an evaluation of ``scenario`` runs, in run order, and its collection.
+
+        ``requested`` are the task names of the request (empty: all), ``held`` maps the name of each task of the
+        eval split to its digest, in listing order. With ``settings.collection``, the tasks are those of the
+        collection in ``held`` (``held_collection``). Else they are ``requested``, or all of ``held``. Then
+        ``settings.sampled_task_names`` samples them, and the returned collection keeps only the sampled tasks.
+
+        Raise ``ValueError`` when ``held`` lacks a requested task, when the collection fails, or when no task is
+        left to evaluate on.
+        """
+        unknown = sorted(set(requested) - held.keys())
+        if unknown:
+            raise ValueError(f"the eval split of the imported tasks holds no tasks {unknown}")
+        if settings.collection is None:
+            collection = None
+            names = requested or tuple(held)
+        else:
+            collection = self.held_collection(scenario, settings.collection, frozenset(held))
+            collection_names = collection.task_names()
+            names = tuple(name for name in held if name in collection_names)
+        if not names:
+            raise ValueError("the eval split of the imported tasks holds no task to evaluate on")
+        sampled = settings.sampled_task_names(names, collection)
+        if collection is not None and len(sampled) < len(names):
+            # A stored benchmark contains only the tasks that run.
+            sampled_names = frozenset(sampled)
+            collection = replace(
+                collection,
+                benchmarks=tuple(
+                    (benchmark, kept)
+                    for benchmark, task_names in collection.benchmarks
+                    if (kept := tuple(name for name in task_names if name in sampled_names))
+                ),
+            )
+        return sampled, collection
+
+    def store_before_first_work(
+        self,
+        scenario: str,
+        evaluation_id: str,
+        request: ArtifactEvaluationRequest,
+        first: EvaluationRollout,
+        *,
+        state: Literal["queued", "running"],
+        recipe_call: EvaluationRecipeCall | None,
+        start: tuple[str, str] | None,
+        dedicated: bool,
+    ) -> StoredEvaluation:
+        """Store the evaluation ``evaluation_id`` of ``request``, then queue the work of its first rollout ``first``,
+        and return the stored evaluation.
+
+        This order keeps a dedicated server (``dedicated``) hidden from inference until the evaluation exists: the
+        first work holds the plan until control can safely admit the first task. With a dedicated server, the
+        first work is a candidate item (``candidate_work``), and ``EvaluationResults.settle_after`` ends the
+        evaluation later. Else it is the first task's template item on e2b, or the first rollout.
+
+        With ``start`` (a key of ``EvaluationStart``), the store reserves the start key and saves the first work in
+        the same transaction, then marks the start complete after the queue holds it. ``NotImplementedError``
+        tells that the scenario store has no ``KeyedEvaluationStore``. Without ``start``, a failed queue write fails
+        the stored evaluation and raises again.
+        """
+        if dedicated:
+            first_work = candidate_work(first)
+        else:
+            first_work = template_work(first) if request.sandbox == "e2b" else rollout_work(first)
+        with self.dispatcher.locked_scenario(scenario) as current:
+            evaluations = current.store.evaluations
+            if start is None:
+                stored = evaluations.create(
+                    evaluation_id=evaluation_id,
+                    owner=QUEUE_OWNER,
+                    request=request,
+                    created_at=time.time(),
+                    state=state,
+                    recipe_call=recipe_call,
+                )
+                try:
                     self.queue.append(first_work)
-                    evaluations.complete_start(evaluation_id)
-                if dedicated:
-                    self.results.settle_after(scenario, evaluation_id, time.time())
-            return stored
-        # The rollouts go to the queue before the evaluation exists, so that no reader sees an evaluation whose
-        # rollouts are missing. An evaluation runs on all of its tasks or on none: when a step fails, the added
-        # rollouts are cancelled and no evaluation is stored.
-        # On e2b, the first tasks' template items go first; ``settle`` adds each task's rollouts once its template
-        # item is final.
-        rollouts = list(planned_rollouts)
+                except Exception as exc:
+                    evaluations.fail(
+                        evaluation_id, error=f"could not queue evaluation: {exc}", finished_at=time.time()
+                    )
+                    raise
+            else:
+                if not isinstance(evaluations, KeyedEvaluationStore):
+                    raise NotImplementedError("the scenario store does not support evaluation start IDs")
+                stored = evaluations.create(
+                    evaluation_id=evaluation_id,
+                    owner=QUEUE_OWNER,
+                    request=request,
+                    created_at=time.time(),
+                    state=state,
+                    recipe_call=recipe_call,
+                    start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
+                )
+                self.queue.append(first_work)
+                evaluations.complete_start(evaluation_id)
+            if dedicated:
+                self.results.settle_after(scenario, evaluation_id, time.time())
+        return stored
+
+    def store_after_initial_work(
+        self,
+        scenario: str,
+        evaluation_id: str,
+        request: ArtifactEvaluationRequest,
+        rollouts: list[EvaluationRollout],
+        *,
+        state: Literal["queued", "running"],
+        recipe_call: EvaluationRecipeCall | None,
+    ) -> StoredEvaluation:
+        """Queue the initial work of the planned ``rollouts`` of ``request``, then store the evaluation
+        ``evaluation_id`` and return it.
+
+        The rollouts go to the queue before the evaluation exists, so that no reader sees an evaluation whose
+        rollouts are missing. On e2b, the initial work is the template items of the first
+        ``TEMPLATE_TASKS_AHEAD`` tasks: ``EvaluationResults.settle`` adds each task's rollouts once its template
+        item is final. Else it is the first ``max_concurrent_rollouts`` rollouts.
+
+        An evaluation runs on all of its tasks or on none: when a step fails, the added items are cancelled, no
+        evaluation is stored, and the error propagates.
+        """
         initial_work = (
             [
                 template_work(rollout)
