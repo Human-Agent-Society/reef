@@ -206,8 +206,8 @@ def test_an_explicitly_mounted_record_only_recipe_keeps_its_own_trainer(tmp_path
 
 @pytest.mark.unit
 def test_one_of_two_scenarios_that_bind_at_the_same_time_holds_the_training() -> None:
-    slot = TrainingSlot(StubInferenceRuntime(shared_by_training_scenarios=False))
     component = UploadComponent([], DefaultStart())
+    slot = TrainingSlot(StubInferenceRuntime(shared_by_training_scenarios=False), component.facts.name)
     both_ready = threading.Barrier(2)
     bound: list[str] = []
     refused: list[str] = []

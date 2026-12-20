@@ -344,8 +344,9 @@ class ScenarioFactory:
         #: The checked recipe that each scenario mounts, with the stored setting it was loaded from, as JSON.
         self._mounted: dict[str, tuple[str, Recipe]] = {}
         self.live = LiveObjects() if live is None else live
-        #: The scenarios that train in this process; every trainer that the factory builds binds it.
-        self.training_slot = TrainingSlot(self.live.runtime)
+        #: The scenarios that train weights in this process; every trainer that the factory builds binds it.
+        facts = self.live.training_facts
+        self.training_slot = TrainingSlot(self.live.runtime, None if facts is None else facts.name)
         #: The training requests of every scenario; None builds scenarios that take no request.
         self._training_requests = training_requests
         self.served_models = served_models

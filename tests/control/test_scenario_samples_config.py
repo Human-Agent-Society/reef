@@ -10,12 +10,14 @@ from typing import Any, Self
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_service import harness_dispatcher
+from tests.support.runtime_stubs import StubTrainingComponent
 
 from reef.control.api.app import create_app
 from reef.control.recipe import Recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.config import config_option
+from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.samples import NoStage, SampleResult, Samples, SampleStage
 from reef.samples.context import PipelineContext
@@ -162,8 +164,11 @@ def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher
     assert dropped is not None
     dropped.close()
 
-    # Keep the existing training reservation check explicit.
-    dispatcher.registry._training_scenarios.append("s")
+    # Keep the existing training binding check explicit: s holds the weights training of a one-scenario deployment.
+    slot = dispatcher.registry.training_slot
+    slot.backend = "weights-stub"
+    weights = StubTrainingComponent(name="weights-stub")
+    slot.bind("s", weights)
 
     def fail_on_loaded(instance):
         raise RuntimeError("lifecycle hook failed")
@@ -173,7 +178,8 @@ def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher
         dispatcher.set_samples_config("s", {"records": {"window": 2}})
     assert dispatcher.stored_settings("s").samples_config == broken
     assert dispatcher.registry.get_optional("s") is None
-    assert "s" in dispatcher.registry._training_scenarios
+    with pytest.raises(ReefError, match="already bound to scenario 's'"):
+        slot.check("other", weights)
 
     monkeypatch.undo()
     assert dispatcher.set_samples_config("s", {"records": {"window": 2}}) == {
