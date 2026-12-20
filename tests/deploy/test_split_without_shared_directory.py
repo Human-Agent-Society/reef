@@ -33,6 +33,7 @@ import pytest
 from tests.support.harness_jobs import changed_rules, harness_recipe
 from tests.support.harness_service import report_records
 from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.polling import became_true, wait_until
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import VERSION_FILE, StubFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.samples import data_storage
@@ -259,17 +260,6 @@ def split(
         control.close()
 
 
-def wait_until(condition, message: str, state=None, seconds: float = WAIT_SECONDS) -> None:
-    """Wait until ``condition`` holds. The bound is for a host that runs many tests at once: each wait is on a
-    condition that a queue round trip between two services makes true, and nothing here waits a fixed time. A
-    failure reports ``state()``, read when the wait gave up."""
-    deadline = time.monotonic() + seconds
-    while not condition():
-        if time.monotonic() >= deadline:
-            raise AssertionError(message if state is None else f"{message}: {state()}")
-        time.sleep(0.02)
-
-
 def changing_rules(workspace, services) -> None:
     """A harness method that rewrites the rules of the tree, and records a note."""
     workspace.write_tree(workspace.tree().apply(TreePatch(changed_rules("marker rules\n"))))
@@ -299,7 +289,12 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
         root = scenario.serving_artifact_id()
         control.accept_record(token_inference("i1", artifact_id=root))
         control.accept_record(report("r1", "i1"))
-        wait_until(lambda: scenario.trainer.state["finished_jobs"] == 1, "the job did not train to a commit")
+        wait_until(
+            lambda: scenario.trainer.state["finished_jobs"] == 1,
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+            message="the job did not train to a commit",
+        )
         # Control formed the report's set; the samples service apart made its sample, and control queued nothing
         # for a samples service in its own process.
         made = [item.state for item in control.queue.items(SAMPLES_QUEUE, scenario="math", kind=MAKE_SAMPLES_KIND)]
@@ -327,7 +322,9 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
         control.sweeper.sweep()
         wait_until(
             lambda: all(item.final for item in control.queue.items(CHECKS_QUEUE)),
-            "the training service did not answer the archive request",
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+            message="the training service did not answer the archive request",
         )
     assert not list((tmp_path / "control").rglob("checkpoints"))
     assert stored_content_refs(tmp_path) == []
@@ -360,7 +357,12 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         root = scenario.serving_artifact_id()
         control.accept_record(token_inference("i1", artifact_id=root))
         control.accept_record(report("r1", "i1"))
-        wait_until(lambda: scenario.trainer.state["finished_jobs"] == 1, "the job did not train to a commit")
+        wait_until(
+            lambda: scenario.trainer.state["finished_jobs"] == 1,
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+            message="the job did not train to a commit",
+        )
         trained = scenario.artifact_status()["weights"]["active"]
         assert trained != root
         after_training = scenario.commit_number
@@ -371,7 +373,12 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         component.marker = REFUSED
         control.accept_record(token_inference("i2", artifact_id=trained))
         control.accept_record(report("r2", "i2"))
-        wait_until(lambda: scenario.trainer.state["finished_jobs"] == 2, "the refused job did not end")
+        wait_until(
+            lambda: scenario.trainer.state["finished_jobs"] == 2,
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+            message="the refused job did not end",
+        )
         refused = [job for job in scenario_jobs(control.queue, "math") if job["state"] == "failed"]
         assert len(refused) == 1 and "the check refused the weights" in refused[0]["error"]
         assert refused[0]["checkpoints"] == []
@@ -450,7 +457,12 @@ def test_a_harness_scenario_trains_shows_its_step_and_is_deleted_with_no_directo
         scenario = control.get_or_create_scenario("demo")
         for record in report_records("demo", "1"):
             control.accept_record(record)
-        wait_until(lambda: scenario.trainer.state["finished_jobs"] == 1, "the step did not train to a commit")
+        wait_until(
+            lambda: scenario.trainer.state["finished_jobs"] == 1,
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+            message="the step did not train to a commit",
+        )
 
         (job,) = scenario_jobs(control.queue, "demo")
         assert job["state"] == "finished" and len(job["checkpoints"]) == 1
@@ -468,7 +480,12 @@ def test_a_harness_scenario_trains_shows_its_step_and_is_deleted_with_no_directo
         assert len(stored_content_refs(tmp_path)) == 1
         control.delete_scenario("demo")
         control.sweeper.sweep()
-        wait_until(lambda: not (training_state / "demo").exists(), "the training service did not archive its state")
+        wait_until(
+            lambda: not (training_state / "demo").exists(),
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+            message="the training service did not archive its state",
+        )
     # The training service moved its own directory aside, and control wrote nothing where it has no state.
     assert [path.name for path in (training_state / "archived").iterdir()] == ["demo"]
     assert sorted(path.name for path in control_state.iterdir()) == before
@@ -530,7 +547,12 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         scenario = control.get_or_create_scenario("demo")
         for record in report_records("demo", "1"):
             control.accept_record(record)
-        wait_until(lambda: scenario.trainer.state["finished_jobs"] == 1, "the step did not train to a commit")
+        wait_until(
+            lambda: scenario.trainer.state["finished_jobs"] == 1,
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+            message="the step did not train to a commit",
+        )
         # The harness service serves the trained tree to a harness client, from its own clone and cache.
         assert harness_manifest(services["harness"], "demo")["files"]
         assert stored_content_refs(tmp_path) and scenario_files(tmp_path / "training", "demo")
@@ -549,7 +571,9 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
                 "archive" in {item.payload.get("check") for item in control.queue.items(CHECKS_QUEUE, scenario="demo")}
                 and all(item.final for queue in queues for item in control.queue.items(queue, scenario="demo"))
             ),
-            "the services did not end the items of the deleted scenario",
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+            message="the services did not end the items of the deleted scenario",
         )
         assert any("trigger:delete" in item.metadata for item in control.queue.items(SAMPLES_QUEUE, scenario="demo"))
         ((cleanup_state, cleanup_result),) = [
@@ -557,11 +581,13 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         ]
         assert cleanup_state == "finished" and cleanup_result["deleted"] is True
         # Each service without control drops the scenario when it reads the cleanup item.
-        wait_until(
+        if not became_true(
             lambda: all(not scenario_files(tmp_path / service, "demo") for service in SERVICE_DIRECTORIES),
-            "a service kept a file of the deleted scenario",
-            lambda: {service: scenario_files(tmp_path / service, "demo") for service in SERVICE_DIRECTORIES},
-        )
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+        ):
+            found = {service: scenario_files(tmp_path / service, "demo") for service in SERVICE_DIRECTORIES}
+            raise AssertionError(f"a service kept a file of the deleted scenario: {found}")
         assert not services["harness"].has_scenario("demo")
         assert services["harness"].get_or_create_scenario("demo", allow_implicit_creation=False) is None
     assert stored_content_refs(tmp_path) == []
@@ -621,13 +647,22 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         weights.may_train.clear()
         control.accept_record(token_inference("i1", scenario="agent", artifact_id=root["weights"]))
         control.accept_record(report("r1", "i1", scenario="agent"))
-        wait_until(lambda: trained("harness"), "the harness did not train", state)
+        if not became_true(lambda: trained("harness"), timeout_seconds=WAIT_SECONDS, interval_seconds=0.02):
+            raise AssertionError(f"the harness did not train: {state()}")
         weights.may_train.set()
-        wait_until(lambda: trained("weights") and quiet(), "the weights did not train", state)
+        if not became_true(
+            lambda: trained("weights") and quiet(), timeout_seconds=WAIT_SECONDS, interval_seconds=0.02
+        ):
+            raise AssertionError(f"the weights did not train: {state()}")
         # The training service does hold the weights, so the check can find them.
         assert weight_bytes_in(tmp_path / "training") and weight_bytes_in(tmp_path / "artifacts.git")
         # The inference service is the reader of the weights: it made them local, in its own directory.
-        wait_until(lambda: weight_bytes_in(tmp_path / "inference") != [], "the inference service loaded no weights")
+        wait_until(
+            lambda: weight_bytes_in(tmp_path / "inference") != [],
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+            message="the inference service loaded no weights",
+        )
         checked("two training commits")
         jobs = scenario_jobs(control.queue, "agent")
         assert sorted(len(job["checkpoints"]) for job in jobs) == [1, 1]
@@ -687,15 +722,20 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         # and has not committed yet: the job is cancelled, and nothing that it stored stays.
         control.accept_record(token_inference("i2", scenario="agent", artifact_id=root["weights"]))
         control.accept_record(report("r2", "i2", scenario="agent"))
-        wait_until(
-            lambda: len(control.queue.items(JOBS_QUEUE, scenario="agent")) > 0, "no further job was queued", state
-        )
+        if not became_true(
+            lambda: len(control.queue.items(JOBS_QUEUE, scenario="agent")) > 0,
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+        ):
+            raise AssertionError(f"no further job was queued: {state()}")
         control.delete_scenario("agent")
         control.sweeper.sweep()
         checked("delete during a job")
         wait_until(
             lambda: all(item.final for queue in (JOBS_QUEUE, CHECKS_QUEUE) for item in control.queue.items(queue)),
-            "the training services did not end the jobs and the archive requests",
+            timeout_seconds=WAIT_SECONDS,
+            interval_seconds=0.02,
+            message="the training services did not end the jobs and the archive requests",
         )
         # A worker can store a checkpoint after the delete discarded the scenario's content. Its item names it,
         # and the sweep of the ended items discards it.
@@ -745,11 +785,14 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
             recipes=FixedRecipe(recipe),
         )
         try:
-            wait_until(
+            if not became_true(
                 lambda: not scenario_files(tmp_path / "data", "demo"),
-                "the service kept its copies of the deleted scenario",
-                lambda: scenario_files(tmp_path / "data", "demo"),
-            )
+                timeout_seconds=WAIT_SECONDS,
+                interval_seconds=0.02,
+            ):
+                raise AssertionError(
+                    f"the service kept its copies of the deleted scenario: {scenario_files(tmp_path / 'data', 'demo')}"
+                )
         finally:
             service.close()
     finally:
