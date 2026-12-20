@@ -27,6 +27,7 @@ from reef.control.scenario.registry import CommitFollower, ScenarioLifecycle, Sc
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.training_errors import TrainingErrors
+from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker, ItemSync
 from reef.control.workers.recipe_commands import CommandTarget, RecipeCommandWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
@@ -49,7 +50,6 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.manager import ManagerAction, ManagerView, TrainingManager
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
-from reef.train.training_requests import TrainingRequestQueue
 
 
 class AssemblyRuntime(NullInferenceRuntime):

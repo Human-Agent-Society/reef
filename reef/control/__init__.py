@@ -17,6 +17,8 @@ hold the dispatcher, the process-wide owner of every scenario:
 - ``status`` builds the training status and runs its health checks.
 - ``training_errors`` keeps the training errors and failure counts that the status
   and the operational metrics report.
+- ``training_requests`` files, cancels and settles the training requests of a scenario in the
+  ``training_requests`` queue (``reef.core.work.training_requests``).
 
 ``workers`` holds the background workers that the dispatcher runs.
 

@@ -29,7 +29,7 @@ from reef.core.errors import ReefError
 from reef.core.requirements import required_by
 from reef.core.training_request import TrainingRequest
 from reef.core.work.harness import HarnessImportAnswer
-from reef.core.work.requests import request_of
+from reef.core.work.training_requests import request_of
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.sync import HarnessFiles, import_files, layer_install, merge_trees
 from reef.harness.tree import HarnessTree, validate_tree

@@ -19,7 +19,7 @@ from reef.control.recipe.triggers import RunTrigger
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue, canonical_json, require_integer, require_text
-from reef.core.work.requests import REQUEST_CANCELLED_ERROR
+from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR
 from reef.protocol.base import json_copy, object_copy
 from reef.protocol.recipe import Entry, Step, StepKind
 

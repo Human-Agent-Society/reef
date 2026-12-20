@@ -37,6 +37,7 @@ from recipes.tttd.recipe import TTTDRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core import AgentRecord, RequestType
 from reef.core.plugins import NoSettings
 from reef.core.reports import GridRolloutReport, TeacherContextReport
@@ -54,7 +55,6 @@ from reef.train import PipelineContext
 from reef.train.jobs import DistillJobData, Jobs, JobsSettings
 from reef.train.jobs.grid import SiblingDemonstrationJobData
 from reef.train.jobs.traces import TraceJobData
-from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 
 GOLDENS_PATH = Path(__file__).parent / "data" / "record_stage_job_data_goldens.json"

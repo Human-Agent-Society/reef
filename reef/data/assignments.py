@@ -39,7 +39,6 @@ from reef.core.work.evaluation import (
 )
 from reef.core.work.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
 from reef.core.work.queue import QueueContract
-from reef.core.work.requests import REQUEST_FAILURE_KEY
 from reef.core.work.samples import (
     BACKGROUND_POLL_METADATA_KEY,
     PROGRESS_METADATA_KEY,
@@ -58,6 +57,7 @@ from reef.core.work.training import (
     STORED_CONTENT_KEY,
     ExperimentRun,
 )
+from reef.core.work.training_requests import REQUEST_FAILURE_KEY
 from reef.data.wire import verify_claim, verify_log_claim
 from reef.storage.coordination.work_queue import (
     MAX_LOG_LINES,

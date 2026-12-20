@@ -227,7 +227,7 @@ A ``training_request:{scenario}`` payload records a request to change behavior.
 The task ID supplies the request ID. The payload omits ``id``.
 In ``reef.core.training_request``,
 ``TrainingRequest.from_command`` reads selectors before Control resolves them.
-``reef.core.work.requests.request_work`` sets the scenario as the ordering key. Use ``request_of(item)``
+``reef.core.work.training_requests.request_work`` sets the scenario as the ordering key. Use ``request_of(item)``
 to recover the ID and the stored selection. The public listing shows counts
 and omits sample IDs and source positions.
 
@@ -767,7 +767,7 @@ examples above are copied from those validated fragments.
 .. _MadeSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L239
 .. _ProducedSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L537
 .. _RecordSelection: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L433
-.. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/requests.py#L33
+.. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/training_requests.py#L33
 .. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L387
 .. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L112
 .. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/recipe_commands.py#L102

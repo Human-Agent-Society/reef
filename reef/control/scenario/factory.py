@@ -50,6 +50,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers, trainer_component
 from reef.control.trainers.trainer import ComponentTrainer
+from reef.control.training_requests import TrainingRequestQueue
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT, SnapshotComponents, snapshot_components
 from reef.core.errors import ReefError, ScenarioDeletedError
@@ -71,7 +72,6 @@ from reef.storage.scenario.commits import (
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
 from reef.train.jobs import NoJobData
-from reef.train.training_requests import TrainingRequestQueue
 
 
 @dataclass(frozen=True)

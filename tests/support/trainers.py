@@ -12,12 +12,12 @@ from reef.control.scenario.factory import read_trainer_spec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.builder import build_trainer
 from reef.control.trainers.trainer import Trainer
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainerSamples
 from reef.train.backend import ComponentArtifacts
 from reef.train.component import ScenarioRoot
-from reef.train.training_requests import ScenarioTrainingRequests
 
 
 def recipe_trainer(

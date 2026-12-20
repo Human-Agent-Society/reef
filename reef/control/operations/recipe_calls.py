@@ -27,10 +27,10 @@ from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.control.recipe.interface import CallFinished, RequestTraining, StartEvaluation
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.errors import ReefError, ScenarioNotFoundError
-from reef.core.work.requests import request_of
+from reef.core.work.training_requests import request_of
 from reef.storage.scenario.evaluations import EvaluationRecipeCall
-from reef.train.training_requests import ScenarioTrainingRequests
 
 logger = logging.getLogger(__name__)
 

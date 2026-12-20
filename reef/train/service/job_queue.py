@@ -26,14 +26,6 @@ from reef.core.work.jobs import (
     JobRequestSummary,
     StoredCheckpoint,
 )
-from reef.core.work.requests import (
-    REQUEST_CANCELLED_ERROR,
-    TRAINING_REQUESTS_QUEUE,
-    request_failure,
-    request_json,
-    request_of,
-    training_request_kind,
-)
 from reef.core.work.training import (
     ANSWER_READ_KEY,
     ASKED_AT_KEY,
@@ -47,6 +39,14 @@ from reef.core.work.training import (
     JobMetadata,
     check_kind,
     job_kind,
+)
+from reef.core.work.training_requests import (
+    REQUEST_CANCELLED_ERROR,
+    TRAINING_REQUESTS_QUEUE,
+    request_failure,
+    request_json,
+    request_of,
+    training_request_kind,
 )
 from reef.observability.base import (
     ExperimentLogger,

@@ -17,7 +17,7 @@ from reef.core.errors import ScenarioNotFoundError
 from reef.core.job_data import SampleKind
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.atif import has_image_content
-from reef.core.work.requests import RequestCancel
+from reef.core.work.training_requests import RequestCancel
 from reef.storage.coordination.work_queue import WorkItem, WorkQueue
 from reef.storage.scenario.records import RecordAccess
 from reef.storage.scenario.samples import ListedSample, StoredSample

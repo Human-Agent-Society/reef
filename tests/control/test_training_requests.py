@@ -11,19 +11,7 @@ from tests.support.trainers import give_requests
 from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
-from reef.core import training_request as requests
-from reef.core.messages import MessageError
-from reef.core.requirements import parse_requires
-from reef.core.training_request import TrainingRequest
-from reef.core.work import requests as work_requests
-from reef.core.work.requests import request_json
-from reef.protocol.training import requirements
-from reef.samples.context import PipelineContext
-from reef.storage.coordination.work_queue import NewWork
-from reef.storage.scenario.records import RecordConflictError
-from reef.storage.sql.coordination.store import memory_coordination
-from reef.train.jobs import Jobs
-from reef.train.training_requests import (
+from reef.control.training_requests import (
     REQUEST_CANCELLED_ERROR,
     TRAINING_REQUEST_KIND_CONTRACT,
     TRAINING_REQUESTS_CONTRACT,
@@ -34,6 +22,18 @@ from reef.train.training_requests import (
     request_of,
     training_request_kind,
 )
+from reef.core import training_request as requests
+from reef.core.messages import MessageError
+from reef.core.requirements import parse_requires
+from reef.core.training_request import TrainingRequest
+from reef.core.work import training_requests as work_requests
+from reef.core.work.training_requests import request_json
+from reef.protocol.training import requirements
+from reef.samples.context import PipelineContext
+from reef.storage.coordination.work_queue import NewWork
+from reef.storage.scenario.records import RecordConflictError
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.train.jobs import Jobs
 from reef.train.types import JobData
 
 
