@@ -667,8 +667,8 @@ def declared_live(*, harness: bool) -> LiveObjects:
     and trains neither: its scenarios run the record-only recipe."""
     return LiveObjects(
         runtime=StubInferenceRuntime(),
-        training_facts=DeclaredFacts(),
-        harness_facts=DeclaredFacts(ComponentSpec(files=TextFileTree()), name="declared-harness") if harness else None,
+        training=DeclaredFacts(),
+        harness=DeclaredFacts(ComponentSpec(files=TextFileTree()), name="declared-harness") if harness else None,
     )
 
 

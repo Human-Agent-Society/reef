@@ -208,7 +208,7 @@ def test_standalone_workers_receive_remote_queue_and_app_cleanup_closes_it(
 ) -> None:
     component = StubTrainingComponent()
     runtime = StubInferenceRuntime()
-    live = LiveObjects(runtime=runtime, training_component=component, training_facts=component.facts)
+    live = LiveObjects(runtime=runtime, training=component)
     monkeypatch.setattr(services, "deployment_objects", lambda settings, environ, runs_training: live)
     workers: list[QueueWorker] = []
     monkeypatch.setattr(ServingWorker, "start", lambda worker: workers.append(worker))
@@ -284,10 +284,9 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
     monkeypatch.setattr(ServiceWorkers, "start", lambda self: None)
     monkeypatch.setattr(ServedModelsPublisher, "start", lambda self: None)
     component = StubTrainingComponent(tmp_path / "checkpoints")
-    facts = component.facts
     checked = []
     monkeypatch.setattr(component, "check_remote_artifact", checked.append)
-    live = LiveObjects(training_component=component, training_facts=facts)
+    live = LiveObjects(training=component)
     monkeypatch.setattr(services, "deployment_objects", lambda settings, environ, runs_training: live)
     backends = server.build_artifact_backend(service_settings(tmp_path / "artifacts"))
     root = tmp_path / "root"
@@ -344,7 +343,7 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                 )
                 async with TestServer(training):
                     # Use Control's real queue component and the training service's own worker thread.
-                    producer = JobQueueComponent(facts, control.queue, answer_seconds=15)
+                    producer = JobQueueComponent(component.facts, control.queue, answer_seconds=15)
                     await asyncio.to_thread(producer.check_remote_artifact, {"model": "test/model"})
                     assert checked == [{"model": "test/model"}]
                     (answer,) = data.queue.items(CHECKS_QUEUE)

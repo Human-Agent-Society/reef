@@ -102,7 +102,7 @@ def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[HarnessEv
         harness_models(deployment, LiveObjects(runtime=runtime), os.environ, model_name=None),
         environ=os.environ,
     )
-    return recipe, LiveObjects(runtime=runtime, harness_component=component, harness_facts=component.facts)
+    return recipe, LiveObjects(runtime=runtime, harness=component)
 
 
 def open_campaign(recipe: HarnessEvolutionRecipe, live: LiveObjects, directory: Path) -> Dispatcher:

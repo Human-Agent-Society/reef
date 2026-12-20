@@ -26,7 +26,7 @@ def training_dispatcher(
     component = StubTrainingComponent(tmp_path / "checkpoints", shares_scenarios=shares_scenarios)
     dispatcher = Dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=LiveObjects(runtime=runtime, training_component=component, training_facts=component.facts),
+        live=LiveObjects(runtime=runtime, training=component),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),

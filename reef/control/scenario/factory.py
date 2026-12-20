@@ -488,7 +488,7 @@ class ScenarioFactory:
             raise
         except ValueError as exc:
             raise RecipeConfigError(f"the recipe does not load: {exc}") from exc
-        live = replace(self.live, training_component=None, harness_component=None)
+        live = replace(self.live, training=self.live.training_facts, harness=self.live.harness_facts)
         check_recipe_components(mounted, live)
         check_recipe_objects(mounted, live)
         check_harness_objects(mounted, live)

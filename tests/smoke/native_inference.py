@@ -2666,7 +2666,7 @@ async def qualify_lifecycle(run: Run) -> None:
     weight_phase.mkdir()
     trainer = SeededWeights(native.directory)
     # The app runs every service, so its process holds the training component beside the facts of its backend.
-    weight_live = LiveObjects(runtime=runtime, training_component=trainer, training_facts=trainer.facts)
+    weight_live = LiveObjects(runtime=runtime, training=trainer)
     async with public_app(run, weight_phase, TestPolicyRecipe(), weight_live, WEIGHTS_COMPONENT) as weight_checks:
         weight_ids = await weight_checks.native_weights(runtime, slots, native, provider)
     assert not trainer.submitted, f"the weight scenario submitted {len(trainer.submitted)} training jobs"

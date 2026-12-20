@@ -17,13 +17,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.component_trainers import checked_commit
 from tests.support.harness_jobs import TEST_METHOD, evolution_config
 from tests.support.polling import wait_until
-from tests.support.runtime_stubs import (
-    DeclaredFacts,
-    StubFacts,
-    StubInferenceRuntime,
-    StubTrainingComponent,
-    job_sized_stages,
-)
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent, job_sized_stages
 from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
@@ -76,10 +70,10 @@ from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploy
 
 class _FileJobs(StubTrainingComponent):
     """A training component named ``label`` whose ``n``-th job saves one text file, ``<label>.txt`` =
-    ``<label> step <n>``."""
+    ``<label> step <n>``. Its facts declare ``spec``."""
 
-    def __init__(self, label: str, artifact_dir: Path) -> None:
-        super().__init__(artifact_dir, name=label, shares_scenarios=True, artifact_format=None)
+    def __init__(self, label: str, artifact_dir: Path, *, spec: ComponentSpec | None = None) -> None:
+        super().__init__(artifact_dir, name=label, shares_scenarios=True, artifact_format=None, spec=spec)
         self.label = label
 
     def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
@@ -132,8 +126,8 @@ def composite_live(seed: Mapping[str, str] | None = None, **live: Any) -> LiveOb
     and a harness tree that starts from ``seed`` (``tree_facts``). ``live`` replaces or adds the other fields."""
     fields: dict[str, Any] = {
         "runtime": StubInferenceRuntime(),
-        "training_facts": config_facts(),
-        "harness_facts": tree_facts(seed),
+        "training": config_facts(),
+        "harness": tree_facts(seed),
         **live,
     }
     return LiveObjects(**fields)
@@ -142,8 +136,7 @@ def composite_live(seed: Mapping[str, str] | None = None, **live: Any) -> LiveOb
 def file_jobs_live(tmp_path: Path) -> LiveObjects:
     """The live objects of ``composite_live`` whose harness training component is a ``_FileJobs`` named
     ``harness``, which saves under ``tmp_path / "steps"``."""
-    jobs = _FileJobs("harness", tmp_path / "steps")
-    return composite_live(harness_component=jobs, harness_facts=StubFacts(jobs, TREE_SPEC))
+    return composite_live(harness=_FileJobs("harness", tmp_path / "steps", spec=TREE_SPEC))
 
 
 def build_trainers(recipe: Recipe, scenario: str, records, *, live: LiveObjects, **arguments):
@@ -299,7 +292,7 @@ def test_composite_recipe_rejects_incoherent_components() -> None:
     with pytest.raises(
         RecipeConfigError, match="binds the component 'weights', which the deployment does not declare"
     ):
-        check_recipe_components(_composite(), LiveObjects(harness_facts=tree_facts()))
+        check_recipe_components(_composite(), LiveObjects(harness=tree_facts()))
 
 
 class _RootFiles(StubTrainingComponent):
@@ -345,13 +338,7 @@ def test_each_component_of_an_item_root_is_checked_by_its_own_backend(tmp_path: 
         )
 
     weights, harness = _RootFiles("stub", "manifest.json"), _RootFiles("harness", "rules.md")
-    live = LiveObjects(
-        runtime=StubInferenceRuntime(),
-        training_component=weights,
-        training_facts=weights.facts,
-        harness_component=harness,
-        harness_facts=harness.facts,
-    )
+    live = LiveObjects(runtime=StubInferenceRuntime(), training=weights, harness=harness)
     # The facts of the weight backend check the weights alone: the harness tree holds no manifest of theirs.
     check_root_start(live, root("good", "manifest.json", "rules.md"))
     assert weights.checked == [["manifest.json"]]
@@ -361,7 +348,7 @@ def test_each_component_of_an_item_root_is_checked_by_its_own_backend(tmp_path: 
     with pytest.raises(ValueError, match=r"artifact is missing rules\.md"):
         check_root_start(live, root("no-tree", "manifest.json", "notes.txt"))
     # A deployment that declares the weights alone starts from a flat root, which the weight backend checks whole.
-    weights_only = replace(live, harness_component=None, harness_facts=None)
+    weights_only = replace(live, harness=None)
     flat = tmp_path / "flat"
     flat.mkdir()
     (flat / "manifest.json").write_text("x", encoding="utf-8")
@@ -468,7 +455,7 @@ def test_service_connects_the_training_component_of_a_composite_weight_component
     shared = live.training_component
     assert live.job_components() == (shared,)
     queued = StubTrainingComponent(name=shared.facts.name)
-    moved = replace(live, training_component=queued, training_facts=queued.facts)
+    moved = replace(live, training=queued)
     assert moved.job_components() == (queued,)
 
     # A weight recipe's setting has no place at the top of a composite: it goes in the component's config.
@@ -802,7 +789,7 @@ def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: P
     (tree / "rules.md").write_text("seed")
     dispatcher = Dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=LiveObjects(harness_facts=tree_facts({"rules.md": "seed"})),
+        live=LiveObjects(harness=tree_facts({"rules.md": "seed"})),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
@@ -971,7 +958,7 @@ def test_only_a_deployment_of_several_components_evaluates_through_the_service(
 def test_a_deployment_of_weights_and_a_harness_names_its_harness_component_in_its_served_endpoint() -> None:
     live = LiveObjects(
         runtime=StubInferenceRuntime(),
-        training_facts=config_facts(),
+        training=config_facts(),
         served_endpoint=ServedEndpoint("http://127.0.0.1:8900", token="t"),
     )
     # The service builds the deployment's harness models with the name of the harness component.
@@ -1007,7 +994,7 @@ def _tree(tmp_path: Path, name: str, text: str) -> Artifact:
 def test_inside_a_composite_the_deployments_check_admits_each_step_of_its_component(tmp_path: Path) -> None:
     """The facts of the harness backend declare the check of the harness component: inside a composite, the check
     admits each step of that component, and a step that it refuses is not published."""
-    live = composite_live(harness_facts=tree_facts(validator=_RefuseUnvetted()))
+    live = composite_live(harness=tree_facts(validator=_RefuseUnvetted()))
     with pytest.raises(ValueError, match="validator refused the artifact"):
         scenario_components(live).components["harness"].validator.validate(_tree(tmp_path, "u", "unvetted"))
     with closing(_serve(_composite(), tmp_path / "svc", live=live)) as dispatcher:
@@ -1044,8 +1031,8 @@ def test_an_activation_never_judges_a_component_again(tmp_path: Path) -> None:
         activation=PluginReference(AlwaysActivate, {"review_kinds": ["held"]}),
     )
     live = composite_live(
-        training_facts=config_facts(DefaultStart()),
-        harness_facts=tree_facts({"AGENTS.md": "seed"}, validator=checks),
+        training=config_facts(DefaultStart()),
+        harness=tree_facts({"AGENTS.md": "seed"}, validator=checks),
     )
     with closing(_serve(composite, tmp_path / "svc", live=live)) as dispatcher:
         scenario = dispatcher.get_or_create_scenario("agent")

@@ -67,7 +67,7 @@ def test_dispatcher_closes_the_component_and_runtime_after_all_scenarios_but_not
     component, runtime = owned_pair(events)
     dispatcher = dispatcher_for(
         Recipe(),
-        LiveObjects(runtime=runtime, training_component=component, training_facts=component.facts),
+        LiveObjects(runtime=runtime, training=component),
         tmp_path,
     )
     dispatcher.get_or_create_scenario("math")
@@ -99,7 +99,7 @@ def test_dispatcher_releases_the_runtime_when_scenario_teardown_fails(tmp_path):
     component, runtime = owned_pair(events)
     dispatcher = dispatcher_for(
         Recipe(),
-        LiveObjects(runtime=runtime, training_component=component, training_facts=component.facts),
+        LiveObjects(runtime=runtime, training=component),
         tmp_path,
     )
     scenario = dispatcher.get_or_create_scenario("math")
@@ -157,9 +157,7 @@ def test_service_app_cleanup_closes_its_owned_runtime_once(monkeypatch, tmp_path
     monkeypatch.setattr(
         assembly,
         "deployment_objects",
-        lambda *args, **kwargs: LiveObjects(
-            runtime=runtime, training_component=component, training_facts=component.facts
-        ),
+        lambda *args, **kwargs: LiveObjects(runtime=runtime, training=component),
     )
     monkeypatch.setattr(
         GitLFSArtifactBackend, "from_config", lambda *args, **kwargs: InMemoryRepositoryBackend.factory()
@@ -182,9 +180,7 @@ def test_failed_service_assembly_releases_its_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(
         assembly,
         "deployment_objects",
-        lambda *args, **kwargs: LiveObjects(
-            runtime=runtime, training_component=component, training_facts=component.facts
-        ),
+        lambda *args, **kwargs: LiveObjects(runtime=runtime, training=component),
     )
     monkeypatch.setattr(
         GitLFSArtifactBackend, "from_config", lambda *args, **kwargs: InMemoryRepositoryBackend.factory()

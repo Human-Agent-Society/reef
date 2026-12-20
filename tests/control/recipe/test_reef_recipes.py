@@ -436,7 +436,7 @@ def test_mount_refuses_an_algorithm_name_that_the_training_backend_does_not_have
         if recipe is not None
         else mounted_recipe(SDPO_MOUNT, {"data": {"job_parameters": {"objective": objective}}})
     )
-    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=facts)
+    live = LiveObjects(runtime=StubInferenceRuntime(), training=facts)
     if message is None:
         check_recipe_objects(built, live)
         return

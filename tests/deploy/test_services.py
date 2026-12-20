@@ -154,7 +154,7 @@ def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(
     backend = assembly.build_artifact_backend(control_config)("math")
     backend.register(Artifact.local(root), metadata={})
     component = StubTrainingComponent(tmp_path / "checkpoints")
-    deployment = LiveObjects(training_component=component, training_facts=component.facts)
+    deployment = LiveObjects(training=component)
     monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
     trajectory = policy_trajectory("sample", (1, 2), (1,), (-0.1,), 1.0, artifact_id="v1")
     coordination = assembly.open_service_coordination(config)
@@ -204,7 +204,7 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_stage: str
 ) -> None:
     component = StubTrainingComponent()
-    deployment = LiveObjects(training_component=component, training_facts=component.facts)
+    deployment = LiveObjects(training=component)
     coordination = memory_coordination()
     monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
     monkeypatch.setattr(service_apps, "open_service_coordination", lambda settings: coordination)
@@ -247,7 +247,7 @@ def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_e
     # The training service builds the harness training component from the harness section, after the live
     # objects have the served endpoint.
     # No job trains the weights: each component keeps its own directory.
-    deployment = LiveObjects(runtime=runtime(), training_facts=DeclaredFacts(name="weights"))
+    deployment = LiveObjects(runtime=runtime(), training=DeclaredFacts(name="weights"))
     monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
     bindings = []
     start = TrainingJobWorker.start
@@ -598,7 +598,7 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
         assert weights.loaded and isinstance(weights.layout, TrainingArtifactLayout)
         assert not weights.layout.resolves_references
         # The facts refuse files that are no Tinker artifact; nothing here asks the training service.
-        assert weights.layout.remote is None
+        assert weights.layout.backend is live.training_facts
         with pytest.raises(ValueError, match="a Tinker artifact holds"):
             weights.layout.check(DirectoryFiles(tmp_path))
     finally:
@@ -608,22 +608,25 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
 
 @pytest.mark.unit
 def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its_component() -> None:
-    with pytest.raises(ValueError, match="holds the facts of its backend too"):
-        LiveObjects(training_component=StubTrainingComponent())
-    with pytest.raises(ValueError, match="two backends"):
-        LiveObjects(training_component=StubTrainingComponent(name="other"), training_facts=LocalFacts())
-    assert LiveObjects(training_component=StubTrainingComponent(), training_facts=LocalFacts()).job_components()
-    with pytest.raises(TypeError, match="training_facts"):
-        LiveObjects(training_facts=StubTrainingComponent())
+    component = StubTrainingComponent()
+    with_component = LiveObjects(training=component)
+    assert with_component.training_component is component and with_component.training_facts is component.facts
+    assert with_component.job_components() == (component,)
+    facts = LocalFacts()
+    facts_alone = LiveObjects(training=facts)
+    assert facts_alone.training_component is None and facts_alone.training_facts is facts
+    assert facts_alone.job_components() == ()
+    with pytest.raises(TypeError, match="training must be a TrainingComponent or TrainingBackendFacts"):
+        LiveObjects(training=object())  # type: ignore[arg-type]
     recipe = TestPolicyRecipe()
     # A deployment without the facts of a training backend declares no weights, which a weight recipe trains.
     with pytest.raises(RecipeConfigError, match="trains the weights component, which the deployment does not declare"):
         check_recipe_components(recipe, LiveObjects(runtime=runtime()))
     with pytest.raises(RecipeConfigError, match="inference runtime"):
-        scenario_components(LiveObjects(training_facts=LocalFacts()))
+        scenario_components(LiveObjects(training=LocalFacts()))
     with pytest.raises(RecipeConfigError, match="inference runtime"):
-        check_recipe_objects(recipe, LiveObjects(training_facts=LocalFacts()))
-    from_facts = scenario_components(LiveObjects(runtime=runtime(), training_facts=LocalFacts()))
+        check_recipe_objects(recipe, LiveObjects(training=LocalFacts()))
+    from_facts = scenario_components(LiveObjects(runtime=runtime(), training=LocalFacts()))
     from_component = scenario_components(live_objects())
     assert from_facts.loaded_component == from_component.loaded_component == "weights"
     assert from_facts.components["weights"].kind == from_component.components["weights"].kind

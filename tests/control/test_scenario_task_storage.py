@@ -11,7 +11,7 @@ from tests.support.runtime_stubs import StubTrainingComponent
 from tests.support.samples import data_storage, sample_store
 
 from reef.artifact import InMemoryRepositoryBackend
-from reef.artifact.components import ScenarioComponents
+from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import read_trainer_specs
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers
@@ -54,7 +54,10 @@ def test_each_composite_component_opens_its_own_task_stores_and_shares_the_sampl
                 read_trainer_specs(
                     two_trainer_recipe(),
                     two_trainer_live(
-                        {WEIGHTS: StubTrainingComponent(), HARNESS: StubTrainingComponent(name="harness")}
+                        {
+                            WEIGHTS: StubTrainingComponent(),
+                            HARNESS: StubTrainingComponent(name="harness", spec=ComponentSpec(files=TextFileTree())),
+                        }
                     ),
                 )
             ),

@@ -177,7 +177,7 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     artifact_dir = tmp_path / "snapshot"
     PI_SEED.apply(MARKER).write(artifact_dir)
     # An import's directory holds the tree alone.
-    TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(artifact_dir))
+    TrainingArtifactLayout(component).check(DirectoryFiles(artifact_dir))
     (artifact_dir / ".gitattributes").write_text("* filter=lfs\n")
     (artifact_dir / "reef-artifact.json").write_text("{}\n")
     start = component.import_start(artifact_dir)

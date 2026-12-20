@@ -576,7 +576,7 @@ def test_composite_item_roots_are_checked_before_registration(
     # The deployment declares a pi harness beside the weights, which no job trains.
     live = replace(
         live_objects(training, StubInferenceRuntime(shared_by_training_scenarios=True)),
-        harness_facts=HarnessFacts(get_adapter("pi")),
+        harness=HarnessFacts(get_adapter("pi")),
     )
     recipe = TestPolicyRecipe()
     backend_factory = InMemoryRepositoryBackend.factory()

@@ -204,24 +204,28 @@ def test_the_layout_asks_the_component_for_what_the_facts_leave_to_the_service(t
             return {"path": files.read_bytes("manifest.json").decode()}
 
     class Service(StubTrainingComponent):
+        def __init__(self):
+            super().__init__()
+            self.facts = NamingFacts(self)
+
         def check_remote_artifact(self, names):
             if names["path"] != "known":
                 raise ValueError(f"the service holds no {names['path']}")
 
     component = Service()
-    facts = NamingFacts(component)
+    facts = component.facts
     files = DirectoryFiles(tmp_path)
     # The facts refuse at once what the files show; nothing is asked then.
     with pytest.raises(ValueError, match=r"holds manifest\.json"):
         TrainingArtifactLayout(facts).check(files)
     (tmp_path / "manifest.json").write_text("known")
-    TrainingArtifactLayout(facts, component).check(files)
+    TrainingArtifactLayout(component).check(files)
     # A process with no way to the training service cannot finish the check, and says so with no refusal.
     with pytest.raises(InternalError, match="the control service checks an import"):
         TrainingArtifactLayout(facts).check(files)
     (tmp_path / "manifest.json").write_text("lost")
     with pytest.raises(ValueError, match="the service holds no lost"):
-        TrainingArtifactLayout(facts, component).check(files)
+        TrainingArtifactLayout(component).check(files)
     # A component whose facts name nothing is never asked.
     with pytest.raises(InternalError, match="checks no artifact on a service"):
         StubTrainingComponent().check_remote_artifact({})

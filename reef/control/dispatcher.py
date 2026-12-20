@@ -271,12 +271,8 @@ class Dispatcher(
             live,
             sample_queue=self.queue,
             samples_in_process=self.services.runs_samples,
-            training_component=(
-                None if live.training_facts is None else JobQueueComponent(live.training_facts, self.queue)
-            ),
-            harness_component=(
-                None if live.harness_facts is None else JobQueueComponent(live.harness_facts, self.queue)
-            ),
+            training=None if live.training_facts is None else JobQueueComponent(live.training_facts, self.queue),
+            harness=None if live.harness_facts is None else JobQueueComponent(live.harness_facts, self.queue),
             data_store=self.job_directory_store,
         )
         self.storage = scenario_storage

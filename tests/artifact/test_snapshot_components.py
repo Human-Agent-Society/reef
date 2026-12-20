@@ -263,12 +263,12 @@ def two_component_live(
         runtime.answers_each_artifact = True
     return LiveObjects(
         runtime=runtime,
-        training_facts=DeclaredFacts(
+        training=DeclaredFacts(
             ComponentSpec() if weights is None else weights,
             DefaultStart(files={"adapter_config.json": "{}"}),
             name="weights",
         ),
-        harness_facts=DeclaredFacts(
+        harness=DeclaredFacts(
             ComponentSpec(files=TextFileTree()), DefaultStart(files={"AGENTS.md": "seed"}), name="harness"
         ),
     )

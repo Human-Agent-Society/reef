@@ -230,8 +230,8 @@ def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeo
     # deployment also declares a harness, which no job trains.
     live = LiveObjects(
         runtime=runtime,
-        training_facts=StubTrainingComponent().facts,
-        harness_facts=DeclaredFacts(ComponentSpec(files=TextFileTree()), name="harness") if composite else None,
+        training=StubTrainingComponent().facts,
+        harness=DeclaredFacts(ComponentSpec(files=TextFileTree()), name="harness") if composite else None,
     )
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
@@ -817,7 +817,7 @@ def test_a_proxy_answers_a_scenario_with_the_model_that_the_scenario_names(tmp_p
 @pytest.mark.unit
 def test_a_proxy_refuses_a_recipe_that_loads_weights_even_with_a_configured_model(tmp_path):
     runtime = InferenceProxyRuntime(base_url="http://provider.invalid", model_path="configured-model")
-    live = LiveObjects(runtime=runtime, training_facts=StubTrainingComponent().facts)
+    live = LiveObjects(runtime=runtime, training=StubTrainingComponent().facts)
     with served_scenarios(tmp_path, TestPolicyRecipe(), live, "math") as served:
         routes, inference = served[0], served[2]
         failed = routes.current_request("math")

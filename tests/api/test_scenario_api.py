@@ -457,7 +457,7 @@ def test_a_scenario_names_its_model_when_it_is_created(tmp_path) -> None:
 
 @pytest.mark.unit
 def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends_model(tmp_path) -> None:
-    live = LiveObjects(runtime=StubInferenceRuntime(), training_facts=StubTrainingComponent().facts)
+    live = LiveObjects(runtime=StubInferenceRuntime(), training=StubTrainingComponent().facts)
     dispatcher = Dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
@@ -524,7 +524,7 @@ def test_a_deployment_that_trains_each_scenarios_model_starts_a_scenario_from_th
 ) -> None:
     # Several scenarios train on one component, as on Slime, and the runtime serves each its own checkpoint.
     runtime = (ModelRuntime if runtime_serves_models else StubInferenceRuntime)(shared_by_training_scenarios=True)
-    live = LiveObjects(runtime=runtime, training_facts=ModelFacts(StubTrainingComponent(shares_scenarios=True)))
+    live = LiveObjects(runtime=runtime, training=ModelFacts(StubTrainingComponent(shares_scenarios=True)))
     dispatcher = Dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
@@ -594,7 +594,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
     dispatcher = dispatcher_for(
         tmp_path,
         TestPolicyRecipe(),
-        live=LiveObjects(runtime=StubInferenceRuntime(), training_facts=component.facts),
+        live=LiveObjects(runtime=StubInferenceRuntime(), training=component.facts),
     )
     # No training service runs: the sweep stops waiting for its archive soon, and the test answers it below.
     dispatcher.sweeper.deletions.answer_seconds = 2.0
@@ -702,7 +702,7 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     value = dispatcher_for(
         tmp_path,
         TestPolicyRecipe(),
-        live=LiveObjects(runtime=StubInferenceRuntime(), training_facts=component.facts),
+        live=LiveObjects(runtime=StubInferenceRuntime(), training=component.facts),
     )
     value.sweeper.deletions.answer_seconds = 0.2
     assert value.get_or_create_scenario("math") is not None
