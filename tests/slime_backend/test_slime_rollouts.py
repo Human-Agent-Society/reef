@@ -30,9 +30,7 @@ from reef.storage.durable_files import write_json
 from reef.train.slime_backend import rollouts as slime_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
-from reef.train.slime_backend.rollouts import (
-    GENERATE_FUNCTION_PATH,
-    HarborRolloutSession,
+from reef.train.slime_backend.rollout_state import (
     PartialRolloutRecord,
     RolloutCursorState,
     SampleFields,
@@ -41,12 +39,16 @@ from reef.train.slime_backend.rollouts import (
     TaskRolloutResult,
     apply_fields,
     check_rollout_can_train,
-    check_task_job_options,
-    generate_task_rollout,
     read_task_rollout_results,
     removed_fields,
-    rollout_context_tokens,
     task_job_metrics,
+)
+from reef.train.slime_backend.rollouts import (
+    GENERATE_FUNCTION_PATH,
+    HarborRolloutSession,
+    check_task_job_options,
+    generate_task_rollout,
+    rollout_context_tokens,
 )
 from reef.train.task_rollouts import HarborSettings
 

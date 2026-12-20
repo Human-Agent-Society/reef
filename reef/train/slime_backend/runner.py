@@ -67,13 +67,13 @@ from reef.train.slime_backend.rollout_group import (
     serving_exists,
     serving_session,
 )
-from reef.train.slime_backend.rollouts import (
+from reef.train.slime_backend.rollout_state import (
     TaskJobSource,
     check_rollout_can_train,
-    has_group_baseline,
     read_task_rollout_results,
     task_job_metrics,
 )
+from reef.train.slime_backend.rollouts import has_group_baseline
 from reef.train.task_rollouts import HarborSettings, task_name
 
 logger = logging.getLogger(__name__)

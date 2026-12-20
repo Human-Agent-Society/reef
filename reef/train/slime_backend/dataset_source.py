@@ -26,13 +26,8 @@ from slime.utils.types import Sample
 
 from reef.storage.durable_files import read_json
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
-from reef.train.slime_backend.rollouts import (
-    GENERATE_FUNCTION_PATH,
-    PartialRolloutRecord,
-    RolloutCursorState,
-    TaskJobSource,
-    TaskPrompts,
-)
+from reef.train.slime_backend.rollout_state import PartialRolloutRecord, RolloutCursorState, TaskJobSource, TaskPrompts
+from reef.train.slime_backend.rollouts import GENERATE_FUNCTION_PATH
 
 CURSOR_STATE_JOB_ID_KEY = "reef_cursor_job_id"
 CURSOR_STATE_METADATA_KEY = "reef_cursor_state"

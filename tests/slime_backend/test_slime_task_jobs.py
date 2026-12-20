@@ -29,7 +29,7 @@ from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
-from reef.train.slime_backend.rollouts import TASK_ROLLOUTS_FILE, TaskJobSource
+from reef.train.slime_backend.rollout_state import TASK_ROLLOUTS_FILE, TaskJobSource
 
 OBJECTIVE = "slime_dataset"
 FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"
