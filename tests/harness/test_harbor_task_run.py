@@ -33,12 +33,8 @@ from reef.harness.harbor.agent import (
     RELAY_PYTHON_CHECK,
     AdapterAgent,
     TreeAgent,
-    adapter_agent_kwargs,
     can_run_in_task_container,
-    run_harbor_task,
-    task_agent_tools,
     task_mcp_overlays,
-    tree_agent,
 )
 from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle
 from reef.harness.harbor.node_runtime import (
@@ -52,6 +48,7 @@ from reef.harness.harbor.node_runtime import (
     node_cpu,
 )
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
+from reef.harness.harbor.runner import adapter_agent_kwargs, run_harbor_task, task_agent_tools, tree_agent
 from reef.harness.harbor.uv_runtime import UV_BUILDS, UV_VERSION, UvBuild, UvRuntimeError, uv_archive, uv_build_name
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskRunError

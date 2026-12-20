@@ -93,8 +93,8 @@ from reef.execution.workers import (
     WorkerStoppedError,
 )
 from reef.harness.adapters import get_adapter
-from reef.harness.harbor.agent import task_agent_tools, trial_directory
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
+from reef.harness.harbor.runner import task_agent_tools, trial_directory
 from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)

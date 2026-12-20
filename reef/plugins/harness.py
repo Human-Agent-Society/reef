@@ -12,8 +12,8 @@ from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError, RenderError
 from reef.harness.adapters.parts import PLACEHOLDER, TreeLayoutError
 from reef.harness.gateway import AgentGateway, ModelCalls
-from reef.harness.harbor.agent import trial_directory
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutRunner, trial_exception_type
+from reef.harness.harbor.runner import trial_directory
 from reef.harness.run_calls import CallWriters, RunCalls
 from reef.harness.runs.model_binding import (
     DEFAULT_CONTEXT_WINDOW,
