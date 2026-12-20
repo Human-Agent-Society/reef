@@ -16,6 +16,7 @@ from reef.control.recipe.interface import (
 )
 from reef.control.recipe.interface.decisions import decision_from_json
 from reef.control.recipe.run_state import RUNS_KEY, RunState, call_id_for
+from reef.core.errors import InternalError
 from reef.core.recipe_commands import RecipeCommandResult, RecipeRevision
 from reef.core.values import JsonValue
 from reef.core.work.commands import RECIPE_COMMAND
@@ -28,8 +29,13 @@ from reef.storage.sql.scenario.tasks import SQLTaskStore
 CALLS = (StartEvaluation, ProcessTrajectories, RequestTraining)
 
 
-class StaleProcedureError(RuntimeError):
+class StaleProcedureError(InternalError, RuntimeError):
     """Raised when a replaced or removed scenario instance attempts to commit a procedure transition."""
+
+    def __init__(self, message: str, *, samples_created: int = 0, judged: bool = False) -> None:
+        super().__init__(message)
+        self.samples_created = samples_created
+        self.judged = judged
 
 
 class ProcedureCommitGuard(ABC):

@@ -25,6 +25,7 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.control.trainers.procedure import StaleProcedureError
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError
@@ -728,6 +729,12 @@ class Trainer:
                     stored = self._pipeline.produce()
                     if history and self._pipeline.has_procedure:
                         self.reconcile_training(history)
+                except StaleProcedureError as exc:
+                    raise StaleProcedureError(
+                        str(exc),
+                        samples_created=self._pipeline.stored_sample_count - before_samples,
+                        judged=judged,
+                    ) from exc
                 finally:
                     self._pipeline.selection_task = None
                 report()

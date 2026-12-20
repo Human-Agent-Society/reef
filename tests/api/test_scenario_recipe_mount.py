@@ -1256,7 +1256,7 @@ def test_a_stale_selection_after_recipe_reload_cannot_commit_over_the_new_mount(
         assert len(reloaded_holder) == 1 and not isinstance(reloaded_holder[0], BaseException)
         reloaded = reloaded_holder[0]
         assert reloaded is not current
-        assert outcomes == [ProducedSamples(changed=False, background=False)]
+        assert outcomes == [ProducedSamples(changed=True, background=False, samples_created=0)]
         expected_digest = reloaded.recipe_sha256
         assert expected_digest is not None
         assert read_entry(control, "math", None, "snapshot") is None
@@ -1335,12 +1335,23 @@ def test_a_reload_waits_for_an_in_flight_procedure_commit_and_reads_its_version(
             finally:
                 reload_done.set()
 
+        reload_waiting = threading.Event()
+        original_procedure_lock = control.registry.procedure_lock
+
+        def tracked_procedure_lock(scenario: str) -> threading.Lock:
+            lock = original_procedure_lock(scenario)
+            if scenario == "math" and threading.current_thread() is reload_thread:
+                reload_waiting.set()
+            return lock
+
+        monkeypatch.setattr(control.registry, "procedure_lock", tracked_procedure_lock)
         producer_thread = threading.Thread(target=run_produce)
         reload_thread = threading.Thread(target=run_reload)
         producer_thread.start()
         try:
             assert inside_commit.wait(10)
             reload_thread.start()
+            assert reload_waiting.wait(10)
             assert not reload_done.wait(0.2)
             assert control.registry.get_optional("math") is current
         finally:
@@ -1434,3 +1445,88 @@ def test_a_stale_selection_on_a_deleted_scenario_fails_as_deleted(
         assert not worker.is_alive()
         assert len(outcomes) == 1
         assert isinstance(outcomes[0], ItemFailedError) and str(outcomes[0]) == SCENARIO_DELETED_ERROR
+
+
+@pytest.mark.integration
+def test_a_stale_selection_that_stored_samples_wakes_the_replacement_and_reports_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    from reef.control.trainers.procedure import StaleProcedureError
+    from reef.control.workers.samples import LocalSampleProducers
+    from reef.core.work.samples import ProducedSamples
+    from reef.samples.service import SamplesWorker, Selection
+
+    monkeypatch.setattr(SamplesWorker, "start", lambda self: None)
+    recipe = {
+        **MOUNTED,
+        "recipes": {
+            "研究": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.directed:Directed.run",
+                "config": {"max_steps": 2},
+            }
+        },
+    }
+    original = deep_merge(recipe, {"config": {"job_parameters": {"marker": True}}})
+    changed = deep_merge(recipe, {"config": {"job_parameters": {"marker": 1}}})
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
+    in_produce = threading.Event()
+    release_produce = threading.Event()
+    outcomes: list[ProducedSamples | BaseException] = []
+    reloaded_holder: list[Any] = []
+    woken: list[Any] = []
+
+    class DummySelection(Selection):
+        def progress(self, records_read: int, samples_created: int) -> None:
+            return
+
+    with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
+        current, _ = control.create_scenario("math", recipe=original)
+        component = current.trainers[0].component
+        old_pipeline = current.trainer.pipeline
+
+        def store_then_stale() -> bool:
+            old_pipeline.stored_sample_count += 1
+            in_produce.set()
+            assert release_produce.wait(10)
+            raise StaleProcedureError("the scenario instance was replaced before commit")
+
+        monkeypatch.setattr(old_pipeline, "produce", store_then_stale)
+        monkeypatch.setattr(control.local_workers, "wake", woken.append)
+        producer = LocalSampleProducers(control.registry, control.local_workers)
+
+        def run_produce() -> None:
+            try:
+                outcomes.append(producer.produce("math", component, DummySelection("stale-with-samples")))
+            except BaseException as exc:
+                outcomes.append(exc)
+
+        def run_reload() -> None:
+            try:
+                reloaded_holder.append(control.registry.set_recipe("math", changed))
+            except BaseException as exc:
+                reloaded_holder.append(exc)
+
+        worker = threading.Thread(target=run_produce)
+        reload_thread = threading.Thread(target=run_reload)
+        worker.start()
+        try:
+            assert in_produce.wait(10)
+            reload_thread.start()
+            deadline = time.monotonic() + 10
+            while control.registry.get_optional("math") is current:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+        finally:
+            release_produce.set()
+            worker.join(10)
+            if reload_thread.ident is not None:
+                reload_thread.join(10)
+        assert not worker.is_alive() and not reload_thread.is_alive()
+        assert len(reloaded_holder) == 1 and not isinstance(reloaded_holder[0], BaseException)
+        reloaded = reloaded_holder[0]
+        assert outcomes == [ProducedSamples(changed=True, background=False, samples_created=1)]
+        assert woken == [reloaded]

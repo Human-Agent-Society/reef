@@ -74,9 +74,18 @@ class LocalSampleProducers(SampleProducers):
                     produced = current.produce_samples(
                         component, UndeletedSelection(selection, self.registry, scenario)
                     )
-                except StaleProcedureError:
+                except StaleProcedureError as exc:
                     if self.registry.was_deleted(scenario):
                         raise ItemFailedError(SCENARIO_DELETED_ERROR) from None
+                    if exc.samples_created > 0 or exc.judged:
+                        replacement = self.registry.get_loaded(scenario)
+                        if replacement is not None:
+                            self.local_workers.wake(replacement)
+                        return ProducedSamples(
+                            changed=True,
+                            background=False,
+                            samples_created=exc.samples_created,
+                        )
                     return ProducedSamples(changed=False, background=False)
                 except Exception as error:
                     # The next selection must restore a failed host or an uncertain commit from storage.
