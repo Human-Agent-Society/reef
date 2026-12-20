@@ -322,7 +322,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
                     self.starts.condition(), starts.c.evaluation_id.in_(evaluation_ids)
                 )
             ).all()
-        return dict(row.tuple() for row in rows)
+        return dict(row._tuple() for row in rows)
 
     def pending_starts(self) -> tuple[tuple[str, str], ...]:
         starts = self.starts.table
