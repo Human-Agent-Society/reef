@@ -16,7 +16,7 @@ import time
 from collections.abc import Sequence
 from threading import Lock
 
-from reef.artifact.repository import ArtifactBackend
+from reef.artifact.backend import ArtifactBackend
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.errors import ReefError

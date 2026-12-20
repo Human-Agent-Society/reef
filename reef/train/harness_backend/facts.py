@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.artifact.artifact import Artifact
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
-from reef.artifact.repository import DefaultStart
 from reef.core.errors import ConfigError
 from reef.core.values import JsonValue
 from reef.harness.adapters import get_adapter

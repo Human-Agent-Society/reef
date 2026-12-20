@@ -20,9 +20,9 @@ from reef.artifact.artifact import (
     ArtifactSourceError,
     ArtifactValidator,
 )
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ArtifactLayout, ComponentSpec, FileTree
 from reef.artifact.files import ArtifactFiles
-from reef.artifact.repository import DefaultStart
 from reef.artifact.sources import SourceFiles
 from reef.core.components import ComponentEntry, SnapshotComponents
 from reef.core.config import ConfiguredFactory

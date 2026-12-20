@@ -10,7 +10,8 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from reef.artifact.repository import Repository, RepositoryBackend
+from reef.artifact.backend import RepositoryBackend
+from reef.artifact.repository import Repository
 from reef.train.component import JobStatus, SavedCheckpoint, ScenarioRoot, TrainingComponent, TrainingJob
 from reef.train.service.job_queue import checkpoint_content
 

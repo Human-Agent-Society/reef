@@ -19,7 +19,7 @@ from tests.support.runtime_stubs import (
 )
 
 from reef.artifact import DefaultStart, InMemoryRepositoryBackend
-from reef.artifact.repository import ArtifactBackend
+from reef.artifact.backend import ArtifactBackend
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters

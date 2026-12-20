@@ -17,6 +17,7 @@ from reef.artifact.artifact import (
     ArtifactSourceError,
     SnapshotRef,
 )
+from reef.artifact.backend import RepositoryBackend
 from reef.artifact.contents import StoredContents
 from reef.artifact.git_client import GitClient
 from reef.artifact.git_lfs_workspace import (
@@ -26,7 +27,6 @@ from reef.artifact.git_lfs_workspace import (
     LocalLFSObjects,
     write_fresh,
 )
-from reef.artifact.repository import RepositoryBackend
 
 #: The directory of a content commit that holds the content's files, beside the backend's own LFS attributes.
 CONTENT_DIRECTORY = "content"

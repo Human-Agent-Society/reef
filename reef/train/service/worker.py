@@ -82,8 +82,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
-from reef.artifact.repository import ArtifactBackend
 from reef.core.errors import InternalError, ReefError
 from reef.core.work.jobs import ArchiveCheckPayload, CheckResult, JobCheckPayload, JobResult, StoredCheckpoint
 from reef.core.work.training import (

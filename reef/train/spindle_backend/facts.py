@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
 
+from reef.artifact.backend import DefaultStart
 from reef.artifact.files import ArtifactFiles
-from reef.artifact.repository import DefaultStart
 from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, read_reference
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat

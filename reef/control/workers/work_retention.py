@@ -7,7 +7,7 @@ import threading
 import time
 from collections import defaultdict
 
-from reef.artifact.repository import ArtifactBackend
+from reef.artifact.backend import ArtifactBackend
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup
 from reef.core.errors import ScenarioNotFoundError

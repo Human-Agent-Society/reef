@@ -25,7 +25,7 @@ from pathlib import Path
 from threading import Lock, RLock, Thread, current_thread
 from typing import Any
 
-from reef.artifact.repository import ArtifactBackend
+from reef.artifact.backend import ArtifactBackend
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory

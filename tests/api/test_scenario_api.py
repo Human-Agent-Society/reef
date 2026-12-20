@@ -21,10 +21,10 @@ from reef.artifact import (
     GitLFSRepositoryBackend,
     InMemoryRepositoryBackend,
 )
+from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.memory import InMemoryContents
-from reef.artifact.repository import DefaultStart
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe

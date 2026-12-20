@@ -14,7 +14,8 @@ from contextvars import copy_context
 from pathlib import Path
 
 from reef.artifact.artifact import Artifact
-from reef.artifact.repository import ArtifactBackend, Repository
+from reef.artifact.backend import ArtifactBackend
+from reef.artifact.repository import Repository
 from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.live_objects import LiveObjects, scenario_components
 from reef.core.messages import EmptyMessage

@@ -62,20 +62,20 @@ from reef.artifact.artifact import (
     ArtifactValidator,
     SnapshotRef,
 )
+from reef.artifact.backend import (
+    ArtifactBackend,
+    DefaultStart,
+    RepositoryBackend,
+    RepositoryBackendContext,
+    StoredFiles,
+)
 from reef.artifact.base_root import BASE_FILE, BaseRoot, base_root_of, read_base_root
 from reef.artifact.composite import compose_snapshot
 from reef.artifact.files import ArtifactFiles, DirectoryFiles, directory_checksum
 from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.peft import AdapterArtifactError, PEFTValidator, read_peft_config
-from reef.artifact.repository import (
-    ArtifactBackend,
-    DefaultStart,
-    Repository,
-    RepositoryBackend,
-    RepositoryBackendContext,
-    StoredFiles,
-)
+from reef.artifact.repository import Repository
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
 from reef.artifact.sources import (
     REFERENCE_FILE,

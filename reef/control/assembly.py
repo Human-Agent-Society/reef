@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 
-from reef.artifact.repository import ArtifactBackend
+from reef.artifact.backend import ArtifactBackend
 from reef.control.recipe.host import HostedSampleWorkers, ProcessHost
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.factory import RecipeLoader

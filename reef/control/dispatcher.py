@@ -13,8 +13,8 @@ from threading import Event, Lock, Thread
 from typing import Any, Self
 
 from reef.artifact.artifact import Artifact
+from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.artifact.repository import ArtifactBackend
 from reef.artifact.sources import SourceFiles
 from reef.control import ingest
 from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
