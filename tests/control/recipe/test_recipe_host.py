@@ -178,7 +178,7 @@ def test_a_failure_of_a_known_type_crosses_as_itself_and_a_query_outside_a_read_
         "import sys, json, struct\n"
         "from reef.control.recipe.host import read_frame, write_frame\n"
         "read_frame(sys.stdin.buffer)\n"
-        "write_frame(sys.stdout.buffer, {'query': 'served', 'arguments': {}})\n"
+        "write_frame(sys.stdout.buffer, {'query': 'running_job_ids', 'arguments': {}})\n"
         "answer = read_frame(sys.stdin.buffer)\n"
         "write_frame(sys.stdout.buffer, {'failure': {'type': 'ValueError', 'message': json.dumps(answer)}})\n"
     )

@@ -221,12 +221,13 @@ class TaskStoreReads(ABC):
     """
 
     @abstractmethod
-    def generation(self, generation: int) -> GenerationState | None:
-        """Return the checkpoint of one generation, or ``None`` if the generation does not exist."""
-
-    @abstractmethod
     def generations(self) -> tuple[GenerationState, ...]:
         """Return all generation checkpoints in generation order."""
+
+    def generation(self, generation: int) -> GenerationState | None:
+        """Return the checkpoint of one generation, or ``None`` if the generation does not exist. This reads all
+        ``generations``; a store that reads one generation faster overrides it."""
+        return next((state for state in self.generations() if state.generation == generation), None)
 
     @abstractmethod
     def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:

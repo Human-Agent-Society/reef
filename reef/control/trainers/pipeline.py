@@ -329,8 +329,6 @@ class TrainingPipeline(PipelineJobDataMixin):
         self.stored_ended_record_ids: set[str] = set()
         #: The records that the recipe skipped (``SkipRecords``) and that no commit named yet.
         self.skipped_record_ids: set[str] = set()
-        #: The artifacts that the scenario served, as the pipeline last gave them to its recipe (``mark_stale``).
-        self.served = ServedArtifacts()
         #: The parameters of the handed out job data's job, which the recipe gave with it (``StartJob``); empty for
         #: the data of a failed request.
         self.pending_parameters: Mapping[str, Any] = {}
@@ -736,7 +734,6 @@ class TrainingPipeline(PipelineJobDataMixin):
         sample fresh, and its records stay consumed, so a restart reads the same decision. A rule that accepts less
         lag marks more samples. Manual mode judges the same way.
         """
-        self.served = served
         if not served.artifact_ids:
             self.give(ServedChanged(served))
             return False
@@ -1259,9 +1256,6 @@ class PipelineQueries(PipelineQueriesBase):
     def running_job_ids(self) -> tuple[str, ...]:
         pending = self.pipeline.pending
         return () if pending is None else (pending.data_id,)
-
-    def served(self) -> ServedArtifacts:
-        return self.pipeline.served
 
     def state(self, key: str) -> JsonValue:
         return self.pipeline.read_state(key)
