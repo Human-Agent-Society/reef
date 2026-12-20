@@ -1,4 +1,4 @@
-"""Artifact lookup, component manifest checks, and snapshot metadata helpers for ``ScenarioCommitter``."""
+"""Artifact lookup, component manifest checks, snapshot metadata, and staging helpers for ``ScenarioCommitter``."""
 
 from __future__ import annotations
 
@@ -6,12 +6,21 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from reef.artifact.artifact import Artifact, ArtifactNotFoundError, SnapshotRef
+from reef.artifact.artifact import (
+    Artifact,
+    ArtifactConflictError,
+    ArtifactNotFoundError,
+    SnapshotRef,
+    training_starts_of,
+    with_training_starts,
+)
+from reef.artifact.backend import StoredFiles
 from reef.artifact.components import ArtifactLayout
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
+from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, validate_component_name
 from reef.core.errors import CommitPendingError, ReefError
 from reef.core.snapshot import RootSource
@@ -23,7 +32,7 @@ from reef.storage.scenario.commits import (
     scenario_metadata_for,
 )
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.types import PreparedCommit
+from reef.train.types import PreparedCommit, SavedArtifactPublication
 
 
 @dataclass(frozen=True)
@@ -67,7 +76,7 @@ class ArtifactHeadSync:
 
 
 class CommitterArtifactMixin:
-    """Component resolution, artifact status, and snapshot metadata methods of ``ScenarioCommitter``."""
+    """Component resolution, artifact status, snapshot metadata, and staging methods of ``ScenarioCommitter``."""
 
     name: str
     trainers: tuple[ComponentTrainer, ...]
@@ -309,3 +318,161 @@ class CommitterArtifactMixin:
             COMPONENTS_METADATA_KEY: self.snapshot_manifest(artifact).to_dict(),
             SCENARIO_METADATA_KEY: scenario_metadata,
         }
+
+    def snapshot_with(self, active: Artifact, selected: ComponentArtifact, snapshot: Artifact) -> Artifact:
+        """A view of ``active`` with one existing artifact replaced; publish nothing. The view has no file until a
+        reader asks (``Repository.select``). No check runs: each artifact was admitted when it was stored, and a
+        snapshot of several components has no check of its own (``ScenarioComponents``)."""
+        if self._binding.components.single:
+            return snapshot
+        repository = self._artifacts.repository
+        artifact_ids = dict(repository.selection(active.ref, self.component_names()).components)
+        artifact_ids[selected.component] = selected.artifact_id
+        return repository.select(ArtifactSelection(artifact_ids))
+
+    def with_training_starts(
+        self, publication: SavedArtifactPublication, train_from: str | None
+    ) -> SavedArtifactPublication:
+        """``publication``, whose artifact names its training starts (``training_starts_of``): ``train_from``, the
+        start that its job named, or else its trainer's training start, then that start's own training starts
+        (RFC #1263). An inference runtime serves a training artifact
+        as the nearest of them that has a serving setting. A publication without a start stays as it is.
+        """
+        component = publication.component
+        if component is None:
+            return publication
+        # A component that the scenario does not serve has no start; ``stage_publication`` refuses it.
+        start = train_from or self.artifact_status().get(component, {}).get("training_start")
+        if start is None:
+            return publication
+        # The start's own metadata names its starts; its files stay in the artifact store.
+        _, ref = self.artifact_snapshot(start, component)
+        metadata = self._artifacts.repository.snapshot_metadata(ref)
+        if not self._binding.components.single:
+            snapshot = Artifact(ref, None, metadata=metadata)
+            try:
+                self.require_components(snapshot)
+            except ReefError as exc:
+                raise SnapshotNotRestorableError(str(exc)) from exc
+            metadata = self.snapshot_manifest(snapshot).entries[component].metadata
+        starts = (start, *training_starts_of(Artifact(ref, None, metadata=metadata)))
+        return SavedArtifactPublication(with_training_starts(publication.artifact, starts), component)
+
+    def published_attempt(self, publication: SavedArtifactPublication, checkpoint: SnapshotRef) -> SnapshotRef | None:
+        """The snapshot that an earlier attempt of ``publication`` stored, or None when no attempt stored one.
+
+        A retry after a failed commit names the same artifact, so it publishes nothing new, and the artifact ID
+        names exactly one snapshot. Raise ``ArtifactConflictError`` when that snapshot has another parent: then it is
+        no attempt of this publication.
+        """
+        artifact_id = publication.artifact.artifact_id
+        try:
+            stored = self._artifacts.repository.backend.artifact_snapshot(artifact_id)
+        except ArtifactNotFoundError:
+            return None
+        if stored.parent_revision != checkpoint.revision:
+            raise ArtifactConflictError(f"artifact {artifact_id!r} is already in snapshot {stored.revision!r}")
+        return stored
+
+    def stage_publication(
+        self, next_commit_number: int, publication: SavedArtifactPublication, checkpoint: SnapshotRef
+    ) -> Artifact:
+        """Stage the snapshot that the published component belongs to, with ``checkpoint`` as its parent.
+
+        An artifact of stored content, which a training job's checkpoint is, is staged by name
+        (``stage_stored_publication``). An artifact with local files, such as a person's synced tree, is admitted
+        here (``ScenarioComponents.validate``) and staged from them:
+        a flat scenario stages the artifact as published. A multi-component
+        scenario binds the named component to the publication and carries
+        every other component from the active selection
+        (:meth:`stage_combination`), so a step changes one component and
+        never brings back what an activation replaced.
+        """
+        components = self._binding.components
+        component = publication.component
+        if component is None:
+            raise ReefError(f"scenario {self.name!r}: a publication names the component it replaces")
+        if components.names and component not in components.names:
+            raise ReefError(f"scenario {self.name!r} serves no component {component!r}")
+        if publication.artifact.content is not None:
+            return self.stage_stored_publication(next_commit_number, publication.artifact, component, checkpoint)
+        local_path = publication.artifact.local_path
+        if local_path is None:
+            raise ReefError(f"scenario {self.name!r}: a published component has stored content or local files")
+        components.validate(local_path, component)
+        if components.single:
+            return self._artifacts.stage(next_commit_number, publication.artifact, parent=checkpoint)
+        return self.stage_combination(next_commit_number, component, publication.artifact)
+
+    def stage_stored_publication(
+        self, next_commit_number: int, content: Artifact, component: str, checkpoint: SnapshotRef
+    ) -> Artifact:
+        """Stage the snapshot of ``content``, an artifact of stored content, by name: this process reads no file.
+
+        A flat scenario stages the content as the snapshot. A scenario of several components binds ``component``
+        to the content (``stage_stored_combination``). No check runs here: the training service admitted the
+        checkpoint before it stored it (``reef.train.service.worker.TrainingJobWorker``).
+        """
+        if self._binding.components.single:
+            return self._artifacts.stage(next_commit_number, content, parent=checkpoint)
+        return self.stage_stored_combination(next_commit_number, content, component)
+
+    def stage_stored_combination(
+        self, next_commit_number: int, content: Artifact, component: str, *, owned: bool = False
+    ) -> Artifact:
+        """Stage, on the chain tip as its parent, the snapshot of a scenario of several components that binds
+        ``component`` to the stored content of ``content`` and every other component as the active selection binds
+        it.
+
+        The other components are named by their artifact IDs, with each artifact's own metadata, so this process
+        fetches none of their files; the backend composes the snapshot (``RepositoryBackend.publish_stored``).
+        Each component was admitted alone, and the snapshot has no check of its own. With ``owned``, the content
+        belongs to the staged snapshot and is discarded with it.
+        """
+        components = self._binding.components
+        repository = self._artifacts.repository
+        active = repository.selection(self._artifacts.current, components.names).artifact_ids
+        entries: dict[str, ComponentEntry] = {}
+        files: dict[str, StoredFiles] = {}
+        for name in components.names:
+            if name == component:
+                own = {key: value for key, value in content.metadata.items() if key != COMPONENTS_METADATA_KEY}
+                entries[name] = ComponentEntry(content.artifact_id, own)
+                files[name] = StoredFiles(content=content.content)
+            else:
+                entries[name] = repository.stored_entry(active[name])
+                files[name] = StoredFiles(artifact_id=active[name])
+        return self._artifacts.stage_stored(
+            next_commit_number,
+            files,
+            {COMPONENTS_METADATA_KEY: SnapshotComponents(entries).to_dict()},
+            parent=self._artifacts.checkpoint,
+            owned_content=content.content if owned else None,
+        )
+
+    def stage_combination(self, next_commit_number: int, component: str, content: Artifact) -> Artifact:
+        """Stage the snapshot of a scenario of several components with ``component`` bound to ``content``, whose
+        files this process holds in a local directory: an import, or a person's synced tree.
+
+        The files are stored as content of the artifact store, and the snapshot is staged by name
+        (``stage_stored_combination``), so the other components' files are not fetched to compose it. The content
+        is discarded with the staged snapshot: when it is published, and when the staging fails.
+        """
+        if content.local_path is None:
+            raise ReefError(f"scenario {self.name!r}: a staged component needs its local files")
+        name = f"staged:{content.artifact_id}"
+        backend = self._artifacts.repository.backend
+        backend.contents.store(name, content.local_path)
+        try:
+            stored = Artifact(content.ref, None, metadata=content.storage_metadata, content=name)
+            return self.stage_stored_combination(next_commit_number, stored, component, owned=True)
+        except BaseException:
+            backend.contents.discard(name)
+            raise
+
+    def recorded_selection(self, ref: SnapshotRef) -> ArtifactSelection | None:
+        """Record component identities for durable artifacts independently of storage snapshot identities."""
+        if ref.local:
+            return None
+        repository = self._artifacts.repository
+        return repository.selection(ref, self.component_names())
