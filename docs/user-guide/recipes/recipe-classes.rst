@@ -28,7 +28,8 @@ Use this reference to find the method you need to implement. For a complete exam
      - An ``Evaluation`` subclass
      - Decides whether to accept a candidate version
 
-To run a sequence of jobs, `choose a recipe program <#run-a-recipe>`__.
+To decide each job from the results of the last one, `run a recipe directory
+<../../reference/http-api-recipe-runs.rst>`__.
 
 Report
 ------
