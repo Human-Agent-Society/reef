@@ -74,11 +74,11 @@ class AsyncRolloutScheduler:
                 f"sandbox_semaphore must be an asyncio.Semaphore or None, got {type(sandbox_semaphore).__name__}"
             )
         self._sandbox_semaphore = asyncio.Semaphore(self.max_sandboxes)
-        self._external_sandbox_semaphore = sandbox_semaphore
+        self.external_sandbox_semaphore = sandbox_semaphore
         self._model_call_semaphore = asyncio.Semaphore(self.max_model_calls)
         self._session: aiohttp.ClientSession | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
-        self._once_tasks: dict[Hashable, asyncio.Task[Any]] = {}
+        self.once_tasks: dict[Hashable, asyncio.Task[Any]] = {}
         self._counted_cancels: set[asyncio.Task[Any]] = set()
         self._admitted: contextvars.ContextVar[bool] = contextvars.ContextVar("reef_scheduler_admitted", default=False)
         self._draining = False
@@ -200,16 +200,16 @@ class AsyncRolloutScheduler:
         Cancelling a caller does not cancel the shared task. If the shared task itself is cancelled
         (for example during ``drain``), it is removed from the cache so it does not poison future calls.
         """
-        existing = self._once_tasks.get(key)
+        existing = self.once_tasks.get(key)
         if existing is None or existing.cancelled():
             task = self.submit_sandbox(fn)
 
             def _evict_if_cancelled(done_task: asyncio.Task[Any]) -> None:
-                if done_task.cancelled() and self._once_tasks.get(key) is done_task:
-                    self._once_tasks.pop(key, None)
+                if done_task.cancelled() and self.once_tasks.get(key) is done_task:
+                    self.once_tasks.pop(key, None)
 
             task.add_done_callback(_evict_if_cancelled)
-            self._once_tasks[key] = task
+            self.once_tasks[key] = task
             existing = task
         return await asyncio.shield(existing)
 
@@ -246,8 +246,8 @@ class AsyncRolloutScheduler:
         try:
             async with contextlib.AsyncExitStack() as stack:
                 await stack.enter_async_context(self._sandbox_semaphore)
-                if self._external_sandbox_semaphore is not None:
-                    await stack.enter_async_context(self._external_sandbox_semaphore)
+                if self.external_sandbox_semaphore is not None:
+                    await stack.enter_async_context(self.external_sandbox_semaphore)
                 self._queued_sandboxes -= 1
                 acquired = True
                 self._active_sandboxes += 1
