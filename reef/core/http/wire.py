@@ -8,8 +8,10 @@ record in ``reef.protocol.records``.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from email.message import Message
 from typing import Any
 
 from reef.protocol.base import ReefError
@@ -31,6 +33,27 @@ TAG_HEADER_PREFIX = "x-reef-tag-"
 #: The receipt of the earlier call of the same scenario that a model call follows (RFC #1964). The service keeps it in
 #: the record as ``metadata.parent``; the store links the call to that call when the content continues it.
 PARENT_HEADER = "x-reef-parent"
+CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
+
+
+def parse_content_length(headers: Mapping[str, str] | Message) -> int:
+    """Parse a non-negative integer ``Content-Length`` header value, or 0 when absent.
+
+    Refuses empty, negative, non-ASCII-digit, or repeated ``Content-Length`` headers with ``ValueError``.
+    """
+    if isinstance(headers, Message):
+        values = headers.get_all("Content-Length") or []
+    else:
+        values = [value for key, value in headers.items() if key.lower() == "content-length"]
+    if not values:
+        return 0
+    if len(values) != 1:
+        raise ValueError("multiple Content-Length headers are not allowed")
+    raw = values[0]
+    stripped = raw.strip(" \t")
+    if not CONTENT_LENGTH_DIGITS.fullmatch(stripped):
+        raise ValueError(f"invalid Content-Length: {raw!r}")
+    return int(stripped)
 
 
 class HeaderError(ReefError):
