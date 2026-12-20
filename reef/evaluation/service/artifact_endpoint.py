@@ -21,19 +21,15 @@ import random
 import threading
 import time
 import weakref
-from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from contextlib import AbstractContextManager, nullcontext
 from http.client import IncompleteRead
 from http.server import ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 
 import aiohttp
 
 from reef.artifact.artifact import Artifact
-from reef.core.errors import InferenceUnavailableError, ReefError, UpstreamLimit, UpstreamStatusError
-from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
+from reef.core.errors import InferenceUnavailableError, UpstreamLimit, UpstreamStatusError
 from reef.core.serving import ServedArtifact
 from reef.evaluation.service.artifact_endpoint_server import (
     CLOSED_ERROR,
@@ -208,15 +204,19 @@ class ArtifactEndpoint(ArtifactEndpointServerMixin):
         self.cooldowns = ProviderCooldowns() if cooldowns is None else cooldowns
         self.session_key = session_key
         self.server: ThreadingHTTPServer | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._loop_thread: threading.Thread | None = None
-        self._connections = ProviderConnections()
-        self._inflight_lock = threading.Lock()
-        self._inflight_count = 0
-        self._inflight_futures: set[concurrent.futures.Future[Any]] = set()
-        self._inflight_tasks: set[asyncio.Task[Any]] = set()
-        self._inflight_done = threading.Event()
-        self._inflight_done.set()
+        #: The event loop that runs every call, and its thread, from the entry to the exit; else None.
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.loop_thread: threading.Thread | None = None
+        self.connections = ProviderConnections()
+        #: Guards ``closed`` against a new call, the in-flight counts, and each call's ``reply_started``.
+        self.inflight_lock = threading.Lock()
+        #: The calls that the server threads hold (``begin_call`` to ``end_call``), their futures on ``loop``, and
+        #: the tasks that run them. ``inflight_done`` is set when ``inflight_count`` is 0.
+        self.inflight_count = 0
+        self.inflight_futures: set[concurrent.futures.Future[Any]] = set()
+        self.inflight_tasks: set[asyncio.Task[Any]] = set()
+        self.inflight_done = threading.Event()
+        self.inflight_done.set()
         self.url = ""
         self.closed = threading.Event()
 
@@ -467,69 +467,8 @@ class ArtifactEndpoint(ArtifactEndpointServerMixin):
         return status, {"error": error}
 
 
-class CandidateArtifacts(ABC):
-    """Finds the candidate of an evaluation rollout, and keeps the rollout's calls.
-
-    ``candidate(scenario, artifact_id, component)`` returns the runtime of ``scenario`` and the materialized
-    artifact that ``artifact_id`` names for ``component``. It raises ``ReefError`` for a scenario without a
-    runtime, and as ``Scenario.resolve_artifact`` does for an unknown artifact or component.
-    ``candidate_task(scenario, task_name)`` returns the directory of one of its tasks here.
-    ``task_owner(scenario)`` returns the owner that the record of ``scenario`` stores, whose data holds its tasks.
-    ``add_evaluation_call(scenario, evaluation_id, artifact_id, call)`` keeps one call of a rollout to the candidate
-    ``artifact_id`` as a record item of the scenario's owner (``reef.storage.scenario.record_items.evaluation_call_item``).
-    ``add_evaluation_trajectory(scenario, evaluation_id, trajectory)`` keeps one trajectory that a rollout's verifier
-    wrote as a trajectory item of that owner (``reef.storage.scenario.record_items.evaluation_trajectory_item``).
-
-    Purpose: the dispatcher implements it; ``LocalCandidateEndpoints`` calls it for each rollout.
-    """
-
-    @abstractmethod
-    def candidate_task(self, scenario: str, task_name: str) -> Path:
-        """The directory of the Harbor task ``task_name`` of ``scenario`` on this process's file system, which the task
-        file store fetches when another process stored it. ``ReefError`` for a task that the scenario does not use."""
-
-    def candidate_task_for_digest(self, scenario: str, task_name: str, digest: str, *, stored: bool = False) -> Path:
-        """The directory of the pinned version of ``task_name`` in the scenario's owner's task file store. With
-        ``stored``, it is the directory of the stored files (``TaskFileStore.stored_path``), for a template build."""
-        raise ReefError("this candidate provider cannot read a task by files digest")
-
-    def candidate_task_version(
-        self, scenario: str, task_name: str, *, stored: bool = False
-    ) -> tuple[Path, str | None]:
-        """The current task directory and its stored files digest, or None when the digest is unavailable. With
-        ``stored``, the directory is that of the stored files (``TaskFileStore.stored_path``); the default provider
-        has one directory for both."""
-        return self.candidate_task(scenario, task_name), None
-
-    def task_owner(self, scenario: str) -> str | None:
-        """The owner that the record of ``scenario`` stores (``ScenarioSettings.owner``); None when the scenario does
-        not exist or its record stores no owner. It never puts the scenario's name in place of a missing owner."""
-        return None
-
-    def hold_task(self, task_directory: Path) -> AbstractContextManager[None]:
-        """Keep ``task_directory``, which ``candidate_task_version`` or ``candidate_task_for_digest`` returned, on
-        disk until the block ends (``TaskFileStore.hold``). The default holds nothing."""
-        return nullcontext()
-
-    @abstractmethod
-    def candidate(
-        self, scenario: str, artifact_id: str, component: str | None
-    ) -> tuple[InferenceRuntime, Artifact]: ...
-
-    @abstractmethod
-    def add_evaluation_call(
-        self, scenario: str, evaluation_id: str, artifact_id: str, call: EvaluationCall
-    ) -> None: ...
-
-    @abstractmethod
-    def add_evaluation_trajectory(
-        self, scenario: str, evaluation_id: str, trajectory: EvaluationTrajectory
-    ) -> None: ...
-
-
 __all__ = [
     "ArtifactEndpoint",
-    "CandidateArtifacts",
     "ProviderCooldowns",
     "call_limit",
     "log_prob_request",

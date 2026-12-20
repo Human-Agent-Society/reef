@@ -71,14 +71,14 @@ class OpenedStream:
 class _ArtifactEndpointServerBase:
     """Host attributes and hook required by ``ArtifactEndpointServerMixin``."""
 
-    _connections: ProviderConnections
-    _inflight_count: int
-    _inflight_done: threading.Event
-    _inflight_futures: set[concurrent.futures.Future[Any]]
-    _inflight_lock: threading.Lock
-    _inflight_tasks: set[asyncio.Task[Any]]
-    _loop: asyncio.AbstractEventLoop | None
-    _loop_thread: threading.Thread | None
+    connections: ProviderConnections
+    inflight_count: int
+    inflight_done: threading.Event
+    inflight_futures: set[concurrent.futures.Future[Any]]
+    inflight_lock: threading.Lock
+    inflight_tasks: set[asyncio.Task[Any]]
+    loop: asyncio.AbstractEventLoop | None
+    loop_thread: threading.Thread | None
     artifact: Artifact
     closed: threading.Event
     server: ThreadingHTTPServer | None
@@ -93,8 +93,24 @@ class ArtifactEndpointServerMixin(_ArtifactEndpointServerBase):
     """Loopback server startup, request handling, stream relay, and shutdown for ``ArtifactEndpoint``."""
 
     def __enter__(self) -> Self:
-        endpoint = self
+        """Start the event loop of the calls (``start_loop``), then bind the loopback port and serve it in a thread.
+        When the port cannot be bound, stop the loop again (``stop_loop``) and raise the error."""
         self.closed.clear()
+        self.start_loop()
+        # Each endpoint has its own handler class, because the server makes a handler from the class alone.
+        handler_class = type("ArtifactEndpointHandler", (ArtifactCallHandler,), {"endpoint": self})
+        try:
+            self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_class)
+            self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+            threading.Thread(target=self.server.serve_forever, name="reef-artifact-endpoint", daemon=True).start()
+        except BaseException:
+            self.stop_loop()
+            raise
+        return self
+
+    def start_loop(self) -> None:
+        """Start ``loop`` in its own thread, and open ``connections`` on it within 5 s. When they cannot be opened,
+        stop the loop again (``stop_loop``) and raise the error."""
         loop = asyncio.new_event_loop()
         loop_ready = threading.Event()
 
@@ -106,212 +122,82 @@ class ArtifactEndpointServerMixin(_ArtifactEndpointServerBase):
         loop_thread = threading.Thread(target=run_loop, name="reef-artifact-endpoint-loop", daemon=True)
         loop_thread.start()
         loop_ready.wait()
-        self._loop = loop
-        self._loop_thread = loop_thread
+        self.loop = loop
+        self.loop_thread = loop_thread
         try:
-            asyncio.run_coroutine_threadsafe(self._connections.open(), loop).result(timeout=5.0)
+            asyncio.run_coroutine_threadsafe(self.connections.open(), loop).result(timeout=5.0)
         except BaseException:
-            self._stop_loop()
+            self.stop_loop()
             raise
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                # The Anthropic SDK posts /v1/messages?beta=true: a route is the path without its query.
-                route = urlsplit(self.path).path
-                if route not in MODEL_CALL_ROUTES:
-                    self.reply(404, {"error": {"message": f"no route {self.path}"}})
-                    return
-                try:
-                    payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-                except json.JSONDecodeError as exc:
-                    self.reply(400, {"error": {"message": f"the request is not JSON: {exc}"}})
-                    return
-                if not isinstance(payload, dict):
-                    self.reply(400, {"error": {"message": "the request is not a JSON object"}})
-                    return
-                # Check closed state and register this call atomically so __exit__ cannot stop the loop mid-submit.
-                with endpoint._inflight_lock:
-                    active_loop = endpoint._loop
-                    if endpoint.closed.is_set() or active_loop is None or active_loop.is_closed():
-                        self.reply(503, {"error": {"message": CLOSED_ERROR}})
-                        return
-                    endpoint._inflight_count += 1
-                    endpoint._inflight_done.clear()
-                self._reply_started = False
-                call_future: concurrent.futures.Future[tuple[int, Mapping[str, Any]] | None] | None = None
-                try:
-                    try:
-                        # Run answer, stream relay, and stream close in one coroutine so cancellation cannot drop
-                        # an OpenedStream between separate loop submissions.
-                        call_future = asyncio.run_coroutine_threadsafe(
-                            endpoint._track_task(self.handle_post(route, payload)), active_loop
-                        )
-                    except RuntimeError:
-                        self.reply(503, {"error": {"message": CLOSED_ERROR}})
-                        return
-                    with endpoint._inflight_lock:
-                        endpoint._inflight_futures.add(call_future)
-                    try:
-                        result = call_future.result(timeout=3600.0)
-                    except concurrent.futures.CancelledError:
-                        with endpoint._inflight_lock:
-                            already_started = self._reply_started
-                            if not already_started:
-                                self._reply_started = True
-                        if not already_started:
-                            self.reply(503, {"error": {"message": CLOSED_ERROR}})
-                        return
-                    except concurrent.futures.TimeoutError:
-                        call_future.cancel()
-                        with endpoint._inflight_lock:
-                            already_started = self._reply_started
-                            if not already_started:
-                                self._reply_started = True
-                        if not already_started:
-                            self.reply(504, {"error": {"message": "the model call timed out"}})
-                        else:
-                            logger.warning("a stream of artifact %s timed out", endpoint.artifact.artifact_id)
-                        return
-                    except Exception as exc:
-                        with endpoint._inflight_lock:
-                            already_started = self._reply_started
-                            if not already_started:
-                                self._reply_started = True
-                        if not already_started:
-                            self.reply(
-                                502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
-                            )
-                        return
-                    if result is not None:
-                        status, body = result
-                        with endpoint._inflight_lock:
-                            already_started = self._reply_started
-                            if not already_started:
-                                self._reply_started = True
-                        if not already_started:
-                            self.reply(status, body)
-                finally:
-                    with endpoint._inflight_lock:
-                        if call_future is not None:
-                            endpoint._inflight_futures.discard(call_future)
-                        endpoint._inflight_count -= 1
-                        if endpoint._inflight_count == 0:
-                            endpoint._inflight_done.set()
+    def begin_call(self) -> asyncio.AbstractEventLoop | None:
+        """Count a new call as in flight and return the loop that runs it; None, with no count, when the endpoint
+        closed or its loop is gone. The check and the count are one step, so ``__exit__`` cannot stop the loop
+        between them."""
+        with self.inflight_lock:
+            active_loop = self.loop
+            if self.closed.is_set() or active_loop is None or active_loop.is_closed():
+                return None
+            self.inflight_count += 1
+            self.inflight_done.clear()
+            return active_loop
 
-            async def handle_post(self, route: str, payload: dict[str, Any]) -> tuple[int, Mapping[str, Any]] | None:
-                token = REQUEST_PROVIDER_CONNECTIONS.set(endpoint._connections)
-                try:
-                    status, body = await endpoint.answer(route, payload)
-                    if not isinstance(body, OpenedStream):
-                        return status, body
-                    try:
-                        sent = await self.relay(body.stream)
-                    finally:
-                        await body.close()
-                    if not sent:
-                        return 503, {"error": {"message": CLOSED_ERROR}}
-                    return None
-                finally:
-                    REQUEST_PROVIDER_CONNECTIONS.reset(token)
+    def end_call(self, call_future: concurrent.futures.Future[Any] | None) -> None:
+        """End a call that ``begin_call`` counted, with its future on the loop or None when it got none, and set
+        ``inflight_done`` when it was the last."""
+        with self.inflight_lock:
+            if call_future is not None:
+                self.inflight_futures.discard(call_future)
+            self.inflight_count -= 1
+            if self.inflight_count == 0:
+                self.inflight_done.set()
 
-            async def relay(self, stream: InferenceStream) -> bool:
-                """Send ``stream`` as it comes: the engine's content type and bytes, unchanged. The answer has no length, so
-                it ends when the connection closes, as an HTTP/1.0 answer does. A chunk that the client cannot take,
-                or a rollout that ended, ends it early; so does a stream that fails, which the client reads as a cut
-                answer. Returns False when shutdown or another branch claimed the response before headers were sent."""
-                with endpoint._inflight_lock:
-                    if endpoint.closed.is_set() or self._reply_started:
-                        return False
-                    self._reply_started = True
-                self.send_response(stream.status)
-                headers = {name.lower(): value for name, value in stream.headers.items()}
-                self.send_header("Content-Type", headers.get("content-type", "text/event-stream"))
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-                session = REQUEST_SESSION_KEY.set(endpoint.session_key)
-                try:
-                    async for chunk in stream.chunks:
-                        if endpoint.closed.is_set():
-                            return True
-                        # Offload synchronous socket writes so a slow client cannot stall the shared event loop.
-                        await asyncio.to_thread(self.wfile.write, chunk)
-                except Exception as exc:
-                    # The client already has the head: a failure can only end the answer.
-                    logger.warning(
-                        "a stream of artifact %s ended early: %s: %s",
-                        endpoint.artifact.artifact_id,
-                        type(exc).__name__,
-                        exc,
-                    )
-                finally:
-                    REQUEST_SESSION_KEY.reset(session)
-                return True
-
-            def reply(self, status: int, body: Mapping[str, Any]) -> None:
-                data = json.dumps(body).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                # Only a refusal tells the agent when to try again: no 200 or 5xx body gets the header.
-                error = body.get("error") if status in REFUSAL_STATUSES else None
-                wait = error.get("retry_after_seconds") if isinstance(error, Mapping) else None
-                if isinstance(wait, int) and not isinstance(wait, bool) and wait >= 0:
-                    self.send_header("Retry-After", str(wait))
-                self.end_headers()
-                self.wfile.write(data)
-
-            def log_message(self, format: str, *args: Any) -> None:
-                return
-
-        try:
-            self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-            threading.Thread(target=self.server.serve_forever, name="reef-artifact-endpoint", daemon=True).start()
-        except BaseException:
-            self._stop_loop()
-            raise
-        return self
-
-    async def _track_task(self, coro: Coroutine[Any, Any, Any]) -> Any:
+    async def track_task(self, coro: Coroutine[Any, Any, Any]) -> Any:
+        """Await ``coro`` as one of ``inflight_tasks``, which ``stop_loop`` cancels, and return its result."""
         task = asyncio.current_task()
         if task is not None:
-            self._inflight_tasks.add(task)
+            self.inflight_tasks.add(task)
         try:
             return await coro
         finally:
             if task is not None:
-                self._inflight_tasks.discard(task)
+                self.inflight_tasks.discard(task)
 
-    async def _cancel_inflight_tasks(self) -> None:
-        pending = list(self._inflight_tasks)
+    async def cancel_inflight_tasks(self) -> None:
+        """Cancel each of ``inflight_tasks`` that is not cancelling yet, and wait until all of them end."""
+        pending = list(self.inflight_tasks)
         for task in pending:
             if task.cancelling() == 0:
                 task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
-    def _stop_loop(self) -> None:
-        # Let in-flight calls finish returning their final response; cancel and drain tasks while the loop still runs.
-        if not self._inflight_done.wait(timeout=5.0):
-            with self._inflight_lock:
-                pending = list(self._inflight_futures)
+    def stop_loop(self) -> None:
+        """Stop the calls, close ``connections`` and stop ``loop``, with a wait of at most 5 s for each step.
+
+        The steps are: wait for the calls in flight to end, else cancel their futures; cancel and drain their tasks
+        while the loop still runs; wait for them again; close the connections; stop the loop, join its thread, and
+        close the loop when its thread ended. A step that times out is logged, and the next step runs."""
+        if not self.inflight_done.wait(timeout=5.0):
+            with self.inflight_lock:
+                pending = list(self.inflight_futures)
             for future in pending:
                 future.cancel()
-        loop = self._loop
-        thread = self._loop_thread
+        loop = self.loop
+        thread = self.loop_thread
         if loop is not None and not loop.is_closed():
             try:
-                asyncio.run_coroutine_threadsafe(self._cancel_inflight_tasks(), loop).result(timeout=5.0)
+                asyncio.run_coroutine_threadsafe(self.cancel_inflight_tasks(), loop).result(timeout=5.0)
             except (RuntimeError, concurrent.futures.TimeoutError):
                 logger.warning("timed out draining artifact endpoint tasks for %s", self.artifact.artifact_id)
-        self._inflight_done.wait(timeout=5.0)
+        self.inflight_done.wait(timeout=5.0)
         if loop is not None and not loop.is_closed():
             try:
-                asyncio.run_coroutine_threadsafe(self._connections.close(), loop).result(timeout=5.0)
+                asyncio.run_coroutine_threadsafe(self.connections.close(), loop).result(timeout=5.0)
             except (RuntimeError, concurrent.futures.TimeoutError):
                 logger.warning("timed out closing artifact endpoint connections for %s", self.artifact.artifact_id)
-        self._loop = None
-        self._loop_thread = None
+        self.loop = None
+        self.loop_thread = None
         if loop is None:
             return
         if not loop.is_closed():
@@ -322,11 +208,172 @@ class ArtifactEndpointServerMixin(_ArtifactEndpointServerBase):
             loop.close()
 
     def __exit__(self, *exc_info: object) -> None:
-        # Mark closed under _inflight_lock so no new call can be registered after _stop_loop begins.
-        with self._inflight_lock:
+        # Mark closed under inflight_lock so no new call can be registered after stop_loop begins.
+        with self.inflight_lock:
             self.closed.set()
         if self.server is not None:
             self.server.shutdown()
             self.server.server_close()
             self.server = None
-        self._stop_loop()
+        self.stop_loop()
+
+
+class ArtifactCallHandler(BaseHTTPRequestHandler):
+    """The HTTP handler of the loopback server of one ``ArtifactEndpoint``: it answers one model call of a rollout.
+
+    Values: ``endpoint`` is the endpoint that answers the call; ``ArtifactEndpoint.__enter__`` sets it on a subclass
+    for each endpoint. ``reply_started`` is set, under ``endpoint.inflight_lock``, by the first branch that sends the
+    head of the response (``claim_reply``, ``relay``), so that a call gets one response. Purpose: the endpoint's
+    ``ThreadingHTTPServer`` makes one for each request.
+    """
+
+    endpoint: ArtifactEndpointServerMixin
+    reply_started: bool
+
+    def do_POST(self) -> None:
+        """Answer one call: 404 for a path outside ``MODEL_CALL_ROUTES``, 400 for a body that is not a JSON object,
+        and 503 with ``CLOSED_ERROR`` when the endpoint closed. Else run ``handle_post`` on the endpoint's loop for
+        at most an hour, and send its answer: 503 when the call was cancelled, 504 when it timed out, and 502 for
+        any other failure. A stream that ``relay`` already began gets nothing more."""
+        endpoint = self.endpoint
+        # The Anthropic SDK posts /v1/messages?beta=true: a route is the path without its query.
+        route = urlsplit(self.path).path
+        if route not in MODEL_CALL_ROUTES:
+            self.reply(404, {"error": {"message": f"no route {self.path}"}})
+            return
+        try:
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        except json.JSONDecodeError as exc:
+            self.reply(400, {"error": {"message": f"the request is not JSON: {exc}"}})
+            return
+        if not isinstance(payload, dict):
+            self.reply(400, {"error": {"message": "the request is not a JSON object"}})
+            return
+        active_loop = endpoint.begin_call()
+        if active_loop is None:
+            self.reply(503, {"error": {"message": CLOSED_ERROR}})
+            return
+        self.reply_started = False
+        call_future: concurrent.futures.Future[tuple[int, Mapping[str, Any]] | None] | None = None
+        try:
+            try:
+                # Run answer, stream relay, and stream close in one coroutine so cancellation cannot drop
+                # an OpenedStream between separate loop submissions.
+                call_future = asyncio.run_coroutine_threadsafe(
+                    endpoint.track_task(self.handle_post(route, payload)), active_loop
+                )
+            except RuntimeError:
+                self.reply(503, {"error": {"message": CLOSED_ERROR}})
+                return
+            with endpoint.inflight_lock:
+                endpoint.inflight_futures.add(call_future)
+            try:
+                result = call_future.result(timeout=3600.0)
+            except concurrent.futures.CancelledError:
+                if self.claim_reply():
+                    self.reply(503, {"error": {"message": CLOSED_ERROR}})
+                return
+            except concurrent.futures.TimeoutError:
+                call_future.cancel()
+                if self.claim_reply():
+                    self.reply(504, {"error": {"message": "the model call timed out"}})
+                else:
+                    logger.warning("a stream of artifact %s timed out", endpoint.artifact.artifact_id)
+                return
+            except Exception as exc:
+                if self.claim_reply():
+                    self.reply(502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}})
+                return
+            if result is not None and self.claim_reply():
+                self.reply(*result)
+        finally:
+            endpoint.end_call(call_future)
+
+    def claim_reply(self) -> bool:
+        """Claim the response of this call: True for the first branch that claims it, False when another branch,
+        such as ``relay``, already did."""
+        with self.endpoint.inflight_lock:
+            if self.reply_started:
+                return False
+            self.reply_started = True
+            return True
+
+    async def handle_post(self, route: str, payload: dict[str, Any]) -> tuple[int, Mapping[str, Any]] | None:
+        """The status and body that answer ``payload`` at ``route`` (``ArtifactEndpoint.answer``), with the endpoint's
+        provider connections. For a stream, relay it and close it, and return None; or 503 with ``CLOSED_ERROR``
+        when the response was claimed before its head was sent."""
+        endpoint = self.endpoint
+        token = REQUEST_PROVIDER_CONNECTIONS.set(endpoint.connections)
+        try:
+            status, body = await endpoint.answer(route, payload)
+            if not isinstance(body, OpenedStream):
+                return status, body
+            try:
+                sent = await self.relay(body.stream)
+            finally:
+                await body.close()
+            if not sent:
+                return 503, {"error": {"message": CLOSED_ERROR}}
+            return None
+        finally:
+            REQUEST_PROVIDER_CONNECTIONS.reset(token)
+
+    async def relay(self, stream: InferenceStream) -> bool:
+        """Send ``stream`` as it comes: the engine's content type and bytes, unchanged. The answer has no length, so
+        it ends when the connection closes, as an HTTP/1.0 answer does. A chunk that the client cannot take,
+        or a rollout that ended, ends it early; so does a stream that fails, which the client reads as a cut
+        answer. Returns False when shutdown or another branch claimed the response before headers were sent."""
+        endpoint = self.endpoint
+        with endpoint.inflight_lock:
+            if endpoint.closed.is_set() or self.reply_started:
+                return False
+            self.reply_started = True
+        self.send_response(stream.status)
+        headers = {name.lower(): value for name, value in stream.headers.items()}
+        self.send_header("Content-Type", headers.get("content-type", "text/event-stream"))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        session = REQUEST_SESSION_KEY.set(endpoint.session_key)
+        try:
+            async for chunk in stream.chunks:
+                if endpoint.closed.is_set():
+                    return True
+                # Offload synchronous socket writes so a slow client cannot stall the shared event loop.
+                await asyncio.to_thread(self.wfile.write, chunk)
+        except Exception as exc:
+            # The client already has the head: a failure can only end the answer.
+            logger.warning(
+                "a stream of artifact %s ended early: %s: %s",
+                endpoint.artifact.artifact_id,
+                type(exc).__name__,
+                exc,
+            )
+        finally:
+            REQUEST_SESSION_KEY.reset(session)
+        return True
+
+    def reply(self, status: int, body: Mapping[str, Any]) -> None:
+        """Send ``body`` as JSON with ``status``, and a ``Retry-After`` header for a refusal that names a wait."""
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        # Only a refusal tells the agent when to try again: no 200 or 5xx body gets the header.
+        error = body.get("error") if status in REFUSAL_STATUSES else None
+        wait = error.get("retry_after_seconds") if isinstance(error, Mapping) else None
+        if isinstance(wait, int) and not isinstance(wait, bool) and wait >= 0:
+            self.send_header("Retry-After", str(wait))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+
+__all__ = [
+    "CLOSED_ERROR",
+    "REFUSAL_STATUSES",
+    "ArtifactCallHandler",
+    "ArtifactEndpointServerMixin",
+    "OpenedStream",
+]

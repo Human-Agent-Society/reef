@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -69,18 +70,32 @@ class NewArtifacts(RecordObserver):
         self.queue.put(None)
 
 
-class AutomaticEvaluationsMixin:
-    """Automatic new-artifact evaluation queueing, supersession, and cleanup for ``ArtifactEvaluations``."""
+class AutomaticEvaluationsMixin(ABC):
+    """The methods of ``ArtifactEvaluations`` that evaluate each new artifact with its scenario's settings, cancel
+    the older automatic evaluations that a new one supersedes, and finish the queue cleanup of those cancels.
+
+    Values: ``dispatcher``, ``queue``, ``results`` and ``new_artifacts`` are those of ``ArtifactEvaluations``.
+    ``automatic_lock`` guards the three maps that follow. Each map's keys are ``(scenario, component)``, and its
+    values are sets of evaluation IDs. ``automatic_evaluations`` holds the automatic evaluations that may still
+    run. ``pending_cancel_cleanup`` holds the cancelled ones whose queue items may still need a cancel.
+    ``unresolved_cancels`` holds the ones whose cancel failed and whose state Reef could not read afterwards. A key
+    can map to an empty set.
+
+    Purpose: ``ArtifactEvaluations`` runs ``read_new_artifacts`` on its reader thread, and calls
+    ``release_automatic_ownership`` when an operator resumes or retries an evaluation. A subclass implements
+    ``accept`` and ``cancel``.
+    """
 
     dispatcher: Dispatcher
     queue: WorkQueue
     results: EvaluationResults
     new_artifacts: NewArtifacts | None
-    _automatic_lock: threading.Lock
-    _automatic_evaluations: dict[tuple[str, str], set[str]]
-    _pending_cancel_cleanup: dict[tuple[str, str], set[str]]
-    _unresolved_cancels: dict[tuple[str, str], set[str]]
+    automatic_lock: threading.Lock
+    automatic_evaluations: dict[tuple[str, str], set[str]]
+    pending_cancel_cleanup: dict[tuple[str, str], set[str]]
+    unresolved_cancels: dict[tuple[str, str], set[str]]
 
+    @abstractmethod
     def accept(
         self,
         scenario: str,
@@ -92,10 +107,13 @@ class AutomaticEvaluationsMixin:
         start: tuple[str, str] | None = None,
         override: Mapping[str, JsonValue] | None = None,
     ) -> StoredEvaluation:
-        raise NotImplementedError
+        """Check and store the evaluation of ``artifact_id`` of ``scenario`` with ``settings``, queue its first
+        work, and return it (``EvaluationAdmissionMixin.accept``)."""
 
+    @abstractmethod
     def cancel(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
-        raise NotImplementedError
+        """Cancel the evaluation ``evaluation_id`` of ``scenario`` and its queue items, and return it, or None when
+        the scenario stores no such evaluation (``ArtifactEvaluations.cancel``)."""
 
     def read_new_artifacts(self) -> None:
         """Queue the evaluation of each new artifact that ``new_artifacts`` reports, until it reports None."""
@@ -133,27 +151,27 @@ class AutomaticEvaluationsMixin:
         if accepted is None:
             return None
         key = (new.scenario, accepted.request.component)
-        with self._automatic_lock:
-            self._automatic_evaluations.setdefault(key, set()).add(accepted.evaluation_id)
-        if getattr(settings, "supersede_older", False):
+        with self.automatic_lock:
+            self.automatic_evaluations.setdefault(key, set()).add(accepted.evaluation_id)
+        if settings.supersede_older:
             try:
-                self._supersede_older_automatic(new.scenario, accepted)
+                self.supersede_older_automatic(new.scenario, accepted)
             except Exception:
                 logger.exception("could not supersede older automatic evaluations of %s", new.scenario)
         else:
             try:
-                self._retry_pending_cancel_cleanup(new.scenario, accepted.request.component)
-                self._prune_automatic_evaluations(new.scenario, accepted.request.component)
+                self.retry_pending_cancel_cleanup(new.scenario, accepted.request.component)
+                self.prune_automatic_evaluations(new.scenario, accepted.request.component)
             except Exception:
                 logger.exception("could not prune tracked automatic evaluations of %s", new.scenario)
         return accepted
 
-    def _prune_automatic_evaluations(self, scenario: str, component: str) -> None:
-        """Drop terminal or deleted IDs from ``_automatic_evaluations`` even when supersession is disabled."""
+    def prune_automatic_evaluations(self, scenario: str, component: str) -> None:
+        """Drop terminal or deleted IDs from ``automatic_evaluations`` even when supersession is disabled."""
         key = (scenario, component)
-        with self._automatic_lock:
-            tracked = set(self._automatic_evaluations.get(key, ()))
-            pending_cleanup = set(self._pending_cancel_cleanup.get(key, ()))
+        with self.automatic_lock:
+            tracked = set(self.automatic_evaluations.get(key, ()))
+            pending_cleanup = set(self.pending_cancel_cleanup.get(key, ()))
         if not tracked:
             return
         tracked_ids = list(tracked)
@@ -163,13 +181,13 @@ class AutomaticEvaluationsMixin:
                 for item in current.store.evaluations.read_for_list(tracked_ids[start : start + 500]):
                     if item.state in ("queued", "running"):
                         active_ids.add(item.evaluation_id)
-        with self._automatic_lock:
-            current_tracked = self._automatic_evaluations.get(key)
+        with self.automatic_lock:
+            current_tracked = self.automatic_evaluations.get(key)
             if current_tracked is not None:
                 stale = tracked - active_ids - pending_cleanup
-                self._automatic_evaluations[key] = current_tracked - stale
+                self.automatic_evaluations[key] = current_tracked - stale
 
-    def _retry_cancel_cleanup(self, scenario: str, evaluation_id: str) -> None:
+    def retry_cancel_cleanup(self, scenario: str, evaluation_id: str) -> None:
         """Retry remaining queue cleanup for an evaluation already marked failed/cancelled.
 
         Never calls ``cancel`` on a running evaluation so a resumed run cannot be revoked by a stale cleanup entry.
@@ -187,12 +205,12 @@ class AutomaticEvaluationsMixin:
             self.results.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
             self.results.keep_progress(scenario, current.store.evaluations, stored)
 
-    def _retry_pending_cancel_cleanup(self, scenario: str, component: str) -> tuple[set[str], set[str]]:
+    def retry_pending_cancel_cleanup(self, scenario: str, component: str) -> tuple[set[str], set[str]]:
         """Retry unfinished cancellation cleanup and resolve pending state inspections."""
         key = (scenario, component)
-        with self._automatic_lock:
-            unresolved = set(self._unresolved_cancels.get(key, ()))
-            pending_cleanup = set(self._pending_cancel_cleanup.get(key, ()))
+        with self.automatic_lock:
+            unresolved = set(self.unresolved_cancels.get(key, ()))
+            pending_cleanup = set(self.pending_cancel_cleanup.get(key, ()))
         resolved_unresolved: set[str] = set()
         promoted_cleanup: set[str] = set()
         for evaluation_id in unresolved:
@@ -213,7 +231,7 @@ class AutomaticEvaluationsMixin:
         cleaned_up: set[str] = set()
         for evaluation_id in pending_cleanup:
             try:
-                self._retry_cancel_cleanup(scenario, evaluation_id)
+                self.retry_cancel_cleanup(scenario, evaluation_id)
             except Exception:
                 logger.exception(
                     "could not retry cancellation cleanup for automatic evaluation %s of %s",
@@ -223,43 +241,43 @@ class AutomaticEvaluationsMixin:
             else:
                 cleaned_up.add(evaluation_id)
         if resolved_unresolved or promoted_cleanup or cleaned_up:
-            with self._automatic_lock:
-                unresolved_set = self._unresolved_cancels.get(key)
+            with self.automatic_lock:
+                unresolved_set = self.unresolved_cancels.get(key)
                 if unresolved_set is not None:
                     unresolved_set.difference_update(resolved_unresolved)
                     if not unresolved_set:
-                        self._unresolved_cancels.pop(key, None)
-                cleanup_set = self._pending_cancel_cleanup.setdefault(key, set())
+                        self.unresolved_cancels.pop(key, None)
+                cleanup_set = self.pending_cancel_cleanup.setdefault(key, set())
                 cleanup_set.update(promoted_cleanup)
                 cleanup_set.difference_update(cleaned_up)
                 if not cleanup_set:
-                    self._pending_cancel_cleanup.pop(key, None)
-                # Retire cleaned/resumed IDs from _automatic_evaluations immediately so disabled paths and
+                    self.pending_cancel_cleanup.pop(key, None)
+                # Retire cleaned/resumed IDs from automatic_evaluations immediately so disabled paths and
                 # failed active() scans cannot lose the resumed-run exclusion.
-                tracked_set = self._automatic_evaluations.get(key)
+                tracked_set = self.automatic_evaluations.get(key)
                 if tracked_set is not None:
                     tracked_set.difference_update(cleaned_up)
                     if not tracked_set:
-                        self._automatic_evaluations.pop(key, None)
+                        self.automatic_evaluations.pop(key, None)
         return pending_cleanup, cleaned_up
 
-    def _release_automatic_ownership(self, scenario: str, component: str, evaluation_id: str) -> None:
+    def release_automatic_ownership(self, scenario: str, component: str, evaluation_id: str) -> None:
         """Drop ``evaluation_id`` from automatic tracking once an operator explicitly resumes or retries it."""
         key = (scenario, component)
-        with self._automatic_lock:
-            for mapping in (self._automatic_evaluations, self._pending_cancel_cleanup, self._unresolved_cancels):
+        with self.automatic_lock:
+            for mapping in (self.automatic_evaluations, self.pending_cancel_cleanup, self.unresolved_cancels):
                 entries = mapping.get(key)
                 if entries is not None:
                     entries.discard(evaluation_id)
                     if not entries:
                         mapping.pop(key, None)
 
-    def _supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
+    def supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
         """Cancel older queued or running automatic evaluations of the same component."""
         key = (scenario, accepted.request.component)
-        with self._automatic_lock:
-            tracked = set(self._automatic_evaluations.get(key, ()))
-        pending_cleanup, cleaned_up = self._retry_pending_cancel_cleanup(scenario, accepted.request.component)
+        with self.automatic_lock:
+            tracked = set(self.automatic_evaluations.get(key, ()))
+        pending_cleanup, cleaned_up = self.retry_pending_cancel_cleanup(scenario, accepted.request.component)
         with self.dispatcher.locked_scenario(scenario) as current:
             active = current.store.evaluations.active()
         active_tracked: set[str] = {accepted.evaluation_id}
@@ -283,13 +301,13 @@ class AutomaticEvaluationsMixin:
         cancelled: set[str] = set()
         failed_cancel: set[str] = set()
         needs_cleanup: set[str] = set()
-        unresolved_cancels: set[str] = set()
+        uninspected_cancels: set[str] = set()
         for evaluation_id in to_cancel:
             try:
                 with self.dispatcher.locked_scenario(scenario) as current:
-                    with self._automatic_lock:
-                        still_tracked = evaluation_id in self._automatic_evaluations.get(key, ())
-                        still_pending_cleanup = evaluation_id in self._pending_cancel_cleanup.get(key, ())
+                    with self.automatic_lock:
+                        still_tracked = evaluation_id in self.automatic_evaluations.get(key, ())
+                        still_pending_cleanup = evaluation_id in self.pending_cancel_cleanup.get(key, ())
                     if still_pending_cleanup:
                         continue
                     candidate = current.store.evaluations.read(evaluation_id)
@@ -317,7 +335,7 @@ class AutomaticEvaluationsMixin:
                 except Exception:
                     # Keep unresolved cancellations separate from confirmed failed/cancelled cleanup so a
                     # still-running evaluation is not mistaken for a resumed run after storage recovers.
-                    unresolved_cancels.add(evaluation_id)
+                    uninspected_cancels.add(evaluation_id)
                     logger.exception(
                         "could not inspect failed cancellation state for evaluation %s of %s",
                         evaluation_id,
@@ -325,17 +343,17 @@ class AutomaticEvaluationsMixin:
                     )
             else:
                 cancelled.add(evaluation_id)
-        with self._automatic_lock:
+        with self.automatic_lock:
             if needs_cleanup:
-                self._pending_cancel_cleanup.setdefault(key, set()).update(needs_cleanup)
-            if unresolved_cancels:
-                self._unresolved_cancels.setdefault(key, set()).update(unresolved_cancels)
-            current_tracked = self._automatic_evaluations.get(key)
+                self.pending_cancel_cleanup.setdefault(key, set()).update(needs_cleanup)
+            if uninspected_cancels:
+                self.unresolved_cancels.setdefault(key, set()).update(uninspected_cancels)
+            current_tracked = self.automatic_evaluations.get(key)
             if current_tracked is not None:
                 # Keep IDs added after ``tracked`` was read and retry IDs whose cancel failed.
                 seen_inactive = tracked - active_tracked
                 updated = ((current_tracked - seen_inactive - cleaned_up) | active_tracked | failed_cancel) - cancelled
                 if updated:
-                    self._automatic_evaluations[key] = updated
+                    self.automatic_evaluations[key] = updated
                 else:
-                    self._automatic_evaluations.pop(key, None)
+                    self.automatic_evaluations.pop(key, None)

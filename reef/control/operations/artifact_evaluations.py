@@ -146,10 +146,10 @@ class ArtifactEvaluations(EvaluationAdmissionMixin, AutomaticEvaluationsMixin):
         self.queue = dispatcher.queue
         self.results = EvaluationResults(dispatcher)
         self.reader: threading.Thread | None = None
-        self._automatic_lock = threading.Lock()
-        self._automatic_evaluations: dict[tuple[str, str], set[str]] = {}
-        self._pending_cancel_cleanup: dict[tuple[str, str], set[str]] = {}
-        self._unresolved_cancels: dict[tuple[str, str], set[str]] = {}
+        self.automatic_lock = threading.Lock()
+        self.automatic_evaluations: dict[tuple[str, str], set[str]] = {}
+        self.pending_cancel_cleanup: dict[tuple[str, str], set[str]] = {}
+        self.unresolved_cancels: dict[tuple[str, str], set[str]] = {}
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
@@ -491,7 +491,7 @@ class ArtifactEvaluations(EvaluationAdmissionMixin, AutomaticEvaluationsMixin):
                 waits_for_server=preparation is not None and (ended or not preparation.final),
             )
             # Transfer ownership out of automatic tracking under this lock so supersession cannot cancel it.
-            self._release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
+            self.release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
         operation = "resumes" if resumes else "retries"
         logger.info("evaluation %s of %s %s %d rollouts", evaluation_id, scenario, operation, len(again))
         # The settle starts the rollouts that never started, and ends an evaluation that has only waiting rollouts.
