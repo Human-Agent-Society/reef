@@ -24,8 +24,10 @@ function transport(server) {
 
 function toolName(server, tool) {
   const name = `mcp__${server}__${tool}`;
-  if (/^[a-zA-Z0-9_-]{1,64}$/.test(name)) return name;
-  const suffix = createHash("sha256").update(name).digest("hex").slice(0, 12);
+  // A separator in either component or a run of underscores at the join can hide the boundary.
+  const ambiguous = server.includes("__") || tool.includes("__") || server.endsWith("_") || tool.startsWith("_");
+  if (!ambiguous && /^[a-zA-Z0-9_-]{1,64}$/.test(name)) return name;
+  const suffix = createHash("sha256").update(JSON.stringify([server, tool])).digest("hex").slice(0, 12);
   return name.slice(0, 51).replace(/[^a-zA-Z0-9_-]/g, "_") + "_" + suffix;
 }
 
