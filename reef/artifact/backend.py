@@ -242,10 +242,10 @@ class RepositoryBackend(ArtifactRepository):
 
         ``root`` is an unpublished artifact whose ``local_path`` is a directory. When the scenario has no head, the
         backend stores the files of ``root`` as a snapshot with no parent, with its artifact IDs and ``metadata``,
-        binds the IDs (``artifact_snapshot``), and makes that snapshot the head in one atomic step. When the
-        scenario has a head, also one that another caller registered first, the backend stores nothing and returns
-        that head. Raise
-        ``ArtifactPublicationError`` when the files cannot be stored.
+        binds the IDs (``artifact_snapshot``), and then makes that snapshot the head with one conditional write.
+        When the scenario has a head, also one that another caller registered first, the backend stores no head
+        and returns that head. IDs that the backend bound before a failure or a lost race stay bound, as for
+        ``publish``. Raise ``ArtifactPublicationError`` when the files cannot be stored.
         """
 
     @abstractmethod
