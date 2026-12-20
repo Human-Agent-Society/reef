@@ -39,8 +39,6 @@ MAX_STATE_VALUE_BYTES = 1 << 20
 #: The most candidates that the src of one round proposes.
 MAX_CANDIDATES = 64
 RUN_KEY_PREFIX = "run/"
-#: The store key of the ID of the scenario's run that runs, if any.
-RUNNING_KEY = "running"
 
 
 class RoundClosedError(RequestStatusError):
@@ -176,9 +174,10 @@ class RecipeRun:
 
 
 class ScenarioRecipeRuns:
-    """The recipe runs of one scenario, in the scenario's task store ``recipe-runs``.
+    """The recipe runs of one scenario, in the scenario's task store ``recipe-runs``: one record for each run.
 
-    At most one run runs. The caller holds the scenario's lock around each call.
+    At most one record has the state ``running``: ``start`` checks it under the scenario's lock, which the caller holds
+    around each call.
     """
 
     def __init__(self, store: TaskStore) -> None:
@@ -192,9 +191,9 @@ class ScenarioRecipeRuns:
         return None if document is None else RecipeRun.from_document(json.loads(document))
 
     def running(self) -> RecipeRun | None:
-        """The run that runs, or None."""
-        document = self.store.state_document(RUNNING_KEY)
-        return None if document is None else self.read(json.loads(document))
+        """The run whose state is ``running``, or None. Each start and end writes one run's record and nothing else,
+        so this record alone says which run runs: no second document can disagree with it."""
+        return next((run for run in self.runs() if run.state == "running"), None)
 
     def runs(self) -> list[RecipeRun]:
         """Every run of the scenario, in the order of their IDs."""
@@ -207,19 +206,14 @@ class ScenarioRecipeRuns:
         running = self.running()
         if running is not None:
             raise RunConflictError(f"the scenario runs recipe run {running.run_id}: stop it first")
-        run = RecipeRun(uuid.uuid4().hex, source, config)
-        self.write(run)
-        self.store.write_state_document(key=RUNNING_KEY, document=json.dumps(run.run_id))
-        return run
+        return self.write(RecipeRun(uuid.uuid4().hex, source, config))
 
     def end(self, run: RecipeRun, state: RunState, reason: str) -> RecipeRun:
         """End ``run``, the run that runs, in ``state`` with ``reason``; ``RunConflictError`` for a run that ended."""
-        running = self.running()
-        if running is None or running.run_id != run.run_id:
+        stored = self.read(run.run_id)
+        if stored is None or stored.state != "running":
             raise RunConflictError(f"recipe run {run.run_id} does not run")
-        ended = self.write(replace(run, state=state, reason=reason))
-        self.store.delete_state_document(key=RUNNING_KEY)
-        return ended
+        return self.write(replace(stored, state=state, reason=reason))
 
     def write(self, run: RecipeRun) -> RecipeRun:
         """Store ``run`` under its ID, and return it."""

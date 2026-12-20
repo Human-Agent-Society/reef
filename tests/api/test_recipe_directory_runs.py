@@ -114,6 +114,8 @@ def test_a_scenario_starts_reads_and_stops_a_recipe_run(tmp_path: Path) -> None:
         (None, {"implementation": "recipe"}, "takes source and config"),
         (None, {"config": []}, "config of a recipe run is an object"),
         (None, {"source": "not-a-digest"}, "SHA-256"),
+        ({"recipe.yml": b"schema: reef.recipe/1\nname: [\napi_key: sk-secret\n"}, {}, "not valid YAML at line"),
+        ({"recipe.yml": b"config: " + b"[" * 5000 + b"]" * 5000 + b"\n"}, {}, "nested too deeply"),
     ],
 )
 def test_a_recipe_run_that_fails_a_check_is_refused(tmp_path: Path, files, start, message) -> None:
@@ -127,7 +129,8 @@ def test_a_recipe_run_that_fails_a_check_is_refused(tmp_path: Path, files, start
             assert (await client.put(f"/reef/recipe-sources/{digest}", headers=AUTH, data=source)).status == 200
             refused = await client.post(RUNS, headers=AUTH, json={"source": digest, **start})
             assert refused.status == 400
-            assert message in await refused.text()
+            text = await refused.text()
+            assert message in text and "sk-secret" not in text
 
     asyncio.run(run())
 

@@ -1,9 +1,13 @@
 HTTP API: recipe runs
 =====================
 
-A scenario runs a recipe directory (RFC #2370): a person starts a run with the service token, and Reef runs the
-run's rounds. Each round runs two scripts: ``src``, which makes the round's candidates, and the tests, which decide
-whether a candidate serves. A scenario runs at most one recipe at a time. Its rounds, and the state of its two
+A scenario runs a recipe directory (RFC #2370): a person starts a run with the service token. Each round of a run
+runs two scripts: ``src``, which makes the round's candidates, and the tests, which decide whether a candidate
+serves.
+
+The round loop that opens a run's rounds and runs their scripts is not in Reef yet. Until it is, a run that starts
+stays ``running``, with no round, until a person stops it.
+ A scenario runs at most one recipe at a time. Its rounds, and the state of its two
 scripts, belong to the run: a new run starts from empty states.
 
 Start a recipe run
