@@ -19,7 +19,6 @@ from reef.core.job_data import Sample, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
-from reef.samples.staleness import ServedArtifacts
 
 
 class ListedSteps(Procedure):
@@ -122,9 +121,6 @@ class StateOnly(ControlQueries):
 
     def running_job_ids(self) -> tuple[str, ...]:
         return ()
-
-    def served(self) -> ServedArtifacts:
-        return ServedArtifacts()
 
 
 def run_of(control: StateOnly) -> RunState:

@@ -14,7 +14,6 @@ from reef.core.job_data import SAMPLE_KINDS, Sample, SampleKind, TrajectorySampl
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
 from reef.samples.generated_tasks.settings import GenerationSettings
-from reef.samples.staleness import ServedArtifacts
 
 #: Where an untrained sample came from: the recipe made it, a client uploaded the trajectory, or the scenario
 #: imported the task.
@@ -260,10 +259,6 @@ class ControlQueries(ABC):
     @abstractmethod
     def running_job_ids(self) -> tuple[str, ...]:
         """The IDs of the scenario's jobs that have not ended."""
-
-    @abstractmethod
-    def served(self) -> ServedArtifacts:
-        """The artifacts that the scenario serves."""
 
     @abstractmethod
     def state(self, key: str) -> JsonValue:

@@ -81,7 +81,6 @@ from reef.core.work.samples import MadeSamples, MadeSet, SampleWork, SetToMake
 from reef.samples import Samples
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service.making import SampleWorkers, made_set
-from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.tasks import ComponentTaskReads, TaskReads, TaskStoreError
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads
 from reef.train.jobs import Jobs
@@ -257,8 +256,6 @@ def query_answer(control: ControlQueries, name: str, arguments: Mapping[str, Any
         return [summary.to_json() for summary in control.imported_tasks(arguments["split"])]
     if name == "running_job_ids":
         return list(control.running_job_ids())
-    if name == "served":
-        return control.served().to_json()
     if name == "state":
         return control.state(arguments["key"])
     raise ValueError(f"unknown query {name!r}")
@@ -802,9 +799,6 @@ class RemoteControl(ControlQueries):
 
     def running_job_ids(self) -> tuple[str, ...]:
         return tuple(self.query("running_job_ids"))
-
-    def served(self) -> ServedArtifacts:
-        return ServedArtifacts.from_json(self.query("served"))
 
     def state(self, key: str) -> JsonValue:
         value: JsonValue = self.query("state", key=key)
