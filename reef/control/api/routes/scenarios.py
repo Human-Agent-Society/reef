@@ -270,7 +270,7 @@ def register_recipe_routes(app: web.Application, *, request_handling: RequestHan
     async def give_recipe_command(request: web.Request) -> web.Response:
         command = DirectCommand.from_json(await read_object(request))
         answer = await asyncio.to_thread(
-            request_handling.dispatcher.give_recipe_command,
+            request_handling.dispatcher.commands.give_recipe_command,
             request.match_info["scenario"],
             command.command,
             command.arguments,
@@ -283,7 +283,7 @@ def register_recipe_routes(app: web.Application, *, request_handling: RequestHan
         if len(request.query.getall("request_id", [])) > 1:
             raise ValueError("request_id must appear only once")
         summary = await asyncio.to_thread(
-            request_handling.dispatcher.read_recipe_run,
+            request_handling.dispatcher.commands.read_recipe_run,
             request.match_info["scenario"],
             request.match_info.get("run_id"),
             request.query.get("component"),

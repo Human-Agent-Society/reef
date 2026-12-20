@@ -399,7 +399,7 @@ def test_dispatcher_sets_publisher_before_adding_command_worker_on_started_group
             return Recipe()
 
         def stage_environ(self) -> Mapping[str, str]:
-            dispatcher.check_command_owner()
+            dispatcher.commands.check_command_owner()
             owner_checked.append(True)
             return {}
 

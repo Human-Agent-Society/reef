@@ -14,9 +14,9 @@ from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
 from reef.control.candidates import ScenarioCandidates
-from reef.control.dispatcher_commands import DispatcherCommandsMixin
+from reef.control.dispatcher_commands import DispatcherCommands, DispatcherCommandsHost
 from reef.control.dispatcher_lifecycle import DispatcherLifecycleMixin
-from reef.control.dispatcher_manager import DispatcherManagerMixin
+from reef.control.dispatcher_manager import DispatcherManager, DispatcherManagerHost
 from reef.control.dispatcher_records import DispatcherRecordsMixin
 from reef.control.dispatcher_settings import DispatcherSettingsMixin
 from reef.control.operational_metrics import OperationalMetrics
@@ -33,11 +33,10 @@ from reef.control.trainers.memory_store import memory_data_store
 from reef.control.training_errors import TrainingErrors
 from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import ItemSync
-from reef.control.workers.recipe_commands import CommandTarget, RecipeCommandWorker
+from reef.control.workers.recipe_commands import RecipeCommandWorker
 from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
 from reef.control.workers.store_changes import StoreChanges
 from reef.control.workers.training import LocalTrainingWorkers
-from reef.control.workers.training_manager import ManagedTraining
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
@@ -72,17 +71,15 @@ class BackgroundThreads:
 
 class Dispatcher(
     DispatcherLifecycleMixin,
-    DispatcherCommandsMixin,
     DispatcherRecordsMixin,
     DispatcherSettingsMixin,
-    DispatcherManagerMixin,
-    CommandTarget,
+    DispatcherCommandsHost,
+    DispatcherManagerHost,
     ScenarioLifecycle,
     StoreChanges,
     ControlInstance,
     ItemSync,
     ScenarioUses,
-    ManagedTraining,
 ):
     """Coordinate scenario creation, inference state, training, and model commits.
 
@@ -295,6 +292,10 @@ class Dispatcher(
         self.sweeper: EndedWorkSweeper | None = None
         #: The sample workers of this process's samples service, when its recipes run out of control's process.
         self.sample_workers: HostedSampleWorkers | None = None
+        #: Recipe command execution, procedure commit guards, and invocation run reads.
+        self.commands = DispatcherCommands(self)
+        #: Training manager views/actions and artifact import/sync operations.
+        self.manager = DispatcherManager(self)
         self.publisher = assemble_control_publisher(
             self.workers,
             services=self.services,
@@ -323,10 +324,10 @@ class Dispatcher(
             training_manager=training_manager,
             data_store=self.data_store,
             recipes=recipes,
-            command_target=self,
+            command_target=self.commands,
             store_changes=self,
             item_sync=self,
-            managed_training=self,
+            managed_training=self.manager,
         )
         self.command_worker = assembled.command_worker
         self.sweeper = assembled.sweeper
@@ -639,6 +640,10 @@ class Dispatcher(
                 raise errors[0]
         finally:
             self.close_done.set()
+
+    def bind_procedures(self, scenario: Scenario) -> None:
+        """Bind procedure transitions on loaded trainers through ``commands``."""
+        self.commands.bind_procedures(scenario)
 
 
 def start_daemon_thread(name: str, target: Callable[..., object], *arguments: object) -> Thread:

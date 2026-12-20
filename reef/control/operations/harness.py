@@ -185,7 +185,7 @@ def harness_import(
     tree.write(directory)
     artifact = Artifact.local(directory)
     try:
-        published = dispatcher.sync_artifact(
+        published = dispatcher.manager.sync_artifact(
             scenario.name,
             artifact,
             component=component,
