@@ -18,17 +18,36 @@ from reef.artifact.artifact import (
     ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
-    SnapshotRef,
     artifact_components,
 )
 from reef.artifact.backend import RepositoryBackend, StoredFiles
 from reef.artifact.composite import link_or_copy
 from reef.artifact.git_lfs_contents import CONTENT_DIRECTORY, ArtifactManifest, GitLFSContents, materialized_metadata
 from reef.artifact.git_lfs_workspace import LFS_ATTRIBUTES, GitWorkspace, RefLayout, write_fresh
+from reef.core.snapshot import SnapshotRef
 
 
 class _GitLFSPublishBase(RepositoryBackend):
-    """Typed attributes and hooks that ``GitLFSRepositoryBackend`` provides to ``GitLFSPublishMixin``."""
+    """Typed attributes and hooks that ``GitLFSRepositoryBackend`` provides to ``GitLFSPublishMixin``.
+
+    Invariants required of any concrete subclass:
+    - ``refs`` names the Git ref layout for ``ref_name``; ``ref_name`` is a non-empty Git ref suffix.
+    - ``cache_dir`` exists as a writable local directory used for materialized snapshot checkouts.
+    - ``_workspace``, ``_manifest``, and ``contents`` are initialized before any mixin method runs and share
+      the same repository identity.
+
+    Hook contracts (implemented by ``GitLFSRepositoryBackend``; never instantiated alone):
+    - ``stored_snapshot(commit)`` returns the ``Artifact`` recorded at local Git ``commit`` (fetched or
+      newly created), with its metadata and without its files. It validates only the outer manifest and metadata mapping;
+      component validation runs lazily when ``Artifact.components`` is read. Raises
+      ``ArtifactSourceError`` for invalid manifest or outer metadata structure, ``ValueError`` for
+      invalid snapshot or ``artifact_id`` values, and ``ArtifactPublicationError`` when reading
+      ``commit`` locally fails.
+    - ``bind_artifact_ids(snapshot, *, uploads_lfs=True)`` pushes binding refs only for previously
+      unbound artifact IDs (forwarding ``uploads_lfs``) and fetches and compares existing bindings
+      without pushing. Callers push the snapshot separately to upload its LFS objects.
+    - ``artifact_ref_name(artifact_id)`` returns the Git ref name that holds ``artifact_id``.
+    """
 
     refs: RefLayout
     ref_name: str
@@ -48,7 +67,12 @@ class _GitLFSPublishBase(RepositoryBackend):
 
 
 class GitLFSPublishMixin(_GitLFSPublishBase):
-    """Materialization, publication, sparse checkout, and commit methods for ``GitLFSRepositoryBackend``."""
+    """Materialization, publication, sparse checkout, and commit methods for ``GitLFSRepositoryBackend``.
+
+    Intended solely as a mixin ahead of ``RepositoryBackend`` in ``GitLFSRepositoryBackend``'s MRO, which
+    supplies every attribute and hook declared on ``_GitLFSPublishBase``. Methods read from ``cache_dir``
+    and ``contents``, and mutate remote refs only through ``_workspace`` on publish or commit.
+    """
 
     def materialize(self, ref: SnapshotRef) -> Artifact:
         destination = self.cache_dir / ref.revision
