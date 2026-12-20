@@ -16,7 +16,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
-from reef.inference.contracts import InferenceArtifact, ProviderConnections
+from reef.inference.connections import ProviderConnections
+from reef.inference.contracts import InferenceArtifact
 from reef.inference.http import HttpInferenceHandler, retry_after_seconds
 
 pytestmark = pytest.mark.unit

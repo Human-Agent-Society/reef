@@ -27,15 +27,13 @@ from reef.core.config import config_option
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.core.http.wire import ARTIFACT_HEADER, SERVED_MODEL_HEADER
 from reef.core.serving import ServedArtifact
+from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ConnectionUse, ProviderConnections
 from reef.inference.contracts import (
     FULL_WEIGHT_NAME_PREFIX,
-    REQUEST_PROVIDER_CONNECTIONS,
-    ConnectionUse,
     InferenceArtifact,
     InferenceHandler,
     InferenceRuntime,
     InferenceStream,
-    ProviderConnections,
 )
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
 from reef.inference.residency import ADAPTER_NAME_PREFIX

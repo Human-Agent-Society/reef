@@ -24,18 +24,10 @@ from reef.inference.api.service import (
     RECORD_HEADER,
     build_inference_app,
 )
-from reef.inference.contracts import (
-    EngineClients,
-    EngineReplica,
-    EngineReplicaLoad,
-    EngineReplicas,
-    FixedEngineClients,
-    InferenceHandler,
-    StartupStep,
-    StartupSteps,
-)
+from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler
+from reef.inference.replicas import EngineReplica, EngineReplicaLoad, EngineReplicas, StartupStep, StartupSteps
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

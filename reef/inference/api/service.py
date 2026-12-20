@@ -89,19 +89,18 @@ from reef.core.serving import ServedArtifact
 from reef.core.values import JsonValue
 from reef.core.work.inference import ACTIVE, CACHE_SECONDS, SERVE_KIND_CONTRACT, is_recovery
 from reef.inference.api.streaming import SSERelay, receipt_sse_events, stream_record
+from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import (
     EngineClients,
-    EngineReplicas,
     EngineState,
     FixedEngineClients,
     InferenceArtifact,
     InferenceHandler,
     InferenceRuntime,
-    ProviderConnections,
     RuntimeLoadMismatchError,
-    StartupSteps,
 )
 from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.replicas import EngineReplicas, StartupSteps
 from reef.inference.startup import STARTUP_FAILED_PREFIX, reported_steps
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.coordination.served_models import ServedModels
