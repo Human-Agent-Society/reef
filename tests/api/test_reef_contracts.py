@@ -217,18 +217,19 @@ def test_a_release_header_on_a_report_neither_selects_nor_binds_the_scenarios_st
 @pytest.mark.unit
 def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_path) -> None:
     stages = PipelineSettings.from_setting(None, spec=PipelineSpec(samples=ServedRecipeSamples), environ={})
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(),
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(Recipe(name="tttd", pipeline_stages=stages)),
-    )
+    with closing(
+        Dispatcher(
+            InMemoryRepositoryBackend.factory(),
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+            recipes=FixedRecipe(Recipe(name="tttd", pipeline_stages=stages)),
+        )
+    ) as dispatcher:
+        scenario = dispatcher.get_or_create_scenario("discovery")
 
-    scenario = dispatcher.get_or_create_scenario("discovery")
-
-    # The scenario's one trainer runs the stages that the served recipe names.
-    [component_trainer] = scenario.trainers
-    assert type(component_trainer.trainer.pipeline.samples) is ServedRecipeSamples
+        # The scenario's one trainer runs the stages that the served recipe names.
+        [component_trainer] = scenario.trainers
+        assert type(component_trainer.trainer.pipeline.samples) is ServedRecipeSamples
 
 
 @pytest.mark.unit
@@ -621,35 +622,37 @@ def test_published_candidate_is_used_after_inference_startup(tmp_path) -> None:
         return {"version": artifact.artifact_id}
 
     repository_backend = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    dispatcher = Dispatcher(
-        repository_backend,
-        live=LiveObjects(runtime=serving_runtime()),
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-        coordination=memory_coordination(),
-    )
-    old_ref = dispatcher.get_or_create_scenario("chat").repository.current_artifact
+    with closing(
+        Dispatcher(
+            repository_backend,
+            live=LiveObjects(runtime=serving_runtime()),
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+            coordination=memory_coordination(),
+        )
+    ) as dispatcher:
+        old_ref = dispatcher.get_or_create_scenario("chat").repository.current_artifact
 
-    candidate_path = tmp_path / "candidate"
-    candidate_path.mkdir()
-    (candidate_path / "model.txt").write_text("trained")
-    committed = dispatcher.registry.get("chat")
-    committed.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate_path)))
-    dispatcher.scenario_committed(committed)
-    new_ref = dispatcher.get_or_create_scenario("chat").repository.current_artifact
+        candidate_path = tmp_path / "candidate"
+        candidate_path.mkdir()
+        (candidate_path / "model.txt").write_text("trained")
+        committed = dispatcher.registry.get("chat")
+        committed.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate_path)))
+        dispatcher.scenario_committed(committed)
+        new_ref = dispatcher.get_or_create_scenario("chat").repository.current_artifact
 
-    async def run() -> None:
-        async with serving_client(dispatcher, backend) as client:
-            await wait_for_inference(client, "chat")
-            response = await client.post(
-                "/v1/chat/completions",
-                headers={"x-reef-scenario": "chat"},
-                json={"model": "reef", "messages": []},
-            )
-            assert response.status == 200
+        async def run() -> None:
+            async with serving_client(dispatcher, backend) as client:
+                await wait_for_inference(client, "chat")
+                response = await client.post(
+                    "/v1/chat/completions",
+                    headers={"x-reef-scenario": "chat"},
+                    json={"model": "reef", "messages": []},
+                )
+                assert response.status == 200
 
-    asyncio.run(run())
-    assert old_ref.revision != new_ref.revision
-    assert used_versions == [dispatcher.registry.get("chat").serving_artifact_id()]
+        asyncio.run(run())
+        assert old_ref.revision != new_ref.revision
+        assert used_versions == [dispatcher.registry.get("chat").serving_artifact_id()]
 
 
 def commit_saved_version(dispatcher, scenario: str, version: str, root: Path) -> None:
@@ -1078,32 +1081,33 @@ def test_default_local_artifact_root_is_cleaned_up_with_repository(tmp_path) -> 
 
 @pytest.mark.unit
 def test_artifact_ids_are_independent_and_ignore_results_without_candidates(tmp_path) -> None:
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        local_artifact_dir=tmp_path / "local",
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-    )
-
-    dispatcher.get_or_create_scenario("math")
-    dispatcher.get_or_create_scenario("code")
-    math_head = dispatcher.get_or_create_scenario("math").repository.require_current_artifact()
-    dispatcher.registry.get("math").commit(TrainingCommit(state={"label": "no artifact"}))
-    # A no-artifact commit advances the step (the trainer consumed records and
-    # state) but does not move the serving head: there is no candidate to publish.
-    assert dispatcher.get_or_create_scenario("math").commit_number == 1
-    assert dispatcher.get_or_create_scenario("math").repository.require_current_artifact() == math_head
-
-    for scenario in ("math", "code", "math", "code"):
-        version = dispatcher.get_or_create_scenario(scenario).commit_number + 1
-        candidate = tmp_path / f"{scenario}-{version}"
-        candidate.mkdir()
-        dispatcher.registry.get(scenario).commit(
-            TrainingCommit(state={"version": version}, artifact=Artifact.local(candidate))
+    with closing(
+        Dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            local_artifact_dir=tmp_path / "local",
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
         )
+    ) as dispatcher:
+        dispatcher.get_or_create_scenario("math")
+        dispatcher.get_or_create_scenario("code")
+        math_head = dispatcher.get_or_create_scenario("math").repository.require_current_artifact()
+        dispatcher.registry.get("math").commit(TrainingCommit(state={"label": "no artifact"}))
+        # A no-artifact commit advances the step (the trainer consumed records and
+        # state) but does not move the serving head: there is no candidate to publish.
+        assert dispatcher.get_or_create_scenario("math").commit_number == 1
+        assert dispatcher.get_or_create_scenario("math").repository.require_current_artifact() == math_head
 
-    assert dispatcher.get_or_create_scenario("math").commit_number == 3
-    assert dispatcher.get_or_create_scenario("code").commit_number == 2
+        for scenario in ("math", "code", "math", "code"):
+            version = dispatcher.get_or_create_scenario(scenario).commit_number + 1
+            candidate = tmp_path / f"{scenario}-{version}"
+            candidate.mkdir()
+            dispatcher.registry.get(scenario).commit(
+                TrainingCommit(state={"version": version}, artifact=Artifact.local(candidate))
+            )
+
+        assert dispatcher.get_or_create_scenario("math").commit_number == 3
+        assert dispatcher.get_or_create_scenario("code").commit_number == 2
 
 
 @pytest.mark.unit
@@ -1112,28 +1116,30 @@ def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None
         def publish(self, candidate, *, expected_parent, advance_head=True):
             raise ArtifactPublicationError("repository failed")
 
-    dispatcher = Dispatcher(
-        FailingBackend.factory(directory=tmp_path / "repository"),
-        local_artifact_dir=tmp_path / "local",
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-    )
-    runtime = dispatcher.get_or_create_scenario("chat")
-    previous = (runtime.repository.current_artifact, runtime.repository.checkpoint_artifact, runtime.commit_number)
-    candidate = tmp_path / "candidate"
-    candidate.mkdir()
-
-    with pytest.raises(ArtifactPublicationError, match="repository failed"):
-        dispatcher.registry.get("chat").commit(
-            TrainingCommit(state={"label": "new"}, artifact=Artifact.local(candidate))
+    with closing(
+        Dispatcher(
+            FailingBackend.factory(directory=tmp_path / "repository"),
+            local_artifact_dir=tmp_path / "local",
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
         )
+    ) as dispatcher:
+        runtime = dispatcher.get_or_create_scenario("chat")
+        previous = (runtime.repository.current_artifact, runtime.repository.checkpoint_artifact, runtime.commit_number)
+        candidate = tmp_path / "candidate"
+        candidate.mkdir()
 
-    assert (
-        runtime.repository.current_artifact,
-        runtime.repository.checkpoint_artifact,
-        runtime.commit_number,
-    ) == previous
-    assert list((tmp_path / "local").rglob("*")) == []
+        with pytest.raises(ArtifactPublicationError, match="repository failed"):
+            dispatcher.registry.get("chat").commit(
+                TrainingCommit(state={"label": "new"}, artifact=Artifact.local(candidate))
+            )
+
+        assert (
+            runtime.repository.current_artifact,
+            runtime.repository.checkpoint_artifact,
+            runtime.commit_number,
+        ) == previous
+        assert list((tmp_path / "local").rglob("*")) == []
 
 
 def test_healthz_answers_without_token_while_other_routes_require_it(tmp_path) -> None:
@@ -1266,45 +1272,49 @@ def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_ru
     async def backend(artifact: InferenceArtifact, path: str, payload: dict) -> dict:
         return {"ok": True}
 
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=LiveObjects(runtime=serving_runtime()),
-        local_artifact_dir=tmp_path / "local",
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(recipe),
-    )
-    artifacts = [dispatcher.get_or_create_scenario("chat").serving_artifact_id()]
-    for version in (1, 2):
-        if isinstance(recipe, WeightRecipe):
-            commit_saved_version(dispatcher, "chat", f"sglang-v{version}", tmp_path)
-        else:
-            candidate = tmp_path / f"candidate-{version}"
-            candidate.mkdir()
-            (candidate / "rules.md").write_text(f"v{version}")
-            current = dispatcher.registry.get("chat")
-            current.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
-            dispatcher.scenario_committed(current)
-        artifacts.append(dispatcher.get_or_create_scenario("chat").serving_artifact_id())
-    assert len(set(artifacts)) == 3
+    with closing(
+        Dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            live=LiveObjects(runtime=serving_runtime()),
+            local_artifact_dir=tmp_path / "local",
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
+            coordination=memory_coordination(),
+            recipes=FixedRecipe(recipe),
+        )
+    ) as dispatcher:
+        artifacts = [dispatcher.get_or_create_scenario("chat").serving_artifact_id()]
+        for version in (1, 2):
+            if isinstance(recipe, WeightRecipe):
+                commit_saved_version(dispatcher, "chat", f"sglang-v{version}", tmp_path)
+            else:
+                candidate = tmp_path / f"candidate-{version}"
+                candidate.mkdir()
+                (candidate / "rules.md").write_text(f"v{version}")
+                current = dispatcher.registry.get("chat")
+                current.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
+                dispatcher.scenario_committed(current)
+            artifacts.append(dispatcher.get_or_create_scenario("chat").serving_artifact_id())
+        assert len(set(artifacts)) == 3
 
-    async def run() -> list[str]:
-        async with serving_client(dispatcher, backend) as client:
-            await wait_for_inference(client, "chat")
-            for tag in (artifacts[1], artifacts[0], "no-such-artifact", None):
-                headers = {"x-reef-scenario": "chat", **({"x-reef-tag-artifact": tag} if tag else {})}
-                response = await client.post("/v1/chat/completions", headers=headers, json={"messages": []})
-                assert response.status == 200
-        store = dispatcher.storage.open("chat")
-        try:
-            rows = [item for item in store.records.replay("chat") if item.request_type is RequestType.INFERENCE]
-        finally:
-            store.close()
-        return [(item.artifact_id, item.payload.get("metadata", {}).get("tags", {}).get("artifact")) for item in rows]
+        async def run() -> list[str]:
+            async with serving_client(dispatcher, backend) as client:
+                await wait_for_inference(client, "chat")
+                for tag in (artifacts[1], artifacts[0], "no-such-artifact", None):
+                    headers = {"x-reef-scenario": "chat", **({"x-reef-tag-artifact": tag} if tag else {})}
+                    response = await client.post("/v1/chat/completions", headers=headers, json={"messages": []})
+                    assert response.status == 200
+            store = dispatcher.storage.open("chat")
+            try:
+                rows = [item for item in store.records.replay("chat") if item.request_type is RequestType.INFERENCE]
+            finally:
+                store.close()
+            return [
+                (item.artifact_id, item.payload.get("metadata", {}).get("tags", {}).get("artifact")) for item in rows
+            ]
 
-    recorded = asyncio.run(run())
-    first, middle, served = artifacts
-    assert recorded == [(served, middle), (served, first), (served, "no-such-artifact"), (served, None)]
+        recorded = asyncio.run(run())
+        first, middle, served = artifacts
+        assert recorded == [(served, middle), (served, first), (served, "no-such-artifact"), (served, None)]
 
 
 @pytest.mark.parametrize("close_dispatcher", [False, True])

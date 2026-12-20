@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -101,18 +102,19 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
 
     monkeypatch.setattr("urllib.request.urlopen", unexpected_probe)
     live = deployment_objects(settings, {}, runs_training=False)
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(),
-        live=live,
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-    )
+    with closing(
+        Dispatcher(
+            InMemoryRepositoryBackend.factory(),
+            live=live,
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+        )
+    ) as dispatcher:
+        scenario = dispatcher.get_or_create_scenario("math", ModelStart("Qwen/Qwen3.5-27B"))
 
-    scenario = dispatcher.get_or_create_scenario("math", ModelStart("Qwen/Qwen3.5-27B"))
-
-    assert scenario.runtime is not None
-    # The deployment names no model: each scenario names its own.
-    assert live.runtime.model_path == ""
+        assert scenario.runtime is not None
+        # The deployment names no model: each scenario names its own.
+        assert live.runtime.model_path == ""
 
 
 @pytest.mark.unit
@@ -166,22 +168,26 @@ def test_http_app_routes_scenarios_to_runtime_specific_inference_services(tmp_pa
             for recipe in ("qwen", "gemma")
         }
 
-        for scenario, recipe in (("math", "qwen"), ("code", "gemma")):
-            dispatcher = dispatchers[recipe]
-            dispatcher.get_or_create_scenario(scenario)
-            client = TestClient(TestServer(create_app(dispatcher)))
-            await client.start_server()
-            try:
-                await wait_for_inference(client, scenario)
-                response = await client.post(
-                    "/v1/chat/completions",
-                    headers={"x-reef-scenario": scenario},
-                    json={"messages": []},
-                )
-                assert response.status == 200
-                assert await response.json() == {"runtime": recipe}
-            finally:
-                await client.close()
+        try:
+            for scenario, recipe in (("math", "qwen"), ("code", "gemma")):
+                dispatcher = dispatchers[recipe]
+                dispatcher.get_or_create_scenario(scenario)
+                client = TestClient(TestServer(create_app(dispatcher)))
+                await client.start_server()
+                try:
+                    await wait_for_inference(client, scenario)
+                    response = await client.post(
+                        "/v1/chat/completions",
+                        headers={"x-reef-scenario": scenario},
+                        json={"messages": []},
+                    )
+                    assert response.status == 200
+                    assert await response.json() == {"runtime": recipe}
+                finally:
+                    await client.close()
+        finally:
+            for dispatcher in dispatchers.values():
+                dispatcher.close()
 
     asyncio.run(run())
 
@@ -193,23 +199,25 @@ def test_a_deployment_without_an_inference_engine_serves_no_model(tmp_path, path
 
     async def run() -> None:
         runtime = RuntimeRegistry().build({"type": "none"}, model_path="model")
-        dispatcher = Dispatcher(
-            InMemoryRepositoryBackend.factory(),
-            live=LiveObjects(runtime=runtime),
-            scenario_storage=SQLiteScenarioStorage(),
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(Recipe(name="sft")),
-        )
-        dispatcher.get_or_create_scenario("roleplay")
-        client = TestClient(TestServer(create_app(dispatcher)))
-        await client.start_server()
-        try:
-            assert (await client.get("/reef/scenarios/roleplay/inference/status")).status == 404
-            response = await client.post(path, headers={"x-reef-scenario": "roleplay"}, json={"messages": []})
-            assert response.status == 404, await response.text()
-            assert "has no inference startup request" in await response.text()
-        finally:
-            await client.close()
+        with closing(
+            Dispatcher(
+                InMemoryRepositoryBackend.factory(),
+                live=LiveObjects(runtime=runtime),
+                scenario_storage=SQLiteScenarioStorage(),
+                coordination=memory_coordination(),
+                recipes=FixedRecipe(Recipe(name="sft")),
+            )
+        ) as dispatcher:
+            dispatcher.get_or_create_scenario("roleplay")
+            client = TestClient(TestServer(create_app(dispatcher)))
+            await client.start_server()
+            try:
+                assert (await client.get("/reef/scenarios/roleplay/inference/status")).status == 404
+                response = await client.post(path, headers={"x-reef-scenario": "roleplay"}, json={"messages": []})
+                assert response.status == 404, await response.text()
+                assert "has no inference startup request" in await response.text()
+            finally:
+                await client.close()
 
     asyncio.run(run())
 
