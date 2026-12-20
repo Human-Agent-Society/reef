@@ -21,7 +21,7 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.artifact import Artifact, ArtifactBackend, ArtifactError, GitLFSRepositoryBackend, InMemoryRepositoryBackend
 from reef.artifact.components import ComponentChecks, ScenarioComponents
-from reef.artifact.git_lfs import GitLFSContents
+from reef.artifact.git_lfs_contents import GitLFSContents
 from reef.artifact.repository import StoredFiles
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
@@ -880,7 +880,9 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
         def __init__(self, *args, **kwargs) -> None:
             super().__init__(*args, **kwargs)
             stored = self.contents
-            self.contents = DeletedWhileStoringContents(self, stored.workspace, stored.git_client, stored.ref_prefix)
+            self.contents = DeletedWhileStoringContents(
+                self, stored.workspace, stored.git_client, stored.ref_prefix, stored.cache_dir
+            )
 
     class DeletedWhileStoringContents(GitLFSContents):
         def store(self, name: str, directory: Path) -> None:
