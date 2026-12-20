@@ -49,6 +49,7 @@ from reef.control.scenario.live_objects import (
     LiveObjects,
     check_recipe_components,
     check_recipe_objects,
+    close_runtimes,
     scenario_components,
 )
 from reef.control.trainers.job_loop import JobLoopState
@@ -175,6 +176,25 @@ def test_a_refused_service_connection_closes_the_coordination_store_and_the_runt
         assembly.build_dispatcher(replace(settings(tmp_path), data_url="http://data"), environ={})
     assert closed == ["coordination"]
     assert deployment_runtime.shut_down
+
+
+def test_a_failed_admission_close_still_shuts_the_runtime_down() -> None:
+    class FailingAdmission(StubInferenceRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shut_down = False
+
+        def close_admission(self) -> None:
+            raise RuntimeError("admission close failed")
+
+        def shutdown(self) -> None:
+            self.shut_down = True
+            super().shutdown()
+
+    runtime = FailingAdmission()
+    errors = close_runtimes((), runtime)
+    assert [str(error) for error in errors] == ["admission close failed"]
+    assert runtime.shut_down
 
 
 def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(
