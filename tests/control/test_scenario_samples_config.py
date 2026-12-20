@@ -149,3 +149,31 @@ def test_repair_rolls_back_stored_config_on_non_config_error(dispatcher, monkeyp
         dispatcher.set_samples_config("s", {"records": {"window": 2}})
     assert calls == 2
     assert dispatcher.stored_settings("s").samples_config == broken
+
+
+def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher, monkeypatch):
+    # If _resolve publishes the replacement and lifecycle.scenario_loaded raises, both storage and
+    # the registry must roll back so a same-value retry cannot return the unpersisted instance.
+    settings = dispatcher.storage.read_settings("s")
+    broken = {"records": {"max_staleness": 1}}
+    dispatcher.storage.write_settings("s", replace(settings, samples_config=broken))
+    with dispatcher.registry.lock_for("s"):
+        dropped = dispatcher.registry.unload("s")
+    assert dropped is not None
+    dropped.close()
+
+    def fail_on_loaded(instance):
+        raise RuntimeError("lifecycle hook failed")
+
+    monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_loaded", fail_on_loaded)
+    with pytest.raises(RuntimeError, match="lifecycle hook failed"):
+        dispatcher.set_samples_config("s", {"records": {"window": 2}})
+    assert dispatcher.stored_settings("s").samples_config == broken
+    assert dispatcher.registry.get_optional("s") is None
+
+    monkeypatch.undo()
+    assert dispatcher.set_samples_config("s", {"records": {"window": 2}}) == {
+        "samples_config": {"records": {"window": 2}}
+    }
+    assert dispatcher.stored_settings("s").samples_config == {"records": {"window": 2}}
+    assert window(dispatcher) == 2
