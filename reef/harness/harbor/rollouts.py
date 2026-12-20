@@ -441,20 +441,26 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             if self.task_images is not None:
                 # The lookup raises for a task that the images do not list, before any rollout or build starts.
                 self.task_images.for_task(Path(request.task))
+        task_paths = [Path(request.task) for request in requests]
+        build_task_paths = [
+            task_path
+            for task_path, count in Counter(task_paths).items()
+            if count > 1 and self.builds_environment_first(task_path)
+        ]
+        # An external semaphore is the caller's concurrency bound; size the local cap so it never throttles below it.
+        external_limit = max(self.concurrency, len(task_paths) + len(build_task_paths))
         scheduler = (
             slots
             if isinstance(slots, AsyncRolloutScheduler)
             else AsyncRolloutScheduler(
-                max_sandboxes=self.concurrency,
-                max_model_calls=self.concurrency,
+                max_sandboxes=external_limit,
+                max_model_calls=external_limit,
                 sandbox_semaphore=slots,
             )
         )
-        task_paths = [Path(request.task) for request in requests]
         builds = {
             task_path: asyncio.ensure_future(self.build_task_environment(task_path, scheduler))
-            for task_path, count in Counter(task_paths).items()
-            if count > 1 and self.builds_environment_first(task_path)
+            for task_path in build_task_paths
         }
 
         async def run_one(task_path: Path) -> TaskRollout:
