@@ -214,7 +214,8 @@ class TrainingBackendFacts(ABC):
 
     Relation to the component: let ``component`` be the backend's ``TrainingComponent`` of the same settings. It
     holds a value equal to these facts as ``component.facts``, and states the backend's name, its snapshots'
-    format, ``shares_scenarios``, ``concurrent_jobs``, the parameters schema and the job defaults through it alone.
+    format, ``shares_scenarios``, ``concurrent_jobs``, ``start_files``, the parameters schema and the job defaults
+    through it alone. ``root_start`` and ``snapshot_start`` read no file of a start but those of ``start_files``.
     ``check_root_start(root)`` raises exactly when ``component.root_start(root)`` raises, and
     ``check_import_start(artifact_dir)`` exactly when ``component.import_start(artifact_dir)`` raises, each with the
     same message. ``builtin_algorithms``, when it is not None, holds exactly the names that the component resolves
@@ -443,9 +444,9 @@ class TrainingComponent(ABC):
 
     Values: ``facts`` are the ``TrainingBackendFacts`` of the component's settings, set when the component is made.
     The constructor refuses a value that is no ``TrainingBackendFacts`` or that fails ``check_data``. The backend's
-    name, the format of its snapshots, whether it shares scenarios or runs jobs of one scenario at the same time, a
-    job's parameters schema and its default parameters are members of the facts alone: a caller reads
-    ``component.facts``.
+    name, the format of its snapshots, whether it shares scenarios or runs jobs of one scenario at the same time, the
+    files of a start that ``root_start`` and ``snapshot_start`` read (``start_files``), a job's parameters schema
+    and its default parameters are members of the facts alone: a caller reads ``component.facts``.
 
     A component never learns which scenario a job is for: a job carries
     everything it trains (its start, data directory and parameters). ``submit`` records
@@ -481,17 +482,11 @@ class TrainingComponent(ABC):
         """
         return self.import_start(root.local_directory())
 
-    @property
-    def start_files(self) -> tuple[str, ...] | None:
-        """The paths, relative to the trainer's component of a snapshot, of the only files that ``root_start`` and
-        ``snapshot_start`` read, or None for the whole component, the default. A caller makes local at least these
-        files (``Artifact.component_files``)."""
-        return None
-
     def snapshot_start(self, artifact: Artifact) -> str:
         """The start of a job that trains from ``artifact``, the trainer's component of a published snapshot,
-        materialized: with every file, or with at least those of ``start_files``. The default is ``import_start`` of its directory. Raise ``ValueError`` when the component
-        cannot start from it, or when the artifact has no local files."""
+        materialized: with every file, or with at least those of ``facts.start_files``. The default is
+        ``import_start`` of its directory. Raise ``ValueError`` when the component cannot start from it, or when the
+        artifact has no local files."""
         if artifact.local_path is None:
             raise ValueError(f"artifact {artifact.ref.revision!r} has no local files to train from")
         return self.import_start(artifact.local_path)
