@@ -60,12 +60,14 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
 
     def last_commit_for(self, component: str | None) -> CommitRecord | None:
         """The newest durable commit made by ``component``'s trainer, read from the commit history without waiting on a commit."""
-        return self._committer.last_record_for(component)
+        return self._committer.artifact_ops.last_record_for(component)
 
     def artifact_rows(self) -> tuple[dict[str, Any], ...]:
         """Internal artifact catalog, including the storage locators needed to materialize each artifact."""
         with self.snapshot_queries.publication_lock:
-            return self.snapshot_queries.artifacts(self._committer.commit_number, self._committer.component_names())
+            return self.snapshot_queries.artifacts(
+                self._committer.commit_number, self._committer.artifact_ops.component_names()
+            )
 
     def isolated_artifact(self, artifact_id: str) -> bool:
         """Whether an isolated job published this artifact. A multi-component checkpoint also carries unchanged
@@ -123,7 +125,7 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
         """Public artifact catalog, with opaque artifact identities and component-specific parent links."""
         with self.snapshot_queries.publication_lock:
             parents = self.snapshot_queries.artifact_parents(
-                self._committer.commit_number, self._committer.component_names()
+                self._committer.commit_number, self._committer.artifact_ops.component_names()
             )
             return tuple(
                 {
@@ -198,7 +200,7 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
         """Return the complete component-to-artifact-ID mapping for independent serving workers."""
         with self.snapshot_queries.publication_lock:
             return self.repository.selection(
-                self.current_snapshot() if ref is None else ref, self._committer.component_names()
+                self.current_snapshot() if ref is None else ref, self._committer.artifact_ops.component_names()
             )
 
     def resume_training_starts(self) -> None:
@@ -227,7 +229,7 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
         :meth:`ScenarioSnapshots.served_beside`."""
         with self.snapshot_queries.publication_lock:
             return self.snapshot_queries.served_beside(
-                self._committer.commit_number, self._committer.component_names()
+                self._committer.commit_number, self._committer.artifact_ops.component_names()
             )
 
     def train_from(self, artifact_id: str, component: str | None = None) -> ComponentArtifact:
@@ -235,8 +237,8 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
         return self._committer.train_from(artifact_id, component)
 
     def import_target(self, component: str | None) -> str:
-        """The component an import into ``component`` lands in; see :meth:`ScenarioCommitter.import_target`."""
-        return self._committer.import_target(component)[0]
+        """The component an import into ``component`` lands in; see :meth:`CommitterArtifacts.import_target`."""
+        return self._committer.artifact_ops.import_target(component)[0]
 
     def import_artifact(
         self,
@@ -255,20 +257,20 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
         return self.stepping_trainers()[0].trainer.used_record(record_id)
 
     def artifact_status(self) -> dict[str, dict[str, str | None]]:
-        """Each component's active artifact and training start; see :meth:`ScenarioCommitter.artifact_status`."""
+        """Each component's active artifact and training start; see :meth:`CommitterArtifacts.artifact_status`."""
         with self.snapshot_queries.publication_lock:
-            return self._committer.artifact_status()
+            return self._committer.artifact_ops.artifact_status()
 
     def artifact_snapshot(self, artifact_id: str, component: str | None = None) -> tuple[str, SnapshotRef]:
         """The component that ``artifact_id`` names and the ref of the snapshot that minted it, without materializing
-        the snapshot; see :meth:`ScenarioCommitter.artifact_snapshot`."""
+        the snapshot; see :meth:`CommitterArtifacts.artifact_snapshot`."""
         with self.snapshot_queries.publication_lock:
-            return self._committer.artifact_snapshot(artifact_id, component)
+            return self._committer.artifact_ops.artifact_snapshot(artifact_id, component)
 
     def resolve_artifact(self, artifact_id: str, component: str | None = None) -> tuple[ComponentArtifact, Artifact]:
-        """The artifact ``artifact_id`` names and a snapshot that binds it; see :meth:`ScenarioCommitter.resolve_artifact`."""
+        """The artifact ``artifact_id`` names and a snapshot that binds it; see :meth:`CommitterArtifacts.resolve_artifact`."""
         with self.snapshot_queries.publication_lock:
-            return self._committer.resolve_artifact(artifact_id, component)
+            return self._committer.artifact_ops.resolve_artifact(artifact_id, component)
 
     def sync_artifact(
         self, artifact: Artifact, *, component: str, expected_selection: ArtifactSelection, metrics: Mapping[str, Any]
@@ -281,4 +283,4 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
 
     def commit(self, result: TrainingCommit, *, component: str | None = None) -> Any:
         """Commit ``component``'s pending result as one atomic version record."""
-        return self._committer.commit(result, component=component)
+        return self._committer.commit_ops.commit(result, component=component)

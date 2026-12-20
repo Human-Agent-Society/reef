@@ -244,7 +244,7 @@ class Scenario(ScenarioArtifactsMixin):
 
     def trainer_for(self, component: str | None) -> Trainer:
         """The trainer evolving ``component``; ``None`` selects the first trainer, for scenario-wide operations."""
-        return self._committer.trainer_for(component)
+        return self._committer.artifact_ops.trainer_for(component)
 
     @property
     def commit_number(self) -> int:
@@ -311,14 +311,14 @@ class Scenario(ScenarioArtifactsMixin):
         The commit history gives the job ends, the records that the commits named and the served artifacts, since
         control can run in another process. The caller runs one step of the trainer at a time.
         """
-        component_trainer = self._committer.component_trainer(component)
-        name = self._committer.component_on_record(component_trainer.component)
+        component_trainer = self._committer.artifact_ops.component_trainer(component)
+        name = self._committer.artifact_ops.component_on_record(component_trainer.component)
         trainer = component_trainer.trainer
         records = self._store.history() if self._store.durable or trainer.pipeline.has_procedure else ()
         read_commit_number = self.job_ends_read_commit_number.get(
             component_trainer.component, self.loaded_commit_number
         )
-        own = [record for record in records if self._committer.own_record(record, name)]
+        own = [record for record in records if self._committer.artifact_ops.own_record(record, name)]
         new = [record for record in own if record.commit_number > read_commit_number]
         before_replay_samples = trainer.pipeline.stored_sample_count
         try:
@@ -399,7 +399,7 @@ class Scenario(ScenarioArtifactsMixin):
         An automatic job waits until a record selection judged the trainer's samples against what the scenario
         serves now (``TrainingPipeline.mark_staled``), so that it takes no sample that the selection marks stale.
         A request's job does not wait: the request names its samples."""
-        component_trainer = self._committer.component_trainer(component)
+        component_trainer = self._committer.artifact_ops.component_trainer(component)
         trainer = component_trainer.trainer
         judged = trainer.pipeline.judged(self.served_artifacts())
         data = trainer.reserve_job(automatic_jobs=automatic_jobs and judged)
@@ -439,7 +439,7 @@ class Scenario(ScenarioArtifactsMixin):
         if not records:
             return ServedArtifacts((self.serving_artifact_id(),))
         newest = records[-1].commit_number
-        components = self._committer.component_names()
+        components = self._committer.artifact_ops.component_names()
         with self.snapshot_queries.publication_lock:
             history = self.snapshot_queries.served_history(newest, served_component, components)
             beside = self.snapshot_queries.served_beside(newest, components)
@@ -503,7 +503,7 @@ class Scenario(ScenarioArtifactsMixin):
         files = self._binding.components.files_component
         if files is not None:
             return files
-        names = self._committer.component_names()
+        names = self._committer.artifact_ops.component_names()
         return names[0] if len(names) == 1 else None
 
     def serving_artifact_id(self) -> str:
