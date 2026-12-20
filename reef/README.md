@@ -101,6 +101,8 @@ Shared building blocks that the layers above use.
     kinds and contracts. Data and the service reference share the index in `catalog.py`.
   - `reports/`: shared report subclasses and loading of configured reports.
   - `tasks/`: data types of Harbor tasks.
+  - `recipe_rounds/`: a recipe directory in the format `reef.recipe/1`: its manifest, the Harbor task of one round,
+    and the result of the round's tests.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
 - **`protocol/`**: learning contracts for recipes and algorithms. These modules import only each other
   and the standard library. `records.py` describes recorded requests. `reports.py` defines
