@@ -10,7 +10,8 @@ from reef.control.recipe.history import action_json
 from reef.control.recipe.interface import CallFinished, CommandGiven, JobEnded, RequestTraining, StartEvaluation
 from reef.control.recipe.program import advance
 from reef.control.recipe.research import AutoResearcher, TrainAndScore
-from reef.control.recipe.runs import RunSettings, StepRunner
+from reef.control.recipe.run_state import RunSettings
+from reef.control.recipe.runs import StepRunner
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 from reef.core.values import JsonValue

@@ -81,7 +81,8 @@ from reef.control.recipe.interface import (
     WithdrawSamples,
     WriteTaskDocuments,
 )
-from reef.control.recipe.runs import RUNS_KEY, STATE_KEY, StepRunner, with_runs
+from reef.control.recipe.run_state import RUNS_KEY, STATE_KEY
+from reef.control.recipe.runs import StepRunner, with_runs
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.procedure import CALLS, ProcedureTransitions

@@ -24,7 +24,7 @@ from reef.control.recipe.composite import component_recipes
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.host import InProcessHost, ProcessHost, RecipeHost
-from reef.control.recipe.runs import RunSettings
+from reef.control.recipe.run_state import RunSettings
 from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.core.errors import ConfigError, ReefError
 from reef.core.model_metadata import ModelMetadata

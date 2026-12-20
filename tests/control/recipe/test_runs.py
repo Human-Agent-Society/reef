@@ -19,7 +19,8 @@ from reef.control.recipe.interface import (
     decision_from_json,
     event_from_json,
 )
-from reef.control.recipe.runs import MAX_STATE_BYTES, RunSettings, StepRunner, read_run_summary, request_root_key
+from reef.control.recipe.run_state import MAX_STATE_BYTES, RunSettings, read_run_summary, request_root_key
+from reef.control.recipe.runs import StepRunner
 from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
 

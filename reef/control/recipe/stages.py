@@ -147,7 +147,7 @@ class PipelineSettings:
             if self.runs is not None:
                 raise PluginConfigError("choose recipes or pipeline.procedure")
         if self.runs is not None:
-            from reef.control.recipe.runs import RunSettings
+            from reef.control.recipe.run_state import RunSettings
 
             RunSettings.from_config(self.runs)
         named = isinstance(self.samples, NamedStage) or isinstance(self.jobs, NamedStage)
