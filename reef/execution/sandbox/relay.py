@@ -56,7 +56,7 @@ def parse_content_length(headers: Mapping[str, str] | Message) -> int:
     if len(values) != 1:
         raise ValueError("multiple Content-Length headers are not allowed")
     raw = values[0]
-    stripped = raw.strip()
+    stripped = raw.strip(" \t")
     if not CONTENT_LENGTH_DIGITS.fullmatch(stripped):
         raise ValueError(f"invalid Content-Length: {raw!r}")
     return int(stripped)

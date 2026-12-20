@@ -133,6 +133,7 @@ def test_x_reef_parent_names_the_call_that_an_inference_follows() -> None:
         ({"Content-Length": "0"}, 0),
         ({"Content-Length": "42"}, 42),
         ({"Content-Length": " 12 "}, 12),
+        ({"Content-Length": "\t12\t"}, 12),
         ({"content-length": "7"}, 7),
     ],
 )
@@ -144,7 +145,7 @@ def test_parse_content_length_accepts_absent_or_non_negative_integers(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("parser", [parse_content_length, relay_parse_content_length], ids=["wire", "relay"])
-@pytest.mark.parametrize("value", ["", "-1", "+5", "abc", "1_000", "²", "5, 5"])
+@pytest.mark.parametrize("value", ["", "-1", "+5", "abc", "1_000", "²", "5, 5", "\xa05", "\x0b5"])
 def test_parse_content_length_rejects_invalid_values(parser, value: str) -> None:
     with pytest.raises(ValueError, match="invalid Content-Length"):
         parser({"Content-Length": value})

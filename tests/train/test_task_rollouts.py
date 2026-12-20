@@ -83,6 +83,12 @@ def test_a_rollout_needs_a_count_of_aborted_calls_of_at_least_zero() -> None:
 )
 def test_chat_endpoint_rejects_invalid_content_length_with_400(header_lines: bytes) -> None:
     class EchoChat(RolloutChat):
+        """Stateless RolloutChat test double for header rejection tests.
+
+        Has no fields or mutable state. ``answer`` ignores ``path`` and ``payload`` and always returns
+        ``(200, {"ok": True})``.
+        """
+
         def answer(self, path: str, payload):
             return 200, {"ok": True}
 
