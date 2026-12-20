@@ -1,0 +1,327 @@
+"""Evaluation activations are ordered by artifact commit number rather than completion order."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.recipe.interface import Activate
+from reef.core.artifact_selection import ArtifactSelection
+from reef.core.errors import CommitPendingError
+from reef.core.evaluation import (
+    ArtifactEvaluationRequest,
+    PolicyEvaluation,
+    PolicyHarness,
+    PolicyModel,
+    RolloutScore,
+    RolloutScores,
+)
+from reef.core.snapshot import SnapshotRef
+from reef.storage.scenario.commits import CommitRecord
+
+
+@dataclass
+class FakePending:
+    evaluation_id: str
+    finished_at: float | None
+    request: ArtifactEvaluationRequest
+
+
+class FakeEvaluations:
+    def __init__(self) -> None:
+        self.pending: dict[str, FakePending] = {}
+        self.finished_flags: list[tuple[str, bool]] = []
+        self.cleared: list[tuple[str, float | None]] = []
+
+    def read(self, evaluation_id: str) -> None:
+        return None
+
+    def begin(self, evaluation_id: str) -> None:
+        pass
+
+    def finish(
+        self,
+        evaluation_id: str,
+        *,
+        result: PolicyEvaluation,
+        finished_at: float,
+        activation_pending: bool,
+    ) -> SimpleNamespace:
+        self.finished_flags.append((evaluation_id, activation_pending))
+        return SimpleNamespace(evaluation_id=evaluation_id, finished_at=finished_at, state="finished", result=result)
+
+    def pending_activations(self) -> list[FakePending]:
+        return list(self.pending.values())
+
+    def clear_activation_pending(self, evaluation_id: str, finished_at: float | None) -> None:
+        self.cleared.append((evaluation_id, finished_at))
+        existing = self.pending.get(evaluation_id)
+        if existing is not None and (finished_at is None or existing.finished_at == finished_at):
+            self.pending.pop(evaluation_id, None)
+
+    def keep_ended_progress(self, evaluation_id: str, finished_at: float, progress: object) -> None:
+        pass
+
+
+class FakeScenario:
+    def __init__(
+        self,
+        name: str,
+        commit_by_artifact: dict[tuple[str, str | None], int],
+        active_by_component: dict[str | None, int],
+        evaluations: FakeEvaluations,
+    ) -> None:
+        self.name = name
+        self.commit_by_artifact = commit_by_artifact
+        self.active_by_component = active_by_component
+        self.store = SimpleNamespace(evaluations=evaluations)
+        self.activation = SimpleNamespace(handle=lambda event: Activate(event.artifact_id))
+
+    def isolated_artifact(self, artifact_id: str) -> bool:
+        return False
+
+    def artifact_commit_number(self, artifact_id: str, component: str | None = None) -> int | None:
+        return self.commit_by_artifact.get((artifact_id, component))
+
+    def active_commit_number(self, component: str | None = None) -> int | None:
+        return self.active_by_component.get(component)
+
+
+class FakeDispatcher:
+    def __init__(self, scenario: FakeScenario) -> None:
+        self.scenario = scenario
+        self.queue = SimpleNamespace(items=lambda *_a, **_kw: (), read_items=lambda *_a, **_kw: {})
+        self.activated: list[tuple[str, str, str | None]] = []
+        self.pending_on: set[str] = set()
+        self.serving = SimpleNamespace(activate=self._activate)
+
+    def _activate(self, scenario: str, artifact_id: str, component: str | None) -> None:
+        self.activated.append((scenario, artifact_id, component))
+        if artifact_id in self.pending_on:
+            self.pending_on.remove(artifact_id)
+            raise CommitPendingError("a training result waits for its commit")
+
+    def list_scenarios(self) -> list[dict[str, str]]:
+        return [{"scenario": self.scenario.name}]
+
+    @contextlib.contextmanager
+    def locked_scenario(self, name: str) -> Iterator[FakeScenario]:
+        assert name == self.scenario.name
+        yield self.scenario
+
+
+def _passing_result() -> PolicyEvaluation:
+    return PolicyEvaluation(
+        harness=PolicyHarness("terminus-2"),
+        model=PolicyModel("served"),
+        scores=RolloutScores.by_task(["task-1"], [RolloutScore(1.0)]),
+    )
+
+
+def _request(artifact_id: str, component: str = "weights") -> ArtifactEvaluationRequest:
+    if component == "harness":
+        return ArtifactEvaluationRequest(artifact_id, component, model="served")
+    return ArtifactEvaluationRequest(artifact_id, component, harness={"name": "terminus-2"})
+
+
+@pytest.mark.unit
+def test_older_commit_finishing_later_does_not_replace_newer_commit() -> None:
+    evaluations = FakeEvaluations()
+    scenario = FakeScenario(
+        "s",
+        {("a1", "weights"): 1, ("a2", "weights"): 2},
+        {},
+        evaluations,
+    )
+    dispatcher = FakeDispatcher(scenario)
+    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+
+    # Commit 2 finishes and activates first.
+    req2 = _request("a2")
+    assert results.end(scenario, "ev2", req2, result=_passing_result(), error=None) is True  # type: ignore[arg-type]
+    results.remember_activation_commit("s", req2, 2)
+    results.activate("s", req2)
+    scenario.active_by_component["weights"] = 2
+
+    # Commit 1 finishes later: both end() and activate() reject it.
+    req1 = _request("a1")
+    assert results.end(scenario, "ev1", req1, result=_passing_result(), error=None) is False  # type: ignore[arg-type]
+    results.remember_activation_commit("s", req1, 1)
+    results.activate("s", req1)
+
+    assert dispatcher.activated == [("s", "a2", "weights")]
+    assert ("ev1", False) in evaluations.finished_flags
+
+
+@pytest.mark.unit
+def test_older_commit_activation_does_not_supersede_newer_waiting_commit() -> None:
+    evaluations = FakeEvaluations()
+    scenario = FakeScenario(
+        "s",
+        {("a1", "weights"): 1, ("a2", "weights"): 2},
+        {},
+        evaluations,
+    )
+    dispatcher = FakeDispatcher(scenario)
+    dispatcher.pending_on.add("a2")
+    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+
+    req1 = _request("a1")
+    req2 = _request("a2")
+    # Commit 2 finishes earlier (finished_at=100) and waits on CommitPendingError.
+    evaluations.pending["ev2"] = FakePending("ev2", 100.0, req2)
+    results.remember_pending_activation("s", req2, "ev2", 100.0)
+    results.remember_activation_commit("s", req2, 2)
+    results.activate("s", req2)
+    assert ("s", "weights", "a2") in results.due_activations
+
+    # Commit 1 finishes later (finished_at=200) and activates immediately.
+    evaluations.pending["ev1"] = FakePending("ev1", 200.0, req1)
+    results.remember_pending_activation("s", req1, "ev1", 200.0)
+    results.remember_activation_commit("s", req1, 1)
+    results.activate("s", req1)
+
+    # Commit 2 must remain queued and its durable marker must stay pending.
+    assert ("s", "weights", "a2") in results.due_activations
+    assert "ev2" in evaluations.pending
+    assert "ev1" not in evaluations.pending
+
+    # Retrying commit 2 activates it cleanly.
+    retry = results.due_activations.pop(("s", "weights", "a2"))
+    results.remember_activation_commit("s", retry[0], retry[4])
+    results.activate("s", retry[0], tries=retry[1], order=retry[3])
+    assert dispatcher.activated == [("s", "a2", "weights"), ("s", "a1", "weights"), ("s", "a2", "weights")]
+    assert "ev2" not in evaluations.pending
+
+
+@pytest.mark.unit
+def test_newer_commit_activation_supersedes_older_waiting_commit() -> None:
+    evaluations = FakeEvaluations()
+    scenario = FakeScenario(
+        "s",
+        {("a1", "weights"): 1, ("a2", "weights"): 2},
+        {},
+        evaluations,
+    )
+    dispatcher = FakeDispatcher(scenario)
+    dispatcher.pending_on.add("a1")
+    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+
+    req1 = _request("a1")
+    req2 = _request("a2")
+    evaluations.pending["ev1"] = FakePending("ev1", 200.0, req1)
+    results.remember_pending_activation("s", req1, "ev1", 200.0)
+    results.remember_activation_commit("s", req1, 1)
+    results.activate("s", req1)
+    assert ("s", "weights", "a1") in results.due_activations
+
+    # Even with an earlier finished_at, commit 2 supersedes commit 1.
+    evaluations.pending["ev2"] = FakePending("ev2", 100.0, req2)
+    results.remember_pending_activation("s", req2, "ev2", 100.0)
+    results.remember_activation_commit("s", req2, 2)
+    results.activate("s", req2)
+
+    assert results.due_activations == {}
+    assert evaluations.pending == {}
+
+
+@pytest.mark.unit
+def test_commit_order_is_independent_per_component() -> None:
+    evaluations = FakeEvaluations()
+    scenario = FakeScenario(
+        "s",
+        {("w2", "weights"): 2, ("h3", "harness"): 3},
+        {"weights": 2, "harness": 1},
+        evaluations,
+    )
+    dispatcher = FakeDispatcher(scenario)
+    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+
+    req_w = _request("w2", "weights")
+    results.remember_activation_commit("s", req_w, 2)
+    results.activate("s", req_w)
+    req_h = _request("h3", "harness")
+    assert results.end(scenario, "ev-h", req_h, result=_passing_result(), error=None) is True  # type: ignore[arg-type]
+    results.remember_activation_commit("s", req_h, 3)
+    results.activate("s", req_h)
+
+    assert dispatcher.activated == [("s", "w2", "weights"), ("s", "h3", "harness")]
+
+
+@pytest.mark.unit
+def test_reconcile_pending_activations_activates_newest_commit_first() -> None:
+    evaluations = FakeEvaluations()
+    scenario = FakeScenario(
+        "s",
+        {("a1", "weights"): 1, ("a2", "weights"): 2},
+        {},
+        evaluations,
+    )
+    dispatcher = FakeDispatcher(scenario)
+    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+
+    # Commit 1 has a newer finished_at than commit 2.
+    evaluations.pending["ev1"] = FakePending("ev1", 500.0, _request("a1"))
+    evaluations.pending["ev2"] = FakePending("ev2", 100.0, _request("a2"))
+
+    results.reconcile_pending_activations()
+
+    assert dispatcher.activated == [("s", "a2", "weights")]
+    assert evaluations.pending == {}
+
+
+@pytest.mark.unit
+def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
+    from reef.control.scenario.scenario import Scenario
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    try:
+        session = storage.open("s")
+        step = {"algorithm_state": {}, "high_water_sequence": 0, "high_water_offset": 0, "scenario": "s"}
+        c1 = CommitRecord(
+            commit_number=1,
+            snapshot=SnapshotRef("w1", "h1"),
+            checkpoint=True,
+            selection=ArtifactSelection({"weights": "w1", "harness": "h1"}),
+            **step,
+        )
+        c2 = CommitRecord(
+            commit_number=2,
+            snapshot=SnapshotRef("w2", "h1"),
+            checkpoint=True,
+            selection=ArtifactSelection({"weights": "w2", "harness": "h1"}),
+            **step,
+        )
+        act = CommitRecord(
+            commit_number=3,
+            snapshot=SnapshotRef("w2", "h1"),
+            checkpoint=False,
+            operation="activate",
+            component="weights",
+            components={"weights": "w2", "harness": "h1"},
+            high_water_sequence=0,
+            high_water_offset=0,
+            scenario="s",
+            algorithm_state=None,
+        )
+        session.append_commit(expected_commit_number=0, commit=c1)
+        session.append_commit(expected_commit_number=1, commit=c2)
+        session.append_commit(expected_commit_number=2, commit=act)
+
+        fake = SimpleNamespace(store=session)
+        fake.artifact_commit_number = lambda art, comp=None: Scenario.artifact_commit_number(fake, art, comp)  # type: ignore[arg-type]
+        assert Scenario.artifact_commit_number(fake, "w1", "weights") == 1  # type: ignore[arg-type]
+        assert Scenario.artifact_commit_number(fake, "w2", "weights") == 2  # type: ignore[arg-type]
+        assert Scenario.artifact_commit_number(fake, "h1", "harness") == 1  # type: ignore[arg-type]
+        assert Scenario.active_commit_number(fake, "weights") == 2  # type: ignore[arg-type]
+        assert Scenario.active_commit_number(fake, "harness") == 1  # type: ignore[arg-type]
+        session.close()
+    finally:
+        storage.close()

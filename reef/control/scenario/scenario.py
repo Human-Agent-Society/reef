@@ -32,7 +32,7 @@ from reef.observability.commits import CommitExperimentObserver
 from reef.observability.operations import OperationMetrics
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
-from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord
+from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord, active_record
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.store import ScenarioStore, recipe_sha256
 from reef.train.component import TrainingComponent
@@ -537,6 +537,32 @@ class Scenario:
             elif ids.get(record.component) == artifact_id:
                 return True
         return False
+
+    def artifact_commit_number(self, artifact_id: str, component: str | None = None) -> int | None:
+        """Return the earliest commit number that bound ``artifact_id`` for ``component``, or ``None``."""
+        for record in self.store.history():
+            ids = record.artifact_ids
+            if not ids:
+                continue
+            if component is not None and component in ids:
+                if ids[component] == artifact_id:
+                    return record.commit_number
+            elif artifact_id in ids.values():
+                return record.commit_number
+        return None
+
+    def active_commit_number(self, component: str | None = None) -> int | None:
+        """Return the creation commit number of the active artifact for ``component``, or ``None``."""
+        active = active_record(self.store.history())
+        if active is None or not (ids := active.artifact_ids):
+            return None
+        if component is not None and component in ids:
+            active_artifact_id = ids[component]
+        elif len(ids) == 1:
+            active_artifact_id = next(iter(ids.values()))
+        else:
+            return None
+        return self.artifact_commit_number(active_artifact_id, component)
 
     def artifacts(self) -> tuple[dict[str, Any], ...]:
         """Public artifact catalog, with opaque artifact identities and component-specific parent links."""
