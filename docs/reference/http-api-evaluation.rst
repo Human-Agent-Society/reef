@@ -40,8 +40,11 @@ Starts an evaluation.
        runtime's dialect. For an item, ``env`` holds shell variables without ``${`` (``REEF_CONTEXT_WINDOW``,
        ``REEF_MAX_OUTPUT_TOKENS`` and
        ``REEF_AGENT_TIMEOUT_SECONDS`` set limits), and ``config`` merges into ``config/<target>.json`` but for
-       model-binding keys. An item harness cannot run tasks with MCP servers or skills, automatic evaluation or
-       activation.
+       model-binding keys. The adapter must support the task's skills and each MCP transport the task uses.
+       For example, pi supports task skills and MCP tools over stdio, SSE and Streamable HTTP. It exposes
+       a tool as ``mcp__<server>__<tool>`` and shortens names that exceed the model's tool name limit.
+       Reef rejects task MCP servers that require custom HTTP headers.
+       An item harness cannot run automatic evaluation or activation.
        ``model`` in place of ``harness`` is reserved for harness artifacts.
 
    ``task_names`` : list : all

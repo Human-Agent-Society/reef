@@ -341,7 +341,9 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
     # npm install.
     glibc = RecordingEnvironment(missing=("curl",), platform="x86_64\nglibc 2.27\n")
     install, run = installed("glibc", glibc)
-    assert builds == ["x64-glibc-217"] and agent_bundles == [(pi.install.package, pi.install.version, "x64", "glibc")]
+    assert builds == ["x64-glibc-217"] and agent_bundles == [
+        (pi.install.package, pi.install.version, "x64", "glibc", pi.install.packages, {}),
+    ]
     assert glibc.uploads == {
         "/tmp/reef-node.tar.gz": "the x64-glibc-217 build",
         "/tmp/reef-agent.tar.gz": "the x64 glibc bundle",
@@ -362,12 +364,14 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
         pi.install.version,
         "arm64",
         "musl",
+        pi.install.packages,
+        {},
     )
     assert musl.uploads == {"/tmp/reef-agent.tar.gz": "the arm64 musl bundle"}
     assert "reef-node.tar.gz -C" not in install and "npm rebuild --global --prefix=/opt/reef/npm" in install
 
 
-def test_opencodes_bundle_adds_its_packages_and_commands_and_pis_adds_none(
+def test_the_agent_bundle_adds_opencodes_commands_and_pis_mcp_sdk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[object, ...]]
 ) -> None:
     monkeypatch.setattr("reef.harness.harbor.agent.node_archive", lambda name, cache: tmp_path / "node.tar.gz")
@@ -379,7 +383,7 @@ def test_opencodes_bundle_adds_its_packages_and_commands_and_pis_adds_none(
     opencode, pi = get_adapter("opencode").install, get_adapter("pi").install
     assert agent_bundles == [
         (opencode.package, opencode.version, "x64", "glibc", opencode.packages, opencode.commands),
-        (pi.package, pi.version, "x64", "glibc"),
+        (pi.package, pi.version, "x64", "glibc", ("@modelcontextprotocol/sdk@1.32.3",), {}),
     ]
 
 
@@ -1017,8 +1021,8 @@ def test_the_tools_that_a_task_gives_its_agent_are_found_in_its_config(tmp_path:
     config = (task / "task.toml").read_text()
     server = '[[environment.mcp_servers]]\nname = "search"\ntransport = "sse"\nurl = "http://search:8000/sse"\n'
     (task / "task.toml").write_text(f'{config}\n[environment]\nskills_dir = "/skills"\n\n{server}')
-    # pi names the directory where it reads a task's skills; the python adapter names none.
-    assert task_agent_tools(pi, task) == ("mcp_servers",)
+    # pi reads the skills and the SSE server. The python adapter reads neither.
+    assert task_agent_tools(pi, task) == ()
     assert task_agent_tools(python, task) == ("mcp_servers", "skills_dir")
     # opencode reads a task's MCP servers, but no adapter gives its agent a server's HTTP headers; Codex reads no
     # SSE server.
@@ -1026,6 +1030,7 @@ def test_the_tools_that_a_task_gives_its_agent_are_found_in_its_config(tmp_path:
     assert task_agent_tools(get_adapter("codex"), task) == ("mcp_servers",)
     (task / "task.toml").write_text(f'{config}\n{server}headers = {{ Authorization = "Bearer ${{TOKEN}}" }}\n')
     assert task_agent_tools(get_adapter("opencode"), task) == ("mcp_servers headers",)
+    assert task_agent_tools(pi, task) == ("mcp_servers headers",)
 
 
 MCP_SERVERS = [
@@ -1073,8 +1078,9 @@ def test_each_adapter_writes_the_mcp_servers_of_a_task_as_its_agent_reads_them()
     assert overlay("hermes") == ("primary", {"mcp_servers": expected})
 
     assert task_mcp_overlays(get_adapter("pi"), []) == ()
-    with pytest.raises(ValueError, match="'pi' does not give its agent the MCP servers"):
-        task_mcp_overlays(get_adapter("pi"), MCP_SERVERS)
+    assert overlay("pi") == overlay("claude")
+    with pytest.raises(ValueError, match="'python' does not give its agent the MCP servers"):
+        task_mcp_overlays(get_adapter("python"), MCP_SERVERS)
     sse = [MCPServerConfig(name="events", transport="sse", url="http://events:8000/sse")]
     with pytest.raises(ValueError, match="'codex' cannot use the sse MCP server 'events'"):
         task_mcp_overlays(get_adapter("codex"), sse)
@@ -1097,10 +1103,19 @@ def test_a_tree_agent_renders_the_mcp_servers_of_its_task_and_a_tree_cannot_writ
     # A run without MCP servers leaves Claude Code's state file to Claude Code.
     assert not (rendered("claude", "anthropic") / "claude" / ".claude.json").exists()
 
+    pi = rendered("pi", "openai", mcp_servers=MCP_SERVERS) / "pi-agent"
+    extension = "extensions/reef-mcp/index.ts"
+    assert (pi / extension).is_file()
+    assert json.loads((pi / "mcp.json").read_text())["mcpServers"]["files"]["args"] == ["--root", "/app"]
+    plain = rendered("pi", "openai") / "pi-agent"
+    assert not (plain / "mcp.json").exists() and not (plain / extension).exists()
+
     # The checks of a config target hold on the tree: only Reef writes these keys, for a task.
     servers = json.dumps({"mcpServers": {"own": {"type": "http", "url": "http://own"}}})
     with pytest.raises(RenderError, match="Reef writes the MCP servers of a task"):
         render_tree(HarnessTree({"config/mcp.json": servers}), get_adapter("claude"))
+    with pytest.raises(RenderError, match="Reef writes the MCP servers of a task"):
+        render_tree(HarnessTree({"config/mcp.json": servers}), get_adapter("pi"))
     with pytest.raises(RenderError, match="a Codex plugin carries no config keys"):
         render_tree(HarnessTree({"config/primary.json": '{"mcp_servers": {}}'}), get_adapter("codex"))
 
