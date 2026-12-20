@@ -353,3 +353,84 @@ def test_process_step_cancels_job_only_when_removed_scenario_was_deleted(dispatc
     assert dispatcher.local_workers.process_step("s") is False
     current.close()
     assert cancelled == (["job-1"] if deleted else [])
+
+
+def test_close_replaced_instances_closes_remaining_when_earlier_close_fails(dispatcher):
+    closed = []
+
+    class FakeScenario:
+        def __init__(self, label, fail=False):
+            self.name = "s"
+            self.label = label
+            self.fail = fail
+
+        def close(self):
+            closed.append(self.label)
+            if self.fail:
+                raise OSError(f"{self.label} close failed")
+
+    cycle_lock = dispatcher.local_workers.cycle_lock("s")
+    cycle_lock.acquire()
+    try:
+        dispatcher.local_workers.close_replaced(FakeScenario("first", fail=True))
+        dispatcher.local_workers.close_replaced(FakeScenario("second"))
+        assert closed == []
+    finally:
+        cycle_lock.release()
+    with pytest.raises(OSError, match="first close failed"):
+        dispatcher.local_workers.close_replaced_instances("s")
+    assert closed == ["first", "second"]
+    assert not dispatcher.local_workers.instance_change_pending("s")
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_process_step_retries_pending_delete_cancel_after_transient_lookup_error(dispatcher, monkeypatch, deleted):
+    current = dispatcher.registry.require("s")
+    cancelled = []
+    checks = 0
+
+    class FakeJobComponent:
+        def cancel(self, job_id):
+            cancelled.append(job_id)
+
+    class FakeJobLoop:
+        component = FakeJobComponent()
+
+    class FakeResult:
+        training_job_id = "job-1"
+
+    class FakeTrainer:
+        trains = True
+
+        def job_loop_required(self):
+            return FakeJobLoop()
+
+    def next_commit(component, *, automatic_jobs):
+        if deleted:
+            dispatcher.registry.archive_registration("s")
+        with dispatcher.registry.lock_for("s"):
+            dispatcher.registry.unload("s")
+        return FakeResult()
+
+    real_was_deleted = dispatcher.registry.was_deleted
+
+    def flaky_was_deleted(scenario):
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            raise OSError("transient lookup failure")
+        return real_was_deleted(scenario)
+
+    monkeypatch.setattr(current, "trainer_for", lambda component: FakeTrainer())
+    monkeypatch.setattr(current, "next_commit", next_commit)
+    monkeypatch.setattr(dispatcher.registry, "was_deleted", flaky_was_deleted)
+
+    assert dispatcher.local_workers.process_step("s") is False
+    current.close()
+    assert cancelled == []
+    assert ("s", None, "job-1") in dispatcher.local_workers.pending_delete_cancels
+
+    assert dispatcher.local_workers.process_step("s") is False
+    assert checks == 2
+    assert not dispatcher.local_workers.pending_delete_cancels
+    assert cancelled == (["job-1"] if deleted else [])
