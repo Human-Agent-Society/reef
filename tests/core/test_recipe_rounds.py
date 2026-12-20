@@ -254,3 +254,17 @@ def test_the_round_check_serves_nothing_when_the_tests_did_not_decide(tmp_path, 
 
     assert result.activate is None
     assert reason in result.reason
+
+
+@pytest.mark.unit
+def test_a_round_task_for_a_local_environment_leaves_the_network_public(tmp_path):
+    directory = recipe_directory(tmp_path)
+    local = RoundNetwork("http://127.0.0.1:8900", restricted=False)
+
+    task = Task(
+        write_round_task(directory, read_recipe_manifest(directory), context(), local, tmp_path / "round").directory
+    )
+
+    assert task.config.agent.network_mode == NetworkMode.PUBLIC
+    assert task.config.verifier.network_mode == NetworkMode.PUBLIC
+    assert task.config.solution.env["REEF_RECIPE_API_URL"] == "http://127.0.0.1:8900"
