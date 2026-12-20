@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from reef.config.loading import recipe_source_root
-from reef.deploy import orchestrator
+from reef.deploy import orchestrator, stack
 from reef.deploy.execution import process_executor_config
 from reef.deploy.orchestrator import _run_orchestrator
 from reef.deploy.process import ProcessWorker
@@ -119,7 +119,7 @@ def test_a_process_imports_the_recipe_package_beside_the_config(tmp_path: Path, 
     probe_service = {"name": "probe", "executor": backend, "command": [sys.executable, "-c", probe, str(marker)]}
     monkeypatch.setattr(orchestrator, "validate_processes", lambda config, path: [probe_service])
     # The watchdog notices the probe's exit on its next check; a short interval ends the run at once.
-    monkeypatch.setattr(orchestrator, "_WATCHDOG_INTERVAL", 0.05)
+    monkeypatch.setattr(stack, "_WATCHDOG_INTERVAL", 0.05)
     monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.chdir(config_path.parent)
     monkeypatch.setattr(sys, "path", list(sys.path))

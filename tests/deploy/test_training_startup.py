@@ -20,6 +20,7 @@ from reef.config.settings import ServiceSettings
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy import inference as inference_deploy
 from reef.deploy import orchestrator
+from reef.deploy import stack as stack_module
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import (
     INFERENCE_COMPONENT_PROCESS,
@@ -27,8 +28,9 @@ from reef.deploy.inference import (
     free_loopback_port,
     local_inference_component,
 )
-from reef.deploy.orchestrator import _Stack, resolve_deployment_config
+from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.serving import serving_runtime_config
+from reef.deploy.stack import _Stack
 from reef.execution.listener import bind_listener
 from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
 
@@ -307,7 +309,7 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
         assert not external_cluster
         return SimpleNamespace(address="127.0.0.1:6379", close=lambda: released.append(True))
 
-    monkeypatch.setattr(orchestrator, "acquire_ray_runtime", acquire)
+    monkeypatch.setattr(stack_module, "acquire_ray_runtime", acquire)
     raw = training_config()
     listener = bind_listener("127.0.0.1", 0)
     raw["reef"] = {"port": listener.getsockname()[1], "ready-timeout": 15}
