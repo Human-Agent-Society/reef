@@ -123,6 +123,11 @@ class FakeScenario:
         self.active_by_component = active_by_component
         self.store = SimpleNamespace(evaluations=evaluations)
         self.activation = SimpleNamespace(handle=lambda event: Activate(event.artifact_id))
+        self.artifact_catalog = SimpleNamespace(
+            isolated_artifact=self.isolated_artifact,
+            artifact_commit_number=self.artifact_commit_number,
+            active_commit_number=self.active_commit_number,
+        )
 
     def isolated_artifact(self, artifact_id: str) -> bool:
         return False
@@ -332,7 +337,6 @@ def test_reconcile_pending_activations_activates_newest_commit_first() -> None:
 
 @pytest.mark.unit
 def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
-    from reef.control.scenario.scenario import Scenario
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -369,21 +373,25 @@ def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
         session.append_commit(expected_commit_number=1, commit=c2)
         session.append_commit(expected_commit_number=2, commit=act)
 
-        fake = SimpleNamespace(
-            store=session,
+        from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
+
+        catalog = ScenarioArtifactCatalog(
+            store=session,  # type: ignore[arg-type]
+            components=SimpleNamespace(),  # type: ignore[arg-type]
+            repository=SimpleNamespace(),  # type: ignore[arg-type]
+            artifact_chain=SimpleNamespace(),  # type: ignore[arg-type]
+            committer=SimpleNamespace(commit_number=4),  # type: ignore[arg-type]
             snapshot_queries=SimpleNamespace(
                 creation_components=lambda commit_number: {"weights": "w0", "harness": "h0"},
                 creation_artifact=SimpleNamespace(revision="w0"),
-            ),
-            _committer=SimpleNamespace(commit_number=4),
+            ),  # type: ignore[arg-type]
         )
-        fake.artifact_commit_number = lambda art, comp=None: Scenario.artifact_commit_number(fake, art, comp)  # type: ignore[arg-type]
-        assert Scenario.artifact_commit_number(fake, "w0", "weights") == 0  # type: ignore[arg-type]
-        assert Scenario.artifact_commit_number(fake, "w1", "weights") == 1  # type: ignore[arg-type]
-        assert Scenario.artifact_commit_number(fake, "w2", "weights") == 2  # type: ignore[arg-type]
-        assert Scenario.artifact_commit_number(fake, "h1", "harness") == 1  # type: ignore[arg-type]
-        assert Scenario.active_commit_number(fake, "weights") == 2  # type: ignore[arg-type]
-        assert Scenario.active_commit_number(fake, "harness") == 1  # type: ignore[arg-type]
+        assert catalog.artifact_commit_number("w0", "weights") == 0
+        assert catalog.artifact_commit_number("w1", "weights") == 1
+        assert catalog.artifact_commit_number("w2", "weights") == 2
+        assert catalog.artifact_commit_number("h1", "harness") == 1
+        assert catalog.active_commit_number("weights") == 2
+        assert catalog.active_commit_number("harness") == 1
 
         restore_root = CommitRecord(
             commit_number=4,
@@ -399,8 +407,8 @@ def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
         )
         session.append_commit(expected_commit_number=3, commit=restore_root)
         # After restore(0), active_commit_number must return 0 (not the restore commit 4).
-        assert Scenario.artifact_commit_number(fake, "w0", "weights") == 0  # type: ignore[arg-type]
-        assert Scenario.active_commit_number(fake, "weights") == 0  # type: ignore[arg-type]
+        assert catalog.artifact_commit_number("w0", "weights") == 0
+        assert catalog.active_commit_number("weights") == 0
         session.close()
     finally:
         storage.close()

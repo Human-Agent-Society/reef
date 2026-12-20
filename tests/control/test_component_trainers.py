@@ -140,7 +140,7 @@ def held_recipe(component: str) -> CompositeRecipe:
 
 def listed_revisions(scenario: Scenario) -> list[str]:
     """The storage revision of each harness catalog row, oldest first."""
-    return [row["artifact_snapshot"].revision for row in reversed(scenario.harness_snapshot_rows())]
+    return [row["artifact_snapshot"].revision for row in reversed(scenario.artifact_catalog.harness_snapshot_rows())]
 
 
 agent_report = partial(report, scenario="agent", score=0.5)
