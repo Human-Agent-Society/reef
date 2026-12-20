@@ -32,6 +32,14 @@ class RoutingDeploymentError(InternalError):
     """A managed routing operation cannot complete safely. An unhandled error stops the stack."""
 
 
+class RoutingReadinessTimeoutError(RoutingDeploymentError):
+    """The router or the REEF child did not become ready before the readiness deadline.
+
+    Unlike other deployment errors, bounded recovery may follow it with another restart, as it does a failed
+    container command whose outcome is known. It does not show that the configuration is valid.
+    """
+
+
 class _PolicyControllerBase:
     """Host attributes and lifecycle hooks required by ``DeploymentPolicyMixin``."""
 

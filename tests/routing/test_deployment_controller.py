@@ -34,12 +34,8 @@ from tests.routing.routing_fakes import (
 from reef.config.settings import ServiceSettings
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.managed.containers import ContainerCommandError, ContainerEvent, ContainerInventory, ContainerState
-from reef.routing.managed.deployment_controller import (
-    IMAGE_BUILD_LOG,
-    RoutingDeploymentController,
-    RoutingReadinessTimeoutError,
-)
-from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
+from reef.routing.managed.deployment_controller import IMAGE_BUILD_LOG, RoutingDeploymentController
+from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError, RoutingReadinessTimeoutError
 from reef.routing.managed.policy import PolicyState
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError, RoutingControlTimeoutError
 from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
@@ -439,10 +435,12 @@ def test_reconnect_readiness_keeps_the_configured_deadline(
     case: ControllerCase, monkeypatch: pytest.MonkeyPatch, ready_timeout_seconds: float
 ) -> None:
     import reef.routing.managed.deployment_controller as controller_module
+    import reef.routing.managed.deployment_controller_shutdown as shutdown_module
 
     opened(case)
     clock = SteppingClock()
     monkeypatch.setattr(controller_module, "time", clock)
+    monkeypatch.setattr(shutdown_module, "time", clock)
     case.controller.policy = replace(case.controller.policy, ready_timeout_seconds=ready_timeout_seconds)
     original_request = case.control.request
     open_deadlines: list[float | None] = []
@@ -482,10 +480,12 @@ def test_a_late_open_reply_is_drained_again_before_the_next_recovery_removes_sr(
     case: ControllerCase, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     import reef.routing.managed.deployment_controller as controller_module
+    import reef.routing.managed.deployment_controller_shutdown as shutdown_module
 
     opened(case)
     clock = SteppingClock()
     monkeypatch.setattr(controller_module, "time", clock)
+    monkeypatch.setattr(shutdown_module, "time", clock)
     # Long enough for several status reads before the forced close; the stepping clock makes it instant.
     case.controller.policy = replace(case.controller.policy, drain_timeout_seconds=1)
     original_request, original_remove = case.control.request, case.runtime.remove
