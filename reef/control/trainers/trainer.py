@@ -488,7 +488,7 @@ class Trainer(TrainerJobsMixin, TrainerDataMixin):
         data = self.pending_job_data
         if not isinstance(data, StoredJobData):
             return None
-        return self._pipeline.pending_directory
+        return self._pipeline.job_data.directory
 
     def job_data_ready(self) -> bool:
         """Whether reserved or buildable job data is waiting; a pending job commit holds no job data."""

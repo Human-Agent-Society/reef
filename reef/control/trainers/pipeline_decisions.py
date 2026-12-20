@@ -31,7 +31,8 @@ from reef.control.recipe.interface import (
     WriteTaskDocuments,
 )
 from reef.control.recipe.run_state import STATE_KEY
-from reef.control.trainers.pipeline_job_data import PipelineQueriesBase, PipelineStores
+from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.control.trainers.pipeline_queries import PipelineQueries
 from reef.control.trainers.procedure import CALLS, ProcedureTransitions
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.values import JsonValue
@@ -57,7 +58,7 @@ class _PipelineDecisionsBase:
     scenario: str
     context: PipelineContext
     recipe: RecipeAlgorithm
-    queries: PipelineQueriesBase
+    queries: PipelineQueries
     run_key: str
     transitions: ProcedureTransitions | None
     memory_state: dict[str, JsonValue]

@@ -35,8 +35,8 @@ The path of one sample, in ``auto`` mode:
    ``give``).
 2. The recipe decides ``MakeSamples``, now or at a later ``produce``. ``carry_out`` stores the sample
    (``write_record_samples``), and ``read_store`` holds its listing in ``held``.
-3. ``Trainer.reserve_job_data`` asks ``ready`` and ``build_job_data`` (``PipelineJobDataMixin``). The recipe plans
-   the job from ``held`` (``JobSlotFree``, ``StartJob``), and the pipeline keeps the data in ``pending``, with the
+3. ``Trainer.reserve_job_data`` asks ``ready`` and ``build_job_data``. The recipe plans the job from ``held``
+   (``JobSlotFree``, ``StartJob``), and the pipeline's ``PipelineJobData`` keeps the data in ``pending``, with the
    sample's ID in ``reserved_sample_ids``.
 4. ``Trainer.submit_job`` submits the job. ``Trainer.prepare_commit`` calls ``acknowledge``: the sample leaves
    ``held`` for ``trained_sample_ids``, and the commit counts it trained.
@@ -75,7 +75,7 @@ from reef.control.recipe.runs import StepRunner, with_runs
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline_decisions import RECIPE_STATE_STORE_NAME, PipelineDecisionsMixin
-from reef.control.trainers.pipeline_job_data import PipelineJobDataMixin, PipelineStores, WrittenRequestJobData
+from reef.control.trainers.pipeline_job_data import JobDataPipeline, PipelineJobData, PipelineStores
 from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReadsMixin
 from reef.control.trainers.procedure import ProcedureTransitions
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
@@ -101,7 +101,6 @@ from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.service import QueuedSampleSets, Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data.job_data import JobDataRef
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.samples import ListedSample, TrainerSamples, memory_samples
@@ -114,7 +113,7 @@ logger = logging.getLogger(__name__)
 MAX_READ_RECORDS = 100_000
 
 
-class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, PipelineJobDataMixin):
+class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, JobDataPipeline):
     """Turn a scenario's records into typed job data through a recipe's two stages.
 
     Without stages it is the no-update default: it reads records for audit
@@ -322,24 +321,8 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, PipelineJobDa
         #: (``release_requests``).
         self.consumed_requests: set[str] = set()
 
-        # The job data handed out (``build_job_data``) until the trainer acknowledges or releases it.
-        #: The job data handed out and not yet acknowledged. While it exists the
-        #: pipeline is ready, hands out the same object, and must not
-        #: reshuffle what it references.
-        self.pending: JobData | None = None
-        #: The IDs of the stored samples in the handed out job data.
-        self.reserved_sample_ids: tuple[str, ...] = ()
-        #: The parameters of the handed out job data's job, which the recipe gave with it (``StartJob``); empty for
-        #: the data of a failed request.
-        self.pending_parameters: Mapping[str, Any] = {}
-        #: The job data directory that ``request_job_data`` wrote for ``pending``, or None when the pending
-        #: data holds its samples. The job loop submits the job with it and writes no directory again.
-        self.pending_directory: JobDataRef | None = None
-        #: What ``request_job_data`` last wrote, so that a poll of a job that waits for its check reads no
-        #: sample again; None before it wrote any, and after the request it names was consumed or discarded.
-        self.written_request: WrittenRequestJobData | None = None
-        #: The number of job data that this pipeline built; the ID of automatic job data holds it.
-        self.data_number = 0
+        #: The job data handed out (``build_job_data``) until the trainer acknowledges or releases it.
+        self.job_data = PipelineJobData(self, self.scenario, self.facts, self.held, self.trained_sample_ids)
 
         self.set_training_mode(context.training_mode)
 
@@ -472,7 +455,8 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, PipelineJobDa
 
     def discard_request(self, request_id: str) -> frozenset[str]:
         """Consume one queued request without job data; the committed row that names it is what recovery skips."""
-        if self.pending is not None and self.pending.request is not None and self.pending.request.id == request_id:
+        pending = self.job_data.pending
+        if pending is not None and pending.request is not None and pending.request.id == request_id:
             raise ValueError(f"training request {request_id!r} is reserved; release its job data first")
         if request_id not in self.training_requests:
             raise ValueError(f"unknown training request {request_id!r}")
@@ -485,9 +469,14 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, PipelineJobDa
         self.takes_request.pop(request_id, None)
         self.failed_requests.pop(request_id, None)
         self.consumed_requests.add(request_id)
-        if self.written_request is not None and self.written_request.request_id == request_id:
+        written = self.job_data.written_request
+        if written is not None and written.request_id == request_id:
             # The request trains no more job, so what was written for it is of no use.
-            self.written_request = None
+            self.job_data.written_request = None
+
+    def release_requests(self, request_ids: frozenset[str]) -> None:
+        """Forget the consumed requests ``request_ids``, whose commit is durable: the queue no longer gives them."""
+        self.consumed_requests -= request_ids
 
     # ---------------------------------------------------- recipe events and decisions
 
@@ -607,7 +596,7 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, PipelineJobDa
     # ------------------------------------------------------------ untrained samples
 
     # ``PipelineReadsMixin`` (``pipeline_queries``) reads the samples that this trainer can train, and
-    # ``PipelineJobDataMixin`` (``pipeline_job_data``) builds each job's data from them.
+    # ``job_data`` (``PipelineJobData``, ``pipeline_job_data``) builds each job's data from them.
 
     def advance(self) -> None:
         """Read the samples stored since the last call; the record selection makes them (``produce``).
@@ -615,6 +604,60 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, PipelineJobDa
         Call it on the same serialized path as other pipeline operations; it starts no new thread.
         """
         self.read_store()
+
+    def ready(self, sample_count: int | None) -> bool:
+        """Advance the pipeline and check readiness (``holds_job_data``).
+
+        A held sample that left the scenario, left its ``train`` split, or that a record selection marked stale since
+        the pipeline read it, leaves the next automatic job.
+        """
+        self.advance()
+        while self.job_data.pending is None and self.next_request() is None and self.holds_job_data(sample_count):
+            ids = self.auto_sample_ids()
+            used = {entry.sample_id for entry in self.store.listed(ids) if entry.split == "train" and not entry.stale}
+            left = [sample_id for sample_id in ids if sample_id not in used]
+            if not left:
+                return True
+            for sample_id in left:
+                self.held.pop(sample_id, None)
+        return self.holds_job_data(sample_count)
+
+    def holds_job_data(self, sample_count: int | None) -> bool:
+        """Whether the pipeline holds the next job's data now, as ``ready`` decides it, without advancing it.
+
+        Handed out job data holds, and so does a queued request that this trainer runs (``next_request``), in both
+        modes and whatever ``sample_count``. Else ``auto`` needs ``sample_count`` samples for the next automatic job
+        (``auto_sample_ids``); with ``sample_count`` None it starts no automatic job. ``manual`` trains only requests.
+        """
+        if self.job_data.pending is not None or self.next_request() is not None:
+            return True
+        if self.training_mode != "auto" or sample_count is None:
+            return False
+        return len(self.auto_sample_ids()) >= sample_count
+
+    def build_job_data(self, sample_count: int | None) -> JobData:
+        """Return the handed out job data, or build the next job's data when ``ready`` for ``sample_count``.
+
+        A queued request trains first: the recipe plans its job (``TrainingRequested``). Else the recipe plans the next
+        automatic job (``JobSlotFree``) of at least ``sample_count`` samples. ``job_data`` writes the job's data from
+        the plan and keeps the job's parameters (``PipelineJobData.build``). The data of a failed request
+        (``request_failure``) holds no sample. Raise ``RuntimeError`` when no job data is ready.
+        """
+        if self.job_data.pending is not None:
+            return self.job_data.pending
+        if not self.ready(sample_count):
+            raise RuntimeError(f"scenario {self.scenario!r} has no job data ready")
+        request = self.next_request()
+        failed = request is not None and request.id in self.failed_requests
+        return self.job_data.build(sample_count, request, request_failed=failed)
+
+    def acknowledge(self, data_id: str) -> frozenset[str]:
+        """Consume the handed out job data ``data_id`` and return the consumed IDs (``PipelineJobData.acknowledge``)."""
+        return self.job_data.acknowledge(data_id)
+
+    def release_job_data(self, data_id: str) -> None:
+        """Forget the handed out job data ``data_id`` without consuming anything (``PipelineJobData.release``)."""
+        self.job_data.release(data_id)
 
     # ------------------------------------------- stores and work outside the lock
 

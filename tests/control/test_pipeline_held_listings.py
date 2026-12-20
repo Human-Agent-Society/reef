@@ -12,6 +12,7 @@ import pytest
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.interface import JobSlotFree, SampleSummary, StartJob
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineJobData
 from reef.control.trainers.pipeline_queries import PipelineQueries
 from reef.protocol.samples import TrajectorySample
 from reef.storage.scenario.samples import ListedSample
@@ -161,11 +162,7 @@ def make_pipeline(store: RecordingStore, *, trains_upload=None, auto_ids: list[s
     pipeline.store_sequence = 0
     pipeline.trained_sample_ids = set()
     pipeline.held = {}
-    pipeline.reserved_sample_ids = ()
     pipeline.scenario = "s"
-    pipeline.pending = None
-    pipeline.pending_parameters = {}
-    pipeline.data_number = 0
     pipeline.transitions = None
     pipeline.training_requests = {}
     pipeline.failed_requests = {}
@@ -176,6 +173,7 @@ def make_pipeline(store: RecordingStore, *, trains_upload=None, auto_ids: list[s
         automatic_job_samples=lambda queries: list(auto_ids or []),
         status=dict,
     )
+    pipeline.job_data = PipelineJobData(pipeline, "s", pipeline.facts, pipeline.held, pipeline.trained_sample_ids)
     pipeline.queries = PipelineQueries(pipeline)
     return pipeline
 
@@ -319,7 +317,7 @@ def test_build_job_data_uses_planned_sample_snapshot_and_clears_cache() -> None:
     assert data == {"data_id": "s:data:1"}
     assert built == [{"t1": {"version": 1}}]
     assert store.read_calls == [["t1"]]
-    assert pipeline.queries.planned_samples is None
+    assert pipeline.job_data.planned_samples is None
 
 
 @pytest.mark.unit
@@ -354,9 +352,9 @@ def test_build_job_data_rejects_freshly_read_non_train_sample_without_reserving(
     with pytest.raises(RuntimeError, match="no longer trainable"):
         pipeline.build_job_data(1)
     assert pipeline.held == {}
-    assert pipeline.pending is None
-    assert pipeline.reserved_sample_ids == ()
-    assert pipeline.queries.planned_samples is None
+    assert pipeline.job_data.pending is None
+    assert pipeline.job_data.reserved_sample_ids == ()
+    assert pipeline.job_data.planned_samples is None
 
 
 @pytest.mark.unit
@@ -388,9 +386,9 @@ def test_build_job_data_rejects_deleted_cached_sample_without_reserving() -> Non
     with pytest.raises(RuntimeError, match="missing samples"):
         pipeline.build_job_data(1)
     assert pipeline.held == {}
-    assert pipeline.pending is None
-    assert pipeline.reserved_sample_ids == ()
-    assert pipeline.queries.planned_samples is None
+    assert pipeline.job_data.pending is None
+    assert pipeline.job_data.reserved_sample_ids == ()
+    assert pipeline.job_data.planned_samples is None
 
 
 @pytest.mark.unit
