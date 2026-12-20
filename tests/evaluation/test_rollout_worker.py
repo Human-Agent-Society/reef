@@ -38,6 +38,18 @@ from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.values import JsonValue
 from reef.core.work import evaluation as evaluation_queues
+from reef.core.work.evaluation import (
+    EVALUATION_ROLLOUT_KIND,
+    PREPARED_DIGEST_RESULT,
+    PREPARED_IMAGES_RESULT,
+    TASK_TEMPLATE_KIND,
+    EvaluationRollout,
+    RolloutResult,
+    TaskTemplateResult,
+    item_position,
+    rollout_item_id,
+    template_item_id,
+)
 from reef.core.work.harnesses import TreeHarnessSpec
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service import calls as service_calls
@@ -57,18 +69,6 @@ from reef.evaluation.service.harnesses import (
     TreeHarness,
     agent_timeout_multiplier,
     agent_timeout_seconds,
-)
-from reef.evaluation.service.messages import (
-    EVALUATION_ROLLOUT_KIND,
-    PREPARED_DIGEST_RESULT,
-    PREPARED_IMAGES_RESULT,
-    TASK_TEMPLATE_KIND,
-    EvaluationRollout,
-    RolloutResult,
-    TaskTemplateResult,
-    item_position,
-    rollout_item_id,
-    template_item_id,
 )
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver

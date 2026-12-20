@@ -786,7 +786,7 @@ def test_applied_command_survives_unmount_before_acknowledgement(
     from reef.control.api.routes.recipe_commands import command_status, enqueue_command
     from reef.control.operations.recipe_snapshot import read_snapshot
     from reef.control.workers.recipe_commands import RecipeCommandWorker
-    from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RECIPE_COMMANDS
+    from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
 
     monkeypatch.setattr(RecipeCommandWorker, "start", lambda self: None)
     recipe = {
@@ -893,7 +893,7 @@ def test_data_takes_a_command_while_control_is_down_and_recovers_a_lost_ack(
     from reef.control.operations.recipe_snapshot import read_snapshot
     from reef.control.trainers.recipe_calls import RecipeCalls
     from reef.control.workers.recipe_commands import RecipeCommandWorker
-    from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RECIPE_COMMANDS
+    from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
     from reef.storage.coordination.served_models import ControlLeaseConflictError
     from reef.storage.coordination.work_queue import WorkLeaseLostError
     from reef.storage.sql.scenario.recipe_journal import read_journal
@@ -1011,8 +1011,8 @@ def test_a_queued_command_checks_the_restored_run_after_a_downgrade(
     from reef.control.api.routes.recipe_commands import enqueue_command
     from reef.control.operations.recipe_snapshot import read_snapshot
     from reef.control.workers.recipe_commands import RecipeCommandWorker
+    from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
     from reef.samples.service import SamplesWorker
-    from reef.storage.coordination.recipe_commands import RECIPE_COMMAND, RECIPE_COMMANDS
 
     # Let the command worker reach the restored trainer before the first sample selection.
     monkeypatch.setattr(SamplesWorker, "start", lambda self: None)

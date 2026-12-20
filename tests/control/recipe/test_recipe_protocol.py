@@ -15,7 +15,6 @@ from reef.core.recipe_commands import (
 )
 from reef.core.work import commands
 from reef.protocol.recipe import VERSION, Action, Await, Entry, JsonValue, RunRecipe, Step
-from reef.storage.coordination import recipe_commands
 
 pytestmark = pytest.mark.unit
 DIGEST = "a" * 64
@@ -28,11 +27,7 @@ PAYLOAD = {
 }
 
 
-def test_queue_and_legacy_imports_share_the_protocol_messages() -> None:
-    assert recipe_commands.RECIPE_COMMAND_CONTRACT is commands.RECIPE_COMMAND_CONTRACT
-    assert recipe_commands.RECIPE_COMMAND is commands.RECIPE_COMMAND
-    assert recipe_commands.RecipeCommand is RecipeCommand
-    assert recipe_commands.RecipeCommandResult is RecipeCommandResult
+def test_queue_contract_shares_the_protocol_messages() -> None:
     assert commands.RECIPE_COMMAND_CONTRACT.work_kind("recipe_command").payload is RecipeCommand
     assert commands.RECIPE_COMMAND.result is RecipeCommandResult
 

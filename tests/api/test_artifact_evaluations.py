@@ -66,9 +66,7 @@ from reef.core.evaluation import (
 from reef.core.served_models import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import write_harbor_task
-from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
-from reef.evaluation.service.endpoints import LocalCandidateEndpoints
-from reef.evaluation.service.messages import (
+from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
     TASK_TEMPLATE_KIND,
     EvaluationRollout,
@@ -76,6 +74,8 @@ from reef.evaluation.service.messages import (
     rollout_item_id,
     template_item_id,
 )
+from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
+from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.worker import (
     AGENT_CALLS_METADATA,

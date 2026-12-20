@@ -17,6 +17,7 @@ from tests.support.queue_transport import headers, queue_server, remote
 
 from reef.control.workers.serving import QueueStartupReporter
 from reef.core.values import JsonValue
+from reef.core.work.jobs import JobPayload, JobResult, StoredCheckpoint
 from reef.data.wire import task_incarnation, task_response
 from reef.execution.workers import QueueWorker
 from reef.observability.base import ExperimentRun
@@ -29,7 +30,6 @@ from reef.storage.coordination.work_queue import (
     WorkLogLine,
     WorkQueue,
 )
-from reef.train.service.messages import JobPayload, JobResult, StoredCheckpoint
 from reef.train.service.worker import FAILED_METRICS_KEY, JOB_KIND_CONTRACT, JobMetadata
 
 KIND = "training_job:tinker"
