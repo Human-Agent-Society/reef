@@ -8,17 +8,15 @@ from harbor.models.trajectories import Trajectory
 from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory import atif as trajectories
 from reef.core.trajectory.atif import has_image_content, make_trajectory
-from reef.core.trajectory.index import atif_form
-from reef.core.trajectory.payloads import (
+from reef.core.trajectory.atif_calls import (
     atif_call,
-    canonical_json,
     folded_steps,
-    patch_of,
-    patched,
     provider_payload,
     response_finish_reason,
     response_metrics,
 )
+from reef.core.trajectory.index import atif_form
+from reef.core.trajectory.payloads import canonical_json, patch_of, patched
 
 CHAT = {
     "model": "m",

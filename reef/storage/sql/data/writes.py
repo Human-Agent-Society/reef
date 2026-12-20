@@ -16,8 +16,8 @@ from sqlalchemy import bindparam, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.errors import ReefError
+from reef.core.trajectory.atif_calls import call_shape
 from reef.core.trajectory.index import ParentCandidate, call_key
-from reef.core.trajectory.payloads import call_shape
 from reef.core.values import canonical_json
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem, ScenarioArchivedError, StoredItem

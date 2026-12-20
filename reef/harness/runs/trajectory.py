@@ -146,7 +146,8 @@ def harbor_atif(path: Path, layout: str, convert: Callable[[Path], Any]) -> tupl
 
 def chat_document(session_id: str, agent: str, model: Any, messages: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """An ATIF document of OpenAI chat ``messages``, with the steps that Reef makes of recorded calls."""
-    from reef.core.trajectory.payloads import OPENAI_CHAT, folded_steps, message_entry
+    from reef.core.trajectory.atif_calls import folded_steps
+    from reef.core.trajectory.payloads import OPENAI_CHAT, message_entry
 
     return {
         "schema_version": "ATIF-v1.7",

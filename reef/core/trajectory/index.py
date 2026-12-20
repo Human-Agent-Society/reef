@@ -25,15 +25,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from reef.core.records_types import AgentRecord, RequestType
-from reef.core.trajectory.payloads import (
-    ELEMENTS,
-    atif_message,
-    call_shape,
-    canonical_json,
-    plain_message,
-    reply_messages,
-    step,
-)
+from reef.core.trajectory.atif_calls import call_shape, plain_message
+from reef.core.trajectory.payloads import ELEMENTS, atif_message, canonical_json, reply_messages, step
 
 
 def sha256_text(text: str) -> str:
