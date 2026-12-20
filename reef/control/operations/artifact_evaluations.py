@@ -527,7 +527,6 @@ class ArtifactEvaluations(EvaluationAdmissionMixin, AutomaticEvaluationsMixin):
         admission. A retried rollout must also keep the stop if the queue retention removes an older finished item
         during the retry. A retry returns False.
         """
-        evaluation_id = stored.evaluation_id
         if not resumes:
             total = len(request.task_names) * request.rollouts_per_task
             stop_reason = evaluation_stop_reason(stored)
