@@ -41,7 +41,8 @@ from reef.control.api.app import CONTROL_APPLICATION, REQUEST_HANDLING_KEY, Rout
 from reef.control.api.request_handling import RequestHandling
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 from reef.routing.adapter import RoutingAdapter
-from reef.routing.lifecycle import REQUEST_ACCEPTANCE, LifecycleSettings
+from reef.routing.lifecycle import LifecycleSettings
+from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
 from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingReadinessTimeoutError
 from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
 from reef.routing.managed.policy import (

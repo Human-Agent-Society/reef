@@ -49,12 +49,14 @@ from reef.execution.listener import bind_listener
 from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.lifecycle import (
     INFERENCE_FINALIZATION,
-    REQUEST_ACCEPTANCE,
     LifecycleSettings,
     PendingWrites,
     RequestAcceptance,
     RoutingPublisher,
     WriteAdmission,
+)
+from reef.routing.lifecycle_app import (
+    REQUEST_ACCEPTANCE,
     create_acceptance_middleware,
     create_control_app,
     register_admission,
@@ -943,7 +945,8 @@ import concurrent.futures
 import sys
 import threading
 from aiohttp import web
-from reef.routing.lifecycle import LifecycleSettings, PendingWrites, RequestAcceptance, configure_owner_watch
+from reef.routing.lifecycle import LifecycleSettings, PendingWrites, RequestAcceptance
+from reef.routing.lifecycle_app import configure_owner_watch
 app = web.Application()
 state = RequestAcceptance(LifecycleSettings('test', 'generation', 'control', finalization_timeout_seconds=0.1), PendingWrites())
 configure_owner_watch(app, state, int(sys.argv[1]))
@@ -1350,7 +1353,9 @@ def test_an_open_whose_deadline_passes_during_readiness_stays_closed(
         lifecycle_timers.append(timer)
         return timer
 
-    monkeypatch.setattr("reef.routing.lifecycle.asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": kept_timer}))
+    monkeypatch.setattr(
+        "reef.routing.lifecycle_app.asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": kept_timer})
+    )
 
     async def run() -> None:
         # The provider check or the preview waits for this event.

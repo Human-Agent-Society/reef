@@ -38,6 +38,8 @@ from reef.routing.lifecycle import (
     PendingWrites,
     RequestAcceptance,
     RoutingPublisher,
+)
+from reef.routing.lifecycle_app import (
     configure_owner_watch,
     create_acceptance_middleware,
     create_control_app,
@@ -52,7 +54,7 @@ _RECORD_RETENTION_INTERVAL_SECONDS = 60.0
 #: How often the data service calls ``DataStore.maintain``.
 DATA_STORE_MAINTENANCE_SECONDS = 300.0
 REQUEST_HANDLING_KEY = web.AppKey("reef_request_handling", RequestHandling)
-#: The private lifecycle application of a managed child; ``serve_managed`` serves it on the control socket.
+#: The private lifecycle application of a managed child; ``reef.routing.lifecycle_app.serve_managed`` serves it.
 CONTROL_APPLICATION = web.AppKey("reef_control_application", web.Application)
 #: The runner of the recipes' calls, in an app that makes them (``get_recipe_calls``).
 RECIPE_CALLS_KEY = web.AppKey("reef_recipe_calls", RecipeCallRunner)
