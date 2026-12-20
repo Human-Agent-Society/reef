@@ -34,7 +34,7 @@ from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
+from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 from reef.inference.http import InferenceProxyRuntime
 from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples

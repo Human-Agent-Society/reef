@@ -15,7 +15,7 @@ from reef.deploy import stack
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS, command_line_config
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
+from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 from reef.deploy.stack import _Stack
 
 OPENCLAW = "recipes.openclawrl.recipe:OpenClawRLRecipe"

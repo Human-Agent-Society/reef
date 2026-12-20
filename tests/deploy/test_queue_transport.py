@@ -29,6 +29,7 @@ from reef.data.serving_client import RemoteServedModels
 from reef.data.transport import QueueTransportResources, configure_queue_transport, data_queue_settings
 from reef.deploy.server import services
 from reef.deploy.server import startup as server
+from reef.deploy.server import startup_recipes
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorkers
 from reef.samples.service import SAMPLES_QUEUE, request_selection
 from reef.storage.coordination.store import CoordinationResource
@@ -52,14 +53,14 @@ def test_recipe_loading_and_stages_do_not_receive_queue_credentials(
         "REEF_QUEUE_TOKENS": '{"control":"server-role-secret"}',
         "MODEL_API_KEY": "recipe-provider-secret",
     }
-    loader = server.DeploymentRecipes(service_settings(tmp_path), environment)
+    loader = startup_recipes.DeploymentRecipes(service_settings(tmp_path), environment)
     received: list[dict[str, str]] = []
 
     def load_recipe(recipe, settings, environ):
         received.append(dict(environ))
         return Recipe()
 
-    monkeypatch.setattr(server, "recipe_of", load_recipe)
+    monkeypatch.setattr(startup_recipes, "recipe_of", load_recipe)
     loader.load({"implementation": "recipe"})
     assert received == [dict(loader.stage_environ())]
     assert "REEF_QUEUE_TOKEN" not in received[0]

@@ -277,10 +277,10 @@ def test_selected_runtime_help_works_without_optional_gpu_modules(tmp_path):
 def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extension, monkeypatch):
     from reef.config.recipe_settings import RecipeSettings
     from reef.config.settings import ServiceSettings
-    from reef.deploy.server import startup as assembly
+    from reef.deploy.server import startup_recipes
 
     resolved = []
-    original = assembly.resolve_config_field_values
+    original = startup_recipes.resolve_config_field_values
 
     def resolve(*args, **kwargs):
         values = original(*args, **kwargs)
@@ -290,13 +290,13 @@ def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extensi
     def connect(settings, *, model_path, runs_training):
         raise AssertionError("loading a recipe connects no training backend")
 
-    monkeypatch.setattr(assembly, "resolve_config_field_values", resolve)
-    monkeypatch.setattr(assembly, "connect_weight_objects", connect)
+    monkeypatch.setattr(startup_recipes, "resolve_config_field_values", resolve)
+    monkeypatch.setattr(startup_recipes, "connect_weight_objects", connect)
     settings = ServiceSettings(
         model_path="model", ray_address="local", training_backend_options={"global-batch-size": 1}
     )
     mounted = RecipeSettings(recipe="reef_config_extension:Training", recipe_config={"count": "2", "label": "run-a"})
-    recipe = assembly.recipe_of(mounted, settings, {})
+    recipe = startup_recipes.recipe_of(mounted, settings, {})
     assert recipe.count == 2 and recipe.label == "run-a"
     assert len(resolved) == 1
 

@@ -33,7 +33,7 @@ from reef.core.errors import ConfigError
 from reef.core.evaluation import CandidateEvaluationPlugin
 from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginReference
-from reef.deploy.server.startup import with_harness_components
+from reef.deploy.server.startup_recipes import with_harness_components
 from reef.evaluation.harness import POLICY_CLASSES, EvaluationSettings, History, TaskCollector, TaskScorer
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings
 from reef.execution.sandbox.config import build_executor

@@ -45,7 +45,7 @@ from reef.core.reports import ScoredRolloutReport
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.deploy.scenario_cli import recipe_object
-from reef.deploy.server.startup import DeploymentRecipes
+from reef.deploy.server.startup_recipes import DeploymentRecipes
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination

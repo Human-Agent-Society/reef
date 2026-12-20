@@ -26,7 +26,7 @@ from reef.core.errors import RuntimeConfigError
 from reef.deploy import training
 from reef.deploy.inference import command_line_config
 from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
-from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
+from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
 RECIPE = "reef.control.recipe:WeightTrainingRecipe"
@@ -174,7 +174,7 @@ def test_a_failed_runtime_build_closes_the_training_component(tmp_path, monkeypa
     def refuse(*args, **kwargs):
         raise ValueError("bad runtime config")
 
-    monkeypatch.setattr("reef.deploy.server.startup.RuntimeRegistry.build", refuse)
+    monkeypatch.setattr("reef.deploy.server.startup_recipes.RuntimeRegistry.build", refuse)
     with pytest.raises(ValueError, match="bad runtime config"):
         deployment_objects(service_config_from_mapping(config), {}, runs_training=True)
     assert marker.exists()
