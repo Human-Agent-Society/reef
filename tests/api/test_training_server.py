@@ -556,8 +556,8 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
             assert "last_drain_at" not in idle and "checkpoint_storage" not in idle
             assert ("adapter_runtime_load_id" in idle) is per_scenario_adapters
 
-            dispatcher.accept_record(inference(1, idle["served_artifact_id"]))
-            dispatcher.accept_record(report(1))
+            dispatcher.records.accept_record(inference(1, idle["served_artifact_id"]))
+            dispatcher.records.accept_record(report(1))
             running = await wait_for(client, finished_jobs=0, running=True)
             # The training service hands the queued job to the component on its own thread.
             deadline = time.monotonic() + synchronization_timeout_seconds

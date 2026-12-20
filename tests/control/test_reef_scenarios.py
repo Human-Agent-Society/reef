@@ -164,7 +164,7 @@ def test_dispatcher_restores_algorithm_state_from_artifact_metadata(tmp_path) ->
         scenario_storage=SQLiteScenarioStorage(agent_record_dir),
         coordination=memory_coordination(),
     )
-    first.accept_record(
+    first.records.accept_record(
         AgentRecord.create(
             agent_record_id="first",
             scenario="math",
@@ -186,7 +186,7 @@ def test_dispatcher_restores_algorithm_state_from_artifact_metadata(tmp_path) ->
     # recipe publishes no artifact, so algorithm_state is not recovered
     # from artifact metadata. The trainer restarts from step 0.
     assert recovered.trainer.state == {}
-    second.accept_record(
+    second.records.accept_record(
         AgentRecord.create(
             agent_record_id="second",
             scenario="math",

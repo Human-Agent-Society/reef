@@ -41,7 +41,7 @@ def record_operation(dispatcher: Dispatcher, action: str, body: dict[str, JsonVa
         scenario = items[0].scenario
         if any(item.scenario != scenario for item in items):
             raise ValueError("a record batch must contain records from one scenario")
-        dispatcher.check_record_images(items)
+        dispatcher.records.check_record_images(items)
         with dispatcher.registry.lock_for(scenario):
             current = record_scenario(dispatcher, scenario)
             if action == "append":

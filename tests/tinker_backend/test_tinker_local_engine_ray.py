@@ -337,8 +337,8 @@ def train_one_step(dispatcher, inference) -> None:
     # The staleness check keeps only data of the artifact that the scenario serves.
     version = scenario.serving_artifact_id()
     for index in range(4):
-        dispatcher.accept_record(served_call(version, index))
-        dispatcher.accept_record(
+        dispatcher.records.accept_record(served_call(version, index))
+        dispatcher.records.accept_record(
             AgentRecord.create(
                 scenario=SCENARIO,
                 request_type=RequestType.REPORT,

@@ -1,7 +1,8 @@
-"""Scenario settings, ownership, sync, and contract mixin for ``Dispatcher``."""
+"""Scenario settings, ownership, sync, and contract collaborator for ``Dispatcher``."""
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import replace
@@ -12,6 +13,7 @@ from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
+from reef.control.workers.data_sync import ItemSync
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.core.serving_config import ServingConfig
@@ -20,11 +22,12 @@ from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.store import DataStore
+from reef.storage.data.sync import ScenarioUses
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 
 
-class _DispatcherSettingsBase:
-    """Dispatcher attributes and lifecycle hooks required by ``DispatcherSettingsMixin``."""
+class DispatcherSettingsHost(ABC):
+    """Dispatcher attributes and lifecycle hooks required by ``DispatcherSettings``."""
 
     registry: ScenarioRegistry
     storage: ScenarioStorage
@@ -33,31 +36,42 @@ class _DispatcherSettingsBase:
     publisher: ServedModelsPublisher | None
     local_workers: LocalTrainingWorkers
 
+    @abstractmethod
+    @abstractmethod
     def has_scenario(self, scenario: str) -> bool:
         raise NotImplementedError
 
+    @abstractmethod
+    @abstractmethod
     def locked_scenario(
         self, scenario: str, *, wait_for_newest_commit: bool = True
     ) -> AbstractContextManager[Scenario]:
         raise NotImplementedError
 
+    @abstractmethod
+    @abstractmethod
     def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
         raise NotImplementedError
 
+    @abstractmethod
+    @abstractmethod
     def request_samples(self, current: Scenario, trigger: str) -> None:
         raise NotImplementedError
 
 
-class DispatcherSettingsMixin(_DispatcherSettingsBase):
+class DispatcherSettings(ItemSync, ScenarioUses):
     """Scenario settings, ownership, item sync, and contract queries."""
+
+    def __init__(self, dispatcher: DispatcherSettingsHost) -> None:
+        self.dispatcher = dispatcher
 
     def scenario_contract(self, scenario: str) -> dict[str, Any]:
         """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
         kind of its samples: only the kinds whose schema the training backend's facts declare
         (``TrainingBackendFacts.parameters_schema``). ``report_schema`` is the JSON Schema of a report body
         (``Report.json_schema``) of the scenario's report type, or ``None`` when the recipe declares none."""
-        with self.registry.lock_for(scenario):
-            current = self.registry.require(scenario)
+        with self.dispatcher.registry.lock_for(scenario):
+            current = self.dispatcher.registry.require(scenario)
             pipeline = current.trainer.pipeline
             component = current.training_component
             schemas = {
@@ -76,17 +90,17 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
 
     def train_from(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
         """Start ``component``'s trainer of ``scenario`` from ``artifact_id``; what serves stays."""
-        with self.registry.lock_for(scenario):
-            return self.registry.require(scenario).train_from(artifact_id, component)
+        with self.dispatcher.registry.lock_for(scenario):
+            return self.dispatcher.registry.require(scenario).train_from(artifact_id, component)
 
     def scenario_owner(self, scenario: str) -> str | None:
         """The owner of ``scenario`` in the data store, or None when the scenario does not exist.
 
         A scenario that the data sync has not opened yet has the owner with its own name.
         """
-        if not self.has_scenario(scenario):
+        if not self.dispatcher.has_scenario(scenario):
             return None
-        return self.storage.read_settings(scenario).owner or scenario
+        return self.dispatcher.storage.read_settings(scenario).owner or scenario
 
     def set_scenario_owner(self, scenario: str, owner: str) -> None:
         """Give ``scenario`` the owner ``owner``, and load it again, so that it reads the items of that owner.
@@ -97,22 +111,22 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
         ``ScenarioNotFoundError`` for a scenario that does not exist.
         """
         check_owner(owner)
-        with self.locked_scenario(scenario) as current:
-            settings = self.storage.read_settings(scenario)
+        with self.dispatcher.locked_scenario(scenario) as current:
+            settings = self.dispatcher.storage.read_settings(scenario)
             if settings.owner == owner:
                 return
-            samples = self.storage.sample_store(scenario, current.store)
+            samples = self.dispatcher.storage.sample_store(scenario, current.store)
             if settings.owner != scenario or (samples is not None and samples.page(limit=1)):
                 raise ValueError(f"scenario {scenario!r} has the owner {settings.owner!r}; it is set at creation")
-            self.storage.write_settings(scenario, replace(settings, owner=owner))
-        self.registry.reload(scenario)
+            self.dispatcher.storage.write_settings(scenario, replace(settings, owner=owner))
+        self.dispatcher.registry.reload(scenario)
         # A copy that ran before, such as the one that the creation commit asked for, filled the default owner's
         # store; the new owner's store gets the scenario's artifacts too.
-        self.request_artifact_copy(scenario)
+        self.dispatcher.request_artifact_copy(scenario)
 
     def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
         """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``)."""
-        with self.locked_scenario(scenario) as current:
+        with self.dispatcher.locked_scenario(scenario) as current:
             ingest.check_use(current, trajectories, train_tasks)
 
     def sync_items(self, owner: str, scenarios: Iterable[str]) -> None:
@@ -120,22 +134,22 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
 
         A scenario that is not loaded syncs when it opens. A scenario of another owner does not use the items.
         """
-        if self.data_store is None:
+        if self.dispatcher.data_store is None:
             return
         for scenario in sorted(set(scenarios)):
-            with self.registry.lock_for(scenario):
-                current = self.registry.get_loaded(scenario)
-                if current is not None and self.storage.read_settings(scenario).owner == owner:
+            with self.dispatcher.registry.lock_for(scenario):
+                current = self.dispatcher.registry.get_loaded(scenario)
+                if current is not None and self.dispatcher.storage.read_settings(scenario).owner == owner:
                     self.apply_sync(current, owner)
 
     def apply_sync(self, current: Scenario, owner: str) -> None:
         """Wake the workers of the loaded scenario ``current``, which read the items that the write changed, and queue
         a record selection, which reads the record items that it uses. The caller holds the scenario's lock.
         """
-        if self.data_store is None:
+        if self.dispatcher.data_store is None:
             raise ReefError("this dispatcher has no data store")
-        self.request_samples(current, "data")
-        self.local_workers.wake(current)
+        self.dispatcher.request_samples(current, "data")
+        self.dispatcher.local_workers.wake(current)
         for component_trainer in current.trainers:
             if not component_trainer.trainer.trains:
                 component_trainer.trainer.read_new_records()
@@ -145,7 +159,7 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
     ) -> Mapping[str, object] | None:
         """Store how Reef evaluates and activates each new artifact of ``scenario``; see
         :meth:`ScenarioRegistry.set_evaluation_and_activation`."""
-        return self.registry.settings.set_evaluation_and_activation(
+        return self.dispatcher.registry.settings.set_evaluation_and_activation(
             scenario, artifact_evaluation=artifact_evaluation, activation=activation
         )
 
@@ -153,10 +167,10 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
         """Change the serving config of ``scenario`` by ``update`` (``ScenarioRegistry.set_serving_config``) and
         queue a serving request that carries it, so inference applies it without an activation. Return the stored
         ``serving_config`` and the ``effective_serving_config``."""
-        with self.registry.lock_for(scenario):
-            current = self.registry.settings.set_serving_config(scenario, update)
-            if self.publisher is not None:
-                self.publisher.publish(current)
+        with self.dispatcher.registry.lock_for(scenario):
+            current = self.dispatcher.registry.settings.set_serving_config(scenario, update)
+            if self.dispatcher.publisher is not None:
+                self.dispatcher.publisher.publish(current)
             return {
                 "serving_config": current.serving_config.to_json(),
                 "effective_serving_config": current.effective_serving_config(current.serving_config),
@@ -168,12 +182,12 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
         ``ValueError`` for a config that is not an object of objects by component, or that the registry refuses."""
         if not isinstance(config, Mapping):
             raise ValueError("samples_config must map component names to objects")
-        current = self.registry.settings.set_samples_config(scenario, config)
+        current = self.dispatcher.registry.settings.set_samples_config(scenario, config)
         return {"samples_config": current.samples_config}
 
     def stored_settings(self, scenario: str) -> ScenarioSettings:
         """The settings stored for ``scenario``; defaults when none are stored."""
-        return self.registry.settings.stored_settings(scenario)
+        return self.dispatcher.registry.settings.stored_settings(scenario)
 
     def scenario_settings(self, scenario: str) -> dict[str, Any]:
         """The settings of an existing scenario as JSON, for ``GET /reef/scenarios/{scenario}/settings``.
@@ -194,8 +208,8 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
         request's ``parameters`` merge into. A kind that the recipe gives none is left out. Raise
         ``ScenarioNotFoundError`` for an unknown scenario.
         """
-        with self.locked_scenario(scenario) as current:
-            settings = self.registry.settings.stored_settings(scenario)
+        with self.dispatcher.locked_scenario(scenario) as current:
+            settings = self.dispatcher.registry.settings.stored_settings(scenario)
             try:
                 effective_serving = current.effective_serving_config(settings.serving_config)
             except ValueError:
@@ -210,10 +224,10 @@ class DispatcherSettingsMixin(_DispatcherSettingsBase):
                 "training_mode": current.training_mode,
                 "artifact_evaluation": settings.artifact_evaluation,
                 "activation": settings.activation,
-                "effective_activation": self.registry.settings.effective_activation(scenario, settings),
+                "effective_activation": self.dispatcher.registry.settings.effective_activation(scenario, settings),
                 "serving_config": settings.serving_config.to_json(),
                 "effective_serving_config": effective_serving,
-                "served": self.serving.served_mapping(current),
+                "served": self.dispatcher.serving.served_mapping(current),
                 "samples_config": settings.samples_config,
                 "recipe": settings.recipe,
                 "model": current.model,

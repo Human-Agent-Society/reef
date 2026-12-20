@@ -98,7 +98,7 @@ def list_imported_tasks(dispatcher: Dispatcher, scenario: str) -> dict[str, Any]
                 "files_digest": task.digest,
                 "trained": bool(task.train_counts),
             }
-            for task in dispatcher.listed_imported_tasks(scenario)
+            for task in dispatcher.records.listed_imported_tasks(scenario)
         ],
     }
 

@@ -42,7 +42,7 @@ def read_snapshot(dispatcher: Dispatcher, scenario: str, component: str | None =
     if snapshot is None:
         return None
     revision = RecipeRevision.from_json(snapshot)
-    if revision.recipe_sha256 != recipe_sha256(dispatcher.stored_settings(scenario).recipe):
+    if revision.recipe_sha256 != recipe_sha256(dispatcher.settings.stored_settings(scenario).recipe):
         return None
     epoch = snapshot["epoch"]
     lease = dispatcher.coordination.control_lease.current()

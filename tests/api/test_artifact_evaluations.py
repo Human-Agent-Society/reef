@@ -4275,7 +4275,7 @@ def test_a_scenario_under_a_deployment_evaluated_rule_without_artifact_evaluatio
         dispatcher.get_or_create_scenario("s", allow_implicit_creation=True)
     assert "activates no new artifact" in caplog.text
     with pytest.raises(ValueError, match="set artifact_evaluation"):
-        dispatcher.set_evaluation_and_activation("s", artifact_evaluation=None, activation=None)
+        dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=None)
     dispatcher.close()
 
 
@@ -4443,7 +4443,7 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
         server, _ = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add")
-            dispatcher.set_serving_config("s", {"weights": {"replicas": 2}})
+            dispatcher.settings.set_serving_config("s", {"weights": {"replicas": 2}})
             dispatcher.serving.set_served("s", {})
             routes = dispatcher.coordination.served_models
             assert routes.read_serving_config("s") == {}
@@ -4460,7 +4460,7 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
             response = await client.post(path, headers=AUTH, json=body)
             assert response.status == 202, await response.text()
             accepted = await response.json()
-            dispatcher.set_serving_config("s", {"weights": {"replicas": 3}})
+            dispatcher.settings.set_serving_config("s", {"weights": {"replicas": 3}})
             answer = await finished(client, accepted["evaluation_id"])
             assert answer["state"] == "finished", answer
             assert runtime.serve_configs == [override or {"replicas": 2}] * 2

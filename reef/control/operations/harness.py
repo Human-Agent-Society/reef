@@ -298,7 +298,7 @@ def file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Scenario:
             f"scenario {scenario_name!r} serves no files: its recipe trains no harness. Mount a harness evolution recipe "
             "on a deployment with a harness section."
         )
-    return dispatcher.at_newest_commit(scenario)
+    return dispatcher.lifecycle.at_newest_commit(scenario)
 
 
 def harness_descriptor(scenario: Scenario) -> AdapterDescriptor:

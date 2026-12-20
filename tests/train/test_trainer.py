@@ -781,8 +781,8 @@ def test_a_grouped_recipe_trains_one_comparison_set_as_one_job(tmp_path) -> None
     serving = scenario.serving_artifact_id()
     for rid, score in (("i1", 0.2), ("i2", 0.8)):
         record = token_inference(rid)
-        dispatcher.accept_record(replace(record, payload={**record.payload, "artifact_id": serving}))
-        dispatcher.accept_record(report("r" + rid, rid, score, comparison_set="set-a"))
+        dispatcher.records.accept_record(replace(record, payload={**record.payload, "artifact_id": serving}))
+        dispatcher.records.accept_record(report("r" + rid, rid, score, comparison_set="set-a"))
 
     deadline = time.monotonic() + 10
     while scenario.trainer.state["finished_jobs"] != 1:

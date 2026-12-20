@@ -661,7 +661,7 @@ class ArtifactEvaluations(EvaluationAdmissionHost, AutomaticEvaluationsHost):
         ``ReefError`` for settings that the scenario cannot run.
         """
         with self.dispatcher.locked_scenario(scenario) as current:
-            stored = self.dispatcher.stored_settings(scenario)
+            stored = self.dispatcher.settings.stored_settings(scenario)
             artifact_evaluation = stored.artifact_evaluation
             value = changes.get("artifact_evaluation")
             if value is not None:
@@ -673,7 +673,7 @@ class ArtifactEvaluations(EvaluationAdmissionHost, AutomaticEvaluationsHost):
                 artifact_evaluation = settings.to_json()
             elif "artifact_evaluation" in changes:
                 artifact_evaluation = None
-            activation = self.dispatcher.set_evaluation_and_activation(
+            activation = self.dispatcher.settings.set_evaluation_and_activation(
                 scenario,
                 artifact_evaluation=artifact_evaluation,
                 activation=changes.get("activation", stored.activation),

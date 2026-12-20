@@ -1,8 +1,9 @@
-"""Record reads, record/request acceptance, and sample listing mixin for ``Dispatcher``."""
+"""Record reads, record/request acceptance, and sample listing collaborator for ``Dispatcher``."""
 
 from __future__ import annotations
 
 import uuid
+from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from typing import Any
@@ -26,8 +27,8 @@ from reef.storage.scenario.store import ScenarioStorage
 from reef.train.service.job_queue import cancel_request_jobs
 
 
-class _DispatcherRecordsBase:
-    """Dispatcher attributes and lifecycle hooks required by ``DispatcherRecordsMixin``."""
+class DispatcherRecordsHost(ABC):
+    """Dispatcher attributes and lifecycle hooks required by ``DispatcherRecords``."""
 
     live: LiveObjects
     registry: ScenarioRegistry
@@ -36,22 +37,31 @@ class _DispatcherRecordsBase:
     record_access: RecordAccess | None
     local_workers: LocalTrainingWorkers
 
+    @abstractmethod
+    @abstractmethod
     def get_or_create_scenario(
         self, scenario: str, start: ModelStart | None = None, *, allow_implicit_creation: bool | None = None
     ) -> Scenario | None:
         raise NotImplementedError
 
+    @abstractmethod
+    @abstractmethod
     def locked_scenario(
         self, scenario: str, *, wait_for_newest_commit: bool = True
     ) -> AbstractContextManager[Scenario]:
         raise NotImplementedError
 
+    @abstractmethod
+    @abstractmethod
     def request_samples(self, current: Scenario, trigger: str) -> None:
         raise NotImplementedError
 
 
-class DispatcherRecordsMixin(_DispatcherRecordsBase):
+class DispatcherRecords:
     """Record queries, record/request acceptance, cancellation, and sample listings."""
+
+    def __init__(self, dispatcher: DispatcherRecordsHost) -> None:
+        self.dispatcher = dispatcher
 
     def read_records(
         self, scenario: str, *, after_sequence: int = 0, limit: int = 50, request_type: RequestType | None = None
@@ -59,13 +69,13 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
         """Read retained summaries, optionally of one request type, without changing the training queue."""
         from reef.control.scenario.history import read_records
 
-        if self.record_access is not None:
-            return self.record_access.read_many(
+        if self.dispatcher.record_access is not None:
+            return self.dispatcher.record_access.read_many(
                 scenario, after_sequence=after_sequence, limit=limit, request_type=request_type
             )
-        with self.registry.lock_for(scenario):
+        with self.dispatcher.registry.lock_for(scenario):
             return read_records(
-                self.registry.require(scenario),
+                self.dispatcher.registry.require(scenario),
                 after_sequence=after_sequence,
                 limit=limit,
                 request_type=request_type,
@@ -75,19 +85,19 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
         """Read a retained trace within its scenario, including consumed records."""
         from reef.control.scenario.history import read_record
 
-        if self.record_access is not None:
-            return self.record_access.read(scenario, record_id)
-        with self.registry.lock_for(scenario):
-            return read_record(self.registry.require(scenario), record_id)
+        if self.dispatcher.record_access is not None:
+            return self.dispatcher.record_access.read(scenario, record_id)
+        with self.dispatcher.registry.lock_for(scenario):
+            return read_record(self.dispatcher.registry.require(scenario), record_id)
 
     def read_commits(
         self, scenario: str, *, after_commit_number: int = 0, limit: int = 50, record_ids: tuple[str, ...] = ()
     ) -> dict[str, Any]:
         from reef.control.scenario.history import read_commits
 
-        with self.registry.lock_for(scenario):
+        with self.dispatcher.registry.lock_for(scenario):
             return read_commits(
-                self.registry.require(scenario),
+                self.dispatcher.registry.require(scenario),
                 after_commit_number=after_commit_number,
                 limit=limit,
                 record_ids=record_ids,
@@ -95,12 +105,12 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
 
     def accept_record(self, item: AgentRecord) -> AgentRecord:
         self.check_record_images((item,))
-        with self.registry.lock_for(item.scenario):
-            current = self.get_or_create_scenario(item.scenario)
+        with self.dispatcher.registry.lock_for(item.scenario):
+            current = self.dispatcher.get_or_create_scenario(item.scenario)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {item.scenario!r}")
-            if self.record_access is not None:
-                stored, inserted = self.record_access.append(item)
+            if self.dispatcher.record_access is not None:
+                stored, inserted = self.dispatcher.record_access.append(item)
             else:
                 stored, inserted = ingest.append_record(current, item)
             if inserted:
@@ -119,13 +129,13 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
         The scenario must exist. ``request_id`` makes the request retry-safe; without it the request gets a new
         ID. Return the request's queue item.
         """
-        with self.registry.lock_for(scenario):
-            current = self.get_or_create_scenario(scenario, allow_implicit_creation=False)
+        with self.dispatcher.registry.lock_for(scenario):
+            current = self.dispatcher.get_or_create_scenario(scenario, allow_implicit_creation=False)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            samples = self.storage.sample_store(scenario, current.store)
+            samples = self.dispatcher.storage.sample_store(scenario, current.store)
             item = ingest.file_request(current, request_id or uuid.uuid4().hex, payload, samples)
-            self.local_workers.wake(current)
+            self.dispatcher.local_workers.wake(current)
             return item
 
     def cancel_request(self, scenario: str, request_id: str) -> RequestCancel | None:
@@ -136,18 +146,18 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
         cancelled (``cancel_request_jobs``). Return None when the scenario has no such request. The scenario must
         exist.
         """
-        with self.locked_scenario(scenario) as current:
+        with self.dispatcher.locked_scenario(scenario) as current:
             item = None if current.training_requests is None else current.training_requests.cancel(request_id)
             if item is None:
                 return None
-            self.local_workers.wake(current)
-            return RequestCancel(not item.final, cancel_request_jobs(self.queue, scenario, request_id))
+            self.dispatcher.local_workers.wake(current)
+            return RequestCancel(not item.final, cancel_request_jobs(self.dispatcher.queue, scenario, request_id))
 
     def check_record_images(self, items: Sequence[AgentRecord]) -> None:
         """Raise ``ValueError`` for an inference record that holds an image (``has_image_content``) when the
         deployment refuses image content (``reef.control.scenario.live_objects.refuses_images``), before any record is stored.
         """
-        if not refuses_images(self.live):
+        if not refuses_images(self.dispatcher.live):
             return
         for item in items:
             if item.request_type is RequestType.INFERENCE and has_image_content(item.payload):
@@ -163,12 +173,12 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
         if any(item.scenario != scenario for item in items):
             raise ValueError("a record batch must contain records from one scenario")
         self.check_record_images(items)
-        with self.registry.lock_for(scenario):
-            current = self.get_or_create_scenario(scenario)
+        with self.dispatcher.registry.lock_for(scenario):
+            current = self.dispatcher.get_or_create_scenario(scenario)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            if self.record_access is not None:
-                stored, inserted = self.record_access.append_many(items)
+            if self.dispatcher.record_access is not None:
+                stored, inserted = self.dispatcher.record_access.append_many(items)
             else:
                 stored, inserted = ingest.append_records(current, items)
             if inserted:
@@ -177,8 +187,8 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
 
     def stored_samples(self, scenario: str, *, after_sequence: int, limit: int) -> tuple[StoredSample, ...]:
         """The scenario's stored samples after ``after_sequence``, at most ``limit``, in arrival order."""
-        with self.locked_scenario(scenario) as current:
-            samples = self.storage.sample_store(scenario, current.store)
+        with self.dispatcher.locked_scenario(scenario) as current:
+            samples = self.dispatcher.storage.sample_store(scenario, current.store)
             return () if samples is None else samples.page(after_sequence=after_sequence, limit=limit)
 
     def listed_samples(
@@ -186,14 +196,14 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
     ) -> tuple[ListedSample, ...]:
         """The listing of the scenario's stored samples after ``after_sequence``, at most ``limit``, only ``kind``'s
         if given, without content."""
-        with self.locked_scenario(scenario) as current:
-            samples = self.storage.sample_store(scenario, current.store)
+        with self.dispatcher.locked_scenario(scenario) as current:
+            samples = self.dispatcher.storage.sample_store(scenario, current.store)
             return () if samples is None else samples.listing(after_sequence=after_sequence, limit=limit, kind=kind)
 
     def listed_imported_tasks(self, scenario: str) -> tuple[ListedSample, ...]:
         """The listing of the scenario's imported tasks in the order they arrived, each with its train counts."""
-        with self.locked_scenario(scenario) as current:
-            samples = self.storage.sample_store(scenario, current.store)
+        with self.dispatcher.locked_scenario(scenario) as current:
+            samples = self.dispatcher.storage.sample_store(scenario, current.store)
             return () if samples is None else samples.listed_imported_tasks()
 
     def process_accepted_records(self, current: Scenario) -> None:
@@ -201,8 +211,8 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
         # Every component's trainer sees the record. A record selection makes the samples of a trainer that
         # trains, and its worker builds jobs from them. A trainer that trains nothing only advances its record
         # cursor, here.
-        self.request_samples(current, "records")
-        self.local_workers.wake(current)
+        self.dispatcher.request_samples(current, "records")
+        self.dispatcher.local_workers.wake(current)
         for component_trainer in current.trainers:
             if not component_trainer.trainer.trains:
                 component_trainer.trainer.read_new_records()

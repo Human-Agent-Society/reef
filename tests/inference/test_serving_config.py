@@ -145,7 +145,7 @@ def test_a_changed_serving_config_reaches_the_engine_and_each_request_without_an
     # A restart, which keeps only the scenario files, serves with the stored config again.
     restarted = control_of(memory_coordination(), SQLiteScenarioStorage(tmp_path / "records"))
     try:
-        restarted.scenario_settings("math")
+        restarted.settings.scenario_settings("math")
         payload = restarted.coordination.served_models.current_request("math").payload
         assert payload["serving_config"] == {"min_replicas": 1}
     finally:
@@ -190,11 +190,11 @@ def test_another_service_reads_the_stored_serving_config_that_control_changed(se
     data = control_of(memory_coordination(), SQLiteScenarioStorage(tmp_path / "records"))
     try:
         control.create_scenario("math")
-        assert data.scenario_settings("math")["effective_serving_config"] == {
+        assert data.settings.scenario_settings("math")["effective_serving_config"] == {
             "weights": {"min_replicas": 0, "temperature": 1.0}
         }
-        control.set_serving_config("math", {"weights": {"min_replicas": 2}})
-        settings = data.scenario_settings("math")
+        control.settings.set_serving_config("math", {"weights": {"min_replicas": 2}})
+        settings = data.settings.scenario_settings("math")
         assert settings["serving_config"] == {"weights": {"min_replicas": 2}}
         assert settings["effective_serving_config"] == {"weights": {"min_replicas": 2, "temperature": 1.0}}
     finally:
@@ -220,7 +220,7 @@ def test_an_evaluation_serves_an_artifact_with_the_config_of_the_newest_request_
     control = control_of()
     try:
         control.create_scenario("math")
-        control.set_serving_config("math", {"weights": {"min_replicas": 2}})
+        control.settings.set_serving_config("math", {"weights": {"min_replicas": 2}})
         routes = control.coordination.served_models
         request = SERVE_KIND_CONTRACT.payload_of(routes.current_request("math")).request
         # No request has published routes, so the published config is still empty.

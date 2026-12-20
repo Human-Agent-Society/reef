@@ -39,7 +39,9 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
         return web.json_response({"scenarios": list(request_handling.dispatcher.list_scenarios())})
 
     async def scenario_settings(request: web.Request) -> web.Response:
-        result = await asyncio.to_thread(request_handling.dispatcher.scenario_settings, request.match_info["scenario"])
+        result = await asyncio.to_thread(
+            request_handling.dispatcher.settings.scenario_settings, request.match_info["scenario"]
+        )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def list_artifacts(request: web.Request) -> web.Response:
@@ -50,7 +52,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
     async def record_list(request: web.Request) -> web.Response:
         request_type = request.query.get("request_type")
         result = await asyncio.to_thread(
-            request_handling.dispatcher.read_records,
+            request_handling.dispatcher.records.read_records,
             request.match_info["scenario"],
             after_sequence=int(request.query.get("after_sequence", "0")),
             limit=int(request.query.get("limit", "50")),
@@ -62,7 +64,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
     async def read_commits(request: web.Request) -> dict[str, Any]:
         """The page of commits that ``request`` asks for, under the key ``commits``."""
         return await asyncio.to_thread(
-            request_handling.dispatcher.read_commits,
+            request_handling.dispatcher.records.read_commits,
             request.match_info["scenario"],
             after_commit_number=int(request.query.get("after_commit_number", "0")),
             limit=int(request.query.get("limit", "50")),
@@ -80,7 +82,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
 
     async def record_detail(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(
-            request_handling.dispatcher.read_record,
+            request_handling.dispatcher.records.read_record,
             request.match_info["scenario"],
             request.match_info["record_id"],
         )
@@ -94,7 +96,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
 
     async def scenario_contract(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
-        contract = request_handling.dispatcher.scenario_contract(scenario)
+        contract = request_handling.dispatcher.settings.scenario_contract(scenario)
         return web.json_response(contract, headers={"Cache-Control": "no-store"})
 
     add_public_route(app, "scenarios.get_scenarios", list_scenarios)
@@ -180,7 +182,7 @@ def register_scenario_changes(
                     )
             if owner is not None:
                 # The default owner is the scenario's own name. A new owner loads the scenario again.
-                dispatcher.set_scenario_owner(name, owner)
+                dispatcher.settings.set_scenario_owner(name, owner)
                 scenario = dispatcher.registry.require(name)
             mounted: dict[str, object] = {}
             if "recipe" in payload:
@@ -213,13 +215,13 @@ def register_scenario_changes(
         if "serving_config" in payload:
             result.update(
                 await asyncio.to_thread(
-                    request_handling.dispatcher.set_serving_config, name, payload["serving_config"]
+                    request_handling.dispatcher.settings.set_serving_config, name, payload["serving_config"]
                 )
             )
         if "samples_config" in payload:
             result.update(
                 await asyncio.to_thread(
-                    request_handling.dispatcher.set_samples_config, name, payload["samples_config"]
+                    request_handling.dispatcher.settings.set_samples_config, name, payload["samples_config"]
                 )
             )
         if "served" in payload:
@@ -232,7 +234,9 @@ def register_scenario_changes(
         return web.json_response(result)
 
     async def delete_scenario(request: web.Request) -> web.Response:
-        result = await asyncio.to_thread(request_handling.dispatcher.delete_scenario, request.match_info["scenario"])
+        result = await asyncio.to_thread(
+            request_handling.dispatcher.lifecycle.delete_scenario, request.match_info["scenario"]
+        )
         return web.json_response(result)
 
     async def restore_selection(request: web.Request) -> web.Response:
@@ -250,7 +254,9 @@ def register_scenario_changes(
     async def train_from_artifact(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
         artifact_id, component = artifact_selection(await read_object(request))
-        start = await asyncio.to_thread(request_handling.dispatcher.train_from, scenario, artifact_id, component)
+        start = await asyncio.to_thread(
+            request_handling.dispatcher.settings.train_from, scenario, artifact_id, component
+        )
         return web.json_response(
             {"scenario": scenario, "component": start.component, "artifact_id": start.artifact_id}
         )
@@ -345,7 +351,7 @@ def register_training_cancels(app: web.Application, *, request_handling: Request
 
     async def cancel_request(request: web.Request) -> web.Response:
         scenario, request_id = request.match_info["scenario"], request.match_info["request_id"]
-        cancelled = await asyncio.to_thread(request_handling.dispatcher.cancel_request, scenario, request_id)
+        cancelled = await asyncio.to_thread(request_handling.dispatcher.records.cancel_request, scenario, request_id)
         if cancelled is None:
             raise web.HTTPNotFound(text=f"scenario {scenario!r} has no training request {request_id!r}")
         return web.json_response(cancelled.to_json(scenario, request_id))

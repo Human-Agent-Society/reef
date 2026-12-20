@@ -287,8 +287,8 @@ def _sao_dispatcher(
 def _rollout(dispatcher: Dispatcher, index: int, score: float) -> None:
     """Accept rollout ``i<index>`` as served by the scenario's served artifact, and its report."""
     served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
-    dispatcher.accept_record(_sao_inference(f"i{index}", artifact_id=served))
-    dispatcher.accept_record(_sao_report(f"r{index}", f"i{index}", score))
+    dispatcher.records.accept_record(_sao_inference(f"i{index}", artifact_id=served))
+    dispatcher.records.accept_record(_sao_report(f"r{index}", f"i{index}", score))
 
 
 def _wait_for_finished_jobs(dispatcher: Dispatcher, count: int) -> None:

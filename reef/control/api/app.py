@@ -336,7 +336,7 @@ def maintain_records(app: web.Application, dispatcher: Dispatcher, retention: Re
         async def run() -> None:
             while not stopped.is_set():
                 try:
-                    purged = await asyncio.to_thread(dispatcher.prune_record_archives, retention)
+                    purged = await asyncio.to_thread(dispatcher.lifecycle.prune_record_archives, retention)
                     if purged:
                         logger.warning(
                             "record capacity limit evicted %d bodies; training data may be incomplete", purged

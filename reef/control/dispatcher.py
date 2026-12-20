@@ -15,24 +15,23 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
 from reef.control.candidates import ScenarioCandidates
 from reef.control.dispatcher_commands import DispatcherCommands, DispatcherCommandsHost
-from reef.control.dispatcher_lifecycle import DispatcherLifecycleMixin
+from reef.control.dispatcher_lifecycle import DispatcherLifecycle, DispatcherLifecycleHost
 from reef.control.dispatcher_manager import DispatcherManager, DispatcherManagerHost
-from reef.control.dispatcher_records import DispatcherRecordsMixin
-from reef.control.dispatcher_settings import DispatcherSettingsMixin
+from reef.control.dispatcher_records import DispatcherRecords, DispatcherRecordsHost
+from reef.control.dispatcher_settings import DispatcherSettings, DispatcherSettingsHost
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes
-from reef.control.scenario.registry import CommitFollower, ScenarioLifecycle, ScenarioRegistry
+from reef.control.scenario.registry import CommitFollower, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.training_errors import TrainingErrors
 from reef.control.training_requests import TrainingRequestQueue
-from reef.control.workers.data_sync import ItemSync
 from reef.control.workers.recipe_commands import RecipeCommandWorker
 from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
 from reef.control.workers.store_changes import StoreChanges
@@ -70,15 +69,13 @@ class BackgroundThreads:
 
 
 class Dispatcher(
-    DispatcherLifecycleMixin,
-    DispatcherRecordsMixin,
-    DispatcherSettingsMixin,
+    DispatcherLifecycleHost,
+    DispatcherRecordsHost,
+    DispatcherSettingsHost,
     DispatcherCommandsHost,
     DispatcherManagerHost,
-    ScenarioLifecycle,
     StoreChanges,
     ControlInstance,
-    ItemSync,
     ScenarioUses,
 ):
     """Coordinate scenario creation, inference state, training, and model commits.
@@ -256,6 +253,8 @@ class Dispatcher(
         self.experiment_tracker = tracker
 
         # Scenarios.
+        #: Scenario lifecycle, deletion, idle unload, archive pruning, and preload.
+        self.lifecycle = DispatcherLifecycle(self)
         self.registry = ScenarioRegistry(
             backend_factory,
             live=self.live,
@@ -264,7 +263,7 @@ class Dispatcher(
             allow_implicit_creation=allow_implicit_creation,
             experiment_tracker=self.experiment_tracker,
             admission=scenario_admission,
-            lifecycle=self,
+            lifecycle=self.lifecycle,
             served_models=coordination.served_models,
             training_requests=TrainingRequestQueue(self.queue),
             recipes=recipes,
@@ -296,6 +295,10 @@ class Dispatcher(
         self.commands = DispatcherCommands(self)
         #: Training manager views/actions and artifact import/sync operations.
         self.manager = DispatcherManager(self)
+        #: Record reads, record/request acceptance, cancellation, and sample listings.
+        self.records = DispatcherRecords(self)
+        #: Scenario settings, ownership, item sync, and contract queries.
+        self.settings = DispatcherSettings(self)
         self.publisher = assemble_control_publisher(
             self.workers,
             services=self.services,
@@ -326,7 +329,7 @@ class Dispatcher(
             recipes=recipes,
             command_target=self.commands,
             store_changes=self,
-            item_sync=self,
+            item_sync=self.settings,
             managed_training=self.manager,
         )
         self.command_worker = assembled.command_worker
@@ -338,7 +341,7 @@ class Dispatcher(
 
         # Reads.
         #: What each scenario serves, and the changes to it.
-        self.serving = ScenarioServing(self.registry, coordination, self.publisher, self)
+        self.serving = ScenarioServing(self.registry, coordination, self.publisher, self.lifecycle)
         self.training_status = TrainingStatus(self.live, self.registry, self.errors)
         self.operational_metrics = OperationalMetrics(self.registry, self.errors, self.local_workers.closed)
 
@@ -395,7 +398,7 @@ class Dispatcher(
                 self.publisher.start()
             registrations = self.backend_factory.list_registrations()
             self.background_threads.preload_thread = start_daemon_thread(
-                "reef-preload", self.preload_scenarios, registrations
+                "reef-preload", self.lifecycle.preload_scenarios, registrations
             )
         if self.experiment_tracker.operational_metrics_enabled:
             self.background_threads.metrics_thread = start_daemon_thread(
@@ -403,7 +406,7 @@ class Dispatcher(
             )
         if self.scenario_idle_unload_seconds is not None:
             self.background_threads.idle_unload_thread = start_daemon_thread(
-                "reef-idle-unload", self.run_idle_unload, self.scenario_idle_unload_seconds
+                "reef-idle-unload", self.lifecycle.run_idle_unload, self.scenario_idle_unload_seconds
             )
         self.workers.start()
         # QueueWorker.start() clears stopped; stop the command worker again if lease loss ran before start().
@@ -641,9 +644,13 @@ class Dispatcher(
         finally:
             self.close_done.set()
 
-    def bind_procedures(self, scenario: Scenario) -> None:
-        """Bind procedure transitions on loaded trainers through ``commands``."""
-        self.commands.bind_procedures(scenario)
+    def scenario_owner(self, scenario: str) -> str | None:
+        """Delegate to ``self.settings`` to keep ``Dispatcher`` compatible as ``ScenarioUses``."""
+        return self.settings.scenario_owner(scenario)
+
+    def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
+        """Delegate to ``self.settings`` to keep ``Dispatcher`` compatible as ``ScenarioUses``."""
+        self.settings.check_use(scenario, trajectories, train_tasks)
 
 
 def start_daemon_thread(name: str, target: Callable[..., object], *arguments: object) -> Thread:

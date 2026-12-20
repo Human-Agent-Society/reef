@@ -111,7 +111,7 @@ def test_an_unknown_scenario_is_404_and_creates_nothing(tmp_path: Path) -> None:
     try:
         asyncio.run(run())
         # Inference records keep implicit creation.
-        dispatcher.accept_record(
+        dispatcher.records.accept_record(
             AgentRecord.create(scenario="implicit", request_type=RequestType.INFERENCE, payload={"messages": []})
         )
         assert dispatcher.has_scenario("implicit")

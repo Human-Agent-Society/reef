@@ -119,7 +119,7 @@ def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers
     def unexpected_control_work(current):
         pytest.fail("Data must not schedule Control work after appending a record")
 
-    monkeypatch.setattr(data, "process_accepted_records", unexpected_control_work)
+    monkeypatch.setattr(data.records, "process_accepted_records", unexpected_control_work)
 
     async def run():
         async with TestClient(TestServer(record_app(data))) as client:
@@ -209,7 +209,7 @@ def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
                     assert await asyncio.to_thread(records.read, "other", "inference") is None
                     detail = await asyncio.to_thread(records.read, "s", "feedback")
                     assert detail["payload"] == {"score": 1, "references": ["inference"]}
-            await asyncio.to_thread(control.delete_scenario, "s")
+            await asyncio.to_thread(control.lifecycle.delete_scenario, "s")
             async with TestClient(server) as client:
                 for path in ("/internal/v1/records", "/internal/v1/records/inference"):
                     deleted = await client.get(path, headers=headers(), params={"scenario": "s"})
@@ -280,7 +280,7 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
 
     monkeypatch.setattr("reef.data.routes.record_operation", observed)
     wakeups = []
-    monkeypatch.setattr(control, "process_accepted_records", lambda current: wakeups.append(current.name))
+    monkeypatch.setattr(control.records, "process_accepted_records", lambda current: wakeups.append(current.name))
 
     async def run():
         async with TestServer(record_app(data)) as server:
@@ -306,9 +306,9 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
                             ]
                         },
                     )
-                    detail = await asyncio.to_thread(control.read_record, "s", "first")
+                    detail = await asyncio.to_thread(control.records.read_record, "s", "first")
                     assert detail["agent_record_id"] == first.agent_record_id
-                    page = await asyncio.to_thread(control.read_records, "s")
+                    page = await asyncio.to_thread(control.records.read_records, "s")
                     assert len(page["records"]) == 3
                     assert "resume_after_sequence" not in page
                     assert handled == ["append", "append", "append-batch", "read", "list"]
