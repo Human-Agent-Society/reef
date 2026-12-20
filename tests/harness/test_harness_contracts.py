@@ -9,7 +9,7 @@ from reef.harness.runners.native.artifact_client import ArtifactUpdateListener, 
 from reef.harness.runners.native.enforce import Enforcer, Tool
 from reef.harness.runners.native.graph import Host, TurnLoop
 from reef.harness.runners.native.selftools import ServeState
-from reef.harness.runners.native.serve import EventSink
+from reef.harness.runners.native.serve_types import EventSink
 
 
 @pytest.mark.parametrize(
