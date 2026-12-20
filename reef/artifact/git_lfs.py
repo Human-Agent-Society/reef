@@ -23,7 +23,7 @@ from reef.artifact.artifact import (
     artifact_components,
     content_metadata,
 )
-from reef.artifact.backend import ArtifactBackend, RepositoryBackendContext
+from reef.artifact.backend import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles
 from reef.artifact.git_client import GitClient
 from reef.artifact.git_lfs_contents import (
     DISCARDED_SUFFIX,
@@ -34,7 +34,7 @@ from reef.artifact.git_lfs_contents import (
     manifest_metadata,
     token_config,
 )
-from reef.artifact.git_lfs_publish import GitLFSPublishMixin
+from reef.artifact.git_lfs_publish import GitLFSPublisher, GitLFSPublishHost
 from reef.artifact.git_lfs_workspace import (
     HUB_REFS,
     LFS_ATTRIBUTES,
@@ -49,7 +49,7 @@ from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 
 
-class GitLFSRepositoryBackend(GitLFSPublishMixin):
+class GitLFSRepositoryBackend(RepositoryBackend, GitLFSPublishHost):
     """The snapshots of one scenario in a Git LFS repository.
 
     The scenario's ref names its head. ``register`` pushes the scenario's root snapshot, a commit with no parent, to
@@ -92,6 +92,7 @@ class GitLFSRepositoryBackend(GitLFSPublishMixin):
         )
         self._manifest = ArtifactManifest(self._workspace)
         self.contents = GitLFSContents(self, self._workspace, self._git_client, refs.contents(encoded), self.cache_dir)
+        self.publisher = GitLFSPublisher(self)
         self._open_repository()
         other = HUB_REFS if refs == REEF_REFS else REEF_REFS
         if self._workspace.git("ls-remote", "origin", *other.patterns):
@@ -99,6 +100,41 @@ class GitLFSRepositoryBackend(GitLFSPublishMixin):
                 f"artifact repository {self.repository} keeps its refs under {other.moving} and {other.fixed}; "
                 "configure the storage.artifact_backend refs that match it"
             )
+
+    def materialize(self, ref: SnapshotRef) -> Artifact:
+        return self.publisher.materialize(ref)
+
+    def materialize_component(self, ref: SnapshotRef, name: str) -> Artifact:
+        return self.publisher.materialize_component(ref, name)
+
+    def materialize_component_files(
+        self, ref: SnapshotRef, name: str | None, paths: tuple[str, ...] | None
+    ) -> Artifact:
+        return self.publisher.materialize_component_files(ref, name, paths)
+
+    def publish(
+        self,
+        artifact: Artifact,
+        *,
+        expected_parent: SnapshotRef,
+        advance_head: bool = True,
+    ) -> SnapshotRef:
+        return self.publisher.publish(artifact, expected_parent=expected_parent, advance_head=advance_head)
+
+    def publish_parts(
+        self,
+        parts: Mapping[str | None, StoredFiles],
+        *,
+        metadata: Mapping[str, object],
+        expected_parent: SnapshotRef,
+        advance_head: bool,
+    ) -> SnapshotRef:
+        return self.publisher.publish_parts(
+            parts, metadata=metadata, expected_parent=expected_parent, advance_head=advance_head
+        )
+
+    def commit_snapshot(self, ref: SnapshotRef, *, expected_parent: SnapshotRef) -> None:
+        self.publisher.commit_snapshot(ref, expected_parent=expected_parent)
 
     @classmethod
     def factory(
@@ -249,7 +285,7 @@ class GitLFSRepositoryBackend(GitLFSPublishMixin):
                 for path in self._workspace.git("ls-files", "-z").split("\0")
                 if path and path != MANIFEST_FILE and path != ".gitattributes"
             )
-            self._cache_snapshot(
+            self.publisher.cache_snapshot(
                 commit,
                 self._workspace.clone_dir,
                 paths,
