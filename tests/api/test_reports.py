@@ -391,9 +391,9 @@ def test_declared_schema_is_enforced_at_ingress() -> None:
 
     dispatcher = _dispatcher(_ScoredRecipe(name="scored"), "scored")
     with pytest.raises(ReportValidationError, match="score must be a number"):
-        dispatcher.accept_record(_report_record("bad", {"score": "high"}))
+        dispatcher.records.accept_record(_report_record("bad", {"score": "high"}))
     # A compliant report on the same scenario still lands.
-    stored = dispatcher.accept_record(_report_record("good", {"score": 1.0}))
+    stored = dispatcher.records.accept_record(_report_record("good", {"score": 1.0}))
     assert stored.agent_record_id == "good"
     scenario = dispatcher.get_or_create_scenario("workload")
     assert scenario is not None
@@ -402,7 +402,7 @@ def test_declared_schema_is_enforced_at_ingress() -> None:
 
 def test_undeclared_recipe_keeps_open_ingress_via_anyreport() -> None:
     dispatcher = _dispatcher(Recipe(), "recipe")
-    stored = dispatcher.accept_record(_report_record("open", {"feedback": "no score at all"}))
+    stored = dispatcher.records.accept_record(_report_record("open", {"feedback": "no score at all"}))
     assert stored.agent_record_id == "open"
 
 
@@ -469,7 +469,7 @@ def test_report_references_are_checked_against_storage_not_processor_cache() -> 
             payload={},
         )
         scenario.records.append(source)  # Stored, but deliberately not pushed to the processor.
-        stored = dispatcher.accept_record(_report_record("feedback", {"references": ["source"], "score": 0.0}))
+        stored = dispatcher.records.accept_record(_report_record("feedback", {"references": ["source"], "score": 0.0}))
         assert stored.references == ("source",)
     finally:
         dispatcher.close()
@@ -484,7 +484,7 @@ def test_invalid_report_references_are_not_persisted(references: list[str]) -> N
             ("other", "foreign", RequestType.INFERENCE),
             ("workload", "report-source", RequestType.REPORT),
         ):
-            dispatcher.accept_record(
+            dispatcher.records.accept_record(
                 AgentRecord.create(
                     scenario=scenario_name,
                     request_type=request_type,
@@ -494,7 +494,7 @@ def test_invalid_report_references_are_not_persisted(references: list[str]) -> N
             )
         scenario = dispatcher.get_or_create_scenario("workload")
         with pytest.raises(ReportValidationError, match="reference"):
-            dispatcher.accept_record(_report_record("invalid", {"references": references, "score": 1.0}))
+            dispatcher.records.accept_record(_report_record("invalid", {"references": references, "score": 1.0}))
         assert scenario.records.read_for_audit("workload", "invalid") is None
     finally:
         dispatcher.close()
@@ -505,8 +505,8 @@ def test_missing_reference_rejection_does_not_queue_or_reserve_the_report_id() -
     try:
         record = _report_record("feedback", {"references": ["source"], "score": 1.0})
         with pytest.raises(ReportValidationError):
-            dispatcher.accept_record(record)
-        dispatcher.accept_record(
+            dispatcher.records.accept_record(record)
+        dispatcher.records.accept_record(
             AgentRecord.create(
                 scenario="workload",
                 request_type=RequestType.INFERENCE,
@@ -516,7 +516,7 @@ def test_missing_reference_rejection_does_not_queue_or_reserve_the_report_id() -
         )
         scenario = dispatcher.get_or_create_scenario("workload")
         assert scenario.records.read("workload", "feedback") is None
-        assert dispatcher.accept_record(record).agent_record_id == "feedback"
+        assert dispatcher.records.accept_record(record).agent_record_id == "feedback"
     finally:
         dispatcher.close()
 
@@ -526,7 +526,9 @@ def test_report_eligibility_flag_is_rejected_at_ingress(eligible: bool) -> None:
     dispatcher = _dispatcher(Recipe(), "recipe")
     try:
         with pytest.raises(ReportValidationError, match="eligible"):
-            dispatcher.accept_record(_report_record("invalid", {"metadata": {"training": {"eligible": eligible}}}))
+            dispatcher.records.accept_record(
+                _report_record("invalid", {"metadata": {"training": {"eligible": eligible}}})
+            )
         scenario = dispatcher.get_or_create_scenario("workload")
         assert scenario.records.read_for_audit("workload", "invalid") is None
     finally:

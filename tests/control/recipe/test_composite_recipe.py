@@ -723,7 +723,7 @@ def test_composite_scenario_enforces_the_agreed_report_type_whatever_the_compone
             references=("i1",),
         )
         with pytest.raises(ReportValidationError):
-            dispatcher.accept_record(scoreless)
+            dispatcher.records.accept_record(scoreless)
 
 
 class _EchoHandler(InferenceHandler):
@@ -878,7 +878,7 @@ def test_an_evaluation_call_during_a_delete_neither_holds_it_up_nor_brings_the_s
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, inference_handler=_EchoHandler()))) as client:
             assert dispatcher.get_or_create_scenario("agent") is not None
-            deleting = asyncio.create_task(asyncio.to_thread(dispatcher.delete_scenario, "agent"))
+            deleting = asyncio.create_task(asyncio.to_thread(dispatcher.lifecycle.delete_scenario, "agent"))
             assert await asyncio.to_thread(harness.closing.wait, 10)
             try:
                 # The rollout's call answers while the delete still waits for it: the scenario is gone.
@@ -1089,7 +1089,7 @@ def test_status_and_contract_speak_of_the_trainer_that_steps(tmp_path: Path) -> 
             **harness.pipeline_status(),
             "pending_requests": scenario.pending_requests(),
         }
-        contract = dispatcher.scenario_contract("agent")
+        contract = dispatcher.settings.scenario_contract("agent")
         assert contract["training_mode"] == "manual"
         assert contract["jobs"] == type(harness.pipeline.jobs).__name__
 

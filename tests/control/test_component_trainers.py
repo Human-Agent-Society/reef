@@ -495,7 +495,7 @@ def test_a_harness_backlog_is_kept_for_the_next_start_when_the_service_stops(
     # The next start finds both batches unread and trains them, with no new record to wake the harness.
     restarted, backends = dispatchers.open(backend_factory=factory)
     # What a restart does for every registration a repository lists (this in-memory one lists none).
-    restarted.preload_scenarios(("agent",))
+    restarted.lifecycle.preload_scenarios(("agent",))
     scenario = _scenario(restarted)
     assert became_true(lambda: training_components(scenario).count(HARNESS) == 2)
     assert backends[HARNESS].prepared == 2
@@ -507,9 +507,9 @@ def test_held_local_cycles_run_nothing_until_the_service_answers(tmp_path: Path,
     preload or by a record would fail its model calls into a skip that consumes its batch."""
     dispatcher, backends = dispatchers.open(hold_local_cycles=True)
     scenario = _scenario(dispatcher, 1)
-    dispatcher.preload_scenarios(("agent",))
+    dispatcher.lifecycle.preload_scenarios(("agent",))
     for record in _records(2, scenario.serving_artifact_id()):
-        dispatcher.accept_record(record)
+        dispatcher.records.accept_record(record)
     time.sleep(0.2)
     assert backends[HARNESS].prepared == 0
     dispatcher.open_local_cycles()
@@ -577,7 +577,7 @@ def test_a_failed_request_of_a_scenario_that_is_gone_starts_no_worker(
     """Workers started for a deleted name would record errors that nothing clears."""
     dispatcher, _ = dispatchers.open()
     old = _scenario(dispatcher)
-    dispatcher.delete_scenario("agent")
+    dispatcher.lifecycle.delete_scenario("agent")
     monkeypatch.setattr(old.trainer_for(HARNESS), "fail_pending_request", lambda error: True)
     dispatcher.local_workers.fail_request(old, RuntimeError("rollout failed"), HARNESS)
     with dispatcher.local_workers.lock:
@@ -698,7 +698,7 @@ def test_a_weights_job_commits_while_the_harness_cycle_fails(
     dispatcher, _ = dispatchers.open(recipe=held_recipe(HARNESS), training=training)
     scenario = _scenario(dispatcher)
     for record in _records(1, scenario.serving_artifact_id()):
-        dispatcher.accept_record(record)
+        dispatcher.records.accept_record(record)
     assert became_true(lambda: dispatcher.build_training_status()["error"] == "agent: RuntimeError: proposer away")
     training.finish(submitted_jobs(training, 1)[0])
     assert became_true(
@@ -1230,7 +1230,7 @@ def test_a_stricter_staleness_rule_judges_the_stored_samples_again(dispatchers: 
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
     assert [stored.stale for stored in scenario.trainer_for(WEIGHTS).pipeline.store.read([row_two])] == [False]
 
-    dispatcher.set_samples_config("agent", {WEIGHTS: {"max_artifact_lag": 0}})
+    dispatcher.settings.set_samples_config("agent", {WEIGHTS: {"max_artifact_lag": 0}})
     stricter = dispatcher.registry.require("agent")
     pipeline = stricter.trainer_for(WEIGHTS).pipeline
     assert not pipeline.judged(stricter.served_artifacts())
@@ -1580,7 +1580,7 @@ def test_dispatcher_runs_one_worker_per_component(dispatchers: _Dispatchers) -> 
     served = _scenario(dispatcher).serving_artifact_id()
     for step in (1, 2):
         for record in _records(step, served):
-            dispatcher.accept_record(record)
+            dispatcher.records.accept_record(record)
 
     def both_trained_twice() -> bool:
         ended = training_components(_scenario(dispatcher))
@@ -1704,7 +1704,7 @@ def test_dispatcher_runs_the_weights_jobs_and_the_harness_on_their_own_workers(
     served = scenario.serving_artifact_id()
     for step in (1, 2):
         for record in _records(step, served):
-            dispatcher.accept_record(record)
+            dispatcher.records.accept_record(record)
     dispatcher.open_local_cycles()
 
     def both_trained_twice() -> bool:
@@ -1744,7 +1744,7 @@ def test_a_manual_weights_trainer_submits_the_samples_of_the_requested_set(
     # Both components write to the record set. Add the weights trajectory to its own set.
     records = record_samples_set(samples.data, samples.owner, "agent")
     samples.data.update(samples.owner, list(held), {"trajectory_sets": [records, "weights"]})
-    dispatcher.accept_request(
+    dispatcher.records.accept_request(
         "agent",
         {"text": "learn the tool", "session": "session-1", "artifact_id": "artifact-1", "sets": [{"name": "weights"}]},
         request_id="t1",
@@ -1779,7 +1779,7 @@ def test_a_restart_polls_the_running_weights_job_and_commits_its_checkpoint(
     training.finish(job)
     restarted, _ = dispatchers.open(training=training, backend_factory=factory)
     # What a restart does for every registration a repository lists: the load wakes the weights worker.
-    restarted.preload_scenarios(("agent",))
+    restarted.lifecycle.preload_scenarios(("agent",))
     scenario = _scenario(restarted)
     assert became_true(lambda: job_events(scenario)[:3] == ["submitted", "checkpoint", "finished"])
     assert training.submitted[0] == job
@@ -1810,7 +1810,7 @@ def test_a_restarted_training_worker_runs_again_the_job_that_the_stopped_one_gav
 
     other = HeldJobs(tmp_path / "other-checkpoints")
     restarted, _ = dispatchers.open(training=other, backend_factory=factory)
-    restarted.preload_scenarios(("agent",))
+    restarted.lifecycle.preload_scenarios(("agent",))
     scenario = _scenario(restarted)
     assert became_true(lambda: len(other.submitted) == 1)
     assert job_events(scenario) == ["submitted"]
@@ -1882,7 +1882,7 @@ def test_a_job_that_was_submitted_and_not_committed_is_cancelled_when_its_scenar
             assert checked_commit(scenario, WEIGHTS) is not None
             (job,) = dispatcher.queue.items(JOBS_QUEUE)
             assert job.state == "queued" and scenario.trainer_for(WEIGHTS).state["jobs"] == []
-            dispatcher.delete_scenario("agent")
+            dispatcher.lifecycle.delete_scenario("agent")
             # Control's sweep cancels the scenario's jobs. No training service answers the archive of the scenario
             # here, so the sweep stops at once after the cancel instead of waiting for that answer.
             assert dispatcher.sweeper.deletions is not None
@@ -1894,7 +1894,7 @@ def test_a_job_that_was_submitted_and_not_committed_is_cancelled_when_its_scenar
             submit = queued.submit
 
             def delete_then_submit(job: TrainingJob) -> None:
-                dispatcher.delete_scenario("agent")
+                dispatcher.lifecycle.delete_scenario("agent")
                 assert dispatcher.queue.items(JOBS_QUEUE) == ()
                 submit(job)
 
@@ -1937,7 +1937,7 @@ def test_a_job_queued_after_the_delete_does_not_run_when_the_cycle_stops_before_
     submitted, stopped = threading.Event(), threading.Event()
 
     def delete_submit_and_stop(job: TrainingJob) -> None:
-        dispatcher.delete_scenario("agent")
+        dispatcher.lifecycle.delete_scenario("agent")
         submit(job)
         submitted.set()
         stopped.wait(30)
@@ -2084,7 +2084,7 @@ def test_deleting_a_scenario_cancels_its_running_training_job(tmp_path: Path, di
     dispatcher, _ = dispatchers.open(training=training, hold_local_cycles=True)
     assert append_commit(loaded(dispatcher, 1), WEIGHTS) == [("i1", "r1")]
     [job] = submitted_jobs(training, 1)
-    dispatcher.delete_scenario("agent")
+    dispatcher.lifecycle.delete_scenario("agent")
     # The training worker stops the job on the component once it sees the cancelled item.
     assert became_true(lambda: training.statuses[job.job_id].error == "cancelled")
     assert not dispatcher.registry.has("agent")

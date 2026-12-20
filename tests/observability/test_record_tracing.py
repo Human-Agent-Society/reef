@@ -448,9 +448,9 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
     )
     try:
         served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
-        dispatcher.accept_record(token_inference("i1", artifact_id=served))
-        dispatcher.accept_record(token_inference("i1", artifact_id=served))
-        dispatcher.accept_record(report("r1", "i1"))
+        dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
+        dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
+        dispatcher.records.accept_record(report("r1", "i1"))
         for _ in range(5000):
             if finished_jobs(dispatcher):
                 break

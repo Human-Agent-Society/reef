@@ -1054,7 +1054,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
                 ),
             )
         )
-        first.accept_record(
+        first.records.accept_record(
             AgentRecord.create(
                 scenario="math",
                 request_type=RequestType.INFERENCE,
@@ -1063,7 +1063,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
                 agent_record_id="i1",
             )
         )
-        first.accept_record(
+        first.records.accept_record(
             AgentRecord.create(
                 scenario="math",
                 request_type=RequestType.REPORT,

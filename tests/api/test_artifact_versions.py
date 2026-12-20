@@ -79,7 +79,7 @@ def test_the_settings_report_the_components_defaults_under_the_recipes_job_param
     with closing(value):
         value.get_or_create_scenario("math")
         # What a job of each kind trains with: the recipe names the objective, and the component the batch size.
-        assert value.scenario_settings("math")["job_parameters"] == {
+        assert value.settings.scenario_settings("math")["job_parameters"] == {
             kind: {"objective": "sft", "batch_size": 4} for kind in ("trajectory", "task")
         }
 
@@ -89,7 +89,7 @@ def test_the_settings_report_the_recipes_job_parameters_of_a_component_without_d
     value, _, _ = dispatcher(tmp_path)
     with closing(value):
         value.get_or_create_scenario("math")
-        assert value.scenario_settings("math")["job_parameters"] == {
+        assert value.settings.scenario_settings("math")["job_parameters"] == {
             kind: {"objective": "sft"} for kind in ("trajectory", "task")
         }
 
@@ -113,7 +113,7 @@ def test_the_status_names_each_components_active_artifact_and_training_start(tmp
         assert artifacts() == {"active": trained, "training_start": trained}
         value.serving.activate("math", base)
         assert artifacts() == {"active": base, "training_start": trained}
-        value.train_from("math", base)
+        value.settings.train_from("math", base)
         assert artifacts() == {"active": base, "training_start": base}
 
 
@@ -185,7 +185,7 @@ def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -
         runtime.restore_order.clear()
         served_before = len(runtime.activated)
 
-        start = value.train_from("math", target["artifact_id"])
+        start = value.settings.train_from("math", target["artifact_id"])
 
         assert start.artifact_id == target["artifact_id"]
         assert scenario.current_snapshot() == served
@@ -266,7 +266,7 @@ def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
         train(value, 2)
         first = value.list_artifacts("math")[-2]
         activated = value.serving.activate("math", first["artifact_id"])
-        value.train_from("math", created["artifact_id"])
+        value.settings.train_from("math", created["artifact_id"])
 
     restarted, component = restart(tmp_path, backend_factory)
     with closing(restarted):
@@ -319,7 +319,7 @@ def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tm
         created, target_version = creation["artifact_id"], target["artifact_id"]
 
         value.serving.activate("math", target_version)
-        value.train_from("math", created)
+        value.settings.train_from("math", created)
         train(value, 3)
         value.registry.experiment_reports.flush()
 
@@ -485,7 +485,7 @@ def test_a_failed_start_preserves_training_and_reports_inference_failure(tmp_pat
 
     if component == "training":
         monkeypatch.setattr(training, "check_import_start", fail_restore)
-        operation = value.train_from
+        operation = value.settings.train_from
     else:
         monkeypatch.setattr(training.inference, "activate_checkpoint", fail_restore)
         operation = value.serving.activate
@@ -598,7 +598,7 @@ def test_experiment_events_follow_durable_commits_and_a_new_training_start(
         assert observed[-1] == (3, 3)
         observed.clear()
         # The creation's artifact is the scenario's root snapshot.
-        value.train_from("math", scenario.repository.resolve(scenario.repository.start_artifact).artifact_id)
+        value.settings.train_from("math", scenario.repository.resolve(scenario.repository.start_artifact).artifact_id)
         value.registry.experiment_reports.flush()
         # A new start leaves serving alone: the trained snapshot still serves.
         assert observed == [(4, 4), True]
@@ -626,7 +626,9 @@ def test_a_slow_tracker_holds_up_neither_the_training_start_nor_scenario_resolut
     try:
         train(value, 1)
         monkeypatch.setattr(tracker, "record_train_from", record)
-        start = value.train_from("math", scenario.repository.resolve(scenario.repository.start_artifact).artifact_id)
+        start = value.settings.train_from(
+            "math", scenario.repository.resolve(scenario.repository.start_artifact).artifact_id
+        )
         assert entered.wait(5), "the tracker was not called"
         assert runtime.inference.inference_admission_status["open"]
         assert value.get_or_create_scenario("math") is scenario
@@ -662,8 +664,8 @@ def test_slow_correlation_tracker_does_not_block_published_artifact_reads(
     monkeypatch.setattr(tracker, "correlation_metrics", correlation)
     monkeypatch.setattr(tracker, "record", record)
     try:
-        value.accept_record(inference(1, scenario.serving_artifact_id()))
-        value.accept_record(report(1))
+        value.records.accept_record(inference(1, scenario.serving_artifact_id()))
+        value.records.accept_record(report(1))
         with ThreadPoolExecutor(max_workers=1) as executor:
             try:
                 assert entered.wait(5), "correlation tracker was not called"
@@ -705,8 +707,8 @@ def test_slow_training_tracker_does_not_block_scenario_resolution(
 
     monkeypatch.setattr(tracker, "record", record)
     try:
-        value.accept_record(inference(1, scenario.serving_artifact_id()))
-        value.accept_record(report(1))
+        value.records.accept_record(inference(1, scenario.serving_artifact_id()))
+        value.records.accept_record(report(1))
         with ThreadPoolExecutor(max_workers=1) as executor:
             try:
                 assert entered.wait(5), "training tracker was not called"

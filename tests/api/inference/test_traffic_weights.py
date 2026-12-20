@@ -285,7 +285,7 @@ def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_an
             accepted = await client.post("/reef/scenarios/math/update", json={"served": weights})
             assert accepted.status == 200, await accepted.text()
             assert table.read_traffic_weights("math") == weights
-            assert value.scenario_settings("math")["served"] == {"weights": weights}
+            assert value.settings.scenario_settings("math")["served"] == {"weights": weights}
             assert set(value.get_or_create_scenario("math").served_beside()) == set(weights) - {min(weights)}
             wait_for_serving(value)
             assert await answered_by() == set(weights)
@@ -486,8 +486,8 @@ def test_an_activation_keeps_the_split_and_a_deletion_removes_it(tmp_path) -> No
         wait_for_serving(value)
         table = value.coordination.served_models
         assert table.read_traffic_weights("math") == weights
-        assert value.scenario_settings("math")["served"] == {"weights": {newest["artifact_id"]: 100}}
-        value.delete_scenario("math")
+        assert value.settings.scenario_settings("math")["served"] == {"weights": {newest["artifact_id"]: 100}}
+        value.lifecycle.delete_scenario("math")
         assert table.read_traffic_weights("math") == {}
     finally:
         value.close()

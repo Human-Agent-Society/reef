@@ -1463,7 +1463,7 @@ def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: 
         second, first = scenario.artifacts()[:2]
         assert second["active"] and "marker r2" in rules_of(scenario, second["artifact_id"])
 
-        started = dispatcher.train_from("start", first["artifact_id"])
+        started = dispatcher.settings.train_from("start", first["artifact_id"])
         assert (started.artifact_id, started.component) == (first["artifact_id"], first["component"])
         # What serves stays the second snapshot.
         assert scenario.artifact_status()[COMPONENT]["active"] == second["artifact_id"]

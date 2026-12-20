@@ -137,7 +137,7 @@ def file_request(dispatcher, receipt, samples=()):
     """Queue the request ``receipt`` of scenario "s", which names ``samples``, through the dispatcher; return
     its ID."""
     selection = select_set(dispatcher, receipt, samples) if samples else {}
-    return dispatcher.accept_request("s", {**train_body(receipt), **selection}, request_id=receipt).id
+    return dispatcher.records.accept_request("s", {**train_body(receipt), **selection}, request_id=receipt).id
 
 
 def report(receipt):
@@ -164,7 +164,7 @@ def stored_samples_of(dispatcher, *receipts):
     """Wait until scenario "s" stores one sample of each record of ``receipts``; return their IDs in store order."""
 
     def stored_ids():
-        stored = dispatcher.stored_samples("s", after_sequence=0, limit=1000)
+        stored = dispatcher.records.stored_samples("s", after_sequence=0, limit=1000)
         return tuple(item.sample_id for item in stored if source_record_id(item.sample) in receipts)
 
     assert became_true(lambda: len(stored_ids()) == len(receipts)), stored_ids()
@@ -747,8 +747,8 @@ def test_the_recipes_mode_survives_a_reload_and_a_restart(tmp_path, open_dispatc
     restarted = open_dispatcher(*harness_recipe(tmp_path, method))
     loaded = restarted.get_or_create_scenario("s")
     assert loaded.commit_number == 2 and loaded.trainer.pipeline.training_mode == "manual"
-    assert restarted.scenario_settings("s")["training_mode"] == "manual"
-    assert restarted.stored_settings("s").training_mode is None
+    assert restarted.settings.scenario_settings("s")["training_mode"] == "manual"
+    assert restarted.settings.stored_settings("s").training_mode is None
     restarted.close()
 
 
@@ -889,8 +889,8 @@ def test_a_failed_request_is_skipped_alone_and_its_units_wait_for_the_next_reque
         file_request(dispatcher, "poison")
         assert entered.wait(5)
         # The failing exchange arrives while the attempt holds.
-        dispatcher.accept_record(inference("a"))
-        dispatcher.accept_record(report("a"))
+        dispatcher.records.accept_record(inference("a"))
+        dispatcher.records.accept_record(report("a"))
         release.set()
         assert became_true(lambda: committed_skip(dispatcher, "poison") == "request failed")
         # The skip row took no method call.
@@ -1039,7 +1039,7 @@ def test_a_job_trainer_runs_each_request_as_a_job_and_a_failed_job_does_not_stop
     component, runtime = _FirstJobFails(tmp_path / "checkpoints"), StubInferenceRuntime()
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component, runtime))
     for receipt in ("a", "b"):
-        dispatcher.accept_record(
+        dispatcher.records.accept_record(
             AgentRecord.create(
                 scenario="s",
                 request_type=RequestType.INFERENCE,
@@ -1047,7 +1047,7 @@ def test_a_job_trainer_runs_each_request_as_a_job_and_a_failed_job_does_not_stop
                 agent_record_id=receipt,
             )
         )
-        dispatcher.accept_record(report(receipt))
+        dispatcher.records.accept_record(report(receipt))
     file_request(dispatcher, "one", stored_samples_of(dispatcher, "a"))
     assert became_true(lambda: job_events(dispatcher)[:1] == [("one", "submitted")]), job_events(dispatcher)
     file_request(dispatcher, "two", stored_samples_of(dispatcher, "b"))
@@ -1084,7 +1084,7 @@ def test_a_job_trainer_runs_each_request_as_a_job_and_a_failed_job_does_not_stop
 def test_the_job_of_a_request_lists_the_requests_parameters_and_its_times(tmp_path, open_dispatcher):
     component = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
-    dispatcher.accept_record(
+    dispatcher.records.accept_record(
         AgentRecord.create(
             scenario="s",
             request_type=RequestType.INFERENCE,
@@ -1092,7 +1092,7 @@ def test_the_job_of_a_request_lists_the_requests_parameters_and_its_times(tmp_pa
             agent_record_id="a",
         )
     )
-    dispatcher.accept_record(report("a"))
+    dispatcher.records.accept_record(report("a"))
     body = {
         "agent_record_id": "train-1",
         "text": "Prefer tests first",
@@ -1136,7 +1136,7 @@ def test_each_job_lists_the_artifact_that_it_started_from(tmp_path, open_dispatc
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
     scenario = dispatcher.get_or_create_scenario("s")
     for receipt in ("a", "b", "c"):
-        dispatcher.accept_record(
+        dispatcher.records.accept_record(
             AgentRecord.create(
                 scenario="s",
                 request_type=RequestType.INFERENCE,
@@ -1144,7 +1144,7 @@ def test_each_job_lists_the_artifact_that_it_started_from(tmp_path, open_dispatc
                 agent_record_id=receipt,
             )
         )
-        dispatcher.accept_record(report(receipt))
+        dispatcher.records.accept_record(report(receipt))
     component_name = scenario.trainers[0].component
 
     def start():
@@ -1182,7 +1182,7 @@ def test_a_request_that_names_train_from_starts_its_job_there_and_leaves_the_tra
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
     scenario = dispatcher.get_or_create_scenario("s")
     for receipt in ("a", "b", "c"):
-        dispatcher.accept_record(
+        dispatcher.records.accept_record(
             AgentRecord.create(
                 scenario="s",
                 request_type=RequestType.INFERENCE,
@@ -1190,7 +1190,7 @@ def test_a_request_that_names_train_from_starts_its_job_there_and_leaves_the_tra
                 agent_record_id=receipt,
             )
         )
-        dispatcher.accept_record(report(receipt))
+        dispatcher.records.accept_record(report(receipt))
     component_name = scenario.trainers[0].component
 
     def training_start():
@@ -1248,7 +1248,7 @@ def test_a_request_whose_start_the_component_refuses_fails_and_the_next_request_
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
     scenario = dispatcher.get_or_create_scenario("s")
     for receipt in ("a", "b"):
-        dispatcher.accept_record(
+        dispatcher.records.accept_record(
             AgentRecord.create(
                 scenario="s",
                 request_type=RequestType.INFERENCE,
@@ -1256,7 +1256,7 @@ def test_a_request_whose_start_the_component_refuses_fails_and_the_next_request_
                 agent_record_id=receipt,
             )
         )
-        dispatcher.accept_record(report(receipt))
+        dispatcher.records.accept_record(report(receipt))
     creation = scenario.artifact_status()[scenario.trainers[0].component]["training_start"]
 
     def refuse(artifact_dir):
@@ -1268,7 +1268,7 @@ def test_a_request_whose_start_the_component_refuses_fails_and_the_next_request_
         **select_set(dispatcher, "one", stored_samples_of(dispatcher, "a")),
         "train_from": creation,
     }
-    dispatcher.accept_request("s", refused, request_id="one")
+    dispatcher.records.accept_request("s", refused, request_id="one")
     file_request(dispatcher, "two", stored_samples_of(dispatcher, "b"))
 
     # The refused request ends with a skip row and no job; the request after it trains. The failed step reloads
@@ -1298,7 +1298,7 @@ def managed_dispatcher(tmp_path, component, manager, **options):
     dispatcher = harness_dispatcher(tmp_path, recipe, live_objects(component), training_manager=manager, **options)
     answered_by = dispatcher.get_or_create_scenario("s").serving_artifact_id()
     for receipt in ("a", "b"):
-        dispatcher.accept_record(
+        dispatcher.records.accept_record(
             AgentRecord.create(
                 scenario="s",
                 request_type=RequestType.INFERENCE,
@@ -1307,7 +1307,7 @@ def managed_dispatcher(tmp_path, component, manager, **options):
                 artifact_id=answered_by,
             )
         )
-        dispatcher.accept_record(report(receipt))
+        dispatcher.records.accept_record(report(receipt))
     return dispatcher
 
 
@@ -1654,8 +1654,8 @@ def test_manual_collects_the_failures_each_request_step_carries(tmp_path, open_d
     async def run():
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             # The request names one failure, fewer than the batch size; its step takes it and collects it.
-            dispatcher.accept_record(inference("fails-1"))
-            dispatcher.accept_record(report("fails-1"))
+            dispatcher.records.accept_record(inference("fails-1"))
+            dispatcher.records.accept_record(report("fails-1"))
             samples = await asyncio.to_thread(stored_samples_of, dispatcher, "fails-1")
             body = {"agent_record_id": "ask-1", **select_set(dispatcher, "fails1", samples), **train_body("do it")}
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
@@ -1666,8 +1666,8 @@ def test_manual_collects_the_failures_each_request_step_carries(tmp_path, open_d
             # The next request step takes the two failures that it names and grows the evaluation on top of the
             # collected one.
             for receipt in ("fails-2", "fails-3"):
-                dispatcher.accept_record(inference(receipt))
-                dispatcher.accept_record(report(receipt))
+                dispatcher.records.accept_record(inference(receipt))
+                dispatcher.records.accept_record(report(receipt))
             samples = await asyncio.to_thread(stored_samples_of, dispatcher, "fails-2", "fails-3")
             body = {"agent_record_id": "ask-2", **select_set(dispatcher, "fails2", samples), **train_body("again")}
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
@@ -1698,7 +1698,7 @@ def test_a_client_cancels_a_queued_request_and_the_job_of_a_request(tmp_path, op
     component = _FirstJobWaits(tmp_path / "checkpoints")
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
     for receipt in ("a", "b", "c"):
-        dispatcher.accept_record(
+        dispatcher.records.accept_record(
             AgentRecord.create(
                 scenario="s",
                 request_type=RequestType.INFERENCE,
@@ -1706,7 +1706,7 @@ def test_a_client_cancels_a_queued_request_and_the_job_of_a_request(tmp_path, op
                 agent_record_id=receipt,
             )
         )
-        dispatcher.accept_record(report(receipt))
+        dispatcher.records.accept_record(report(receipt))
     file_request(dispatcher, "one", stored_samples_of(dispatcher, "a"))
     assert component.started.wait(10)
     file_request(dispatcher, "two", stored_samples_of(dispatcher, "b"))
@@ -1743,7 +1743,7 @@ def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_
     component = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
     scenario = dispatcher.get_or_create_scenario("s")
-    dispatcher.accept_record(
+    dispatcher.records.accept_record(
         AgentRecord.create(
             scenario="s",
             request_type=RequestType.INFERENCE,
@@ -1751,7 +1751,7 @@ def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_
             agent_record_id="a",
         )
     )
-    dispatcher.accept_record(report("a"))
+    dispatcher.records.accept_record(report("a"))
     calls = RecipeCalls()
     runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
     trainer = scenario.trainer.pipeline.store.trainer
@@ -1802,7 +1802,7 @@ def test_replaying_a_training_call_reuses_an_old_request_only_in_its_scenario(tm
         runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
         decision = RequestTraining("step-0-0", train_body("train"))
         old_id = "recipe:0::step-0-0"
-        dispatcher.accept_request(first.name, decision.request, request_id=old_id)
+        dispatcher.records.accept_request(first.name, decision.request, request_id=old_id)
 
         for scenario in (first, second):
             call = RecipeCall(scenario.name, "", decision)

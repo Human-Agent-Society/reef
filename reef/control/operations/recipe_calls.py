@@ -5,7 +5,7 @@ its own thread, and gives the recipe the end of each one:
 
 - ``StartEvaluation``: it starts the evaluation (``ArtifactEvaluations.start``) and gives its end when the
   evaluation ends, whichever way it ends.
-- ``RequestTraining``: it files the training request (``Dispatcher.accept_request``) and gives the answer at once.
+- ``RequestTraining``: it files the training request (``DispatcherRecords.accept_request``) and gives the answer at once.
 - ``ProcessTrajectories``: it starts a run of the deployment's ``TrajectoryProcessor`` and gives the run's end when
   it ends. A Reef service uses Reef's own processor (``reef.control.operations.scored_rollouts``), and a deployment
   can give the runner another one (``RecipeCallRunner.use_processor``).
@@ -123,16 +123,16 @@ class RecipeCallRunner:
                 previous = ScenarioTrainingRequests(self.dispatcher.queue, call.scenario).get(call.local_key)
                 request_id = call.key if previous is None else previous.id
                 if expired:
-                    self.dispatcher.cancel_request(call.scenario, request_id)
+                    self.dispatcher.records.cancel_request(call.scenario, request_id)
                     return
                 if decision.cancel_request_id is not None:
                     if decision.cancel_request_id != request_id:
                         raise ValueError("the request does not belong to this recipe call")
-                    if self.dispatcher.cancel_request(call.scenario, request_id) is None:
+                    if self.dispatcher.records.cancel_request(call.scenario, request_id) is None:
                         raise ValueError("no training request matches this recipe call")
                     # Only the terminal commit can say whether cancellation won the race.
                     return
-                item = self.dispatcher.accept_request(call.scenario, decision.request, request_id=request_id)
+                item = self.dispatcher.records.accept_request(call.scenario, decision.request, request_id=request_id)
                 result = {"request_id": item.id, "samples": len(request_of(item).samples)}
                 self.calls.deliver(call, CallFinished(decision.call_id, result=result))
             else:

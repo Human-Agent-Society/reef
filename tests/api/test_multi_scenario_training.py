@@ -39,7 +39,7 @@ def train(dispatcher: Dispatcher, scenario: str) -> None:
     """Feed one scored exchange of ``scenario``, answered by the artifact it serves, and wait until its job ends."""
     served = dispatcher.get_or_create_scenario(scenario).serving_artifact_id()
     inference = f"{scenario}-i1"
-    dispatcher.accept_record(
+    dispatcher.records.accept_record(
         AgentRecord.create(
             scenario=scenario,
             request_type=RequestType.INFERENCE,
@@ -52,7 +52,7 @@ def train(dispatcher: Dispatcher, scenario: str) -> None:
             agent_record_id=inference,
         )
     )
-    dispatcher.accept_record(
+    dispatcher.records.accept_record(
         AgentRecord.create(
             scenario=scenario,
             request_type=RequestType.REPORT,

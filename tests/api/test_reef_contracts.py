@@ -639,7 +639,7 @@ def test_published_candidate_is_used_after_inference_startup(tmp_path) -> None:
         (candidate_path / "model.txt").write_text("trained")
         committed = dispatcher.registry.get("chat")
         committed.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate_path)))
-        dispatcher.scenario_committed(committed)
+        dispatcher.lifecycle.scenario_committed(committed)
         new_ref = dispatcher.get_or_create_scenario("chat").repository.current_artifact
 
         async def run() -> None:
@@ -665,7 +665,7 @@ def commit_saved_version(dispatcher, scenario: str, version: str, root: Path) ->
     (checkpoint / "model.txt").write_text(version)
     current = dispatcher.registry.get(scenario)
     current.commit(TrainingCommit(state=None, artifact=Artifact.local(checkpoint)))
-    dispatcher.scenario_committed(current)
+    dispatcher.lifecycle.scenario_committed(current)
 
 
 @pytest.mark.unit
@@ -675,7 +675,7 @@ def test_a_commit_asks_the_samples_service_for_a_selection_of_each_trainer_that_
     dispatcher = weight_dispatcher(tmp_path)
     trains = SimpleNamespace(component="weights", trainer=SimpleNamespace(trains=True))
     idle = SimpleNamespace(component="harness", trainer=SimpleNamespace(trains=False))
-    dispatcher.scenario_committed(SimpleNamespace(name="chat", trainers=(trains, idle)))
+    dispatcher.lifecycle.scenario_committed(SimpleNamespace(name="chat", trainers=(trains, idle)))
     [selection] = dispatcher.queue.items(SAMPLES_QUEUE, scenario="chat")
     assert selection.payload == {"scenario": "chat", "component": "weights"}
 
@@ -1294,7 +1294,7 @@ def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_ru
                 (candidate / "rules.md").write_text(f"v{version}")
                 current = dispatcher.registry.get("chat")
                 current.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
-                dispatcher.scenario_committed(current)
+                dispatcher.lifecycle.scenario_committed(current)
             artifacts.append(dispatcher.get_or_create_scenario("chat").serving_artifact_id())
         assert len(set(artifacts)) == 3
 
@@ -1352,8 +1352,8 @@ def test_a_report_references_only_the_last_call_of_each_trajectory() -> None:
         build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
     ) as dispatcher:
         for turns in (1, 2, 3):
-            dispatcher.accept_record(conversation(f"call-{turns}", turns))
-        dispatcher.accept_record(conversation("other", 1, tools=("bash",)))
+            dispatcher.records.accept_record(conversation(f"call-{turns}", turns))
+        dispatcher.records.accept_record(conversation("other", 1, tools=("bash",)))
 
         def scored(record_id: str, *references: str) -> AgentRecord:
             return AgentRecord.create(
@@ -1365,10 +1365,10 @@ def test_a_report_references_only_the_last_call_of_each_trajectory() -> None:
             )
 
         with pytest.raises(ReportValidationError, match="inside the trajectory"):
-            dispatcher.accept_record(scored("all-calls", "call-1", "call-2", "call-3"))
+            dispatcher.records.accept_record(scored("all-calls", "call-1", "call-2", "call-3"))
         # The ends of two trajectories are both last calls.
-        dispatcher.accept_record(scored("two-ends", "call-3", "other"))
-        dispatcher.accept_record(scored("one-end", "call-2"))
+        dispatcher.records.accept_record(scored("two-ends", "call-3", "other"))
+        dispatcher.records.accept_record(scored("one-end", "call-2"))
 
 
 def test_ingest_metrics_distinguish_new_records_retries_rejections_and_write_failures(
@@ -1384,12 +1384,12 @@ def test_ingest_metrics_distinguish_new_records_retries_rejections_and_write_fai
         build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
     ) as dispatcher:
         item = AgentRecord.create(scenario="math", request_type=RequestType.INFERENCE, payload={})
-        dispatcher.accept_record(item)
-        dispatcher.accept_record(item)
+        dispatcher.records.accept_record(item)
+        dispatcher.records.accept_record(item)
         with pytest.raises(RecordConflictError):
-            dispatcher.accept_record(replace(item, payload={"different": True}))
+            dispatcher.records.accept_record(replace(item, payload={"different": True}))
         with pytest.raises(ReportValidationError):
-            dispatcher.accept_record(
+            dispatcher.records.accept_record(
                 AgentRecord.create(
                     scenario="math",
                     request_type=RequestType.REPORT,
@@ -1399,7 +1399,7 @@ def test_ingest_metrics_distinguish_new_records_retries_rejections_and_write_fai
             )
         # A refused request: the scenario has no trainer that trains.
         with pytest.raises(ValueError, match="require a training backend"):
-            dispatcher.accept_request("math", {"text": "train"})
+            dispatcher.records.accept_request("math", {"text": "train"})
         scenario = dispatcher.get_or_create_scenario("math")
 
         def fail_write(item: AgentRecord) -> None:
@@ -1407,7 +1407,7 @@ def test_ingest_metrics_distinguish_new_records_retries_rejections_and_write_fai
 
         monkeypatch.setattr(scenario.records, "append_result", fail_write)
         with pytest.raises(OSError):
-            dispatcher.accept_record(replace(item, agent_record_id="another"))
+            dispatcher.records.accept_record(replace(item, agent_record_id="another"))
         metrics = scenario.operations.snapshot()
         assert metrics["ingest/accepted_total"] == 1
         assert metrics["ingest/duplicates_total"] == 1

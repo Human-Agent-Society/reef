@@ -140,8 +140,8 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
         def worker(seed: int) -> None:
             for offset in range(pairs_per_thread):
                 index = seed * pairs_per_thread + offset
-                dispatcher.accept_record(sft_inference(f"i{index}", base_artifact_id))
-                dispatcher.accept_record(report(f"r{index}", f"i{index}"))
+                dispatcher.records.accept_record(sft_inference(f"i{index}", base_artifact_id))
+                dispatcher.records.accept_record(report(f"r{index}", f"i{index}"))
 
         errors = run_workers(thread_count, worker)
 
@@ -190,8 +190,8 @@ def test_async_worker_serializes_slow_trainer_commits(tmp_path, monkeypatch) -> 
         monkeypatch.setattr(scenario.trainer.jobs, "prepare_commit", slow_prepare_commit)
 
         def worker(seed: int) -> None:
-            dispatcher.accept_record(sft_inference(f"i{seed}", base_artifact_id))
-            dispatcher.accept_record(report(f"r{seed}", f"i{seed}"))
+            dispatcher.records.accept_record(sft_inference(f"i{seed}", base_artifact_id))
+            dispatcher.records.accept_record(report(f"r{seed}", f"i{seed}"))
 
         errors = run_workers(4, worker)
 

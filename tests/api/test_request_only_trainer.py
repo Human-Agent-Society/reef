@@ -265,7 +265,7 @@ def test_a_queued_request_whose_job_meets_another_scenarios_training_fails_with_
             with dispatcher.local_workers.cycle_lock("other"):
                 # The scenario's worker waits for its cycle: the request queues, then s binds the training before
                 # the request's job reaches the component.
-                item = dispatcher.accept_request("other", body)
+                item = dispatcher.records.accept_request("other", body)
                 dispatcher.registry.training_slot.bind("s", component, 0)
 
             def failure() -> str | None:
@@ -291,7 +291,7 @@ def test_a_job_prepared_before_its_scenario_was_deleted_binds_nothing(tmp_path) 
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
     try:
         job_loop = dispatcher.get_or_create_scenario("s").trainer.job_loop_required()
-        dispatcher.delete_scenario("s")
+        dispatcher.lifecycle.delete_scenario("s")
         # The deleted scenario's submission comes after the delete: it binds nothing, and other trains.
         job_loop.bind_training()
         dispatcher.get_or_create_scenario("other").trainer.job_loop_required().bind_training()
@@ -318,14 +318,14 @@ def test_a_reload_keeps_the_binding_and_a_replayed_request_returns_its_item(tmp_
             store.data.update(store.owner, ["t1"], {"trajectory_sets": ["pick"]})
             body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
             with dispatcher.local_workers.cycle_lock("other"):
-                item = dispatcher.accept_request("other", body, request_id="r1")
+                item = dispatcher.records.accept_request("other", body, request_id="r1")
                 dispatcher.get_or_create_scenario("s").trainer.job_loop_required().bind_training()
                 # The request queued before s bound the training: its replay returns the queued item.
-                assert dispatcher.accept_request("other", body, request_id="r1").id == item.id
+                assert dispatcher.records.accept_request("other", body, request_id="r1").id == item.id
                 dispatcher.registry.reload("s")
                 # The reloaded s keeps its binding: a new request of other is refused.
                 with pytest.raises(ReefError, match="already bound to scenario 's'"):
-                    dispatcher.accept_request("other", body, request_id="r2")
+                    dispatcher.records.accept_request("other", body, request_id="r2")
 
     try:
         asyncio.run(run())

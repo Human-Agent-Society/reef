@@ -335,13 +335,13 @@ def test_the_recipe_file_names_one_class_for_each_service_and_a_training_request
         policy = job_policy(live, job_backend(scenario.trainer, dispatcher=dispatcher))
         assert type(policy) is ComparePolicy and policy.statistic == "mean"
         request = {"text": "Prefer short answers.", "session": "", "artifact_id": ""}
-        dispatcher.accept_request(scenario.name, request, request_id="step-1")
+        dispatcher.records.accept_request(scenario.name, request, request_id="step-1")
         first = drive_job(scenario)
         # The request's text is the proposer's instruction, and the tree with the higher mean is kept.
         assert search_state(chat.prompts[0])["instruction"] == "Prefer short answers."
         assert first.metrics["selected"] is True and first.metrics["statistic"] == "mean"
         assert (first.metrics["candidate_mean"], first.metrics["current_mean"]) == (1.0, 0.0)
-        dispatcher.accept_request(scenario.name, request, request_id="step-2")
+        dispatcher.records.accept_request(scenario.name, request, request_id="step-2")
         second = drive_job(scenario)
         # An equal mean keeps the head tree. The rejected tree stays in the history for the next proposals.
         assert second.metrics["selected"] is False

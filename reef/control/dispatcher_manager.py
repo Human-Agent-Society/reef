@@ -12,6 +12,9 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.sources import SourceFiles
+from reef.control.dispatcher_lifecycle import DispatcherLifecycle
+from reef.control.dispatcher_records import DispatcherRecords
+from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.factory import ModelStart
 from reef.control.scenario.registry import InstanceState, ScenarioRegistry
@@ -21,7 +24,6 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
 from reef.core.work.jobs import JobRequestSummary
-from reef.core.work.queue import WorkItem
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.train.manager import (
@@ -56,6 +58,9 @@ class DispatcherManagerHost(ABC):
     registry: ScenarioRegistry
     queue: WorkQueue
     data_store: DataStore | None
+    lifecycle: DispatcherLifecycle
+    records: DispatcherRecords
+    settings: DispatcherSettings
 
     @abstractmethod
     def get_or_create_scenario(
@@ -68,24 +73,6 @@ class DispatcherManagerHost(ABC):
         self, scenario: str, *, wait_for_newest_commit: bool = True
     ) -> AbstractContextManager[Scenario]:
         """Acquire ``scenario``'s lock and yield its current instance."""
-
-    @abstractmethod
-    def scenario_committed(self, current: Scenario) -> None:
-        """Record that ``current`` committed a new artifact selection."""
-
-    @abstractmethod
-    def accept_request(
-        self,
-        scenario: str,
-        payload: Mapping[str, Any],
-        *,
-        request_id: str | None = None,
-    ) -> WorkItem:
-        """Queue a training request for ``scenario``."""
-
-    @abstractmethod
-    def train_from(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
-        """Set the training start of ``component`` in ``scenario``."""
 
     @abstractmethod
     def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
@@ -147,7 +134,7 @@ class DispatcherManager(ManagedTraining):
         an ID that starts with ``MANAGER_REQUEST_PREFIX``, a ``TrainFrom`` action sets the training start, and a ``Cancel`` action
         cancels the job."""
         if isinstance(action, TrainFrom):
-            self.dispatcher.train_from(view.scenario, action.artifact_id, view.component)
+            self.dispatcher.settings.train_from(view.scenario, action.artifact_id, view.component)
         elif isinstance(action, Cancel):
             cancel_scenario_job(self.dispatcher.queue, view.scenario, action.job_id)
         else:
@@ -179,7 +166,7 @@ class DispatcherManager(ManagedTraining):
             payload["parameters"] = dict(action.parameters)
         if action.train_from is not None:
             payload["train_from"] = action.train_from
-        self.dispatcher.accept_request(
+        self.dispatcher.records.accept_request(
             view.scenario, payload, request_id=f"{MANAGER_REQUEST_PREFIX}{uuid.uuid4().hex}"
         )
 
@@ -232,7 +219,7 @@ class DispatcherManager(ManagedTraining):
             published = current.sync_artifact(
                 artifact, component=component, expected_selection=expected_selection, metrics=metrics
             )
-            self.dispatcher.scenario_committed(current)
+            self.dispatcher.lifecycle.scenario_committed(current)
             return published
 
     def current_artifact(self, scenario: str) -> Artifact:

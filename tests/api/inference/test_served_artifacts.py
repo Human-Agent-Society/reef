@@ -215,7 +215,7 @@ def test_a_mapping_of_one_artifact_makes_it_active_and_stops_the_artifacts_serve
     assert value.serving.set_served("math", {old_id: 100}) == {"served": {old_id: 100}}
     assert scenario.serving_artifact_id() == old_id
     assert not scenario.served_beside()
-    assert value.scenario_settings("math")["served"] == {"weights": {old_id: 100}}
+    assert value.settings.scenario_settings("math")["served"] == {"weights": {old_id: 100}}
     wait_for_serving(value)
     rows = value.coordination.served_models.read_scenario("math")
     assert old_id in rows and new_id not in rows
@@ -229,11 +229,11 @@ def test_the_largest_weight_is_active_and_the_first_in_sorted_order_among_equals
     first, last = sorted([newest["artifact_id"], older["artifact_id"]])
     value.serving.set_served("math", {first: 50, last: 50})
     assert scenario.serving_artifact_id() == first
-    assert value.scenario_settings("math")["served"] == {"weights": {first: 50, last: 50}}
+    assert value.settings.scenario_settings("math")["served"] == {"weights": {first: 50, last: 50}}
     value.serving.set_served("math", {first: 40, last: 60})
     assert scenario.serving_artifact_id() == last
     assert set(scenario.served_beside()) == {first}
-    assert value.scenario_settings("math")["served"] == {"weights": {first: 40, last: 60}}
+    assert value.settings.scenario_settings("math")["served"] == {"weights": {first: 40, last: 60}}
     value.close()
 
 
@@ -251,7 +251,7 @@ def test_a_mapping_that_names_an_unknown_artifact_changes_nothing(tmp_path) -> N
     assert len(scenario.store.history()) == steps
     assert scenario.serving_artifact_id() == new_id and not scenario.served_beside()
     assert value.coordination.served_models.read_traffic_weights("math") == {}
-    assert value.scenario_settings("math")["served"] == {"weights": {new_id: 100}}
+    assert value.settings.scenario_settings("math")["served"] == {"weights": {new_id: 100}}
     value.close()
 
 
@@ -278,7 +278,7 @@ def test_an_empty_mapping_makes_the_scenario_serve_nothing_until_a_mapping_names
             assert value.coordination.served_models.read_traffic_weights("math") == {}
             assert not scenario.served_beside()
             assert scenario.serving_artifact_id() == new_id
-            assert value.scenario_settings("math")["served"] == {"weights": {}}
+            assert value.settings.scenario_settings("math")["served"] == {"weights": {}}
             assert (await client.post("/v1/chat/completions", json=CHAT, headers=headers)).status == 404
             beside = await client.post(f"/reef/scenarios/math/artifacts/{new_id}/v1/chat/completions", json=CHAT)
             assert beside.status == 404
@@ -316,7 +316,7 @@ def test_a_scenario_that_serves_nothing_serves_nothing_after_a_restart(tmp_path)
     ) as restarted:
         assert not restarted.get_or_create_scenario("math").serves
         assert restarted.publisher.desired("math") == WITHDRAWAL
-        assert restarted.scenario_settings("math")["served"] == {"weights": {}}
+        assert restarted.settings.scenario_settings("math")["served"] == {"weights": {}}
 
 
 @pytest.mark.unit
@@ -512,7 +512,7 @@ def test_a_mapping_that_replaces_one_of_two_loaded_artifacts_counts_only_the_art
     assert [record.operation for record in scenario.store.history()[-3:]] == ["serve", "activate", "stop_serving"]
     assert scenario.serving_artifact_id() == old_id
     assert set(scenario.served_beside()) == {root_id}
-    assert value.scenario_settings("math")["served"] == {"weights": mapping}
+    assert value.settings.scenario_settings("math")["served"] == {"weights": mapping}
     rows = {row["artifact_id"]: row for row in value.list_artifacts("math")}
     assert (rows[new_id]["served"], rows[new_id]["active"]) == (False, False)
     value.close()

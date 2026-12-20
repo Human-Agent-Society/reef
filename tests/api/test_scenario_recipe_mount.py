@@ -143,7 +143,7 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             evaluation = {"Authorization": f"Bearer {evaluation_token_for((TOKEN,))}"}
             response = await client.post("/reef/scenarios/math/update", headers=evaluation, json={"recipe": MOUNTED})
             assert response.status == 401
-            assert get_dispatcher(app).stored_settings("math").recipe is None
+            assert get_dispatcher(app).settings.stored_settings("math").recipe is None
 
     asyncio.run(run())
 
@@ -173,7 +173,7 @@ def test_the_training_mode_follows_each_mount_and_an_update_cannot_set_it(tmp_pa
                 assert response.status == 400
                 assert "mount a recipe with config.training_mode" in await response.text()
             assert (await settings_of(client, "math"))["training_mode"] == "manual"
-            assert get_dispatcher(app).stored_settings("math").training_mode is None
+            assert get_dispatcher(app).settings.stored_settings("math").training_mode is None
 
             # A recipe that does not implement its own mode does not mount.
             refused = deep_merge(MANUAL_ONLY, {"config": {"training_mode": "auto"}})
@@ -226,7 +226,7 @@ def test_a_refused_recipe_stores_nothing(tmp_path: Path, recipe: dict[str, Any],
             loaded = dispatcher.registry.require("math")
             response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": recipe})
             assert response.status == 400 and message in await response.text()
-            assert dispatcher.stored_settings("math").recipe == loaded.recipe_setting
+            assert dispatcher.settings.stored_settings("math").recipe == loaded.recipe_setting
             assert loaded.recipe_setting is not None and loaded.recipe_setting["implementation"] == SFT
             assert dispatcher.registry.require("math") is loaded
 
@@ -397,13 +397,13 @@ def test_another_process_runs_the_mounted_recipe_after_control_mounts_it(
     data = assembly.build_dispatcher(settings, environ={}, components=frozenset({"data"}))
     try:
         control.create_scenario("math")
-        before = data.scenario_settings("math")
+        before = data.settings.scenario_settings("math")
         assert before["recipe"] is None and before["job_parameters"] == {"trajectory": {}, "task": {}}
 
         control.set_recipe("math", MOUNTED)
         # The data service loads the scenario again when it reads it: control mounted the recipe without a commit.
-        after = data.scenario_settings("math")
-        assert after["recipe"] == control.stored_settings("math").recipe
+        after = data.settings.scenario_settings("math")
+        assert after["recipe"] == control.settings.stored_settings("math").recipe
         assert after["job_parameters"]["trajectory"]["marker"] == "mounted"
         assert after["effective_activation"] == {"module": "never", "config": {}}
         assert after["training_mode"] == "manual"
@@ -413,7 +413,7 @@ def test_another_process_runs_the_mounted_recipe_after_control_mounts_it(
 
         # A mount in another mode reaches the other process at its next read.
         control.set_recipe("math", deep_merge(MOUNTED, {"config": {"training_mode": "auto"}}))
-        assert data.scenario_settings("math")["training_mode"] == "auto"
+        assert data.settings.scenario_settings("math")["training_mode"] == "auto"
     finally:
         data.close()
         control.close()
@@ -430,16 +430,16 @@ def test_a_restart_runs_the_recipes_mode_and_ignores_a_stored_mode(
     try:
         dispatcher.create_scenario("math", recipe=MANUAL_ONLY)
         # A mode that a release before RFC #2117 stored. Reef ignores it, and writes no mode of its own.
-        stored = replace(dispatcher.stored_settings("math"), training_mode="auto")
+        stored = replace(dispatcher.settings.stored_settings("math"), training_mode="auto")
         dispatcher.storage.write_settings("math", stored)
         assert dispatcher.registry.reload("math").trainer.pipeline.training_mode == "manual"
-        assert dispatcher.scenario_settings("math")["training_mode"] == "manual"
-        assert dispatcher.stored_settings("math") == stored
+        assert dispatcher.settings.scenario_settings("math")["training_mode"] == "manual"
+        assert dispatcher.settings.stored_settings("math") == stored
     finally:
         dispatcher.close()
     restarted = assembly.build_dispatcher(settings, environ={})
     try:
-        assert restarted.scenario_settings("math")["training_mode"] == "manual"
+        assert restarted.settings.scenario_settings("math")["training_mode"] == "manual"
         with restarted.locked_scenario("math") as current:
             assert current.trainer.pipeline.training_mode == "manual"
     finally:

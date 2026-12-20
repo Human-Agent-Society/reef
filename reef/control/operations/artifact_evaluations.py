@@ -657,11 +657,11 @@ class ArtifactEvaluations(EvaluationAdmissionHost, AutomaticEvaluationsHost):
         - ``activation`` is the scenario's own built-in activation rule, or None to follow the deployment's rule.
 
         A setting that ``changes`` leaves out keeps its stored value. Reef checks the two settings together, and
-        stores both or neither (``Dispatcher.set_evaluation_and_activation``). Raise ``ValueError`` or
+        stores both or neither (``DispatcherSettings.set_evaluation_and_activation``). Raise ``ValueError`` or
         ``ReefError`` for settings that the scenario cannot run.
         """
         with self.dispatcher.locked_scenario(scenario) as current:
-            stored = self.dispatcher.stored_settings(scenario)
+            stored = self.dispatcher.settings.stored_settings(scenario)
             artifact_evaluation = stored.artifact_evaluation
             value = changes.get("artifact_evaluation")
             if value is not None:
@@ -673,7 +673,7 @@ class ArtifactEvaluations(EvaluationAdmissionHost, AutomaticEvaluationsHost):
                 artifact_evaluation = settings.to_json()
             elif "artifact_evaluation" in changes:
                 artifact_evaluation = None
-            activation = self.dispatcher.set_evaluation_and_activation(
+            activation = self.dispatcher.settings.set_evaluation_and_activation(
                 scenario,
                 artifact_evaluation=artifact_evaluation,
                 activation=changes.get("activation", stored.activation),

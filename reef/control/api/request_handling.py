@@ -43,7 +43,7 @@ class DispatcherRecords(RoutedRecords):
         return RoutedScenario(scenario.operations, scenario.served_serving_config())
 
     def accept_record(self, item: AgentRecord) -> AgentRecord:
-        return self.dispatcher.accept_record(item)
+        return self.dispatcher.records.accept_record(item)
 
 
 class RequestHandling:
@@ -88,8 +88,8 @@ class RequestHandling:
     def accept_request(
         self, headers: Mapping[str, str], payload: Mapping[str, Any], *, request_id: str | None = None
     ) -> tuple[str, str]:
-        """Queue a training request (``Dispatcher.accept_request``); return its scenario and ID."""
-        item = self._dispatcher.accept_request(scenario_header(headers), payload, request_id=request_id)
+        """Queue a training request (``DispatcherRecords.accept_request``); return its scenario and ID."""
+        item = self._dispatcher.records.accept_request(scenario_header(headers), payload, request_id=request_id)
         return item.scenario, item.id
 
     def accept(
@@ -111,7 +111,7 @@ class RequestHandling:
         A stable client ID makes uploads retryable. The scenario comes from
         the headers, and importing never invokes an inference handler.
         """
-        return self._dispatcher.accept_record(self.prepare_import_record(headers, body))
+        return self._dispatcher.records.accept_record(self.prepare_import_record(headers, body))
 
     def import_records(self, headers: Mapping[str, str], body: Mapping[str, object]) -> tuple[AgentRecord, ...]:
         """Import a bounded, atomic batch using the existing record contract."""
@@ -123,7 +123,7 @@ class RequestHandling:
             if not isinstance(record, Mapping):
                 raise ValueError("each record must be an object")
             items.append(self.prepare_import_record(headers, record))
-        return self._dispatcher.accept_records(items)
+        return self._dispatcher.records.accept_records(items)
 
     def prepare_import_record(self, headers: Mapping[str, str], body: Mapping[str, object]) -> AgentRecord:
         return import_record(headers, body)
@@ -146,7 +146,7 @@ class RequestHandling:
             artifact_id=normalized_payload.get("artifact_id"),
         )
         try:
-            return self._dispatcher.accept_record(item)
+            return self._dispatcher.records.accept_record(item)
         except Exception as exc:
             logger.warning(
                 "dispatcher rejected %s record for scenario %r (record %s): %s: %s",

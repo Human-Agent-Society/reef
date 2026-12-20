@@ -198,7 +198,7 @@ def _submit_pair(dispatcher: Dispatcher, suffix: str = "1") -> None:
         ),
     )
     for record in records:
-        dispatcher.accept_record(record)
+        dispatcher.records.accept_record(record)
 
 
 def _wait_for_jobs(dispatcher: Dispatcher, finished_jobs: int) -> None:

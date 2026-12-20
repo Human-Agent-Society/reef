@@ -204,11 +204,11 @@ def test_injected_store_commits_reads_history_and_recovers(tmp_path: Path) -> No
         scenario.commit(TrainingCommit(state={}))
         assert scenario.commit_number == 1
         assert ("commit", "math") in factory.events
-        assert [row["commit_number"] for row in dispatcher.read_commits("math")["commits"]] == [1]
-        stored = dispatcher.read_record("math", "first")
+        assert [row["commit_number"] for row in dispatcher.records.read_commits("math")["commits"]] == [1]
+        stored = dispatcher.records.read_record("math", "first")
         assert stored is not None
         assert stored["payload"] == {"text": "first"}
-        assert dispatcher.read_records("math")["records"][0]["agent_record_id"] == "first"
+        assert dispatcher.records.read_records("math")["records"][0]["agent_record_id"] == "first"
         assert scenario.store.training_run_position() == (0, 1)
     finally:
         dispatcher.close()
@@ -223,7 +223,7 @@ def test_injected_store_commits_reads_history_and_recovers(tmp_path: Path) -> No
         assert recovered is not None
         assert recovered.commit_number == 1
         assert recovered.records.read("math", "first") is not None
-        assert [row["commit_number"] for row in reopened.read_commits("math")["commits"]] == [1]
+        assert [row["commit_number"] for row in reopened.records.read_commits("math")["commits"]] == [1]
         assert ("recover", "math") in reopened_factory.events
     finally:
         reopened.close()
@@ -248,22 +248,22 @@ def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(
         math.records.append(trace("first"))
         code.records.append(trace("other", "code"))
         retention = RecordRetention(max_bytes=1)
-        assert dispatcher.prune_record_archives(retention) == 2
-        assert dispatcher.read_record("math", "first") is None
-        assert dispatcher.read_record("code", "other") is None
+        assert dispatcher.lifecycle.prune_record_archives(retention) == 2
+        assert dispatcher.records.read_record("math", "first") is None
+        assert dispatcher.records.read_record("code", "other") is None
 
         math.records.append(trace("archived"))
-        dispatcher.delete_scenario("math")
+        dispatcher.lifecycle.delete_scenario("math")
         dispatcher.sweeper.sweep()
         (cleanup,) = dispatcher.queue.items(DELETES_QUEUE, scenario="math")
         assert cleanup.result == {"deleted": True, "archived": ["archive://math"]}
         assert factory.read_settings("math") == ScenarioSettings()
         assert factory.events.index(("close", "math")) < factory.events.index(("archive", "math"))
-        assert dispatcher.prune_record_archives(retention) == 1
+        assert dispatcher.lifecycle.prune_record_archives(retention) == 1
         code.records.append(trace("survivor", "code"))
         with pytest.raises(ScenarioDeletedError):
             dispatcher.get_or_create_scenario("math")
-        assert dispatcher.read_record("code", "survivor") is not None
+        assert dispatcher.records.read_record("code", "survivor") is not None
     finally:
         dispatcher.close()
     assert all(session.close_count == 1 for session in factory.sessions)
