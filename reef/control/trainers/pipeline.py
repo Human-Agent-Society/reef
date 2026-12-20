@@ -396,9 +396,9 @@ class TrainingPipeline:
         #: ID, oldest first. The read number counts the reads of this pipeline.
         self.read_by: OrderedDict[str, tuple[int, str]] = OrderedDict()
         self.reads = 0
-        #: The stored samples that this trainer has not trained, in store order, each with the sample that job data
-        #: trains: an upload rendered by the samples class, else the stored sample. Imported tasks do not train.
-        self.held: dict[str, tuple[StoredSample, Sample]] = {}
+        #: The metadata listings of the stored samples that this trainer has not trained, in store order. Content is
+        #: read lazily when building job data or answering ``PipelineQueries.samples``.
+        self.held: dict[str, ListedSample] = {}
         #: The IDs of the stored samples in the handed out job data.
         self.reserved_sample_ids: tuple[str, ...] = ()
         #: The stored samples that job data of this process consumed; their train count may not be durable yet.
@@ -846,34 +846,54 @@ class TrainingPipeline:
     # hand the same data out until it is acknowledged, then count its samples trained.
 
     def read_store(self) -> None:
-        """Read the samples after the store cursor that this trainer reads: hold each untrained one that it can train
-        (``trainable``). A sample whose use began again, such as a task whose split changed, replaces the held one,
-        or leaves when the trainer cannot train it now.
+        """Read sample listings after the store cursor that this trainer reads: hold metadata for each untrained
+        sample that it can train without retaining sample content in memory. Uploaded trajectories are batch-read once
+        per page so ``RecipeAlgorithm.trains_upload`` still filters them, then only the listing is kept.
 
         Manual mode reads nothing: a request names its samples (``request_entries``), and a scenario can hold more
         trajectories than this process can keep in memory."""
         if self.training_mode == "manual":
             return
-        while stored_samples := self.store.page(after_sequence=self.store_sequence):
+        while listed_samples := self.store.listing(after_sequence=self.store_sequence):
             untrainable: list[str] = []
-            for stored in stored_samples:
-                self.store_sequence = stored.sequence
+            upload_ids = [
+                entry.sample_id
+                for entry in listed_samples
+                if entry.component is None
+                and entry.kind == "trajectory"
+                and self.accepts_trajectories
+                and entry.train_counts.get(self.store.trainer, 0) == 0
+                and entry.sample_id not in self.trained_sample_ids
+                and not entry.stale
+            ]
+            uploads = {stored.sample_id: stored for stored in self.store.read(upload_ids)} if upload_ids else {}
+            for listed in listed_samples:
+                self.store_sequence = listed.sequence
                 if (
-                    stored.train_count(self.store.trainer) > 0
-                    or stored.sample_id in self.trained_sample_ids
-                    or stored.stale
+                    listed.train_counts.get(self.store.trainer, 0) > 0
+                    or listed.sample_id in self.trained_sample_ids
+                    or listed.stale
                 ):
-                    self.held.pop(stored.sample_id, None)
+                    self.held.pop(listed.sample_id, None)
                     continue
-                sample = self.trainable(stored)
-                if sample is not None:
-                    self.held[stored.sample_id] = (stored, sample)
-                elif stored.sample_id in self.held:
-                    untrainable.append(stored.sample_id)
+                if listed.component is None and listed.kind == "trajectory":
+                    stored = uploads.get(listed.sample_id)
+                    keeps = (
+                        self.accepts_trajectories
+                        and stored is not None
+                        and isinstance(stored.sample, TrajectorySample)
+                        and self.recipe.trains_upload(stored.sample_id, stored.sample)
+                    )
+                else:
+                    keeps = self.listed_trains(listed)
+                if keeps:
+                    self.held[listed.sample_id] = listed
+                elif listed.sample_id in self.held:
+                    untrainable.append(listed.sample_id)
             if untrainable:
                 # A scenario can use one item more than once (RFC #1420). A use that does not train ends the held
                 # sample only when no use of the item trains now.
-                trains = {stored.sample_id for stored in self.store.read(untrainable) if stored.split == "train"}
+                trains = {entry.sample_id for entry in self.store.listed(untrainable) if entry.split == "train"}
                 for sample_id in untrainable:
                     if sample_id not in trains:
                         self.held.pop(sample_id, None)
@@ -909,16 +929,24 @@ class TrainingPipeline:
 
     def has_unread_samples(self) -> bool:
         """Whether the store holds samples after the store cursor that this trainer reads."""
-        return self.training_mode == "auto" and bool(self.store.page(after_sequence=self.store_sequence, limit=1))
+        return self.training_mode == "auto" and bool(self.store.listing(after_sequence=self.store_sequence, limit=1))
 
-    def auto_entries(self) -> tuple[tuple[StoredSample, Sample], ...]:
-        """The samples that the next automatic job takes, as the recipe chooses them
-        (``RecipeAlgorithm.automatic_job_samples``), in store order, each with its stored sample. It reads no sample from the store and asks the recipe for no job. ``manual`` starts no automatic job,
-        so it has none: the pipeline holds no sample (``read_store``)."""
+    def auto_sample_ids(self) -> tuple[str, ...]:
+        """The sample IDs that the next automatic job takes, as the recipe chooses them, without reading content."""
         if self.training_mode != "auto":
             return ()
         self.queries.forget()
-        return tuple(self.held[sample_id] for sample_id in self.recipe.automatic_job_samples(self.queries))
+        return tuple(self.recipe.automatic_job_samples(self.queries))
+
+    def auto_entries(self) -> tuple[tuple[StoredSample, Sample], ...]:
+        """The samples that the next automatic job takes, as the recipe chooses them
+        (``RecipeAlgorithm.automatic_job_samples``), in store order, each with its stored sample. Reads sample content
+        only for the selected IDs. ``manual`` starts no automatic job, so it has none."""
+        selected = self.auto_sample_ids()
+        if not selected:
+            return ()
+        by_id = {stored.sample_id: stored for stored in self.store.read(selected)}
+        return tuple((by_id[sample_id], by_id[sample_id].sample) for sample_id in selected if sample_id in by_id)
 
     def request_entries(self, request: TrainingRequest) -> tuple[tuple[StoredSample, Sample], ...]:
         """The samples that ``request`` names and the store holds, in store order, each with the sample that it
@@ -1136,10 +1164,8 @@ class TrainingPipeline:
         """
         self.advance()
         while self.pending is None and self.next_request() is None and self.holds_job_data(sample_count):
-            ids = [stored.sample_id for stored, _ in self.auto_entries()]
-            used = {
-                stored.sample_id for stored in self.store.read(ids) if stored.split == "train" and not stored.stale
-            }
+            ids = self.auto_sample_ids()
+            used = {entry.sample_id for entry in self.store.listed(ids) if entry.split == "train" and not entry.stale}
             left = [sample_id for sample_id in ids if sample_id not in used]
             if not left:
                 return True
@@ -1152,13 +1178,13 @@ class TrainingPipeline:
 
         Handed out job data holds, and so does a queued request that this trainer runs (``next_request``), in both
         modes and whatever ``sample_count``. Else ``auto`` needs ``sample_count`` samples for the next automatic job
-        (``auto_entries``); with ``sample_count`` None it starts no automatic job. ``manual`` trains only requests.
+        (``auto_sample_ids``); with ``sample_count`` None it starts no automatic job. ``manual`` trains only requests.
         """
         if self.pending is not None or self.next_request() is not None:
             return True
         if self.training_mode != "auto" or sample_count is None:
             return False
-        return len(self.auto_entries()) >= sample_count
+        return len(self.auto_sample_ids()) >= sample_count
 
     def build_job_data(self, sample_count: int | None) -> JobData:
         """Return the handed out job data, or build the next job's data when ``ready`` for ``sample_count``.
@@ -1187,10 +1213,16 @@ class TrainingPipeline:
         start = self.start_job(JobSlotFree(data_id, sample_count))
         if start is None:
             raise RuntimeError(f"the recipe of scenario {self.scenario!r} planned no job, although its samples wait")
-        held = {sample_id: self.held[sample_id][0] for sample_id in start.plan.taken_sample_ids}
-        samples = {sample_id: stored.sample for sample_id, stored in held.items()}
-        groups = {sample_id: stored.group for sample_id, stored in held.items()}
-        self.reserved_sample_ids = start.plan.taken_sample_ids
+        taken = start.plan.taken_sample_ids
+        by_id = {stored.sample_id: stored for stored in self.store.read(taken)} if taken else {}
+        missing = [sample_id for sample_id in taken if sample_id not in by_id]
+        if missing:
+            raise RuntimeError(
+                f"scenario {self.scenario!r} is missing samples planned for job {data_id}: {sorted(missing)}"
+            )
+        samples = {sample_id: by_id[sample_id].sample for sample_id in taken}
+        groups = {sample_id: by_id[sample_id].group for sample_id in taken}
+        self.reserved_sample_ids = taken
         self.pending_parameters = start.parameters
         self.pending = start.plan.job_data(samples, groups, data_id)
         return self.pending
@@ -1400,10 +1432,10 @@ class PipelineQueries(ControlQueries):
         return tuple(found[record_id] for record_id in record_ids)
 
     def samples(self, sample_ids: tuple[str, ...]) -> tuple[Sample, ...]:
-        held = self.pipeline.held
-        missing = [sample_id for sample_id in sample_ids if sample_id not in held]
-        read = {stored.sample_id: stored.sample for stored in self.pipeline.store.read(missing)} if missing else {}
-        return tuple(held[sample_id][0].sample if sample_id in held else read[sample_id] for sample_id in sample_ids)
+        if not sample_ids:
+            return ()
+        read = {stored.sample_id: stored.sample for stored in self.pipeline.store.read(sample_ids)}
+        return tuple(read[sample_id] for sample_id in sample_ids)
 
     def untrained(self) -> list[SampleSummary]:
         """Every untrained sample that the recipe reads, in store order, read once until ``forget``."""
@@ -1415,8 +1447,8 @@ class PipelineQueries(ControlQueries):
         if pipeline.training_mode == "auto":
             pipeline.read_store()
             untrained = [
-                self.summary(stored.sample_id, stored.kind, stored.group, stored.component, stored.split)
-                for sample_id, (stored, _) in pipeline.held.items()
+                self.summary(listed.sample_id, listed.kind, listed.group, listed.component, listed.split)
+                for sample_id, listed in pipeline.held.items()
                 if sample_id not in reserved
             ]
         else:
