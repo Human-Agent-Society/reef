@@ -24,7 +24,6 @@ from reef.control.recipe.round_store import (
 from reef.control.scenario.live_objects import component_objectives
 from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential
-from reef.core.work.recipe_rounds import RECIPE_ROUNDS_QUEUE, round_item_id
 from reef.protocol.base import JsonValue
 
 
@@ -56,8 +55,9 @@ def open_round(dispatcher: Dispatcher, credential: RoundCredential) -> tuple[Sce
     """The rounds of the credential's run and its current record, when the credential opens it.
 
     The credential's run must run; the current record must have the credential's round and attempt, and be in the
-    credential's phase: ``src`` while ``src`` runs, ``tests`` while the tests run. ``RoundClosedError`` otherwise. The
-    caller holds the scenario's lock.
+    credential's phase: ``src`` while ``src`` runs, ``tests`` while the tests run. The tests run after ``src`` ended,
+    so the first call with a tests token of a round in ``src`` moves the round to ``tests``: from then on, ``src``'s
+    token opens nothing. ``RoundClosedError`` otherwise. The caller holds the scenario's lock.
     """
     running = scenario_runs(dispatcher, credential.scenario).running()
     if running is None or running.run_id != credential.run_id:
@@ -66,6 +66,8 @@ def open_round(dispatcher: Dispatcher, credential: RoundCredential) -> tuple[Sce
     record = rounds.current()
     if record is None or (record.round, record.attempt) != (credential.round, credential.attempt):
         raise RoundClosedError(f"round {credential.round}, attempt {credential.attempt} is not the current round")
+    if credential.phase == "tests" and record.stage == "src":
+        record = rounds.advance(record, "tests")
     if record.stage != credential.phase:
         raise RoundClosedError(f"round {record.round} is in the {record.stage} stage, not {credential.phase}")
     return rounds, record
@@ -98,20 +100,16 @@ def start_recipe_run(dispatcher: Dispatcher, scenario: str, body: Mapping[str, J
     except RecipeConfigError as exc:
         raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
     with dispatcher.registry.lock_for(scenario):
-        return scenario_runs(dispatcher, scenario).start(str(body["source"]), manifest.config)
+        return scenario_runs(dispatcher, scenario).start(str(body["source"]), manifest.target, manifest.config)
 
 
 def stop_recipe_run(dispatcher: Dispatcher, scenario: str, run_id: str) -> RecipeRun:
-    """Stop the run ``run_id`` of ``scenario``, and cancel the trial of its current round, whose worker stops it;
-    ``RunConflictError`` for a run that does not run."""
+    """Stop the run ``run_id`` of ``scenario``; ``RunConflictError`` for a run that does not run. The stop writes
+    the run alone: the next step of the round loop cancels the trial of its open round and decides the round
+    (``RoundLoop.close``), also when control stops right after the stop."""
     with dispatcher.registry.lock_for(scenario):
         runs = scenario_runs(dispatcher, scenario)
         run = runs.read(run_id)
         if run is None:
             raise MissingResourceError(f"scenario {scenario!r} has no recipe run {run_id!r}")
-        stopped = runs.end(run, "stopped", "a person stopped the run")
-        record = scenario_rounds(dispatcher, scenario, run_id).current()
-        if record is not None and record.stage != "decided":
-            item_id = round_item_id(run_id, record.round, record.attempt)
-            dispatcher.queue.cancel(RECIPE_ROUNDS_QUEUE, item_id, "a person stopped the recipe run")
-        return stopped
+        return runs.end(run, "stopped", "a person stopped the run")

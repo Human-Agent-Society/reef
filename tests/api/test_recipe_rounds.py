@@ -35,9 +35,11 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(tmp_path: Pat
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
             artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
-            artifact_id = next(row["artifact_id"] for row in artifacts["artifacts"] if row["active"])
+            active = next(row for row in artifacts["artifacts"] if row["active"])
+            artifact_id = active["artifact_id"]
             with dispatcher.registry.lock_for("s"):
-                run = scenario_runs(dispatcher, "s").start("0" * 64, {})
+                # The run trains the component of the scenario's active artifact.
+                run = scenario_runs(dispatcher, "s").start("0" * 64, active["component"], {})
                 rounds = scenario_rounds(dispatcher, "s", run.run_id)
                 rounds.open(0, 1, artifact_id, artifact_id)
             src, tests = bearer(run.run_id, "src"), bearer(run.run_id, "tests")
@@ -45,8 +47,6 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(tmp_path: Pat
             response = await client.get(f"{ROUND}/round", headers=src)
             assert response.status == 200
             assert (await response.json())["stage"] == "src"
-            # The tests' token opens nothing while src runs.
-            assert (await client.get(f"{ROUND}/round", headers=tests)).status == 403
 
             assert (await client.put(f"{ROUND}/state/src/lr", headers=src, json={"value": 1e-5})).status == 200
             assert (await client.put(f"{ROUND}/state/tests/best", headers=src, json={"value": 1})).status == 403
@@ -67,7 +67,10 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(tmp_path: Pat
             with dispatcher.registry.lock_for("s"):
                 current = rounds.current()
                 assert current is not None and current.candidates == (artifact_id,)
-                record = rounds.advance(current, "tests")
+            # The tests run after src ended: their first call moves the round to tests.
+            assert (await (await client.get(f"{ROUND}/round", headers=tests)).json())["stage"] == "tests"
+            with dispatcher.registry.lock_for("s"):
+                record = rounds.current()
             # src's token closes when the round moves on: round_closed comes before what src may not do.
             for path in ("state/src/lr", "state/tests"):
                 closed = await client.get(f"{ROUND}/{path}", headers=src)
@@ -95,7 +98,7 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(tmp_path: Pat
             with dispatcher.registry.lock_for("s"):
                 runs = scenario_runs(dispatcher, "s")
                 runs.end(run, "stopped", "test")
-                second = runs.start("0" * 64, {})
+                second = runs.start("0" * 64, "weights", {})
                 scenario_rounds(dispatcher, "s", second.run_id).open(0, 1, None, None)
             assert (await client.get(f"{ROUND}/state/src/lr", headers=next_src)).status == 403
             fresh = await client.get(f"{ROUND}/state/src/lr", headers=bearer(second.run_id, "src"))
@@ -112,7 +115,9 @@ def test_rounds_open_in_order(tmp_path: Path) -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})
         with dispatcher.registry.lock_for("s"):
-            rounds = scenario_rounds(dispatcher, "s", scenario_runs(dispatcher, "s").start("0" * 64, {}).run_id)
+            rounds = scenario_rounds(
+                dispatcher, "s", scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}).run_id
+            )
             with pytest.raises(RoundStoreError, match="round 0, attempt 1"):
                 rounds.open(1, 1, None, None)
             record = rounds.open(0, 1, None, None)

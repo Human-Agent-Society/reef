@@ -17,6 +17,7 @@ from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.recipe_rounds.round_values import RoundCheckResult
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.protocol.base import ReefError
 
 SRC_ONLY = b"""\
 schema: reef.recipe/1
@@ -61,7 +62,7 @@ def open_loop(tmp_path: Path, manifest: bytes):
     activation = RecordedActivation()
     loop = RoundLoop(dispatcher.registry, dispatcher.queue, sources, activation)
     with dispatcher.registry.lock_for("s"):
-        run = scenario_recipe_runs(dispatcher.registry.require("s")).start(digest, {"lr": 1e-5})
+        run = scenario_recipe_runs(dispatcher.registry.require("s")).start(digest, "weights", {"lr": 1e-5})
     return dispatcher, loop, activation, run
 
 
@@ -180,17 +181,61 @@ def test_carried_files_outside_the_carry_paths_are_refused(tmp_path: Path) -> No
 
 
 @pytest.mark.integration
-def test_stopping_a_run_cancels_the_trial_of_its_current_round(tmp_path: Path) -> None:
+def test_a_run_that_ended_has_its_open_round_closed_and_its_trial_cancelled(tmp_path: Path) -> None:
     from reef.control.operations.recipe_rounds import stop_recipe_run
 
     dispatcher, loop, _, run = open_loop(tmp_path, WITH_TESTS)
     try:
         loop.step_scenario("s")
+        # A stop writes the run alone; the next step cancels the trial and decides the round, also when control
+        # stopped right after the stop.
         stop_recipe_run(dispatcher, "s", run.run_id)
+        loop.step_scenario("s")
         item = dispatcher.queue.read(RECIPE_ROUNDS_QUEUE, f"{run.run_id}:0:1")
         assert item is not None and item.final and item.error is not None
-        # The stopped run takes no more steps.
+        (summary,) = rounds_of(dispatcher, run).summaries()
+        assert summary.outcome == "failed" and summary.reason == "a person stopped the run"
+        assert rounds_of(dispatcher, run).current().stage == "decided"
         loop.step_scenario("s")
         assert dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_run_that_failed_before_its_round_closed_opens_no_other_round(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, WITH_TESTS)
+    try:
+        loop.step_scenario("s")
+        finish_trial(dispatcher, RoundTrialResult("src failed"))
+        # Control stopped after the run's end and before its round was decided.
+        with dispatcher.registry.lock_for("s"):
+            scenario_recipe_runs(dispatcher.registry.require("s")).end(run, "failed", "round 0 failed 3 times")
+        loop.step_scenario("s")
+        rounds = rounds_of(dispatcher, run)
+        assert (rounds.current().round, rounds.current().stage) == (0, "decided")
+        assert dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_choice_that_cannot_serve_fails_the_attempt(tmp_path: Path) -> None:
+    class RefusedActivation(RecordedActivation):
+        def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+            raise ReefError(f"{artifact_id} is no weights artifact")
+
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    loop.activation = RefusedActivation()
+    try:
+        loop.step_scenario("s")
+        rounds = rounds_of(dispatcher, run)
+        candidate = dispatcher.get_or_create_scenario("s").serving_artifact_id()
+        with dispatcher.registry.lock_for("s"):
+            rounds.propose(rounds.current(), candidate)
+        finish_trial(dispatcher, RoundTrialResult(None))
+        loop.step_scenario("s")
+        # The round runs again as its next attempt, under the bounded retry.
+        assert (rounds.current().round, rounds.current().attempt) == (0, 2)
     finally:
         dispatcher.close()

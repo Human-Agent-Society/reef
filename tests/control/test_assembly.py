@@ -265,10 +265,12 @@ def test_assembled_workers_rejects_partial_control_handles() -> None:
     context = build_assembly_context(frozenset({"control"}))
     assembled = call_assemble_service_workers(context)
     try:
-        with pytest.raises(ValueError, match="both be set or both be None"):
+        with pytest.raises(ValueError, match="all be set or all be None"):
             AssembledWorkers(publisher=assembled.publisher)
-        with pytest.raises(ValueError, match="both be set or both be None"):
+        with pytest.raises(ValueError, match="all be set or all be None"):
             AssembledWorkers(sweeper=assembled.sweeper)
+        with pytest.raises(ValueError, match="all be set or all be None"):
+            AssembledWorkers(publisher=assembled.publisher, sweeper=assembled.sweeper)
     finally:
         context.workers.stop()
 

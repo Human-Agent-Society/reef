@@ -4,6 +4,7 @@ tokens, runs the trial and answers what the scripts left (RFC #2370). Harbor its
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -118,6 +119,9 @@ def test_a_round_that_cannot_run_answers_why(tmp_path: Path, monkeypatch) -> Non
     missing = worker(tmp_path, sources)
     missing.environ = {}
     assert "HF_TOKEN" in missing.run_round("s", work_of(digest)).error
+
+    expired = RoundWork("a" * 32, 1, 2, digest, {}, None, None, (), None, int(time.time()) + 60)
+    assert "tokens expire" in worker(tmp_path, sources).run_round("s", expired).error
 
     def failed_src(task, manifest, tokens, jobs_path, **_):
         return RoundTrial(jobs_path, "exit 3: Traceback", None, {})

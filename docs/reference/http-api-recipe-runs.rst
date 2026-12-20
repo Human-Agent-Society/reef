@@ -21,8 +21,9 @@ Control's round loop runs each running run, one round at a time:
 #. Control decides the round. The candidate that the tests activate serves, when ``src`` proposed it. A recipe
    without tests serves the last candidate of the round.
 #. The next round reads each decided round in ``round.json`` (its outcome, candidates and feedback; the tests also
-   see its metrics and reason), and gets the files that the last round carried (``carry`` in ``recipe.yml``, at most
-   1 MiB compressed).
+   see its metrics and reason), and gets the files that the last round carried (``carry`` in ``recipe.yml``). The
+   carried files travel as a gzip tar in base64 text of at most 1 MiB (1,048,576 characters), so the compressed tar
+   holds at most 768 KiB.
 
 A round that fails (``src`` exits with an error, or Harbor runs no trial) runs again as its next attempt, up to three
 attempts; then the run fails. A run also ends when its budget's deadline passes. A scenario with a running run stays
@@ -88,8 +89,8 @@ Stop a recipe run
 
 **Request:** No body. Only the service token stops a run.
 
-**Response:** 200 with the run, now ``stopped``. A run that does not run returns 409 ``run_conflict``. The trial of
-its current round is cancelled, and the tokens of its rounds open nothing from then on.
+**Response:** 200 with the run, now ``stopped``. A run that does not run returns 409 ``run_conflict``. The tokens of
+its rounds open nothing from then on. Within a few seconds, control cancels the trial of its current round.
 
 The round routes
 ----------------

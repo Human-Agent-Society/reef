@@ -16,6 +16,7 @@ import os
 import tarfile
 import tempfile
 import threading
+import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath
 
@@ -89,8 +90,8 @@ class RoundTrialWorker(QueueWorker):
     Docker cannot enforce Harbor's allowlist. ``work_directory`` holds a directory for each round while it runs.
     ``environ`` gives the value of each secret that a recipe names.
 
-    Each item ends with a ``RoundTrialResult``. A round that cannot run (no sources, no API URL, a missing secret, a
-    refused recipe or a failed Harbor run) ends with its ``error``, and control decides whether to try again; a lost
+    Each item ends with a ``RoundTrialResult``. A round that cannot run (no sources, no API URL, tokens that expire
+    before the trial could end, a missing secret, a refused recipe or a failed Harbor run) ends with its ``error``, and control decides whether to try again; a lost
     lease or a stop of the worker stops the trial first.
 
     Purpose: the evaluation service's assembly starts one when the deployment keeps recipe sources.
@@ -163,6 +164,12 @@ class RoundTrialWorker(QueueWorker):
                 recipe.mkdir()
                 unpack_source(self.sources.get(work.source), recipe)
                 manifest = read_recipe_manifest(recipe)
+                remaining = work.expires_at - time.time()
+                if remaining < self.timeout_seconds(manifest):
+                    # Control queues a fresh attempt, whose tokens last for the whole trial.
+                    return RoundTrialResult(
+                        f"the round's tokens expire in {max(remaining, 0):.0f} s, before its trial could end"
+                    )
                 carried = unpack_carry(work.carry, manifest.carry, root / "carried")
                 task = write_round_task(
                     recipe,

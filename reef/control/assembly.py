@@ -49,11 +49,13 @@ class AssembledWorkers:
     Values:
     - ``publisher``: ``ServedModelsPublisher | None``. Non-``None`` iff ``services.runs_control`` is true.
     - ``sweeper``: ``EndedWorkSweeper | None``. Non-``None`` iff ``services.runs_control`` is true.
+    - ``round_loop``: ``RoundLoop | None``. Non-``None`` iff ``services.runs_control`` is true; the dispatcher stops
+      it when control loses its lease.
     - ``sample_workers``: ``HostedSampleWorkers | None``. Non-``None`` iff ``services.runs_samples`` is true and
       ``live.recipe_host`` is a ``ProcessHost``.
 
-    Invariant: ``publisher`` and ``sweeper`` are both ``None`` (non-control process) or both non-``None`` (control
-    process).
+    Invariant: ``publisher``, ``sweeper`` and ``round_loop`` are all ``None`` (non-control process) or all
+    non-``None`` (control process).
 
     Purpose: ``assemble_service_workers`` constructs this value and ``Dispatcher.__init__`` stores its fields for
     serving publication, retention sweeping, and hosted sample-worker cleanup.
@@ -62,6 +64,7 @@ class AssembledWorkers:
     publisher: ServedModelsPublisher | None = None
     sweeper: EndedWorkSweeper | None = None
     sample_workers: HostedSampleWorkers | None = None
+    round_loop: RoundLoop | None = None
 
     def __post_init__(self) -> None:
         if self.publisher is not None and not isinstance(self.publisher, ServedModelsPublisher):
@@ -70,8 +73,10 @@ class AssembledWorkers:
             raise TypeError("sweeper must be an EndedWorkSweeper or None")
         if self.sample_workers is not None and not isinstance(self.sample_workers, HostedSampleWorkers):
             raise TypeError("sample_workers must be a HostedSampleWorkers or None")
-        if (self.publisher is None) != (self.sweeper is None):
-            raise ValueError("publisher and sweeper must both be set or both be None")
+        if self.round_loop is not None and not isinstance(self.round_loop, RoundLoop):
+            raise TypeError("round_loop must be a RoundLoop or None")
+        if not (self.publisher is None) == (self.sweeper is None) == (self.round_loop is None):
+            raise ValueError("publisher, sweeper and round_loop must all be set or all be None")
 
 
 def assemble_training_workers(
@@ -191,6 +196,7 @@ def assemble_service_workers(
     """
     sweeper: EndedWorkSweeper | None = None
     sample_workers: HostedSampleWorkers | None = None
+    round_loop: RoundLoop | None = None
 
     if services.runs_control:
         if publisher is None:
@@ -215,7 +221,8 @@ def assemble_service_workers(
         workers.add(sweeper)
         if training_manager is not None:
             workers.add(TrainingManagerWorker(training_manager, managed_training))
-        workers.add(RoundLoop(registry, coordination.work_queue, live.recipe_sources, round_activation))
+        round_loop = RoundLoop(registry, coordination.work_queue, live.recipe_sources, round_activation)
+        workers.add(round_loop)
         if data_store is not None:
             workers.add(DataSyncWorker(coordination.work_queue, item_sync, worker_id=instance_id("data-sync")))
     else:
@@ -270,4 +277,5 @@ def assemble_service_workers(
         publisher=publisher,
         sweeper=sweeper,
         sample_workers=sample_workers,
+        round_loop=round_loop,
     )

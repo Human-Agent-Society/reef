@@ -78,10 +78,16 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
         with dispatcher.registry.lock_for(credential.scenario):
             rounds, record = open_round(dispatcher, credential)
             require_phase(credential, "src", "propose a candidate")
-            # An artifact of any of the scenario's components; one of another scenario, or none, is refused.
+            # An artifact of the component that the recipe trains; one of another scenario, or none, is refused.
             catalog = dispatcher.registry.require(credential.scenario).artifacts()
-            if not any(row["artifact_id"] == artifact_id for row in catalog):
+            row = next((row for row in catalog if row["artifact_id"] == artifact_id), None)
+            if row is None:
                 raise ArtifactNotFoundError(f"scenario {credential.scenario!r} has no artifact {artifact_id!r}")
+            run = scenario_runs(dispatcher, credential.scenario).running()
+            if run is not None and row["component"] not in (None, run.target):
+                raise ValueError(
+                    f"artifact {artifact_id} is a {row['component']} artifact; the recipe trains {run.target}"
+                )
             return rounds.propose(record, artifact_id).document()
 
     async def get_round(request: web.Request) -> web.Response:

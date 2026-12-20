@@ -4272,7 +4272,7 @@
       ],
       "additionalProperties": false,
       "description": "What happened in one earlier round of a recipe run, as the tests see it.",
-      "x-source": "reef/core/recipe_rounds/round_task.py#L45"
+      "x-source": "reef/core/recipe_rounds/round_values.py#L101"
     },
     "RoundWork": {
       "type": "object",
@@ -4355,7 +4355,7 @@
       ],
       "additionalProperties": false,
       "description": "One attempt of one round of a recipe run of the item's scenario. The item ID is <run_id>:<round>:<attempt>.",
-      "x-source": "reef/core/work/recipe_rounds.py#L61"
+      "x-source": "reef/core/work/recipe_rounds.py#L52"
     },
     "RoundCheckResult": {
       "type": "object",
@@ -4416,7 +4416,7 @@
       ],
       "additionalProperties": false,
       "description": "What the tests of one round decided.",
-      "x-source": "reef/core/recipe_rounds/round_check.py#L22"
+      "x-source": "reef/core/recipe_rounds/round_values.py#L28"
     },
     "RoundTrialResult": {
       "type": "object",
@@ -4462,7 +4462,7 @@
       ],
       "additionalProperties": false,
       "description": "What a round's Harbor trial left: an error, the decision of the tests, and the carried files.",
-      "x-source": "reef/core/work/recipe_rounds.py#L147"
+      "x-source": "reef/core/work/recipe_rounds.py#L138"
     }
   },
   "oneOf": [

@@ -20,7 +20,7 @@ from reef.control.dispatcher_records import DispatcherRecordsMixin
 from reef.control.dispatcher_settings import DispatcherSettingsMixin
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
-from reef.control.recipe.round_loop import RoundActivation
+from reef.control.recipe.round_loop import RoundActivation, RoundLoop
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
@@ -290,6 +290,8 @@ class Dispatcher(
         self.sweeper: EndedWorkSweeper | None = None
         #: The sample workers of this process's samples service, when its recipes run out of control's process.
         self.sample_workers: HostedSampleWorkers | None = None
+        #: Control's round loop of the recipe runs, when this process runs control.
+        self.round_loop: RoundLoop | None = None
         #: Training manager views/actions and artifact import/sync operations.
         self.manager = DispatcherManager(self)
         self.publisher = assemble_control_publisher(
@@ -327,6 +329,10 @@ class Dispatcher(
         )
         self.sweeper = assembled.sweeper
         self.sample_workers = assembled.sample_workers
+        self.round_loop = assembled.round_loop
+        # The lease can be lost while the workers are built, before ``round_loop`` is set.
+        if self.lease_lost.is_set() and self.round_loop is not None:
+            self.round_loop.begin_stop()
 
         # Reads.
         #: What each scenario serves, and the changes to it.
@@ -496,6 +502,8 @@ class Dispatcher(
         ``lease_lost`` is set for the process that owns the dispatcher."""
         self.lease_lost.set()
         self.local_workers.stop()
+        if self.round_loop is not None:
+            self.round_loop.begin_stop()
 
     def records_added(self, current: Scenario) -> None:
         """Another process appended records to ``current``: ask for their samples."""

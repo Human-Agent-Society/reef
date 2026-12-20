@@ -10,8 +10,10 @@ For each loaded scenario with a running recipe run, one step of the loop does th
 - The trial ended: decide the round. The candidate that the tests activate serves, when ``src`` proposed it; a recipe
   without tests serves the last candidate of the round. The round's summary and carried files go to the next round.
 
-A run also ends when its budget's deadline passes. The loop keeps nothing in memory: each step reads the run, the
-round and the trial's item, so a restart of control or another control instance goes on from the store.
+A run also ends when its budget's deadline passes, or when a person stops it; the next step then closes its open
+round: it cancels the round's trial and decides the round as failed. The loop keeps nothing in memory but the
+manifest of each source: each step reads the runs, the round and the trial's item, so a restart of control or
+another control instance goes on from the store. The loop stops when control loses its lease.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ from reef.core.work.recipe_rounds import (
     round_item_id,
 )
 from reef.execution.workers import ServiceWorker
+from reef.protocol.base import ReefError
 from reef.storage.coordination.work_queue import WorkQueue
 
 logger = logging.getLogger(__name__)
@@ -103,9 +106,9 @@ class RoundLoop(ServiceWorker):
         self.manifests: dict[str, RecipeManifest] = {}
 
     def start(self) -> None:
-        if self.thread is not None and self.thread.is_alive():
+        # A loop that began to stop, such as when control lost its lease, never runs again.
+        if self.stopped.is_set() or (self.thread is not None and self.thread.is_alive()):
             return
-        self.stopped.clear()
         self.thread = threading.Thread(target=self.run, name="reef-round-loop", daemon=True)
         self.thread.start()
 
@@ -124,18 +127,25 @@ class RoundLoop(ServiceWorker):
     def step(self) -> None:
         """One step of each loaded scenario; a step that fails is logged, and the next step tries again."""
         for current in self.registry.loaded_scenarios():
+            if self.stopped.is_set():
+                # Control lost its lease, or the process stops: another instance runs the rounds now.
+                return
             try:
                 self.step_scenario(current.name)
             except Exception:
                 logger.exception("the round loop failed a step of scenario %r", current.name)
 
     def step_scenario(self, scenario: str) -> None:
-        """One step of the running recipe run of ``scenario``, if it has one."""
+        """One step of the recipe runs of ``scenario``: close the open round of each run that ended (``close``), then
+        take the next step of the running run, if it has one."""
         with self.registry.lock_for(scenario):
             current = self.registry.get_optional(scenario)
             if current is None:
                 return
             runs = scenario_recipe_runs(current)
+            for ended in runs.runs():
+                if ended.state != "running":
+                    self.close(current, ended)
             run = runs.running()
             if run is None:
                 return
@@ -145,6 +155,7 @@ class RoundLoop(ServiceWorker):
                 return
             deadline = manifest.budget.deadline
             if deadline is not None and datetime.now(UTC) > deadline:
+                # The run ends first; the next step closes its open round (``close``).
                 runs.end(run, "finished", "the budget's deadline passed")
                 return
             rounds = scenario_recipe_rounds(current, run.run_id)
@@ -164,7 +175,21 @@ class RoundLoop(ServiceWorker):
                 error = "the round's trial failed" if result is None else result.error
                 self.retry(current, run, manifest, runs, rounds, record, str(error))
                 return
-            self.decide(current, manifest, rounds, record, result)
+            self.decide(current, run, manifest, runs, rounds, record, result)
+
+    def close(self, current: Scenario, run: RecipeRun) -> None:
+        """Close the open round of ``run``, which ended: cancel its trial, whose worker then stops it, and decide the
+        round as failed with the run's reason. A round that is decided, or none, needs nothing. Each step does it
+        again until the round is decided, so a run that ended keeps no trial and no open round, also when control
+        stopped between the writes."""
+        rounds = scenario_recipe_rounds(current, run.run_id)
+        record = rounds.current()
+        if record is None or record.stage == "decided":
+            return
+        reason = run.reason or f"the run {run.state}"
+        self.queue.cancel(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt), reason)
+        rounds.write_summary(RoundSummary(record.round, "failed", record.candidates, reason=reason))
+        rounds.advance(record, "decided")
 
     def manifest(self, run: RecipeRun) -> RecipeManifest | str:
         """The manifest of the recipe directory of ``run``, or why it cannot be read."""
@@ -229,24 +254,29 @@ class RoundLoop(ServiceWorker):
         record: RoundRecord,
         error: str,
     ) -> None:
-        """Run the failed ``record`` again as its next attempt; after ``MAX_ATTEMPTS`` the round and the run fail."""
+        """Run the failed ``record`` again as its next attempt; after ``MAX_ATTEMPTS`` the run fails. The run ends
+        before its round is decided: the next step closes the round (``close``), so a stop of control between the
+        writes never opens another round."""
         if record.attempt < MAX_ATTEMPTS:
             logger.info("round %d of recipe run %s failed: %s; trying again", record.round, run.run_id, error)
             self.open(current, run, manifest, rounds, record.round, record.attempt + 1)
             return
-        rounds.write_summary(RoundSummary(record.round, "failed", record.candidates, reason=error))
-        rounds.advance(record, "decided")
-        runs.end(run, "failed", f"round {record.round} failed {MAX_ATTEMPTS} times: {error}")
+        ended = runs.end(run, "failed", f"round {record.round} failed {MAX_ATTEMPTS} times: {error}")
+        self.close(current, ended)
 
     def decide(
         self,
         current: Scenario,
+        run: RecipeRun,
         manifest: RecipeManifest,
+        runs: ScenarioRecipeRuns,
         rounds: ScenarioRounds,
         record: RoundRecord,
         result: RoundTrialResult,
     ) -> None:
-        """Decide ``record`` from the trial's ``result``: serve its choice, and keep its summary and carried files."""
+        """Decide ``record`` from the trial's ``result``: serve its choice, and keep its summary and carried files. A
+        choice that cannot serve fails the attempt (``retry``). A step that stops between the writes decides the round
+        again: each write and the activation give the same result twice."""
         check = result.check
         served: str | None
         if check is None:
@@ -262,7 +292,13 @@ class RoundLoop(ServiceWorker):
                 reason = f"{reason} (the tests chose {check.activate}, which src did not propose)"
         if served is not None:
             component = manifest.target if len(current.artifact_status()) > 1 else None
-            self.activation.activate_round_artifact(current.name, served, component)
+            try:
+                self.activation.activate_round_artifact(current.name, served, component)
+            except (ReefError, ValueError) as exc:
+                self.retry(
+                    current, run, manifest, runs, rounds, record, f"the round's choice {served} cannot serve: {exc}"
+                )
+                return
         summary = RoundSummary(
             record.round,
             "served" if served is not None else "kept",

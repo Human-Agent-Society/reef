@@ -409,7 +409,7 @@ def build_dispatcher(
             recipes=DeploymentRecipes(settings, env),
             start=False,
         )
-        add_server_workers(dispatcher, settings, live)
+        add_server_workers(dispatcher, settings, live, env)
         return dispatcher.start()
     except BaseException:
         if dispatcher is not None:
@@ -432,10 +432,13 @@ def build_dispatcher(
         raise
 
 
-def add_server_workers(dispatcher: Dispatcher, settings: ServiceSettings, live: LiveObjects) -> None:
+def add_server_workers(
+    dispatcher: Dispatcher, settings: ServiceSettings, live: LiveObjects, environ: Mapping[str, str]
+) -> None:
     """Add to ``dispatcher.workers`` the workers that the server builds itself, for the services that it runs.
 
-    ``live`` is the live objects that the dispatcher was built with. The workers are these:
+    ``live`` is the live objects that the dispatcher was built with, and ``environ`` the environment that it read: the
+    round worker reads the recipes' secrets from it. The workers are these:
 
     - With ``evaluation``: an ``EvaluationRolloutWorker``, which serves each rollout's candidate itself from the
       scenario's repository, a ``TaskTemplateWorker`` with ``TEMPLATE_BUILD_SLOTS`` slots of its own, and a
@@ -493,6 +496,7 @@ def add_server_workers(dispatcher: Dispatcher, settings: ServiceSettings, live: 
                 environment=settings.task_sandbox_provider,
                 work_directory=Path(settings.artifact_work_dir) / "recipe-rounds",
                 worker_id=instance_id("recipe-rounds"),
+                environ=environ,
             )
         )
     if dispatcher.services.runs_control and not dispatcher.services.runs_harness and harness_adapter(live) is not None:

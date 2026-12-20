@@ -761,8 +761,8 @@ examples above are copied from those validated fragments.
 .. _GeneratedTasks: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L364
 .. _HarnessSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/harness.py#L110
 .. _HarnessSyncResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/harness.py#L209
-.. _RoundWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/recipe_rounds.py#L61
-.. _RoundTrialResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/recipe_rounds.py#L147
+.. _RoundWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/recipe_rounds.py#L52
+.. _RoundTrialResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/recipe_rounds.py#L138
 .. _ItemCount: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L73
 .. _JobPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L125
 .. _JobResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L301

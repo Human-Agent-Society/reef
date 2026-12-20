@@ -108,7 +108,8 @@ class RecipeRun:
     """One run of a recipe directory on a scenario.
 
     Values: ``run_id`` is 32 lowercase hexadecimal digits. ``source`` is the SHA-256 of the recipe source that holds
-    the directory. ``config`` is the manifest's ``config`` with the config that started the run merged in. ``state``
+    the directory. ``target`` is the non-empty name of the scenario component that the recipe trains (``target`` of
+    its manifest): each candidate of a round is an artifact of it. ``config`` is the manifest's ``config`` with the config that started the run merged in. ``state``
     is ``running`` until the run ends: ``finished`` (a script finished it), ``stopped`` (a person stopped it) or
     ``failed``. ``reason`` explains an ended run, and is None while it runs.
     Purpose: ``ScenarioRecipeRuns`` keeps it; the run routes answer it, and the round loop runs the running one.
@@ -116,6 +117,7 @@ class RecipeRun:
 
     run_id: str
     source: str
+    target: str
     config: dict[str, JsonValue]
     state: RunState = "running"
     reason: str | None = None
@@ -123,6 +125,8 @@ class RecipeRun:
     def __post_init__(self) -> None:
         if not RUN_ID_PATTERN.fullmatch(self.run_id):
             raise RoundStoreError("a run ID is 32 lowercase hexadecimal digits")
+        if not isinstance(self.target, str) or not self.target:
+            raise RoundStoreError("a run names the component that its recipe trains")
         if self.state not in get_args(RunState):
             raise RoundStoreError(f"a run's state is one of {list(get_args(RunState))}")
         if (self.state == "running") != (self.reason is None):
@@ -133,6 +137,7 @@ class RecipeRun:
         return {
             "run_id": self.run_id,
             "source": self.source,
+            "target": self.target,
             "config": object_copy(self.config),
             "state": self.state,
             "reason": self.reason,
@@ -147,6 +152,7 @@ class RecipeRun:
         return cls(
             run_id=str(document["run_id"]),
             source=str(document["source"]),
+            target=str(document["target"]),
             config=config,
             state=run_state_of(document["state"]),
             reason=optional_text(document["reason"]),
@@ -181,12 +187,13 @@ class ScenarioRecipeRuns:
         runs = (self.read(key.removeprefix(RUN_KEY_PREFIX)) for key in keys if key.count("/") == 1)
         return [run for run in runs if run is not None]
 
-    def start(self, source: str, config: dict[str, JsonValue]) -> RecipeRun:
-        """Start a run of the recipe source ``source`` with ``config``; ``RunConflictError`` while a run runs."""
+    def start(self, source: str, target: str, config: dict[str, JsonValue]) -> RecipeRun:
+        """Start a run of the recipe source ``source``, which trains the component ``target``, with ``config``;
+        ``RunConflictError`` while a run runs."""
         running = self.running()
         if running is not None:
             raise RunConflictError(f"the scenario runs recipe run {running.run_id}: stop it first")
-        return self.write(RecipeRun(uuid.uuid4().hex, source, config))
+        return self.write(RecipeRun(uuid.uuid4().hex, source, target, config))
 
     def end(self, run: RecipeRun, state: RunState, reason: str) -> RecipeRun:
         """End ``run``, the run that runs, in ``state`` with ``reason``; ``RunConflictError`` for a run that ended."""
