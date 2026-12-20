@@ -311,6 +311,13 @@ def test_a_round_token_opens_the_round_routes_of_its_scenario_alone() -> None:
             escaped = {"Authorization": f"Bearer {round_token('a/b')}"}
             response = await client.get("/reef/scenarios/a%2Fb/rounds/v1/context", headers=escaped)
             assert response.status == 200
+            # The router keeps an invalid escape as it is; the token of a name that decodes it otherwise stays out.
+            invalid = {"Authorization": f"Bearer {round_token('a\ufffdb')}"}
+            response = await client.get("/reef/scenarios/a%FFb/rounds/v1/context", headers=invalid)
+            assert response.status == 401
+            literal = {"Authorization": f"Bearer {round_token('a%FFb')}"}
+            response = await client.get("/reef/scenarios/a%25FFb/rounds/v1/context", headers=literal)
+            assert response.status == 200
 
     asyncio.run(run())
 

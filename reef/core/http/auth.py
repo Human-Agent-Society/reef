@@ -13,7 +13,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Literal, get_args
-from urllib.parse import unquote, urlencode
+from urllib.parse import urlencode
 
 from aiohttp import web
 from aiohttp.typedefs import Handler
@@ -239,8 +239,8 @@ PAGE_ROUTES = re.compile(r"^/reef/harness/(requests/[^/]+|artifacts/\d{1,9})/pag
 EVALUATION_ROUTES = re.compile(r"^/reef/scenarios/[^/]+(/components/[^/]+|/artifacts/[^/]+)?/evaluation/v1/.+$")
 
 #: The routes of the scripts of a recipe's rounds, matched on the raw path: the only routes a round token opens, and
-#: only for the scenario of its first segment.
-ROUND_ROUTES = re.compile(r"^/reef/scenarios/([^/]+)/rounds/v1/.+$")
+#: only for the scenario that the router reads from the path.
+ROUND_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/rounds/v1/.+$")
 
 
 def create_authentication_middleware(
@@ -343,7 +343,7 @@ def create_authentication_middleware(
         return matched
 
     def _round_token_opens(request: web.Request, credential: str) -> bool:
-        """Whether ``credential`` is a valid, unexpired round token of the scenario of a round route's path."""
+        """Whether ``credential`` is a valid, unexpired round token of the scenario that the router resolved."""
         route = ROUND_ROUTES.match(request.rel_url.raw_path)
         if route is None or not credential.startswith(ROUND_TOKEN_PREFIX):
             return False
@@ -362,7 +362,8 @@ def create_authentication_middleware(
             return False
         # The signature holds, so Reef made the claims: they parse.
         round_token = RoundCredential(*json.loads(claims))
-        if round_token.expires_at < time.time() or round_token.scenario != unquote(route.group(1)):
+        # The router's scenario, not a decoding of the raw path: the two differ for an invalid escape such as %FF.
+        if round_token.expires_at < time.time() or round_token.scenario != request.match_info.get("scenario"):
             return False
         request[ROUND_CREDENTIAL] = round_token
         return True
