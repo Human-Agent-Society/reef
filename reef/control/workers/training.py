@@ -84,8 +84,8 @@ class LocalTrainingWorkers:
         self.phase: Literal["held", "running", "stopping", "closed"] = "held" if held else "running"
         self.closed = Event()
         self.workers: dict[tuple[str, str | None], LocalBackendWorker] = {}
-        #: Ready events of workers that are exiting after an error; True means start() asked for another cycle.
-        self.exiting_wakes: dict[Event, bool] = {}
+        #: Ready events that start() set on an already registered worker and wait() has not yet consumed.
+        self.pending_wakes: set[Event] = set()
         self.scenarios: dict[str, ScenarioCycles] = {}
         #: For each worker key whose cycles failed in a row: the count of failures, and the monotonic time before
         #: which its next cycle does not run. A cycle that ends without an error removes the key.
@@ -101,9 +101,15 @@ class LocalTrainingWorkers:
             name=f"reef-local-backend-{scenario}" + ("" if component is None else f"/{component}"),
             daemon=True,
         )
+        key = (scenario, component)
         worker = LocalBackendWorker(ready, thread)
-        self.workers[(scenario, component)] = worker
-        thread.start()
+        self.workers[key] = worker
+        try:
+            thread.start()
+        except Exception:
+            if self.workers.get(key) is worker:
+                self.workers.pop(key, None)
+            raise
         return worker
 
     def start(self, scenario: str, component: str | None = None) -> None:
@@ -115,9 +121,8 @@ class LocalTrainingWorkers:
             worker = self.workers.get(key)
             if worker is None:
                 worker = self._launch_worker_locked(scenario, component)
-            elif worker.ready in self.exiting_wakes:
-                self.exiting_wakes[worker.ready] = True
-                return
+            else:
+                self.pending_wakes.add(worker.ready)
             worker.ready.set()
 
     def wake(self, current: Scenario) -> None:
@@ -141,6 +146,8 @@ class LocalTrainingWorkers:
         """Unregister workers without joining them under the registry lock."""
         with self.lock:
             workers = [self.workers.pop(key) for key in tuple(self.workers) if key[0] == scenario]
+            for worker in workers:
+                self.pending_wakes.discard(worker.ready)
             for key in [key for key in self.failed_cycles if key[0] == scenario]:
                 self.failed_cycles.pop(key)
         for worker in workers:
@@ -173,8 +180,9 @@ class LocalTrainingWorkers:
             self.closed.wait(timeout=retry)
             ready.set()
         ready.wait(timeout=timeout)
-        ready.clear()
         with self.lock:
+            ready.clear()
+            self.pending_wakes.discard(ready)
             # A worker for a reloaded instance with the same key replaces this worker. Then this worker stops.
             worker = self.workers.get((scenario, component))
             return self.phase != "closed" and worker is not None and worker.ready is ready
@@ -211,21 +219,33 @@ class LocalTrainingWorkers:
             while self.wait(scenario, component, ready):
                 self.drain(scenario, component)
         except Exception as exc:
-            with self.lock:
-                self.exiting_wakes[ready] = False
             logger.exception("local backend worker stopped unexpectedly for scenario %r", scenario)
             self.errors.record(scenario, error_text(exc), local_error_source(component))
         finally:
             # Remove a dead worker so a later start() launches a replacement instead of setting its Event.
-            # Transfer a wake that arrived during teardown to a replacement while running, not during shutdown.
+            # Transfer a wake set on this registered worker to a replacement while running, not during shutdown.
+            restart_error: Exception | None = None
             with self.lock:
-                restart = self.exiting_wakes.pop(ready, False)
+                restart = ready in self.pending_wakes
+                self.pending_wakes.discard(ready)
                 current = self.workers.get(key)
                 if current is not None and current.ready is ready:
                     self.workers.pop(key, None)
                     if restart and self.phase == "running":
-                        replacement = self._launch_worker_locked(scenario, component)
-                        replacement.ready.set()
+                        try:
+                            replacement = self._launch_worker_locked(scenario, component)
+                        except Exception as exc:
+                            restart_error = exc
+                        else:
+                            replacement.ready.set()
+            if restart_error is not None:
+                logger.error(
+                    "local backend worker failed to restart for scenario %r component %r: %s",
+                    scenario,
+                    component,
+                    restart_error,
+                    exc_info=restart_error,
+                )
 
     def drain(self, scenario: str, component: str | None) -> None:
         key = (scenario, component)
