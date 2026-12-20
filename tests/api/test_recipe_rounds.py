@@ -1,0 +1,115 @@
+"""The round routes of a recipe (RFC #2370): what each script of a round may read and write with its round token."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+from tests.support.trajectory_uploads import dispatcher_for
+
+from reef.control.api.app import create_app
+from reef.control.operations.recipe_rounds import RoundStoreError, scenario_rounds
+from reef.control.recipe import Recipe
+from reef.core.http.auth import RoundCredential, round_token_for
+
+TOKEN = "service-token"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+ROUND = "/reef/scenarios/s/rounds/v1"
+
+
+def bearer(phase: str, *, round: int = 0, attempt: int = 1) -> dict[str, str]:
+    """The header of the round token of ``phase`` for ``attempt`` of ``round`` of the scenario ``s``."""
+    credential = RoundCredential("s", round, attempt, phase, int(time.time()) + 600)  # type: ignore[arg-type]
+    return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
+
+
+@pytest.mark.integration
+def test_src_writes_its_state_and_proposes_and_the_tests_read_them(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
+            artifact_id = next(row["artifact_id"] for row in artifacts["artifacts"] if row["active"])
+            with dispatcher.registry.lock_for("s"):
+                rounds = scenario_rounds(dispatcher, "s")
+                rounds.open(0, 1, artifact_id, artifact_id)
+            src, tests = bearer("src"), bearer("tests")
+
+            response = await client.get(f"{ROUND}/round", headers=src)
+            assert response.status == 200
+            assert (await response.json())["stage"] == "src"
+            # The tests' token opens nothing while src runs.
+            assert (await client.get(f"{ROUND}/round", headers=tests)).status == 403
+
+            assert (await client.put(f"{ROUND}/state/src/lr", headers=src, json={"value": 1e-5})).status == 200
+            assert (await client.put(f"{ROUND}/state/tests/best", headers=src, json={"value": 1})).status == 403
+            assert (await client.get(f"{ROUND}/state/tests", headers=src)).status == 403
+            assert (await client.put(f"{ROUND}/state/src/..x", headers=src, json={"value": 1})).status in (400, 404)
+            nested = "[" * 100_000 + "]" * 100_000
+            deep = await client.put(
+                f"{ROUND}/state/src/x",
+                headers={**src, "Content-Type": "application/json"},
+                data='{"value": ' + nested + "}",
+            )
+            assert deep.status == 400
+            proposed = await client.post(f"{ROUND}/propose", headers=src, json={"artifact_id": artifact_id})
+            assert (await proposed.json())["candidates"] == [artifact_id]
+            unknown = await client.post(f"{ROUND}/propose", headers=src, json={"artifact_id": "no-such-artifact"})
+            assert unknown.status == 404
+
+            with dispatcher.registry.lock_for("s"):
+                current = rounds.current()
+                assert current is not None and current.candidates == (artifact_id,)
+                record = rounds.advance(current, "tests")
+            # src's token closes when the round moves on: round_closed comes before what src may not do.
+            for path in ("state/src/lr", "state/tests"):
+                closed = await client.get(f"{ROUND}/{path}", headers=src)
+                assert closed.status == 403 and "round_closed" in await closed.text(), path
+            assert (await (await client.get(f"{ROUND}/state/src/lr", headers=tests)).json())["value"] == 1e-5
+            assert (await client.put(f"{ROUND}/state/src/lr", headers=tests, json={"value": 2})).status == 403
+            assert (await client.put(f"{ROUND}/state/tests/best", headers=tests, json={"value": 0.7})).status == 200
+            keys = await (await client.get(f"{ROUND}/state/tests", headers=tests)).json()
+            assert keys == {"keys": ["best"]}
+            assert (await (await client.get(f"{ROUND}/round", headers=tests)).json())["candidates"] == [artifact_id]
+            assert (
+                await client.post(f"{ROUND}/propose", headers=tests, json={"artifact_id": artifact_id})
+            ).status == 403
+
+            with dispatcher.registry.lock_for("s"):
+                rounds.advance(record, "decided")
+                rounds.open(1, 1, artifact_id, artifact_id)
+            # A token of an earlier round opens nothing, and the state carries over to the next round.
+            assert (await client.get(f"{ROUND}/round", headers=tests)).status == 403
+            next_src = bearer("src", round=1)
+            assert (await (await client.get(f"{ROUND}/state/src/lr", headers=next_src)).json())["value"] == 1e-5
+            # The service token is no round token.
+            assert (await client.get(f"{ROUND}/round", headers=AUTH)).status == 403
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_rounds_open_in_order(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})
+        with dispatcher.registry.lock_for("s"):
+            rounds = scenario_rounds(dispatcher, "s")
+            with pytest.raises(RoundStoreError, match="round 0, attempt 1"):
+                rounds.open(1, 1, None, None)
+            record = rounds.open(0, 1, None, None)
+            # An attempt that did not decide runs again as the next attempt of the same round.
+            with pytest.raises(RoundStoreError, match="round 0, attempt 2"):
+                rounds.open(1, 1, None, None)
+            rounds.open(0, 2, None, None)
+            with pytest.raises(RoundStoreError, match="cannot move"):
+                rounds.advance(record, "tests")
+
+    asyncio.run(run())

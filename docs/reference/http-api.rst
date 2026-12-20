@@ -48,6 +48,9 @@ its request, response, errors and an example. ``reef serve`` runs every `service
    * - `Data uploads <http-api-data-upload.rst>`__
      - Upload trajectories, tasks, records and artifacts; background imports and exports.
      - data
+   * - `Recipe rounds <http-api-recipe-rounds.rst>`__
+     - What the scripts of a recipe's round read and write with their round token: the round, two states and the candidates.
+     - control
    * - `Status <http-api-status.rst>`__
      - Liveness, readiness and the state of the deployment.
      - all
@@ -60,12 +63,14 @@ Send ``Authorization: Bearer <token>``, or ``x-api-key`` without an ``Authorizat
 authentication is off. Each token opens every route; a gateway in front of Reef sets per-user permissions.
 ``/healthz``, ``/readyz`` and CORS preflights need no token. A failed check returns 401 ``invalid service token``.
 
-Three credentials open fewer routes; Reef never reads a token from a query:
+Four credentials open fewer routes; Reef never reads a token from a query:
 
 - **Evaluation token:** a recipe's own evaluation calls get it. It opens only the ``POST`` evaluation calls:
   ``/reef/scenarios/{scenario}/evaluation/v1/*``, and the same path after ``components/{component}`` or
   ``artifacts/{artifact_id}``
   (`Inference <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__).
+- **Round token:** each script of a recipe's round gets one. It opens only the round routes of its scenario while its
+  round runs the script (`Recipe rounds <http-api-recipe-rounds.rst>`__).
 - **Page key:** the ``key`` of a returned ``page_path``. It opens the two harness pages of one scenario.
 - **Signed URL:** ``?signed=1`` on a download returns a URL that opens it until it expires
   (`archive <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id-archive>`__).
