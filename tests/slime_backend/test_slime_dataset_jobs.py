@@ -333,7 +333,7 @@ def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -
 
 @pytest.mark.unit
 def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, make_dataset_source) -> None:
-    from reef.train.slime_backend.rollouts import TaskJobSource
+    from reef.train.slime_backend.rollout_state import TaskJobSource
     from reef.train.task_rollouts import HarborSettings
 
     source_record = TaskJobSource(

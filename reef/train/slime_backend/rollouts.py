@@ -25,24 +25,20 @@ import asyncio
 import contextlib
 import json
 import logging
-import math
 import os
-import random
 import threading
-from collections import Counter
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, TypeVar
 
 from harbor.environments.docker.docker import DockerEnvironment
 from litellm.litellm_core_utils import logging_worker
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
 
-from reef.core.job_data import TrajectorySample
 from reef.execution.sandbox.task_environment import task_images_from_environ
-from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
+from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner
 from reef.observability.wandb import release_console_writes
 from reef.storage.durable_files import read_json
 from reef.train import task_rollouts
@@ -54,19 +50,20 @@ from reef.train.slime_backend.objectives.native import (
     SLIME_SYNC_ROLLOUT_PATH,
 )
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
-from reef.train.task_rollouts import (
-    ROLLOUT_SCENARIO,
-    ChatEndpoint,
-    HarborSettings,
-    harbor_values,
-    rollout_assembly,
-    rollout_sample,
+from reef.train.slime_backend.rollout_state import (
+    TASK_ROLLOUTS_FILE,
+    SampleFields,
+    TaskJobSource,
+    TaskPrompts,
+    TaskRolloutResult,
+    apply_fields,
+    assembled_fields,
+    removed_fields,
 )
+from reef.train.task_rollouts import ROLLOUT_SCENARIO, ChatEndpoint, rollout_assembly, rollout_sample
 
 logger = logging.getLogger(__name__)
 
-#: The result of each rollout of a task job, one JSON object per line, in the job's directory.
-TASK_ROLLOUTS_FILE = "task-rollouts.jsonl"
 #: How often a rollout that waits for a lock of another loop looks again.
 LOCK_POLL_SECONDS = 0.2
 #: How long the end of a rollout's own loop waits for the logging callbacks that the rollout's model calls queued.
@@ -84,7 +81,6 @@ TRAINING_AGENT: Mapping[str, object] = {
     "kwargs": {"api_base": "{base_url}/v1", "enable_summarize": False, "llm_kwargs": {"api_key": "{api_key}"}},
 }
 
-Prompt = TypeVar("Prompt")
 ResultT = TypeVar("ResultT")
 
 
@@ -137,520 +133,6 @@ def check_task_job_options(args: SlimeArguments) -> None:
             f"a task job with --advantage-estimator {args.advantage_estimator} needs --n-samples-per-prompt of at "
             "least 2: Slime centers each reward on its group, so a group of one sample trains nothing"
         )
-
-
-@dataclass(frozen=True)
-class TaskJobSource:
-    """The task job that the save root's ``DATASET_FILE`` records.
-
-    Values: ``job_id`` and ``token`` are non-empty strings, and each driver makes a new ``token``. ``tasks`` is a
-    non-empty tuple of ``(name, path)`` pairs in the job's order, with distinct names and absolute paths.
-    ``harbor`` is how to run the rollouts. ``job_directory`` is the job's absolute directory.
-    ``timeout_seconds`` is a positive bound on one model call. ``skip_rollouts`` is a non-negative int, the job's
-    Slime rollouts that trained before this driver. ``cursor_state`` is an optional ``RolloutCursorState`` (None by
-    default) that tracks the epoch, prompt offset, and pending incomplete rollouts over the ``TaskPrompts`` ordering
-    defined by ``tasks``, ``rollout_seed``, and ``rollout_shuffle``. When ``cursor_state`` is present, it is the
-    authoritative resume position and ``ReefDatasetSource.refresh()`` ignores ``skip_rollouts``; when it is None,
-    ``refresh()`` resumes after ``skip_rollouts * rollout_batch_size`` prompts. ``to_record()`` omits
-    ``"cursor_state"`` when it is None to keep legacy records byte-compatible, and ``from_record()`` maps a missing
-    or None field to None. Purpose: the driver makes it; ``ReefDatasetSource`` and ``task_session`` read it from the
-    record in the rollout manager's process.
-    """
-
-    job_id: str
-    token: str
-    tasks: tuple[tuple[str, str], ...]
-    harbor: HarborSettings
-    job_directory: str
-    timeout_seconds: float
-    skip_rollouts: int
-    cursor_state: RolloutCursorState | None = None
-
-    def __post_init__(self) -> None:
-        if not self.job_id or not self.token:
-            raise ValueError("TaskJobSource needs a job ID and a token")
-        names = [name for name, _ in self.tasks]
-        if not names or len(set(names)) != len(names):
-            raise ValueError("TaskJobSource.tasks needs at least one task, with distinct names")
-        if any(not Path(path).is_absolute() for _, path in self.tasks) or not Path(self.job_directory).is_absolute():
-            raise ValueError("TaskJobSource needs absolute task paths and an absolute job directory")
-        if not self.timeout_seconds > 0:
-            raise ValueError("TaskJobSource.timeout_seconds must be positive")
-        if self.skip_rollouts < 0:
-            raise ValueError("TaskJobSource.skip_rollouts must not be negative")
-        if self.cursor_state is not None and not isinstance(self.cursor_state, RolloutCursorState):
-            raise TypeError("TaskJobSource.cursor_state must be a RolloutCursorState or None")
-
-    def to_record(self) -> dict[str, Any]:
-        """This value as the JSON object of ``DATASET_FILE``, which ``from_record`` reads back."""
-        record: dict[str, Any] = {
-            "job_id": self.job_id,
-            "token": self.token,
-            "tasks": [list(task) for task in self.tasks],
-            "harbor": asdict(self.harbor),
-            "job_directory": self.job_directory,
-            "timeout_seconds": self.timeout_seconds,
-            "skip_rollouts": self.skip_rollouts,
-        }
-        if self.cursor_state is not None:
-            record["cursor_state"] = self.cursor_state.to_record()
-        return record
-
-    @classmethod
-    def from_record(cls, record: Mapping[str, Any]) -> TaskJobSource:
-        raw_cursor = record.get("cursor_state")
-        cursor_state = None if raw_cursor is None else RolloutCursorState.from_record(raw_cursor)
-        return cls(
-            record["job_id"],
-            record["token"],
-            tuple((name, path) for name, path in record["tasks"]),
-            HarborSettings(**harbor_values(record["harbor"])),
-            record["job_directory"],
-            record["timeout_seconds"],
-            record["skip_rollouts"],
-            cursor_state=cursor_state,
-        )
-
-
-class TaskPrompts(Generic[Prompt]):
-    """The prompts of one task job, with the part of the interface of Slime's ``Dataset`` that its data source reads.
-
-    Values: ``samples`` is a non-empty list of ``Prompt`` values, one per task, in the order of the current epoch.
-    ``shuffle(epoch)`` orders them as Slime's ``Dataset.shuffle`` does: a function of ``seed`` and ``epoch`` only, so
-    a resumed job sees the same order. Purpose: ``ReefDatasetSource`` makes it, and Slime's ``RolloutDataSource``
-    reads ``samples``, ``len`` and ``shuffle``.
-    """
-
-    def __init__(self, samples: Sequence[Prompt], seed: int) -> None:
-        if not samples:
-            raise ValueError("TaskPrompts needs at least one prompt")
-        self.origin_samples = list(samples)
-        self.samples = list(samples)
-        self.seed = seed
-        self.epoch_id = -1
-
-    def shuffle(self, epoch: int) -> None:
-        if epoch == self.epoch_id:
-            return
-        order = list(range(len(self.origin_samples)))
-        random.Random(self.seed + epoch).shuffle(order)
-        self.samples = [self.origin_samples[index] for index in order]
-        self.epoch_id = epoch
-
-    def __len__(self) -> int:
-        return len(self.samples)
-
-
-PARTIAL_ROLLOUT_STATUSES = ("in_progress", "completed", "aborted")
-
-
-def _require_non_negative_int(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
-    return value
-
-
-@dataclass(frozen=True)
-class PartialRolloutRecord:
-    """Durable state for one in-flight or terminal rollout tracked alongside the dataset cursor.
-
-    Values: ``prompt_id`` uniquely identifies the rollout item across resume. ``dataset_cursor`` and ``epoch``
-    record the exact ``TaskPrompts`` position that emitted it. ``attempt`` counts retries and
-    ``completed_turns`` counts finished turns so overlapping rollout/training waves never drift the resume point.
-    """
-
-    prompt_id: str
-    dataset_cursor: int
-    epoch: int
-    attempt: int = 0
-    completed_turns: int = 0
-    status: str = "in_progress"
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.prompt_id, str) or not self.prompt_id or self.prompt_id != self.prompt_id.strip():
-            raise ValueError("PartialRolloutRecord.prompt_id must be a non-empty string without surrounding spaces")
-        _require_non_negative_int(self.dataset_cursor, "dataset_cursor")
-        _require_non_negative_int(self.epoch, "epoch")
-        _require_non_negative_int(self.attempt, "attempt")
-        _require_non_negative_int(self.completed_turns, "completed_turns")
-        if self.status not in PARTIAL_ROLLOUT_STATUSES:
-            raise ValueError(f"PartialRolloutRecord.status {self.status!r} must be one of {PARTIAL_ROLLOUT_STATUSES}")
-
-    def to_record(self) -> dict[str, Any]:
-        """Serialize this entry as a JSON-compatible dictionary."""
-        return asdict(self)
-
-    @classmethod
-    def from_record(cls, record: Mapping[str, Any]) -> PartialRolloutRecord:
-        """Deserialize and validate a dictionary written by ``to_record``."""
-        return cls(
-            prompt_id=record["prompt_id"],
-            dataset_cursor=record["dataset_cursor"],
-            epoch=record["epoch"],
-            attempt=record.get("attempt", 0),
-            completed_turns=record.get("completed_turns", 0),
-            status=record.get("status", "in_progress"),
-        )
-
-
-class RolloutCursorState:
-    """Tracks the dataset cursor and incomplete rollouts together for deterministic resume.
-
-    Incomplete entries in ``pending`` are re-emitted before ``dataset_cursor`` advances, so overlapping rollout
-    and training steps never shift the resume position or silently drop prompt groups.
-    """
-
-    def __init__(
-        self,
-        dataset_cursor: int = 0,
-        epoch: int = 0,
-        pending: Mapping[str, PartialRolloutRecord] | None = None,
-    ) -> None:
-        self.dataset_cursor = _require_non_negative_int(dataset_cursor, "dataset_cursor")
-        self.epoch = _require_non_negative_int(epoch, "epoch")
-        self.pending: dict[str, PartialRolloutRecord] = {}
-        if pending is not None:
-            for key, record in pending.items():
-                if key != record.prompt_id:
-                    raise ValueError(f"pending key {key!r} does not match prompt_id {record.prompt_id!r}")
-                expected_id = f"e{record.epoch}-c{record.dataset_cursor}"
-                if record.prompt_id != expected_id:
-                    raise ValueError(f"pending prompt_id {record.prompt_id!r} does not match position {expected_id!r}")
-                if (record.epoch, record.dataset_cursor) >= (self.epoch, self.dataset_cursor):
-                    raise ValueError(
-                        f"pending record {key!r} at {(record.epoch, record.dataset_cursor)} "
-                        f"must precede cursor {(self.epoch, self.dataset_cursor)}"
-                    )
-                if record.status != "in_progress":
-                    raise ValueError(f"pending record {key!r} must have status 'in_progress', got {record.status!r}")
-                self.pending[key] = record
-
-    def begin(self, prompt_id: str, *, dataset_cursor: int, epoch: int) -> PartialRolloutRecord:
-        """Register a newly started rollout at the current cursor position and advance ``dataset_cursor``."""
-        if prompt_id in self.pending:
-            raise ValueError(f"prompt_id {prompt_id!r} is already in progress")
-        expected_id = f"e{epoch}-c{dataset_cursor}"
-        if prompt_id != expected_id:
-            raise ValueError(f"prompt_id {prompt_id!r} does not match position {expected_id!r}")
-        if (epoch, dataset_cursor) != (self.epoch, self.dataset_cursor):
-            raise ValueError(
-                f"prompt_id {prompt_id!r} must start at cursor {(self.epoch, self.dataset_cursor)}, "
-                f"got {(epoch, dataset_cursor)}"
-            )
-        record = PartialRolloutRecord(prompt_id=prompt_id, dataset_cursor=dataset_cursor, epoch=epoch)
-        self.pending[prompt_id] = record
-        self.dataset_cursor += 1
-        return record
-
-    def advance_turns(self, prompt_id: str, completed_turns: int) -> PartialRolloutRecord:
-        """Update ``completed_turns`` for an active rollout without allowing regressions."""
-        record = self.pending.get(prompt_id)
-        if record is None:
-            raise ValueError(f"prompt_id {prompt_id!r} is not in progress")
-        turns = _require_non_negative_int(completed_turns, "completed_turns")
-        if turns < record.completed_turns:
-            raise ValueError(f"completed_turns ({turns}) cannot decrease below recorded {record.completed_turns}")
-        updated = PartialRolloutRecord(
-            prompt_id=record.prompt_id,
-            dataset_cursor=record.dataset_cursor,
-            epoch=record.epoch,
-            attempt=record.attempt,
-            completed_turns=turns,
-            status=record.status,
-        )
-        self.pending[prompt_id] = updated
-        return updated
-
-    def finish(self, prompt_id: str, *, status: str) -> PartialRolloutRecord | None:
-        """Mark ``prompt_id`` as ``completed`` or ``aborted`` and remove it from ``pending`` idempotently."""
-        if status not in ("completed", "aborted"):
-            raise ValueError(f"terminal status must be 'completed' or 'aborted', got {status!r}")
-        record = self.pending.pop(prompt_id, None)
-        if record is None:
-            return None
-        return PartialRolloutRecord(
-            prompt_id=record.prompt_id,
-            dataset_cursor=record.dataset_cursor,
-            epoch=record.epoch,
-            attempt=record.attempt,
-            completed_turns=record.completed_turns,
-            status=status,
-        )
-
-    def next_batch(
-        self, prompts: TaskPrompts[Prompt], batch_size: int, *, shuffle: bool = True
-    ) -> tuple[list[tuple[str, Prompt]], bool]:
-        """Return up to ``batch_size`` ``(prompt_id, prompt)`` pairs and whether any were resumed from ``pending``.
-
-        Pending incomplete rollouts are emitted first in ``(epoch, dataset_cursor, prompt_id)`` order without
-        advancing ``dataset_cursor``. New prompts advance ``dataset_cursor`` and roll over epochs deterministically
-        through ``prompts.shuffle(epoch)`` when ``shuffle`` is true.
-        """
-        if not isinstance(shuffle, bool):
-            raise TypeError("shuffle must be a bool")
-        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
-            raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
-        count = len(prompts)
-        batch: list[tuple[str, Prompt]] = []
-        resumed = sorted(self.pending.values(), key=lambda r: (r.epoch, r.dataset_cursor, r.prompt_id))
-        resumed_partial = False
-        for record in resumed[:batch_size]:
-            if record.dataset_cursor >= count:
-                raise ValueError(
-                    f"pending record {record.prompt_id!r} cursor {record.dataset_cursor} is out of range for {count}"
-                )
-            if shuffle:
-                prompts.shuffle(record.epoch)
-            batch.append((record.prompt_id, prompts.samples[record.dataset_cursor]))
-            resumed_partial = True
-        while len(batch) < batch_size:
-            if self.dataset_cursor >= count:
-                self.epoch += 1
-                self.dataset_cursor = 0
-            if shuffle:
-                prompts.shuffle(self.epoch)
-            prompt_id = f"e{self.epoch}-c{self.dataset_cursor}"
-            prompt = prompts.samples[self.dataset_cursor]
-            if prompt_id in self.pending:
-                self.dataset_cursor += 1
-                continue
-            self.begin(prompt_id, dataset_cursor=self.dataset_cursor, epoch=self.epoch)
-            batch.append((prompt_id, prompt))
-        return batch, resumed_partial
-
-    def to_record(self) -> dict[str, Any]:
-        """Serialize cursor position and pending rollouts as a JSON-compatible dictionary."""
-        return {
-            "dataset_cursor": self.dataset_cursor,
-            "epoch": self.epoch,
-            "pending": [
-                record.to_record()
-                for record in sorted(self.pending.values(), key=lambda r: (r.epoch, r.dataset_cursor, r.prompt_id))
-            ],
-        }
-
-    @classmethod
-    def from_record(cls, record: Mapping[str, Any]) -> RolloutCursorState:
-        """Deserialize and validate a dictionary written by ``to_record``."""
-        raw_pending = record.get("pending", [])
-        if not isinstance(raw_pending, list):
-            raise ValueError("RolloutCursorState.pending must be a list")
-        pending: dict[str, PartialRolloutRecord] = {}
-        for item in raw_pending:
-            parsed = PartialRolloutRecord.from_record(item)
-            if parsed.prompt_id in pending:
-                raise ValueError(f"duplicate pending prompt_id {parsed.prompt_id!r}")
-            pending[parsed.prompt_id] = parsed
-        return cls(
-            dataset_cursor=record["dataset_cursor"],
-            epoch=record["epoch"],
-            pending=pending,
-        )
-
-
-@dataclass(frozen=True)
-class SampleFields:
-    """What one rollout writes into Slime's ``Sample``.
-
-    Values: ``tokens`` is the prompt of the first model call and the ``response_length`` response tokens after it.
-    ``response_length`` is positive. ``loss_mask`` and ``rollout_log_probs`` have one entry per response token; a
-    mask of 1 marks a token that the model sampled, whose entry is its sampled log-prob, and a mask of 0 marks a
-    prompt token of a later call, whose entry is 0.0. ``status`` is the value of Slime's ``Sample.Status``:
-    ``completed``, ``truncated`` (the last call reached its token limit, or the chat refused the next prompt because
-    it fills the context) or ``aborted``. ``remove_sample`` holds if and only if the status is ``aborted``, and then
-    every mask entry is 0 and ``reward`` is 0.0. ``weight_versions`` holds the engines' weight version of each model
-    call that gave one. ``topk_token_ids`` and ``topk_log_probs`` are None, or both hold one row per response token of
-    Slime's score centering width. ``error`` says why a removed sample ran no training rollout, and is "" otherwise.
-    Purpose: ``HarborRolloutSession`` makes it, and ``apply_fields`` writes it.
-    """
-
-    tokens: tuple[int, ...]
-    response_length: int
-    loss_mask: tuple[int, ...]
-    rollout_log_probs: tuple[float, ...]
-    reward: float
-    status: str
-    remove_sample: bool
-    response: str = ""
-    weight_versions: tuple[str, ...] = ()
-    topk_token_ids: tuple[tuple[int, ...], ...] | None = None
-    topk_log_probs: tuple[tuple[float, ...], ...] | None = None
-    error: str = ""
-
-    def __post_init__(self) -> None:
-        count = self.response_length
-        if count < 1 or len(self.tokens) <= count:
-            raise ValueError("SampleFields needs a prompt and at least one response token")
-        if len(self.loss_mask) != count or len(self.rollout_log_probs) != count:
-            raise ValueError("SampleFields needs one mask entry and one log-prob per response token")
-        if self.status not in ("completed", "truncated", "aborted"):
-            raise ValueError(f"SampleFields.status {self.status!r} is not one of Slime's terminal statuses")
-        if self.remove_sample != (self.status == "aborted"):
-            raise ValueError("SampleFields removes a sample if and only if it is aborted")
-        if self.remove_sample and (any(self.loss_mask) or self.reward != 0.0):
-            raise ValueError("a removed sample has no trained token and reward 0")
-        heads = (self.topk_token_ids, self.topk_log_probs)
-        if (heads[0] is None) != (heads[1] is None) or any(row is not None and len(row) != count for row in heads):
-            raise ValueError("SampleFields needs both sampler heads, one row per response token, or neither")
-
-
-def dummy_head(top_k: int) -> tuple[tuple[int, ...], tuple[float, ...]]:
-    """The head of a masked token, as Slime's ``Sample.append_response_tokens`` makes it: distinct IDs, uniform mass."""
-    return tuple(range(top_k)), (-math.log(top_k),) * top_k
-
-
-def removed_fields(error: str, top_k: int) -> SampleFields:
-    """A sample that does not train, in the shape of Slime's ``examples/coding_agent_rl/generate.py``.
-
-    ``BatchBuilder.convert`` zeroes the loss mask of a removed sample and clamps its denominator to 1. Score centering
-    validates the heads of every sample, so a removed sample has the heads of a masked token.
-    """
-    heads = dummy_head(top_k) if top_k else None
-    return SampleFields(
-        tokens=(0, 0),
-        response_length=1,
-        loss_mask=(0,),
-        rollout_log_probs=(0.0,),
-        reward=0.0,
-        status="aborted",
-        remove_sample=True,
-        topk_token_ids=None if heads is None else (heads[0],),
-        topk_log_probs=None if heads is None else (heads[1],),
-        error=error,
-    )
-
-
-def assembled_fields(
-    rollout: TaskRollout, sample: TrajectorySample, top_k: int, *, context_refused: bool
-) -> SampleFields | None:
-    """The Slime fields of a rollout's assembled ``sample``, or None when it has no trained token or lacks a head.
-
-    The assembly already follows Slime's multi-turn shape: the prompt of the first call is the prompt, and each later
-    call's new prompt tokens are response tokens with mask 0 and log-prob 0.0. An unscored rollout produces no fields.
-    ``context_refused`` says that the chat refused the rollout's last call for a prompt that fills the context
-    (``TrialEngineChat.context_refused``); the sample is then ``truncated``.
-    """
-    training = sample.training
-    loss_mask = tuple(training["loss_mask"])
-    log_probs = tuple(training["rollout_log_probs"])
-    if rollout.reward is None or not any(loss_mask) or len(log_probs) != len(loss_mask):
-        return None
-    topk_ids: tuple[tuple[int, ...], ...] | None = None
-    topk_values: tuple[tuple[float, ...], ...] | None = None
-    if top_k:
-        ids, values = training.get("topk_indices", ()), training.get("topk_log_probs", ())
-        if len(ids) != len(loss_mask):
-            return None
-        filler_ids, filler_values = dummy_head(top_k)
-        topk_ids = tuple(tuple(row) if row else filler_ids for row in ids)
-        topk_values = tuple(tuple(row) if row else filler_values for row in values)
-    captures = [turn.response["training"] for turn in rollout.turns]
-    return SampleFields(
-        tokens=tuple(training["tokens"]),
-        response_length=len(loss_mask),
-        loss_mask=loss_mask,
-        rollout_log_probs=log_probs,
-        reward=rollout.reward,
-        status="truncated" if context_refused or captures[-1].get("finish_reason") == "length" else "completed",
-        remove_sample=False,
-        response=captures[-1]["response_message"]["content"],
-        weight_versions=tuple(capture["weight_version"] for capture in captures if "weight_version" in capture),
-        topk_token_ids=topk_ids,
-        topk_log_probs=topk_values,
-    )
-
-
-def apply_fields(sample: Any, fields: SampleFields) -> None:
-    """Write ``fields`` into Slime's ``Sample``.
-
-    A removed sample leaves its prompt group: Slime keys the group's mean and deviation by ``group_index``, so a
-    negative index of its own keeps its reward 0 out of the statistics of the rollouts that ran.
-    """
-    sample.tokens = list(fields.tokens)
-    sample.response = fields.response
-    sample.response_length = fields.response_length
-    sample.loss_mask = list(fields.loss_mask)
-    sample.rollout_log_probs = list(fields.rollout_log_probs)
-    sample.reward = fields.reward
-    sample.remove_sample = fields.remove_sample
-    sample.weight_versions = list(fields.weight_versions)
-    # The status is an enum member of Sample.Status, which this module does not import.
-    sample.status = type(sample.status)(fields.status)
-    if fields.topk_token_ids is not None and fields.topk_log_probs is not None:
-        sample.rollout_topk_token_ids = [list(row) for row in fields.topk_token_ids]
-        sample.rollout_topk_log_probs = [list(row) for row in fields.topk_log_probs]
-    if fields.remove_sample:
-        sample.group_index = -1 - sample.index
-        sample.metadata = {**sample.metadata, "abort_reason": fields.error}
-
-
-@dataclass(frozen=True)
-class TaskRolloutResult:
-    """What one rollout of a task job came to.
-
-    Values: ``token`` names the driver whose rollout it was, ``task`` the task's name, and ``group_index`` Slime's
-    prompt group. ``reward`` holds the verifier score, including zero. It is None when the trial could not run or
-    completed without a score. An unscored trial contributes no sample and no value to the reward mean.
-    ``assembled`` holds exactly when the rollout's sample trains, which requires a score.
-    ``error`` explains why the sample did not train and is empty for a sample that trains.
-    ``HarborRolloutSession`` appends the result to ``TASK_ROLLOUTS_FILE``. The driver reads it to check each
-    Slime rollout and report ``rollout_rewards``.
-    """
-
-    token: str
-    task: str
-    group_index: int
-    reward: float | None
-    assembled: bool
-    error: str
-
-    def __post_init__(self) -> None:
-        if self.assembled and (self.reward is None or self.error):
-            raise ValueError("a sample that trains has a reward and no error")
-        if not self.assembled and not self.error:
-            raise ValueError("a sample that does not train needs its error")
-
-
-def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
-    """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended."""
-    path = directory / TASK_ROLLOUTS_FILE
-    if not path.exists():
-        return ()
-    return tuple(TaskRolloutResult(**json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines())
-
-
-def check_rollout_can_train(results: Sequence[TaskRolloutResult], *, group_size: int) -> None:
-    """Raise ``RuntimeError`` unless a prompt group of one Slime rollout holds ``group_size`` samples that train.
-
-    Otherwise the workers would train zero loss and the job would save a checkpoint of nothing new.
-    """
-    counts = Counter(result.group_index for result in results if result.assembled)
-    if not counts or max(counts.values()) < group_size:
-        errors = [result.error for result in results if result.error]
-        first = errors[0] if errors else "no rollout ended"
-        raise RuntimeError(
-            f"{len(errors)} of {len(results)} task rollouts did not give a sample, so no prompt group has "
-            f"{group_size} samples to train; the first error: {first}"
-        )
-
-
-def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutResult]) -> dict[str, Any]:
-    """The job's metrics: each task's rewards of the rollouts that ran, the samples that trained, and the others.
-    ``failed_rollouts`` counts the rollouts with no reward, and ``scored_share`` is the share of the rollouts that
-    have one, or None when no rollout ended."""
-    rewards: dict[str, list[float]] = {name: [] for name in task_names}
-    for result in results:
-        if result.reward is not None:
-            rewards[result.task].append(result.reward)
-    samples = sum(result.assembled for result in results)
-    failed = sum(result.reward is None for result in results)
-    return {
-        "rollout_rewards": rewards,
-        "rollout_samples": samples,
-        "removed_rollouts": len(results) - samples,
-        "failed_rollouts": failed,
-        "scored_share": (len(results) - failed) / len(results) if results else None,
-    }
 
 
 class LoopFreeLock:
@@ -1008,15 +490,10 @@ generate_task_rollout.abort_mode = "request"  # type: ignore[attr-defined]
 __all__ = [
     "GENERATE_FUNCTION_PATH",
     "HarborRolloutSession",
-    "PartialRolloutRecord",
-    "RolloutCursorState",
     "SampleFields",
     "TaskJobSource",
     "TaskPrompts",
     "TaskRolloutResult",
-    "check_rollout_can_train",
     "check_task_job_options",
     "generate_task_rollout",
-    "read_task_rollout_results",
-    "task_job_metrics",
 ]

@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from reef.train.slime_backend.dataset import DATASET_FILE
-from reef.train.slime_backend.rollouts import RolloutCursorState, TaskJobSource
+from reef.train.slime_backend.rollout_state import RolloutCursorState, TaskJobSource
 from reef.train.task_rollouts import HarborSettings
 
 
