@@ -1,34 +1,44 @@
-"""The rounds of a scenario's recipe and what the scripts of a round may read and write (RFC #2370).
+"""The recipe runs of a scenario, their rounds, and what the scripts of a round may read and write (RFC #2370).
 
-``ScenarioRounds`` keeps the rounds in the scenario's task store ``recipe-rounds``: one state document for each
-round, and the state of each script (``state`` for ``src``, ``tests_state`` for ``tests``). The round loop opens a
-round, moves it from ``src`` to ``tests`` and decides it; the round routes (``reef.control.api.routes.recipe_rounds``)
-serve the scripts. A round token opens a route only while its round and attempt are the current ones and the round
-is in the token's phase (``open_round``).
+A scenario runs at most one recipe at a time: a recipe run (``RecipeRun``) holds the recipe directory's source, the
+config of the run, and its state. ``ScenarioRecipeRuns`` keeps the runs in the scenario's task store
+``recipe-runs``; ``ScenarioRounds`` keeps the rounds of one run there, and the state of each of its scripts
+(``state`` for ``src``, ``tests_state`` for ``tests``). The round loop opens a round, moves it from ``src`` to
+``tests`` and decides it; the round routes (``reef.control.api.routes.recipe_rounds``) serve the scripts. A round
+token opens a route only while its run runs, its round and attempt are the current ones and the round is in the
+token's phase (``open_round``).
 """
 
 from __future__ import annotations
 
 import json
 import re
+import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Literal, get_args
 
 from reef.control.dispatcher import Dispatcher
-from reef.core.errors import ReefError, RequestStatusError
+from reef.control.recipe.directory import read_recipe_directory
+from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.host import ProcessHost
+from reef.control.scenario.live_objects import scenario_components
+from reef.core.errors import MissingResourceError, ReefError, RequestStatusError
 from reef.core.http.auth import RoundCredential
-from reef.protocol.base import JsonValue, json_copy
+from reef.protocol.base import JsonValue, json_copy, object_copy
 from reef.storage.data.tasks import TaskStore
 
-ROUNDS_STORE_NAME = "recipe-rounds"
+RUNS_STORE_NAME = "recipe-runs"
+RunState = Literal["running", "finished", "stopped", "failed"]
 RoundStage = Literal["src", "tests", "decided"]
 StateNamespace = Literal["state", "tests_state"]
 STATE_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+RUN_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 #: The most bytes of the JSON of one state value.
 MAX_STATE_VALUE_BYTES = 1 << 20
 #: The most candidates that the src of one round proposes.
 MAX_CANDIDATES = 64
-ROUND_KEY_PREFIX = "round/"
+RUN_KEY_PREFIX = "run/"
 
 
 class RoundClosedError(RequestStatusError):
@@ -106,19 +116,125 @@ class RoundRecord:
         )
 
 
-class ScenarioRounds:
-    """The rounds of one scenario and the state of its two scripts, in the scenario's task store ``recipe-rounds``.
+class RunConflictError(RequestStatusError):
+    """A start of a recipe run while another run of the scenario runs, or a stop of a run that does not run."""
 
-    The current round is the record of the highest round. Each round keeps the record of its latest attempt. The
-    caller holds the scenario's lock around each call.
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="run_conflict", status=409)
+
+
+@dataclass(frozen=True)
+class RecipeRun:
+    """One run of a recipe directory on a scenario.
+
+    Values: ``run_id`` is 32 lowercase hexadecimal digits. ``source`` is the SHA-256 of the recipe source that holds
+    the directory. ``config`` is the manifest's ``config`` with the config that started the run merged in. ``state``
+    is ``running`` until the run ends: ``finished`` (a script finished it), ``stopped`` (a person stopped it) or
+    ``failed``. ``reason`` explains an ended run, and is None while it runs.
+    Purpose: ``ScenarioRecipeRuns`` keeps it; the run routes answer it, and the round loop runs the running one.
+    """
+
+    run_id: str
+    source: str
+    config: dict[str, JsonValue]
+    state: RunState = "running"
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not RUN_ID_PATTERN.fullmatch(self.run_id):
+            raise RoundStoreError("a run ID is 32 lowercase hexadecimal digits")
+        if self.state not in get_args(RunState):
+            raise RoundStoreError(f"a run's state is one of {list(get_args(RunState))}")
+        if (self.state == "running") != (self.reason is None):
+            raise RoundStoreError("a run has a reason exactly when it ended")
+
+    def document(self) -> dict[str, JsonValue]:
+        """The run as the JSON object that the store keeps and the run routes answer."""
+        return {
+            "run_id": self.run_id,
+            "source": self.source,
+            "config": object_copy(self.config),
+            "state": self.state,
+            "reason": self.reason,
+        }
+
+    @classmethod
+    def from_document(cls, document: dict[str, JsonValue]) -> RecipeRun:
+        """The run of ``document``, an object that ``document`` made."""
+        config = document["config"]
+        if not isinstance(config, dict):
+            raise RoundStoreError("a stored run's config is an object")
+        return cls(
+            run_id=str(document["run_id"]),
+            source=str(document["source"]),
+            config=config,
+            state=run_state_of(document["state"]),
+            reason=optional_text(document["reason"]),
+        )
+
+
+class ScenarioRecipeRuns:
+    """The recipe runs of one scenario, in the scenario's task store ``recipe-runs``: one record for each run.
+
+    At most one record has the state ``running``: ``start`` checks it under the scenario's lock, which the caller holds
+    around each call.
     """
 
     def __init__(self, store: TaskStore) -> None:
         self.store = store
 
+    def read(self, run_id: str) -> RecipeRun | None:
+        """The run ``run_id``, or None when the scenario has no such run."""
+        if not RUN_ID_PATTERN.fullmatch(run_id):
+            return None
+        document = self.store.state_document(f"{RUN_KEY_PREFIX}{run_id}")
+        return None if document is None else RecipeRun.from_document(json.loads(document))
+
+    def running(self) -> RecipeRun | None:
+        """The run whose state is ``running``, or None. Each start and end writes one run's record and nothing else,
+        so this record alone says which run runs: no second document can disagree with it."""
+        return next((run for run in self.runs() if run.state == "running"), None)
+
+    def runs(self) -> list[RecipeRun]:
+        """Every run of the scenario, in the order of their IDs."""
+        keys = self.store.state_document_keys(prefix=RUN_KEY_PREFIX)
+        runs = (self.read(key.removeprefix(RUN_KEY_PREFIX)) for key in keys if key.count("/") == 1)
+        return [run for run in runs if run is not None]
+
+    def start(self, source: str, config: dict[str, JsonValue]) -> RecipeRun:
+        """Start a run of the recipe source ``source`` with ``config``; ``RunConflictError`` while a run runs."""
+        running = self.running()
+        if running is not None:
+            raise RunConflictError(f"the scenario runs recipe run {running.run_id}: stop it first")
+        return self.write(RecipeRun(uuid.uuid4().hex, source, config))
+
+    def end(self, run: RecipeRun, state: RunState, reason: str) -> RecipeRun:
+        """End ``run``, the run that runs, in ``state`` with ``reason``; ``RunConflictError`` for a run that ended."""
+        stored = self.read(run.run_id)
+        if stored is None or stored.state != "running":
+            raise RunConflictError(f"recipe run {run.run_id} does not run")
+        return self.write(replace(stored, state=state, reason=reason))
+
+    def write(self, run: RecipeRun) -> RecipeRun:
+        """Store ``run`` under its ID, and return it."""
+        self.store.write_state_document(key=f"{RUN_KEY_PREFIX}{run.run_id}", document=json.dumps(run.document()))
+        return run
+
+
+class ScenarioRounds:
+    """The rounds of one recipe run and the state of its two scripts, in the scenario's task store ``recipe-runs``.
+
+    The current round is the record of the highest round. Each round keeps the record of its latest attempt. The
+    caller holds the scenario's lock around each call.
+    """
+
+    def __init__(self, store: TaskStore, run_id: str) -> None:
+        self.store = store
+        self.prefix = f"{RUN_KEY_PREFIX}{run_id}/"
+
     def current(self) -> RoundRecord | None:
         """The record of the highest round, or None before the first round opens."""
-        keys = self.store.state_document_keys(prefix=ROUND_KEY_PREFIX)
+        keys = self.store.state_document_keys(prefix=f"{self.prefix}round/")
         if not keys:
             return None
         document = self.store.state_document(keys[-1])
@@ -159,24 +275,24 @@ class ScenarioRounds:
 
     def write(self, record: RoundRecord) -> RoundRecord:
         """Store ``record`` as the record of its round, and return it."""
-        key = f"{ROUND_KEY_PREFIX}{record.round:09d}"
+        key = f"{self.prefix}round/{record.round:09d}"
         self.store.write_state_document(key=key, document=json.dumps(record.document()))
         return record
 
     def read_state(self, namespace: StateNamespace, key: str) -> JsonValue:
         """The value of ``key`` in ``namespace``, or None when it holds none."""
-        document = self.store.state_document(state_key(namespace, key))
+        document = self.store.state_document(self.prefix + state_key(namespace, key))
         return None if document is None else json.loads(document)
 
     def state_keys(self, namespace: StateNamespace) -> list[str]:
         """The keys of ``namespace``, in increasing order."""
-        prefix = f"{namespace}/"
+        prefix = f"{self.prefix}{namespace}/"
         return [key.removeprefix(prefix) for key in self.store.state_document_keys(prefix=prefix)]
 
     def write_state(self, namespace: StateNamespace, key: str, value: JsonValue) -> None:
         """Store the JSON ``value`` under ``key`` of ``namespace``; None removes the key."""
         if value is None:
-            self.store.delete_state_document(key=state_key(namespace, key))
+            self.store.delete_state_document(key=self.prefix + state_key(namespace, key))
             return
         document = json.dumps(json_copy(value), allow_nan=False)
         if len(document.encode()) > MAX_STATE_VALUE_BYTES:
@@ -186,7 +302,7 @@ class ScenarioRounds:
                 status=413,
                 max_body_bytes=MAX_STATE_VALUE_BYTES,
             )
-        self.store.write_state_document(key=state_key(namespace, key), document=document)
+        self.store.write_state_document(key=self.prefix + state_key(namespace, key), document=document)
 
 
 def state_key(namespace: StateNamespace, key: str) -> str:
@@ -207,6 +323,19 @@ def stage_of(value: JsonValue) -> RoundStage:
     raise RoundStoreError(f"a round's stage is one of {list(get_args(RoundStage))}")
 
 
+def run_state_of(value: JsonValue) -> RunState:
+    """``value`` as a ``RunState``; ``RoundStoreError`` for any other value."""
+    if value == "running":
+        return "running"
+    if value == "finished":
+        return "finished"
+    if value == "stopped":
+        return "stopped"
+    if value == "failed":
+        return "failed"
+    raise RoundStoreError(f"a run's state is one of {list(get_args(RunState))}")
+
+
 def require_int(value: JsonValue) -> int:
     """``value`` when it is an int and not a bool; else ``RoundStoreError``."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -221,19 +350,27 @@ def optional_text(value: JsonValue) -> str | None:
     return value
 
 
-def scenario_rounds(dispatcher: Dispatcher, scenario: str) -> ScenarioRounds:
-    """The rounds of ``scenario``. The caller holds the scenario's lock."""
-    return ScenarioRounds(dispatcher.registry.require(scenario).store.tasks.open(ROUNDS_STORE_NAME))
+def scenario_runs(dispatcher: Dispatcher, scenario: str) -> ScenarioRecipeRuns:
+    """The recipe runs of ``scenario``. The caller holds the scenario's lock."""
+    return ScenarioRecipeRuns(dispatcher.registry.require(scenario).store.tasks.open(RUNS_STORE_NAME))
+
+
+def scenario_rounds(dispatcher: Dispatcher, scenario: str, run_id: str) -> ScenarioRounds:
+    """The rounds of the run ``run_id`` of ``scenario``. The caller holds the scenario's lock."""
+    return ScenarioRounds(dispatcher.registry.require(scenario).store.tasks.open(RUNS_STORE_NAME), run_id)
 
 
 def open_round(dispatcher: Dispatcher, credential: RoundCredential) -> tuple[ScenarioRounds, RoundRecord]:
-    """The rounds of the credential's scenario and its current record, when the credential opens it.
+    """The rounds of the credential's run and its current record, when the credential opens it.
 
-    The current record must have the credential's round and attempt, and be in the credential's phase: ``src``
-    while ``src`` runs, ``tests`` while the tests run. ``RoundClosedError`` otherwise. The caller holds the
-    scenario's lock.
+    The credential's run must run; the current record must have the credential's round and attempt, and be in the
+    credential's phase: ``src`` while ``src`` runs, ``tests`` while the tests run. ``RoundClosedError`` otherwise. The
+    caller holds the scenario's lock.
     """
-    rounds = scenario_rounds(dispatcher, credential.scenario)
+    running = scenario_runs(dispatcher, credential.scenario).running()
+    if running is None or running.run_id != credential.run_id:
+        raise RoundClosedError(f"recipe run {credential.run_id} does not run")
+    rounds = scenario_rounds(dispatcher, credential.scenario, credential.run_id)
     record = rounds.current()
     if record is None or (record.round, record.attempt) != (credential.round, credential.attempt):
         raise RoundClosedError(f"round {credential.round}, attempt {credential.attempt} is not the current round")
@@ -246,3 +383,39 @@ def require_phase(credential: RoundCredential, phase: Literal["src", "tests"], a
     """Raise ``RoundPermissionError`` unless the credential is of ``phase``."""
     if credential.phase != phase:
         raise RoundPermissionError(f"only {phase} may {action}")
+
+
+def start_recipe_run(dispatcher: Dispatcher, scenario: str, body: Mapping[str, JsonValue]) -> RecipeRun:
+    """Start a run of the recipe directory that ``body`` names on ``scenario``.
+
+    ``body`` holds ``source``, the digest of a recipe source, and optionally ``config``, an object merged into the
+    manifest's ``config``. The manifest is read and checked first (``read_recipe_directory``); a refused one raises
+    ``ValueError``, and a scenario that runs a recipe ``RunConflictError``.
+    """
+    unknown = sorted(set(body) - {"source", "config"})
+    if unknown:
+        raise ValueError(f"a recipe run takes source and config, not {unknown}")
+    live = dispatcher.live
+    host = live.recipe_host
+    try:
+        manifest = read_recipe_directory(
+            body.get("source"),
+            body.get("config", {}),
+            host.sources if isinstance(host, ProcessHost) else None,
+            frozenset(scenario_components(live).names),
+            None if live.training_facts is None else live.training_facts.builtin_algorithms,
+        )
+    except RecipeConfigError as exc:
+        raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
+    with dispatcher.registry.lock_for(scenario):
+        return scenario_runs(dispatcher, scenario).start(str(body["source"]), manifest.config)
+
+
+def stop_recipe_run(dispatcher: Dispatcher, scenario: str, run_id: str) -> RecipeRun:
+    """Stop the run ``run_id`` of ``scenario``; ``RunConflictError`` for a run that does not run."""
+    with dispatcher.registry.lock_for(scenario):
+        runs = scenario_runs(dispatcher, scenario)
+        run = runs.read(run_id)
+        if run is None:
+            raise MissingResourceError(f"scenario {scenario!r} has no recipe run {run_id!r}")
+        return runs.end(run, "stopped", "a person stopped the run")

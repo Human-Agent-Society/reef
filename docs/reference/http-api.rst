@@ -48,8 +48,8 @@ its request, response, errors and an example. ``reef serve`` runs every `service
    * - `Data uploads <http-api-data-upload.rst>`__
      - Upload trajectories, tasks, records and artifacts; background imports and exports.
      - data
-   * - `Recipe rounds <http-api-recipe-rounds.rst>`__
-     - What the scripts of a recipe's round read and write with their round token: the round, two states and the candidates.
+   * - `Recipe runs <http-api-recipe-runs.rst>`__
+     - Start, read and stop a scenario's recipe run; what the scripts of its rounds read and write with their round token.
      - control
    * - `Status <http-api-status.rst>`__
      - Liveness, readiness and the state of the deployment.
@@ -70,7 +70,7 @@ Four credentials open fewer routes; Reef never reads a token from a query:
   ``artifacts/{artifact_id}``
   (`Inference <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__).
 - **Round token:** each script of a recipe's round gets one. It opens only the round routes of its scenario while its
-  round runs the script (`Recipe rounds <http-api-recipe-rounds.rst>`__).
+  round runs the script (`Recipe runs <http-api-recipe-runs.rst>`__).
 - **Page key:** the ``key`` of a returned ``page_path``. It opens the two harness pages of one scenario.
 - **Signed URL:** ``?signed=1`` on a download returns a URL that opens it until it expires
   (`archive <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id-archive>`__).

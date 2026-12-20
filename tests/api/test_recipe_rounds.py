@@ -11,7 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
-from reef.control.operations.recipe_rounds import RoundStoreError, scenario_rounds
+from reef.control.operations.recipe_rounds import RoundStoreError, scenario_rounds, scenario_runs
 from reef.control.recipe import Recipe
 from reef.core.http.auth import RoundCredential, round_token_for
 
@@ -20,9 +20,9 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ROUND = "/reef/scenarios/s/rounds/v1"
 
 
-def bearer(phase: str, *, round: int = 0, attempt: int = 1) -> dict[str, str]:
-    """The header of the round token of ``phase`` for ``attempt`` of ``round`` of the scenario ``s``."""
-    credential = RoundCredential("s", round, attempt, phase, int(time.time()) + 600)  # type: ignore[arg-type]
+def bearer(run_id: str, phase: str, *, round: int = 0, attempt: int = 1) -> dict[str, str]:
+    """The header of the round token of ``phase`` for ``attempt`` of ``round`` of the run ``run_id`` of ``s``."""
+    credential = RoundCredential("s", run_id, round, attempt, phase, int(time.time()) + 600)  # type: ignore[arg-type]
     return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
 
 
@@ -36,9 +36,10 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(tmp_path: Pat
             artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
             artifact_id = next(row["artifact_id"] for row in artifacts["artifacts"] if row["active"])
             with dispatcher.registry.lock_for("s"):
-                rounds = scenario_rounds(dispatcher, "s")
+                run = scenario_runs(dispatcher, "s").start("0" * 64, {})
+                rounds = scenario_rounds(dispatcher, "s", run.run_id)
                 rounds.open(0, 1, artifact_id, artifact_id)
-            src, tests = bearer("src"), bearer("tests")
+            src, tests = bearer(run.run_id, "src"), bearer(run.run_id, "tests")
 
             response = await client.get(f"{ROUND}/round", headers=src)
             assert response.status == 200
@@ -85,10 +86,19 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(tmp_path: Pat
                 rounds.open(1, 1, artifact_id, artifact_id)
             # A token of an earlier round opens nothing, and the state carries over to the next round.
             assert (await client.get(f"{ROUND}/round", headers=tests)).status == 403
-            next_src = bearer("src", round=1)
+            next_src = bearer(run.run_id, "src", round=1)
             assert (await (await client.get(f"{ROUND}/state/src/lr", headers=next_src)).json())["value"] == 1e-5
             # The service token is no round token.
             assert (await client.get(f"{ROUND}/round", headers=AUTH)).status == 403
+            # A stopped run's tokens open nothing, and the next run starts with empty states.
+            with dispatcher.registry.lock_for("s"):
+                runs = scenario_runs(dispatcher, "s")
+                runs.end(run, "stopped", "test")
+                second = runs.start("0" * 64, {})
+                scenario_rounds(dispatcher, "s", second.run_id).open(0, 1, None, None)
+            assert (await client.get(f"{ROUND}/state/src/lr", headers=next_src)).status == 403
+            fresh = await client.get(f"{ROUND}/state/src/lr", headers=bearer(second.run_id, "src"))
+            assert (await fresh.json())["value"] is None
 
     asyncio.run(run())
 
@@ -101,7 +111,7 @@ def test_rounds_open_in_order(tmp_path: Path) -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})
         with dispatcher.registry.lock_for("s"):
-            rounds = scenario_rounds(dispatcher, "s")
+            rounds = scenario_rounds(dispatcher, "s", scenario_runs(dispatcher, "s").start("0" * 64, {}).run_id)
             with pytest.raises(RoundStoreError, match="round 0, attempt 1"):
                 rounds.open(1, 1, None, None)
             record = rounds.open(0, 1, None, None)

@@ -288,8 +288,13 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
         raise RecipeManifestError(f"the recipe directory {directory} has no {MANIFEST_FILE}")
     try:
         document = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
-        raise RecipeManifestError(f"{MANIFEST_FILE} is not valid YAML: {exc}") from exc
+    except yaml.MarkedYAMLError as exc:
+        # The position and the problem only: PyYAML's own text quotes the source line, which can hold a secret.
+        mark = exc.problem_mark
+        where = "" if mark is None else f" at line {mark.line + 1}, column {mark.column + 1}"
+        raise RecipeManifestError(f"{MANIFEST_FILE} is not valid YAML{where}: {exc.problem}") from exc
+    except (yaml.YAMLError, RecursionError) as exc:
+        raise RecipeManifestError(f"{MANIFEST_FILE} is not valid YAML, or is nested too deeply") from exc
     manifest = RecipeManifest.parse(document)
     for relative, label in ((DOCKERFILE, "the image"), (manifest.src.entry, "src.entry")):
         if not (directory / relative).is_file():

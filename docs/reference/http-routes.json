@@ -265,6 +265,26 @@
     "path": "/reef/scenarios/{scenario}/recipe/commands/queue/{command_id}"
   },
   {
+    "operation": "recipe_runs.post_start",
+    "method": "POST",
+    "path": "/reef/scenarios/{scenario}/recipe-runs"
+  },
+  {
+    "operation": "recipe_runs.get_runs",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/recipe-runs"
+  },
+  {
+    "operation": "recipe_runs.get_run",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}"
+  },
+  {
+    "operation": "recipe_runs.post_stop",
+    "method": "POST",
+    "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}/stop"
+  },
+  {
     "operation": "recipe_rounds.get_round",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/rounds/v1/round"

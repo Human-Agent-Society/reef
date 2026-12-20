@@ -150,7 +150,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "reference/http-api-harness.rst",
       "reference/http-api-data-items.rst",
       "reference/http-api-data-upload.rst",
-      "reference/http-api-recipe-rounds.rst",
+      "reference/http-api-recipe-runs.rst",
       "reference/http-api-status.rst",
     ],
   },
