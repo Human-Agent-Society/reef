@@ -1125,7 +1125,7 @@ def test_a_resume_of_an_e2b_evaluation_needs_the_rollouts_of_the_tasks_before_it
 
 @pytest.mark.integration
 def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("reef.control.operations.evaluation_results.TEMPLATE_TASKS_AHEAD", 1)
+    monkeypatch.setattr("reef.control.operations.evaluation_results_end.TEMPLATE_TASKS_AHEAD", 1)
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     queue = dispatcher.queue
 
