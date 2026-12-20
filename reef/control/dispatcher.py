@@ -188,8 +188,10 @@ class Dispatcher(
         The data store keeps the data directory of each training job (``reef.storage.data.job_data``): control writes
         it, and the training service opens it. Without a data store, ``memory_data_store`` keeps them.
         When ``start`` is true, the constructor calls :meth:`start` to start the workers; with ``start=False``, the
-        caller calls :meth:`start` after adding any extra workers. ``close`` stops them first and closes the store
-        last. Control deletes
+        constructor still acquires the control lease (when ``control_lease`` is None and ``control`` runs), but
+        starts no background threads or service workers (including ``ServedModelsPublisher``) until the caller calls
+        :meth:`start`. Call :meth:`start` promptly or close the dispatcher so an acquired lease does not expire.
+        ``close`` stops the workers first and closes the store last. Control deletes
         the work items that ended more than ``work_retention_seconds`` ago, and cleans up the deleted scenarios
         (``EndedWorkSweeper``).
 
@@ -309,6 +311,7 @@ class Dispatcher(
             registry=self.registry,
             control_lease=control_lease,
             control_instance=self,
+            start=start,
         )
         assembled = assemble_service_workers(
             self.workers,
@@ -347,44 +350,68 @@ class Dispatcher(
         self.lifecycle_lock = Lock()
         self.started = False
         self.closed = False
+        self.close_done = Event()
         if start:
             self.start()
 
     def start(self) -> Self:
-        """Start background threads and service workers. Idempotent; raises if closed."""
+        """Start background threads and service workers.
+
+        Lifecycle states of ``(started, closed)``:
+        - ``(False, False)``: created and not started; ``start()`` transitions to ``(True, False)``, or to
+          ``(False, True)`` if startup fails (after closing started resources).
+        - ``(True, False)``: running; ``start()`` is idempotent and returns ``self``.
+        - ``(False, True)`` or ``(True, True)``: closed; ``start()`` raises ``RuntimeError("dispatcher is closed")``.
+        """
         with self.lifecycle_lock:
             if self.closed:
                 raise RuntimeError("dispatcher is closed")
             if self.started:
                 return self
-            self.started = True
-            if self.services.runs_control:
-                self.background_threads.preload_thread = Thread(
-                    target=self.preload_scenarios,
-                    args=(self.backend_factory.list_registrations(),),
-                    name="reef-preload",
-                    daemon=True,
-                )
-                self.background_threads.preload_thread.start()
-            if self.experiment_tracker.operational_metrics_enabled:
-                self.background_threads.metrics_thread = Thread(
-                    target=self.operational_metrics.run,
-                    name="reef-operational-metrics",
-                    daemon=True,
-                )
-                self.background_threads.metrics_thread.start()
-            if self.scenario_idle_unload_seconds is not None:
-                self.background_threads.idle_unload_thread = Thread(
-                    target=self.run_idle_unload,
-                    args=(self.scenario_idle_unload_seconds,),
-                    name="reef-idle-unload",
-                    daemon=True,
-                )
-                self.background_threads.idle_unload_thread.start()
-            self.workers.start()
-            # QueueWorker.start() clears stopped; stop the command worker again if lease loss ran before start().
-            if self.lease_lost.is_set() and self.command_worker is not None:
-                self.command_worker.begin_stop()
+            try:
+                if self.services.runs_control:
+                    registrations = self.backend_factory.list_registrations()
+                    preload = Thread(
+                        target=self.preload_scenarios,
+                        args=(registrations,),
+                        name="reef-preload",
+                        daemon=True,
+                    )
+                    preload.start()
+                    self.background_threads.preload_thread = preload
+                if self.experiment_tracker.operational_metrics_enabled:
+                    metrics = Thread(
+                        target=self.operational_metrics.run,
+                        name="reef-operational-metrics",
+                        daemon=True,
+                    )
+                    metrics.start()
+                    self.background_threads.metrics_thread = metrics
+                if self.scenario_idle_unload_seconds is not None:
+                    idle_unload = Thread(
+                        target=self.run_idle_unload,
+                        args=(self.scenario_idle_unload_seconds,),
+                        name="reef-idle-unload",
+                        daemon=True,
+                    )
+                    idle_unload.start()
+                    self.background_threads.idle_unload_thread = idle_unload
+                self.workers.start()
+                # QueueWorker.start() clears stopped; stop the command worker again if lease loss ran before start().
+                if self.lease_lost.is_set() and self.command_worker is not None:
+                    self.command_worker.begin_stop()
+            except BaseException as exc:
+                self.closed = True
+                start_error: BaseException | None = exc
+            else:
+                self.started = True
+                start_error = None
+        if start_error is not None:
+            try:
+                self.close_resources()
+            except Exception:
+                logger.exception("dispatcher cleanup failed after start() error")
+            raise start_error
         return self
 
     def __enter__(self) -> Self:
@@ -1305,66 +1332,89 @@ class Dispatcher(
         """Stop all scenario workers, then close this dispatcher's runtime."""
         with self.lifecycle_lock:
             if self.closed:
-                return
-            self.closed = True
-        if self.local_workers.closed.is_set():
+                already_closed = True
+            else:
+                self.closed = True
+                already_closed = False
+        if already_closed:
+            self.close_done.wait()
             return
-        if self.command_worker is not None:
-            self.command_worker.begin_stop()
-        local_workers = self.local_workers.begin_close()
-        self.commit_follower.close()
-        if self.background_threads.preload_thread is not None:
-            self.background_threads.preload_thread.join()
-        if self.background_threads.idle_unload_thread is not None:
-            self.background_threads.idle_unload_thread.join()
-        for worker in local_workers:
-            worker.thread.join()
-        errors: list[BaseException] = []
-        # The service workers stop after the local cycles, so that the publisher releases the control lease only
-        # when no cycle of this instance can commit any more.
+        self.close_resources()
+
+    def close_resources(self) -> None:
+        """Stop background threads and workers and close owned stores; called once per dispatcher."""
         try:
-            self.workers.stop()
-        except BaseException as exc:
-            errors.append(exc)
-        if self.sample_workers is not None:
+            if self.local_workers.closed.is_set():
+                return
+            if self.command_worker is not None:
+                self.command_worker.begin_stop()
+            local_workers = self.local_workers.begin_close()
+            self.commit_follower.close()
+            if (
+                self.background_threads.preload_thread is not None
+                and self.background_threads.preload_thread.ident is not None
+            ):
+                self.background_threads.preload_thread.join()
+            if (
+                self.background_threads.idle_unload_thread is not None
+                and self.background_threads.idle_unload_thread.ident is not None
+            ):
+                self.background_threads.idle_unload_thread.join()
+            for worker in local_workers:
+                worker.thread.join()
+            errors: list[BaseException] = []
+            # The service workers stop after the local cycles, so that the publisher releases the control lease only
+            # when no cycle of this instance can commit any more.
             try:
-                self.sample_workers.close()
+                self.workers.stop()
             except BaseException as exc:
                 errors.append(exc)
-        if self.background_threads.metrics_thread is not None:
-            self.background_threads.metrics_thread.join()
-            self.operational_metrics.record()
-        replaced = self.local_workers.take_replaced()
-        for scenario in (*replaced, *self.registry.loaded_scenarios()):
-            # Use scenario.close(), not records.close(). The stages must
-            # stop before the store closes, or a stage's worker in flight
-            # finds a closed store.
+            if self.sample_workers is not None:
+                try:
+                    self.sample_workers.close()
+                except BaseException as exc:
+                    errors.append(exc)
+            if (
+                self.background_threads.metrics_thread is not None
+                and self.background_threads.metrics_thread.ident is not None
+            ):
+                self.background_threads.metrics_thread.join()
+                self.operational_metrics.record()
+            replaced = self.local_workers.take_replaced()
+            for scenario in (*replaced, *self.registry.loaded_scenarios()):
+                # Use scenario.close(), not records.close(). The stages must
+                # stop before the store closes, or a stage's worker in flight
+                # finds a closed store.
+                try:
+                    scenario.close()
+                except BaseException as exc:
+                    errors.append(exc)
+            # The store of the job data directories is the data store, or one that the dispatcher made without one.
             try:
-                scenario.close()
+                self.job_directory_store.close()
             except BaseException as exc:
                 errors.append(exc)
-        # The store of the job data directories is the data store, or one that the dispatcher made without one.
-        try:
-            self.job_directory_store.close()
-        except BaseException as exc:
-            errors.append(exc)
-        try:
-            self.storage.close()
-        except BaseException as exc:
-            errors.append(exc)
-        errors.extend(close_runtimes(() if self.services.runs_training else self.job_components, self.live.runtime))
-        # Send the experiment events that are still queued before the tracker closes.
-        self.registry.experiment_reports.close()
-        try:
-            self.experiment_tracker.close()
-        except Exception:
-            logger.exception("experiment tracker failed to close")
-        try:
-            self.coordination.close()
-        except BaseException as exc:
-            errors.append(exc)
-        if errors:
-            raise errors[0]
+            try:
+                self.storage.close()
+            except BaseException as exc:
+                errors.append(exc)
+            errors.extend(
+                close_runtimes(() if self.services.runs_training else self.job_components, self.live.runtime)
+            )
+            # Send the experiment events that are still queued before the tracker closes.
+            self.registry.experiment_reports.close()
+            try:
+                self.experiment_tracker.close()
+            except Exception:
+                logger.exception("experiment tracker failed to close")
+            try:
+                self.coordination.close()
+            except BaseException as exc:
+                errors.append(exc)
+            if errors:
+                raise errors[0]
+        finally:
+            self.close_done.set()
 
 
 def build_default_dispatcher(
