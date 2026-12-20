@@ -6,20 +6,18 @@ import logging
 import queue
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Literal
 
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations.evaluation_admission import EvaluationAdmission
 from reef.control.operations.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.core.evaluation import ArtifactEvaluationSettings
-from reef.core.values import JsonValue
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, preparation_id
 from reef.core.work.inference import SERVING_QUEUE
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.evaluations import EvaluationRecipeCall, StoredEvaluation
+from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.scenario.observer import RecordObserver
 
 logger = logging.getLogger(__name__)
@@ -70,56 +68,50 @@ class NewArtifacts(RecordObserver):
         self.queue.put(None)
 
 
-class AutomaticEvaluationsMixin(ABC):
-    """The methods of ``ArtifactEvaluations`` that evaluate each new artifact with its scenario's settings, cancel
-    the older automatic evaluations that a new one supersedes, and finish the queue cleanup of those cancels.
+class AutomaticEvaluationsHost(ABC):
+    """Host attributes and hooks that ``AutomaticEvaluations`` reads and calls.
 
-    Values: ``dispatcher``, ``queue``, ``results`` and ``new_artifacts`` are those of ``ArtifactEvaluations``.
-    ``automatic_lock`` guards the three maps that follow. Each map's keys are ``(scenario, component)``, and its
-    values are sets of evaluation IDs. ``automatic_evaluations`` holds the automatic evaluations that may still
-    run. ``pending_cancel_cleanup`` holds the cancelled ones whose queue items may still need a cancel.
-    ``unresolved_cancels`` holds the ones whose cancel failed and whose state Reef could not read afterwards. A key
-    can map to an empty set.
-
-    Purpose: ``ArtifactEvaluations`` runs ``read_new_artifacts`` on its reader thread, and calls
-    ``release_automatic_ownership`` when an operator resumes or retries an evaluation. A subclass implements
-    ``accept`` and ``cancel``.
+    Purpose: decouples automatic evaluation observation, supersession, and cancel cleanup
+    from ``ArtifactEvaluations`` without a mixin or ``TYPE_CHECKING`` import cycle.
     """
 
     dispatcher: Dispatcher
     queue: WorkQueue
     results: EvaluationResults
     new_artifacts: NewArtifacts | None
-    automatic_lock: threading.Lock
-    automatic_evaluations: dict[tuple[str, str], set[str]]
-    pending_cancel_cleanup: dict[tuple[str, str], set[str]]
-    unresolved_cancels: dict[tuple[str, str], set[str]]
-
-    @abstractmethod
-    def accept(
-        self,
-        scenario: str,
-        artifact_id: str,
-        settings: ArtifactEvaluationSettings,
-        *,
-        state: Literal["queued", "running"],
-        recipe_call: EvaluationRecipeCall | None = None,
-        start: tuple[str, str] | None = None,
-        override: Mapping[str, JsonValue] | None = None,
-    ) -> StoredEvaluation:
-        """Check and store the evaluation of ``artifact_id`` of ``scenario`` with ``settings``, queue its first
-        work, and return it (``EvaluationAdmissionMixin.accept``)."""
 
     @abstractmethod
     def cancel(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
-        """Cancel the evaluation ``evaluation_id`` of ``scenario`` and its queue items, and return it, or None when
-        the scenario stores no such evaluation (``ArtifactEvaluations.cancel``)."""
+        """Cancel the evaluation ``evaluation_id`` of ``scenario`` and its queue items, or return None."""
+
+
+class AutomaticEvaluations:
+    """Evaluates each new artifact with its scenario's settings, cancels superseded automatic evaluations, and
+    finishes queue cleanup for those cancels.
+
+    Values: ``automatic_lock`` guards the three maps that follow. Each map's keys are ``(scenario, component)``, and
+    its values are sets of evaluation IDs. ``automatic_evaluations`` holds the automatic evaluations that may still
+    run. ``pending_cancel_cleanup`` holds the cancelled ones whose queue items may still need a cancel.
+    ``unresolved_cancels`` holds the ones whose cancel failed and whose state Reef could not read afterwards. A key
+    can map to an empty set.
+
+    Purpose: ``ArtifactEvaluations`` runs ``read_new_artifacts`` on its reader thread, and calls
+    ``release_automatic_ownership`` when an operator resumes or retries an evaluation.
+    """
+
+    def __init__(self, host: AutomaticEvaluationsHost, admission: EvaluationAdmission) -> None:
+        self._host = host
+        self._admission = admission
+        self.automatic_lock = threading.Lock()
+        self.automatic_evaluations: dict[tuple[str, str], set[str]] = {}
+        self.pending_cancel_cleanup: dict[tuple[str, str], set[str]] = {}
+        self.unresolved_cancels: dict[tuple[str, str], set[str]] = {}
 
     def read_new_artifacts(self) -> None:
         """Queue the evaluation of each new artifact that ``new_artifacts`` reports, until it reports None."""
-        if self.new_artifacts is None:
+        if self._host.new_artifacts is None:
             return
-        while (new := self.new_artifacts.queue.get()) is not None:
+        while (new := self._host.new_artifacts.queue.get()) is not None:
             try:
                 self.evaluate_new(new)
             except Exception:
@@ -131,10 +123,10 @@ class AutomaticEvaluationsMixin(ABC):
         Return None when the scenario has no settings, or when the artifact catalog lists ``new`` at an earlier
         snapshot: the commit carried that component, and it was evaluated when it was made.
         """
-        stored = self.dispatcher.stored_settings(new.scenario).artifact_evaluation
+        stored = self._host.dispatcher.stored_settings(new.scenario).artifact_evaluation
         if stored is None:
             return None
-        with self.dispatcher.locked_scenario(new.scenario) as current:
+        with self._host.dispatcher.locked_scenario(new.scenario) as current:
             made = any(
                 row["artifact_id"] == new.artifact_id and row["snapshot"].revision == new.revision
                 for row in current.artifact_rows()
@@ -147,7 +139,7 @@ class AutomaticEvaluationsMixin(ABC):
         elif settings.component is not None and new.component not in (None, settings.component):
             # Another component's trainer published the artifact: these settings evaluate their own component.
             return None
-        accepted = self.accept(new.scenario, new.artifact_id, settings, state="queued")
+        accepted = self._admission.accept(new.scenario, new.artifact_id, settings, state="queued")
         if accepted is None:
             return None
         key = (new.scenario, accepted.request.component)
@@ -176,7 +168,7 @@ class AutomaticEvaluationsMixin(ABC):
             return
         tracked_ids = list(tracked)
         active_ids: set[str] = set()
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self._host.dispatcher.locked_scenario(scenario) as current:
             for start in range(0, len(tracked_ids), 500):
                 for item in current.store.evaluations.read_for_list(tracked_ids[start : start + 500]):
                     if item.state in ("queued", "running"):
@@ -192,18 +184,18 @@ class AutomaticEvaluationsMixin(ABC):
 
         Never calls ``cancel`` on a running evaluation so a resumed run cannot be revoked by a stale cleanup entry.
         """
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self._host.dispatcher.locked_scenario(scenario) as current:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state != "failed" or evaluation_stop_reason(stored) != "cancelled":
                 return
-            self.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
-            items = self.results.rollouts(evaluation_id, scenario, payload=False)
-            templates = self.results.templates(evaluation_id, scenario, payload=False)
-            self.queue.cancel_items(
+            self._host.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
+            items = self._host.results.rollouts(evaluation_id, scenario, payload=False)
+            templates = self._host.results.templates(evaluation_id, scenario, payload=False)
+            self._host.queue.cancel_items(
                 EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], CANCELLED_ERROR
             )
-            self.results.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
-            self.results.keep_progress(scenario, current.store.evaluations, stored)
+            self._host.results.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
+            self._host.results.keep_progress(scenario, current.store.evaluations, stored)
 
     def retry_pending_cancel_cleanup(self, scenario: str, component: str) -> tuple[set[str], set[str]]:
         """Retry unfinished cancellation cleanup and resolve pending state inspections."""
@@ -215,7 +207,7 @@ class AutomaticEvaluationsMixin(ABC):
         promoted_cleanup: set[str] = set()
         for evaluation_id in unresolved:
             try:
-                with self.dispatcher.locked_scenario(scenario) as current:
+                with self._host.dispatcher.locked_scenario(scenario) as current:
                     stored = current.store.evaluations.read(evaluation_id)
             except Exception:
                 logger.exception(
@@ -278,7 +270,7 @@ class AutomaticEvaluationsMixin(ABC):
         with self.automatic_lock:
             tracked = set(self.automatic_evaluations.get(key, ()))
         pending_cleanup, cleaned_up = self.retry_pending_cancel_cleanup(scenario, accepted.request.component)
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self._host.dispatcher.locked_scenario(scenario) as current:
             active = current.store.evaluations.active()
         active_tracked: set[str] = {accepted.evaluation_id}
         to_cancel: list[str] = []
@@ -304,7 +296,7 @@ class AutomaticEvaluationsMixin(ABC):
         uninspected_cancels: set[str] = set()
         for evaluation_id in to_cancel:
             try:
-                with self.dispatcher.locked_scenario(scenario) as current:
+                with self._host.dispatcher.locked_scenario(scenario) as current:
                     with self.automatic_lock:
                         still_tracked = evaluation_id in self.automatic_evaluations.get(key, ())
                         still_pending_cleanup = evaluation_id in self.pending_cancel_cleanup.get(key, ())
@@ -319,7 +311,7 @@ class AutomaticEvaluationsMixin(ABC):
                         continue
                     if candidate.state != "queued" and not still_tracked:
                         continue
-                    self.cancel(scenario, evaluation_id)
+                    self._host.cancel(scenario, evaluation_id)
             except Exception:
                 failed_cancel.add(evaluation_id)
                 logger.exception(
@@ -328,7 +320,7 @@ class AutomaticEvaluationsMixin(ABC):
                     scenario,
                 )
                 try:
-                    with self.dispatcher.locked_scenario(scenario) as current:
+                    with self._host.dispatcher.locked_scenario(scenario) as current:
                         after = current.store.evaluations.read(evaluation_id)
                     if after is not None and after.state == "failed" and evaluation_stop_reason(after) == "cancelled":
                         needs_cleanup.add(evaluation_id)

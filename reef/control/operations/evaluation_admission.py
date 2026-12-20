@@ -6,6 +6,7 @@ import json
 import logging
 import time
 import uuid
+from abc import ABC
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 from typing import Any, Literal, cast
@@ -53,17 +54,11 @@ logger = logging.getLogger(__name__)
 QUEUE_OWNER = "evaluations-queue"
 
 
-class EvaluationAdmissionMixin:
-    """The methods of ``ArtifactEvaluations`` that check a new evaluation, store it and queue its first work.
+class EvaluationAdmissionHost(ABC):
+    """Host attributes that ``EvaluationAdmission`` reads.
 
-    Values: the fields are those of ``ArtifactEvaluations``, which sets them. ``dispatcher`` holds the scenarios.
-    ``task_sandbox_provider`` is the sandbox of each evaluation whose settings name none. ``sources`` reads the
-    harness tree of an artifact item. ``requires_prepared_templates`` makes each new evaluation on e2b run only from
-    its tasks' prepared templates. If ``pin_task_files`` is true, an evaluation stores the digests of its task files.
-    ``queue`` is the dispatcher's work queue. ``results`` ends each evaluation as its rollouts end.
-
-    Purpose: ``accept`` is the one entry point. ``ArtifactEvaluations.start`` and
-    ``AutomaticEvaluationsMixin.evaluate_new`` call it, and ``ArtifactEvaluations.configure`` calls ``checked``.
+    Purpose: decouples evaluation admission, validation, and rollout queuing from
+    ``ArtifactEvaluations`` without a mixin or ``TYPE_CHECKING`` import cycle.
     """
 
     dispatcher: Dispatcher
@@ -73,6 +68,17 @@ class EvaluationAdmissionMixin:
     pin_task_files: bool
     queue: WorkQueue
     results: EvaluationResults
+
+
+class EvaluationAdmission:
+    """Checks a new evaluation, stores it, and queues its first work.
+
+    Purpose: ``accept`` is the one entry point. ``ArtifactEvaluations.start`` and
+    ``AutomaticEvaluations.evaluate_new`` call it, and ``ArtifactEvaluations.configure`` calls ``checked``.
+    """
+
+    def __init__(self, host: EvaluationAdmissionHost) -> None:
+        self._host = host
 
     def checked(
         self, current: Scenario, artifact_id: str | None, settings: ArtifactEvaluationSettings
@@ -91,7 +97,7 @@ class EvaluationAdmissionMixin:
             raise ValueError(f"the artifacts of scenario {current.name!r} hold no component {component!r}")
         if artifact_id is None:
             artifact_id = current.artifact_selection().components[component]
-        request = settings.request(artifact_id, component, task_sandbox_provider=self.task_sandbox_provider)
+        request = settings.request(artifact_id, component, task_sandbox_provider=self._host.task_sandbox_provider)
         kind = kinds[component]
         if kind is None:
             raise ValueError(f"component {component!r} is no side of a policy, so Reef cannot evaluate it")
@@ -113,11 +119,11 @@ class EvaluationAdmissionMixin:
 
         Raise ``ValueError`` when the owner stores no such collection, or when no task of it is in ``held``.
         """
-        owner = self.dispatcher.scenario_owner(scenario)
+        owner = self._host.dispatcher.scenario_owner(scenario)
         if owner is None:
             raise ValueError(f"scenario {scenario!r} has no owner, so it can use no collection")
         try:
-            stored, tasks = collection_tasks(DataAccess.of(self.dispatcher).require_store(), owner, name)
+            stored, tasks = collection_tasks(DataAccess.of(self._host.dispatcher).require_store(), owner, name)
         except (DataStoreUnavailableError, CollectionNotFoundError) as exc:
             raise ValueError(str(exc)) from exc
         benchmarks = tuple(
@@ -146,11 +152,11 @@ class EvaluationAdmissionMixin:
         ``env`` sets a token limit that is not a positive integer. The tasks are not read
         here: each rollout checks its own task against the tree's agent (``EvaluationRolloutWorker.score``).
         """
-        owner = self.dispatcher.scenario_owner(scenario)
+        owner = self._host.dispatcher.scenario_owner(scenario)
         if owner is None:
             raise ValueError(f"scenario {scenario!r} has no owner, so it can use no artifact item")
         try:
-            item = DataAccess.of(self.dispatcher).require_store().read(owner, item_id)
+            item = DataAccess.of(self._host.dispatcher).require_store().read(owner, item_id)
         except DataStoreUnavailableError as exc:
             raise ValueError(str(exc)) from exc
         if item is None:
@@ -172,7 +178,7 @@ class EvaluationAdmissionMixin:
             raise ValueError(f"adapter {adapter!r} cannot run in a task's container")
         if api not in descriptor.model_binding:
             raise ValueError(f"adapter {adapter!r} cannot call this runtime's API dialect {api!r}")
-        files = self.sources.open(uri)
+        files = self._host.sources.open(uri)
         tree = HarnessTree({path: files.read_bytes(path).decode("utf-8") for path in files.paths()})
         validation = validate_tree(tree, descriptor)
         if not validation.passed:
@@ -211,7 +217,7 @@ class EvaluationAdmissionMixin:
         rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
         """
         # Read the request, the serving settings and the eval split's tasks under the scenario's lock.
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self._host.dispatcher.locked_scenario(scenario) as current:
             request, artifact, model, api = self.checked(current, artifact_id, settings)
             runtime = current.runtime
             if runtime is None:
@@ -222,9 +228,9 @@ class EvaluationAdmissionMixin:
                 fields.update(checked.component(request.component))
                 runtime.serving_config(fields)
             serving_config = dict(runtime.evaluation_serving_config(artifact, fields))
-            owner = self.dispatcher.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
+            owner = self._host.dispatcher.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
             selection = {**current.artifact_selection().to_dict(), request.component: request.artifact_id}
-            samples = self.dispatcher.storage.sample_store(scenario, current.store)
+            samples = self._host.dispatcher.storage.sample_store(scenario, current.store)
             # The listing reads no task files: the eval split can hold many more tasks than the evaluation runs.
             # A scenario can use a task more than once (RFC #1420): an evaluation runs it once.
             held: dict[str, str] = {}
@@ -249,7 +255,7 @@ class EvaluationAdmissionMixin:
             request,
             task_names=names,
             collection=collection,
-            task_digests=tuple(held[name] for name in names) if self.pin_task_files else None,
+            task_digests=tuple(held[name] for name in names) if self._host.pin_task_files else None,
         )
         planned_rollouts = (
             EvaluationRollout(
@@ -267,7 +273,7 @@ class EvaluationAdmissionMixin:
                 tree,
                 request.log_probs,
                 owner=owner,
-                requires_prepared_templates=self.requires_prepared_templates and request.sandbox == "e2b",
+                requires_prepared_templates=self._host.requires_prepared_templates and request.sandbox == "e2b",
                 task_digest=request.task_digest(index),
                 serving_config=serving_config,
             )
@@ -364,7 +370,7 @@ class EvaluationAdmissionMixin:
             first_work = candidate_work(first)
         else:
             first_work = template_work(first) if request.sandbox == "e2b" else rollout_work(first)
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self._host.dispatcher.locked_scenario(scenario) as current:
             evaluations = current.store.evaluations
             if start is None:
                 stored = evaluations.create(
@@ -376,7 +382,7 @@ class EvaluationAdmissionMixin:
                     recipe_call=recipe_call,
                 )
                 try:
-                    self.queue.append(first_work)
+                    self._host.queue.append(first_work)
                 except Exception as exc:
                     evaluations.fail(
                         evaluation_id, error=f"could not queue evaluation: {exc}", finished_at=time.time()
@@ -394,10 +400,10 @@ class EvaluationAdmissionMixin:
                     recipe_call=recipe_call,
                     start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
                 )
-                self.queue.append(first_work)
+                self._host.queue.append(first_work)
                 evaluations.complete_start(evaluation_id)
             if dedicated:
-                self.results.settle_after(scenario, evaluation_id, time.time())
+                self._host.results.settle_after(scenario, evaluation_id, time.time())
         return stored
 
     def store_after_initial_work(
@@ -431,8 +437,8 @@ class EvaluationAdmissionMixin:
         )
         added = [work.id for work in initial_work]
         try:
-            self.queue.append_many(initial_work)
-            with self.dispatcher.locked_scenario(scenario) as current:
+            self._host.queue.append_many(initial_work)
+            with self._host.dispatcher.locked_scenario(scenario) as current:
                 stored = current.store.evaluations.create(
                     evaluation_id=evaluation_id,
                     owner=QUEUE_OWNER,
@@ -444,9 +450,9 @@ class EvaluationAdmissionMixin:
         except BaseException as exc:
             error = f"the evaluation was not stored: {type(exc).__name__}: {exc}"
             for start_index in range(0, len(added), 1000):
-                self.queue.cancel_items(EVALUATIONS_QUEUE, added[start_index : start_index + 1000], error)
+                self._host.queue.cancel_items(EVALUATIONS_QUEUE, added[start_index : start_index + 1000], error)
             raise
         # The workers can end every rollout before the evaluation exists; the results thread then found nothing to
         # end, so end it here.
-        self.results.settle(scenario, evaluation_id)
+        self._host.results.settle(scenario, evaluation_id)
         return stored

@@ -37,8 +37,8 @@ from typing import cast
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.automatic_evaluations import AutomaticEvaluationsMixin, NewArtifacts
-from reef.control.operations.evaluation_admission import EvaluationAdmissionMixin
+from reef.control.operations.automatic_evaluations import AutomaticEvaluations, AutomaticEvaluationsHost, NewArtifacts
+from reef.control.operations.evaluation_admission import EvaluationAdmission, EvaluationAdmissionHost
 from reef.control.operations.evaluation_progress import (
     CANCELLED_ERROR,
     DECIDED_ERROR,
@@ -101,7 +101,7 @@ class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
     """
 
 
-class ArtifactEvaluations(EvaluationAdmissionMixin, AutomaticEvaluationsMixin):
+class ArtifactEvaluations(EvaluationAdmissionHost, AutomaticEvaluationsHost):
     """Accepts and queues the artifact evaluations of a service's scenarios, and changes them.
 
     Values: ``dispatcher`` holds the scenarios. ``queue`` is the dispatcher's work queue, which carries the rollouts
@@ -146,16 +146,16 @@ class ArtifactEvaluations(EvaluationAdmissionMixin, AutomaticEvaluationsMixin):
         self.queue = dispatcher.queue
         self.results = EvaluationResults(dispatcher)
         self.reader: threading.Thread | None = None
-        self.automatic_lock = threading.Lock()
-        self.automatic_evaluations: dict[tuple[str, str], set[str]] = {}
-        self.pending_cancel_cleanup: dict[tuple[str, str], set[str]] = {}
-        self.unresolved_cancels: dict[tuple[str, str], set[str]] = {}
+        self.admission = EvaluationAdmission(self)
+        self.automatic = AutomaticEvaluations(self, self.admission)
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
         self.results.open()
         if self.new_artifacts is not None and self.reader is None:
-            self.reader = threading.Thread(target=self.read_new_artifacts, name="reef-new-artifacts", daemon=True)
+            self.reader = threading.Thread(
+                target=self.automatic.read_new_artifacts, name="reef-new-artifacts", daemon=True
+            )
             self.reader.start()
 
     def close(self) -> None:
@@ -198,7 +198,7 @@ class ArtifactEvaluations(EvaluationAdmissionMixin, AutomaticEvaluationsMixin):
             body.pop("serving_config")
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
-            return self.accept(
+            return self.admission.accept(
                 scenario, artifact_id, settings, state="running", recipe_call=recipe_call, override=override
             )
 
@@ -219,7 +219,7 @@ class ArtifactEvaluations(EvaluationAdmissionMixin, AutomaticEvaluationsMixin):
             if previous is None:
                 artifact_id, settings = request_settings(payload)
                 try:
-                    stored = self.accept(
+                    stored = self.admission.accept(
                         scenario,
                         artifact_id,
                         settings,
@@ -491,7 +491,7 @@ class ArtifactEvaluations(EvaluationAdmissionMixin, AutomaticEvaluationsMixin):
                 waits_for_server=preparation is not None and (ended or not preparation.final),
             )
             # Transfer ownership out of automatic tracking under this lock so supersession cannot cancel it.
-            self.release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
+            self.automatic.release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
         operation = "resumes" if resumes else "retries"
         logger.info("evaluation %s of %s %s %d rollouts", evaluation_id, scenario, operation, len(again))
         # The settle starts the rollouts that never started, and ends an evaluation that has only waiting rollouts.
@@ -669,7 +669,7 @@ class ArtifactEvaluations(EvaluationAdmissionMixin, AutomaticEvaluationsMixin):
                 settings = ArtifactEvaluationSettings.from_json(value)
                 if harness_item(settings.harness) is not None:
                     raise ValueError("an automatic evaluation's harness is a Harbor agent, not an artifact item")
-                self.checked(current, None, settings)
+                self.admission.checked(current, None, settings)
                 artifact_evaluation = settings.to_json()
             elif "artifact_evaluation" in changes:
                 artifact_evaluation = None
