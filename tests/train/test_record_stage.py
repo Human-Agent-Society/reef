@@ -1014,7 +1014,7 @@ def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
     # The job's parameters come from the kind of the written samples, which the data no longer holds.
     assert processor.jobs.job_parameters(data, ()) == {"rollout": {}}
 
-    directory = processor.pending_directory
+    directory = processor.job_data.directory
     assert directory is not None and (directory.sample_count, directory.kind) == (len(names), "trajectory")
     rows = directory.read().samples
     assert [row.trajectory for row in rows] == [TRAJECTORY.trajectory] * len(names)
@@ -1035,7 +1035,7 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     upload(processor.store.store, *names)
     processor.queue_requests([training_request(*names)])
     first = processor.build_job_data(None)
-    written = processor.pending_directory
+    written = processor.job_data.directory
 
     read, reads = SampleStore.read, []
 
@@ -1048,9 +1048,9 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     again = processor.build_job_data(None)
 
     assert reads == [], "the poll reads no sample content again"
-    assert processor.pending_directory == written, "it submits the job with the directory that it wrote"
+    assert processor.job_data.directory == written, "it submits the job with the directory that it wrote"
     assert (again.data_id, again.written_samples) == (first.data_id, first.written_samples)
-    assert processor.reserved_sample_ids == tuple(names), "its commit consumes the same samples"
+    assert processor.job_data.reserved_sample_ids == tuple(names), "its commit consumes the same samples"
 
     # A sample that changed gives another directory, so the job trains what the request names now.
     processor.release_job_data(again.data_id)
@@ -1058,7 +1058,7 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     store.data.update(store.owner, [names[0]], {"group_id": "g1"})
     processor.build_job_data(None)
     assert reads, "a changed sample is read again"
-    assert processor.pending_directory != written, "and its rows give another directory"
+    assert processor.job_data.directory != written, "and its rows give another directory"
 
 
 @pytest.mark.unit

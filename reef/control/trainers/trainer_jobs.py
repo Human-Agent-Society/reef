@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from threading import Lock
@@ -20,8 +21,15 @@ from reef.train.component import JobCheckPendingError
 from reef.train.types import JobData, PreparedCommit, TrainingCommit
 
 
-class _TrainerJobsBase:
-    """Trainer attributes and lifecycle hooks required by ``TrainerJobsMixin``."""
+class TrainerJobsBase(ABC):
+    """The trainer that ``TrainerJobsMixin`` runs the jobs of.
+
+    Values: a trainer with these attributes and with the abstract members below: its lock, its algorithm state, its
+    job loop, its pipeline and its record store, its commit bookkeeping, and the reservation or the result that waits
+    for its commit (``pending_commit``).
+
+    Purpose: ``Trainer`` implements it, through ``TrainerJobsMixin``.
+    """
 
     _lock: Lock
     _state: dict[str, Any]
@@ -40,28 +48,34 @@ class _TrainerJobsBase:
     job_check_waits: bool
 
     @property
+    @abstractmethod
     def scenario(self) -> str:
-        raise NotImplementedError
+        """The trainer's scenario."""
 
     @property
+    @abstractmethod
     def trains(self) -> bool:
-        raise NotImplementedError
+        """Whether the trainer trains: through a job loop."""
 
+    @abstractmethod
     def accepts_job(self) -> bool:
-        raise NotImplementedError
+        """Whether the trainer submits its next job now. The caller holds the lock."""
 
+    @abstractmethod
     def algorithm_state_dict(self) -> Mapping[str, Any]:
-        raise NotImplementedError
+        """The trainer's current algorithm state, for artifact metadata."""
 
+    @abstractmethod
     def job_loop_required(self) -> JobLoop:
-        raise NotImplementedError
+        """The trainer's job loop; raise ``RuntimeError`` for a trainer that does not train."""
 
     @property
+    @abstractmethod
     def pending_job_directory(self) -> JobDataRef | None:
-        raise NotImplementedError
+        """The job data directory that the pipeline wrote for the reserved data, or None."""
 
 
-class TrainerJobsMixin(_TrainerJobsBase):
+class TrainerJobsMixin(TrainerJobsBase):
     """Job polling, submission, cancellation, reconciliation, and commit preparation."""
 
     def reconcile_training(self, history: Sequence[CommitRecord]) -> None:
@@ -204,7 +218,7 @@ class TrainerJobsMixin(_TrainerJobsBase):
                 .submit(
                     JobLoopState.from_dict(observed_state),
                     data,
-                    self._pipeline.pending_parameters,
+                    self._pipeline.job_data.parameters,
                     start=start,
                     train_from=None if start is None or data.request is None else data.request.train_from,
                     train_from_artifact_id=train_from_artifact_id,

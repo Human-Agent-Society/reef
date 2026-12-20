@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence, Set
 from typing import Any, Literal
 
-from reef.control.recipe.interface import RecipeAlgorithm, RecipeFacts, SampleOrigin, SampleSummary
-from reef.control.trainers.pipeline_job_data import PipelineQueriesBase
+from reef.control.recipe.interface import ControlQueries, RecipeAlgorithm, RecipeFacts, SampleOrigin, SampleSummary
+from reef.control.trainers.pipeline_job_data import PipelineJobData
 from reef.core.training_request import TrainingRequest
 from reef.core.values import JsonValue
 from reef.protocol.records import AgentRecord
@@ -14,49 +15,54 @@ from reef.protocol.training.job_data import SampleKind
 from reef.samples.context import PipelineContext
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.scenario.samples import ListedSample, StoredSample, TrainerSamples
-from reef.train.types import JobData, Sample, TrajectorySample
+from reef.train.types import Sample, TrajectorySample
 
 
-class _PipelineReadsBase:
-    """Pipeline attributes and hooks required by ``PipelineReadsMixin`` and ``PipelineQueries``."""
+class PipelineReadsBase(ABC):
+    """The pipeline that ``PipelineReadsMixin`` and ``PipelineQueries`` read.
+
+    Values: a pipeline with these attributes and with the abstract members below. ``held`` and ``store_sequence``
+    are the untrained samples and the store cursor that ``PipelineReadsMixin`` reads and changes, and ``job_data`` is
+    the handed out job data, whose reserved samples no automatic job takes.
+
+    Purpose: ``TrainingPipeline`` implements it, through ``PipelineReadsMixin``.
+    """
 
     facts: RecipeFacts
     held: dict[str, ListedSample]
-    queries: PipelineQueriesBase
+    queries: PipelineQueries
     recipe: RecipeAlgorithm
     store_sequence: int
     trained_sample_ids: set[str]
-    reserved_sample_ids: tuple[str, ...]
+    job_data: PipelineJobData
     context: PipelineContext
-    pending: JobData | None
 
     @property
+    @abstractmethod
     def accepts_imported_tasks(self) -> bool:
-        raise NotImplementedError
+        """Whether the recipe trains the scenario's imported ``train`` tasks."""
 
     @property
+    @abstractmethod
     def accepts_trajectories(self) -> bool:
-        raise NotImplementedError
+        """Whether the trainer gives the pipeline uploaded trajectories."""
 
     @property
+    @abstractmethod
     def store(self) -> TrainerSamples:
-        raise NotImplementedError
+        """The trainer's samples."""
 
     @property
+    @abstractmethod
     def training_mode(self) -> str:
-        raise NotImplementedError
+        """The training mode selected for the pipeline: ``auto`` or ``manual``."""
 
+    @abstractmethod
     def read_state(self, key: str) -> JsonValue:
-        raise NotImplementedError
-
-    def read_store(self) -> None:
-        raise NotImplementedError
-
-    def reconcile_held(self) -> None:
-        raise NotImplementedError
+        """The recipe state stored under ``key``, or None."""
 
 
-class PipelineReadsMixin(_PipelineReadsBase):
+class PipelineReadsMixin(PipelineReadsBase):
     """Store cursor reading, trainability checks, and request entry validation."""
 
     def reconcile_held(self) -> None:
@@ -264,7 +270,7 @@ class PipelineReadsMixin(_PipelineReadsBase):
         )
 
 
-class PipelineQueries(PipelineQueriesBase):
+class PipelineQueries(ControlQueries):
     """The reads that a training pipeline answers for its recipe (``ControlQueries``).
 
     Values: ``pipeline`` is the pipeline. A sample's origin is ``recipe`` for a sample of the pipeline's trainer,
@@ -278,14 +284,12 @@ class PipelineQueries(PipelineQueriesBase):
     (``forget``).
     """
 
-    def __init__(self, pipeline: _PipelineReadsBase) -> None:
+    def __init__(self, pipeline: PipelineReadsMixin) -> None:
         self.pipeline = pipeline
         #: The untrained samples, listed once for each event; None before the first read.
         self.listed_untrained: list[SampleSummary] | None = None
         #: The position of each sample of ``listed_untrained``, by ID; None before the first page.
         self.positions: dict[str, int] | None = None
-        #: Samples read during one automatic ``build_job_data`` planning attempt; None outside planning.
-        self.planned_samples: dict[str, StoredSample] | None = None
 
     def forget(self) -> None:
         """Drop what the reads of the last event listed, so that the next read lists the samples again."""
@@ -314,7 +318,7 @@ class PipelineQueries(PipelineQueriesBase):
     def samples(self, sample_ids: tuple[str, ...]) -> tuple[Sample, ...]:
         if not sample_ids:
             return ()
-        planned = self.planned_samples
+        planned = self.pipeline.job_data.planned_samples
         if planned is None:
             read = {stored.sample_id: stored.sample for stored in self.pipeline.store.read(sample_ids)}
             return tuple(read[sample_id] for sample_id in sample_ids)
@@ -329,7 +333,7 @@ class PipelineQueries(PipelineQueriesBase):
         if self.listed_untrained is not None:
             return self.listed_untrained
         pipeline = self.pipeline
-        reserved = set(pipeline.reserved_sample_ids)
+        reserved = set(pipeline.job_data.reserved_sample_ids)
         untrained: list[SampleSummary] = []
         if pipeline.training_mode == "auto":
             pipeline.read_store()
@@ -376,7 +380,7 @@ class PipelineQueries(PipelineQueriesBase):
         return tuple(tasks.values())
 
     def running_job_ids(self) -> tuple[str, ...]:
-        pending = self.pipeline.pending
+        pending = self.pipeline.job_data.pending
         return () if pending is None else (pending.data_id,)
 
     def state(self, key: str) -> JsonValue:

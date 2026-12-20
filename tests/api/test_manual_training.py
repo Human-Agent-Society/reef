@@ -1605,7 +1605,7 @@ def test_every_mode_keeps_the_samples_beyond_the_next_job_for_later_jobs(caplog,
             processor.queue_requests([request("do-it", sample_ids_of(processor, "inf-0"))])
         reserved = processor.build_job_data(1)
         # A stage that builds job data in batches writes the rows and keeps none, so read what the job trains.
-        directory = processor.pending_directory
+        directory = processor.job_data.directory
         rows = reserved.samples if directory is None else directory.read().samples
         fail(20)
         fail(21)
@@ -1616,7 +1616,7 @@ def test_every_mode_keeps_the_samples_beyond_the_next_job_for_later_jobs(caplog,
         if mode == "manual":
             processor.queue_requests([request("again", sample_ids_of(processor, "inf-1"))])
         following = processor.build_job_data(1)
-        next_directory = processor.pending_directory
+        next_directory = processor.job_data.directory
         next_rows = following.samples if next_directory is None else next_directory.read().samples
         assert [source_record_id(sample) for sample in next_rows] == ["inf-1"]
         assert len(processor.held) == (0 if mode == "manual" else 21)

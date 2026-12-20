@@ -304,7 +304,7 @@ def submit_job(p: TrainingPipeline) -> list[str]:
     submission's commit counts the tasks trained."""
     data = p.build_job_data(job_size(p))
     # A stage that builds job data in batches writes the rows and keeps none, so read back what the job trains.
-    samples = data.samples if p.pending_directory is None else p.pending_directory.read().samples
+    samples = data.samples if p.job_data.directory is None else p.job_data.directory.read().samples
     p.acknowledge(data.data_id)
     return [item.metadata["task"]["name"] for item in samples]
 
