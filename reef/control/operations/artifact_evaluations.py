@@ -880,15 +880,26 @@ class ArtifactEvaluations:
             if start_store is not None and first_work_json is not None:
                 first_work = NewWork(**json.loads(first_work_json))
                 self.queue.append(first_work)
-                if (
-                    bypass_decided_stop
-                    and first_work.queue == EVALUATIONS_QUEUE
-                    and self.queue.write_metadata(EVALUATIONS_QUEUE, first_work.id, DECIDED_STOP_BYPASS_METADATA, True)
-                    is None
-                ):
-                    raise EvaluationStateConflictError(
-                        f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts"
-                    )
+                if bypass_decided_stop and first_work.queue == EVALUATIONS_QUEUE:
+
+                    def _cancel_unbypassed() -> None:
+                        try:
+                            self.queue.cancel_items(EVALUATIONS_QUEUE, [first_work.id], CANCELLED_ERROR)
+                        except Exception as cancel_exc:
+                            logger.warning("could not cancel pending-start item %s: %s", first_work.id, cancel_exc)
+
+                    try:
+                        written = self.queue.write_metadata(
+                            EVALUATIONS_QUEUE, first_work.id, DECIDED_STOP_BYPASS_METADATA, True
+                        )
+                    except Exception:
+                        _cancel_unbypassed()
+                        raise
+                    if written is None:
+                        _cancel_unbypassed()
+                        raise EvaluationStateConflictError(
+                            f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts"
+                        )
                 start_store.complete_start(evaluation_id)
             if ended and preparation is not None:
                 # Retry the same serving item under a fresh lease. Mark the selected rollouts as waiting

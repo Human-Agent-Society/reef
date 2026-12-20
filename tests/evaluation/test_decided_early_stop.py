@@ -662,6 +662,48 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
     assert queued is not None
     assert queued.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
 
+    # When bypass write returns None or raises after append, the appended item is cancelled and complete_start skipped.
+    for failure in (None, RuntimeError("metadata write failed")):
+        fail_store = FakePendingStartStore(stored=stored, first_work_json=first_work_json)
+        fail_queue = memory_coordination().work_queue
+        fail_scenario = SimpleNamespace(
+            name="s1",
+            activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=1.0),
+            store=SimpleNamespace(evaluations=fail_store),
+        )
+        fail_dispatcher = SimpleNamespace(
+            queue=fail_queue,
+            locked_scenario=lambda name, sc=fail_scenario: FakeLockedContext(sc),
+            has_scenario=lambda name: True,
+        )
+        fail_results = EvaluationResults(cast(Dispatcher, fail_dispatcher))
+        fail_evals = ArtifactEvaluations.__new__(ArtifactEvaluations)
+        fail_evals.dispatcher = cast(Dispatcher, fail_dispatcher)
+        fail_evals.queue = fail_queue
+        fail_evals.results = fail_results
+        fail_evals._release_automatic_ownership = lambda *args, **kwargs: None  # type: ignore[method-assign]
+        fail_evals.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
+        fail_evals.results.start_work_expired = lambda s: False  # type: ignore[method-assign]
+
+        if failure is None:
+            fail_queue.write_metadata = lambda *args, **kwargs: None
+            with pytest.raises(EvaluationStateConflictError, match="no longer keeps its rollouts"):
+                fail_evals.resume("s1", evaluation_id)
+        else:
+
+            def raise_write(*args: object, err: RuntimeError = failure, **kwargs: object) -> Any:
+                raise err
+
+            fail_queue.write_metadata = raise_write
+            with pytest.raises(RuntimeError, match="metadata write failed"):
+                fail_evals.resume("s1", evaluation_id)
+
+        assert fail_store.completed_starts == []
+        cancelled_item = fail_queue.read(EVALUATIONS_QUEUE, work.id)
+        assert cancelled_item is not None
+        assert cancelled_item.state == "failed"
+        assert cancelled_item.error == CANCELLED_ERROR
+
 
 @pytest.mark.unit
 def test_settle_does_not_cancel_rollouts_on_decided_pass() -> None:
