@@ -1,6 +1,6 @@
 """Serving backend doubles and waits for the inference worker's published routes."""
 
-import time
+from tests.support.polling import wait_until
 
 from reef.control.dispatcher import Dispatcher
 from reef.core.artifact_selection import ArtifactSelection
@@ -80,15 +80,21 @@ def serve_payload(
 
 def wait_for_serving(dispatcher: Dispatcher, scenario: str = "math") -> None:
     """Wait for the current selection's published routes, or report its startup failure."""
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
+
+    def published() -> bool:
         item = dispatcher.coordination.served_models.current_request(scenario)
         selected = dispatcher.get_or_create_scenario(scenario).artifact_selection()
         request = None if item is None else SERVE_KIND_CONTRACT.payload_of(item).request
         if item is not None and request is not None and request.selection == selected:
             if item.state == "finished":
-                return
+                return True
             if item.state == "failed":
                 raise AssertionError(f"inference startup failed: {item.error}")
-        time.sleep(0.01)
-    raise AssertionError(f"inference did not publish the selection for {scenario}")
+        return False
+
+    wait_until(
+        published,
+        timeout_seconds=5.0,
+        interval_seconds=0.01,
+        message=f"inference did not publish the selection for {scenario}",
+    )

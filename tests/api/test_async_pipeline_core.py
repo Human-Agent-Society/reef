@@ -9,6 +9,7 @@ from threading import Condition, Event
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.polling import became_true, wait_for_value
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.serving import wait_for_serving
 
@@ -132,13 +133,18 @@ class OperationalExperimentTracker(RecordingExperimentTracker):
 def wait_for_operational_sample(
     tracker: RecordingExperimentTracker, expected: Mapping[str, int]
 ) -> dict[str, float | int]:
-    deadline = time.monotonic() + _ASYNC_WAIT_TIMEOUT_S
-    while time.monotonic() < deadline:
+    def find() -> dict[str, float | int] | None:
         for namespace, metrics in tracker.loggers["math"].logged:
             if namespace == "operations" and all(metrics.get(key) == value for key, value in expected.items()):
                 return metrics
-        time.sleep(_ASYNC_WAIT_POLL_S)
-    pytest.fail(f"no operational sample matching {expected}")
+        return None
+
+    return wait_for_value(
+        find,
+        timeout_seconds=_ASYNC_WAIT_TIMEOUT_S,
+        interval_seconds=_ASYNC_WAIT_POLL_S,
+        message=f"no operational sample matching {expected}",
+    )
 
 
 @pytest.fixture
@@ -196,13 +202,13 @@ def _submit_pair(dispatcher: Dispatcher, suffix: str = "1") -> None:
 
 def _wait_for_jobs(dispatcher: Dispatcher, finished_jobs: int) -> None:
     """Wait until ``finished_jobs`` jobs ended; each job commits its submission, its checkpoint and its end."""
-    deadline = time.monotonic() + _ASYNC_WAIT_TIMEOUT_S
-    while time.monotonic() < deadline:
+
+    def done() -> bool:
         status = dispatcher.build_training_status()["scenarios"]["math"]
-        if status["finished_jobs"] == finished_jobs and not status["training_jobs"]:
-            return
-        time.sleep(_ASYNC_WAIT_POLL_S)
-    pytest.fail(f"scenario did not finish {finished_jobs} jobs: {dispatcher.build_training_status()}")
+        return status["finished_jobs"] == finished_jobs and not status["training_jobs"]
+
+    if not became_true(done, timeout_seconds=_ASYNC_WAIT_TIMEOUT_S, interval_seconds=_ASYNC_WAIT_POLL_S):
+        pytest.fail(f"scenario did not finish {finished_jobs} jobs: {dispatcher.build_training_status()}")
 
 
 def _hold_job_submission(monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event]:
@@ -276,13 +282,18 @@ class SamplesHold:
 
 
 def _wait_for_error(dispatcher: Dispatcher) -> str:
-    deadline = time.monotonic() + _ASYNC_WAIT_TIMEOUT_S
-    while time.monotonic() < deadline:
+    found: list[str] = []
+
+    def has_error() -> bool:
         error = dispatcher.build_training_status()["error"]
         if isinstance(error, str):
-            return error
-        time.sleep(_ASYNC_WAIT_POLL_S)
-    pytest.fail(f"training error was not reported: {dispatcher.build_training_status()}")
+            found.append(error)
+            return True
+        return False
+
+    if not became_true(has_error, timeout_seconds=_ASYNC_WAIT_TIMEOUT_S, interval_seconds=_ASYNC_WAIT_POLL_S):
+        pytest.fail(f"training error was not reported: {dispatcher.build_training_status()}")
+    return found[0]
 
 
 @pytest.mark.unit

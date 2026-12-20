@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_for_value
 from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
@@ -167,13 +168,16 @@ def submit(view: JobQueueComponent, submitted: TrainingJob) -> None:
 
 
 def wait_for(status: Callable[[], JobStatus], state: str) -> JobStatus:
-    deadline = time.monotonic() + WAIT_SECONDS
-    while time.monotonic() < deadline:
+    def matching() -> JobStatus | None:
         current = status()
-        if current.state == state:
-            return current
-        time.sleep(0.02)
-    raise AssertionError(f"the job never reached {state}")
+        return current if current.state == state else None
+
+    return wait_for_value(
+        matching,
+        timeout_seconds=WAIT_SECONDS,
+        interval_seconds=0.02,
+        message=f"the job never reached {state}",
+    )
 
 
 def registered_backends(directory: Path) -> ArtifactBackend:
