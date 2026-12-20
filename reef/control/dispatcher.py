@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -16,10 +16,10 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import SourceFiles
-from reef.control import ingest
 from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
 from reef.control.candidates import ScenarioCandidates
 from reef.control.dispatcher_records import DispatcherRecordsMixin
+from reef.control.dispatcher_settings import DispatcherSettingsMixin
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
 from reef.control.scenario.access import ScenarioAccess
@@ -44,12 +44,10 @@ from reef.control.workers.training import LocalTrainingWorkers
 from reef.control.workers.training_manager import ManagedTraining
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
-from reef.core.job_data import SAMPLE_KINDS
+from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.core.recipe_commands import CommandReply, RecipeCommandResult
-from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity
-from reef.core.values import JsonValue, deep_merge
+from reef.core.values import JsonValue
 from reef.core.work.commands import RECIPE_COMMAND
 from reef.core.work.jobs import JobRequestSummary
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers, WorkerStoppedError
@@ -60,11 +58,10 @@ from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.artifact_items import request_artifact_copy
-from reef.storage.data.metadata import check_owner
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.scenario.records import RecordAccess, RecordRetention
-from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
+from reef.storage.scenario.store import ScenarioStorage
 from reef.train.manager import (
     MANAGER_REQUEST_PREFIX,
     MANAGER_SESSION,
@@ -114,6 +111,7 @@ def managed_request(request: JobRequestSummary | None) -> bool:
 
 class Dispatcher(
     DispatcherRecordsMixin,
+    DispatcherSettingsMixin,
     CommandTarget,
     ScenarioLifecycle,
     StoreChanges,
@@ -766,34 +764,6 @@ class Dispatcher(
         with self.locked_scenario(scenario) as current:
             return current.artifacts()
 
-    def scenario_contract(self, scenario: str) -> dict[str, Any]:
-        """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
-        kind of its samples: only the kinds whose schema the training backend's facts declare
-        (``TrainingBackendFacts.parameters_schema``). ``report_schema`` is the JSON Schema of a report body
-        (``Report.json_schema``) of the scenario's report type, or ``None`` when the recipe declares none."""
-        with self.registry.lock_for(scenario):
-            current = self.registry.require(scenario)
-            pipeline = current.trainer.pipeline
-            component = current.training_component
-            schemas = {
-                kind: None if component is None else component.facts.parameters_schema(kind) for kind in SAMPLE_KINDS
-            }
-            return {
-                "scenario": scenario,
-                # The class name of the recipe's jobs class, which the recipe reports: it may run in another process.
-                "jobs": pipeline.facts.jobs_class.rpartition(":")[2].rpartition(".")[2],
-                "training_mode": current.trainer.pipeline.training_mode,
-                "status": dict(current.trainer.pipeline_status()),
-                "required_request_types": sorted(rt.value for rt in pipeline.required_request_types),
-                "parameters_schema": {kind: schema for kind, schema in schemas.items() if schema is not None},
-                "report_schema": None if current.report_type is None else current.report_type.json_schema(),
-            }
-
-    def train_from(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
-        """Start ``component``'s trainer of ``scenario`` from ``artifact_id``; what serves stays."""
-        with self.registry.lock_for(scenario):
-            return self.registry.require(scenario).train_from(artifact_id, component)
-
     def manager_views(self) -> tuple[ManagerView, ...]:
         """One view for each trainer that trains, of each loaded scenario in ``auto`` mode (``ManagedTraining``)."""
         views: list[ManagerView] = []
@@ -927,67 +897,6 @@ class Dispatcher(
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         return Artifact(current.repository.require_current_artifact(), current.repository)
 
-    def scenario_owner(self, scenario: str) -> str | None:
-        """The owner of ``scenario`` in the data store, or None when the scenario does not exist.
-
-        A scenario that the data sync has not opened yet has the owner with its own name.
-        """
-        if not self.has_scenario(scenario):
-            return None
-        return self.storage.read_settings(scenario).owner or scenario
-
-    def set_scenario_owner(self, scenario: str, owner: str) -> None:
-        """Give ``scenario`` the owner ``owner``, and load it again, so that it reads the items of that owner.
-
-        A scenario gets its owner when it is created, so only a scenario that still has the default owner (its
-        own name) and uses none of its trajectory or task items can take another. The data service then copies the
-        scenario's artifacts and records to items of ``owner``. Raise ``ValueError`` otherwise, and
-        ``ScenarioNotFoundError`` for a scenario that does not exist.
-        """
-        check_owner(owner)
-        with self.locked_scenario(scenario) as current:
-            settings = self.storage.read_settings(scenario)
-            if settings.owner == owner:
-                return
-            samples = self.storage.sample_store(scenario, current.store)
-            if settings.owner != scenario or (samples is not None and samples.page(limit=1)):
-                raise ValueError(f"scenario {scenario!r} has the owner {settings.owner!r}; it is set at creation")
-            self.storage.write_settings(scenario, replace(settings, owner=owner))
-        self.registry.reload(scenario)
-        # A copy that ran before, such as the one that the creation commit asked for, filled the default owner's
-        # store; the new owner's store gets the scenario's artifacts too.
-        self.request_artifact_copy(scenario)
-
-    def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
-        """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``)."""
-        with self.locked_scenario(scenario) as current:
-            ingest.check_use(current, trajectories, train_tasks)
-
-    def sync_items(self, owner: str, scenarios: Iterable[str]) -> None:
-        """Sync each loaded scenario of ``owner`` among ``scenarios`` with that owner's items (``apply_sync``).
-
-        A scenario that is not loaded syncs when it opens. A scenario of another owner does not use the items.
-        """
-        if self.data_store is None:
-            return
-        for scenario in sorted(set(scenarios)):
-            with self.registry.lock_for(scenario):
-                current = self.registry.get_loaded(scenario)
-                if current is not None and self.storage.read_settings(scenario).owner == owner:
-                    self.apply_sync(current, owner)
-
-    def apply_sync(self, current: Scenario, owner: str) -> None:
-        """Wake the workers of the loaded scenario ``current``, which read the items that the write changed, and queue
-        a record selection, which reads the record items that it uses. The caller holds the scenario's lock.
-        """
-        if self.data_store is None:
-            raise ReefError("this dispatcher has no data store")
-        self.request_samples(current, "data")
-        self.local_workers.wake(current)
-        for component_trainer in current.trainers:
-            if not component_trainer.trainer.trains:
-                component_trainer.trainer.read_new_records()
-
     def next_job(self, scenario: str, component: str | None = None) -> Mapping[str, Any]:
         """The next automatic job of the trainer of ``component`` (the only one when None): its mode and samples."""
         with self.locked_scenario(scenario) as current:
@@ -1000,37 +909,6 @@ class Dispatcher(
     ) -> AbstractContextManager[Scenario]:
         """The loaded scenario ``scenario`` under its lock, at its newest commit (``ScenarioAccess.locked``)."""
         return self.access.locked(scenario, wait_for_newest_commit=wait_for_newest_commit)
-
-    def set_evaluation_and_activation(
-        self, scenario: str, *, artifact_evaluation: Mapping[str, object] | None, activation: object
-    ) -> Mapping[str, object] | None:
-        """Store how Reef evaluates and activates each new artifact of ``scenario``; see
-        :meth:`ScenarioRegistry.set_evaluation_and_activation`."""
-        return self.registry.set_evaluation_and_activation(
-            scenario, artifact_evaluation=artifact_evaluation, activation=activation
-        )
-
-    def set_serving_config(self, scenario: str, update: Mapping[str, object]) -> dict[str, Any]:
-        """Change the serving config of ``scenario`` by ``update`` (``ScenarioRegistry.set_serving_config``) and
-        queue a serving request that carries it, so inference applies it without an activation. Return the stored
-        ``serving_config`` and the ``effective_serving_config``."""
-        with self.registry.lock_for(scenario):
-            current = self.registry.set_serving_config(scenario, update)
-            if self.publisher is not None:
-                self.publisher.publish(current)
-            return {
-                "serving_config": current.serving_config.to_json(),
-                "effective_serving_config": current.effective_serving_config(current.serving_config),
-            }
-
-    def set_samples_config(self, scenario: str, config: object) -> dict[str, Any]:
-        """Store ``config`` as the scenario's ``samples_config`` and load the scenario again with it
-        (``ScenarioRegistry.set_samples_config``). Return the stored setting under ``samples_config``. Raise
-        ``ValueError`` for a config that is not an object of objects by component, or that the registry refuses."""
-        if not isinstance(config, Mapping):
-            raise ValueError("samples_config must map component names to objects")
-        current = self.registry.set_samples_config(scenario, config)
-        return {"samples_config": current.samples_config}
 
     def check_recipe(self, scenario: str, recipe: object) -> None:
         """Check that ``scenario``, which need not exist, can mount ``recipe`` (``ScenarioRegistry.check_recipe``).
@@ -1050,62 +928,6 @@ class Dispatcher(
             raise ValueError("recipe must be an object or null")
         current = self.registry.set_recipe(scenario, recipe)
         return {"recipe": current.recipe_setting}
-
-    def stored_settings(self, scenario: str) -> ScenarioSettings:
-        """The settings stored for ``scenario``; defaults when none are stored."""
-        return self.registry.stored_settings(scenario)
-
-    def scenario_settings(self, scenario: str) -> dict[str, Any]:
-        """The settings of an existing scenario as JSON, for ``GET /reef/scenarios/{scenario}/settings``.
-
-        ``training_mode`` is the mode of the recipe that the scenario runs (``Scenario.training_mode``), the mode
-        that ``/reef/status`` gives. ``artifact_evaluation`` and
-        ``activation`` are the stored settings, or None. ``effective_activation`` is the rule that applies: the
-        scenario's ``activation``, else the deployment's. ``serving_config`` is the stored serving config, and
-        ``effective_serving_config`` the serving fields of each component with the values that the scenario serves
-        with (``Scenario.effective_serving_config``): those of the stored config, which control may have changed
-        after this process loaded the scenario, or the deployment's when the runtime refuses the stored config, as
-        a load does. ``served`` is what the scenario serves, by component (``ScenarioServing.served_mapping``).
-        ``samples_config`` is the stored ``ScenarioSettings.samples_config``. ``recipe`` is the stored ``ScenarioSettings.recipe``: the recipe that the
-        scenario mounts, or None for the deployment's. ``model`` is the model that the scenario's root names
-        (``Scenario.model``), or None when it names none and the deployment's model answers. ``job_parameters`` are the parameters of a training job by the
-        kind of its samples: the recipe's (``PipelineContext.job_parameters``) over the training component's own
-        defaults (``TrainingBackendFacts.job_defaults``), which is what a job of the kind trains with and what a
-        request's ``parameters`` merge into. A kind that the recipe gives none is left out. Raise
-        ``ScenarioNotFoundError`` for an unknown scenario.
-        """
-        with self.locked_scenario(scenario) as current:
-            settings = self.registry.stored_settings(scenario)
-            try:
-                effective_serving = current.effective_serving_config(settings.serving_config)
-            except ValueError:
-                effective_serving = current.effective_serving_config(ServingConfig())
-            stepping = current.stepping_trainers()[0].trainer
-            job_parameters = stepping.pipeline.context.job_parameters
-            # The job loop reads the component's defaults again when it submits a job, and they are not part of a
-            # job's ID (``reef.control.trainers.job_loop.JobLoop.submit``). Here they tell a client what a job would train with.
-            component = None if stepping.job_loop is None else stepping.job_loop.component
-            return {
-                "scenario": scenario,
-                "training_mode": current.training_mode,
-                "artifact_evaluation": settings.artifact_evaluation,
-                "activation": settings.activation,
-                "effective_activation": self.registry.effective_activation(scenario, settings),
-                "serving_config": settings.serving_config.to_json(),
-                "effective_serving_config": effective_serving,
-                "served": self.serving.served_mapping(current),
-                "samples_config": settings.samples_config,
-                "recipe": settings.recipe,
-                "model": current.model,
-                "job_parameters": {
-                    kind: (
-                        dict(parameters)
-                        if component is None
-                        else deep_merge(component.facts.job_defaults(kind), parameters)
-                    )
-                    for kind, parameters in job_parameters.items()
-                },
-            }
 
     def control_lease_lost(self) -> None:
         """Another control instance took the lease: no local cycle of this instance runs or commits any more, and
