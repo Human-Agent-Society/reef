@@ -680,7 +680,7 @@ def test_a_mark_that_lands_after_another_instances_sweep_ended_the_first_item_st
 ) -> None:
     """At a lease takeover, the new control instance sweeps between the old one's first cleanup item and its mark:
     it finds no mark and ends the item. The delete adds the item again after the mark, so the next sweep cleans."""
-    import reef.control.dispatcher as dispatcher_module
+    import reef.control.dispatcher_lifecycle as dispatcher_lifecycle_module
 
     value = durable_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts"))
     assert value.get_or_create_scenario("delivery") is not None
@@ -692,7 +692,7 @@ def test_a_mark_that_lands_after_another_instances_sweep_ended_the_first_item_st
             calls.append(scenario)
             value.sweeper.sweep()
 
-    monkeypatch.setattr(dispatcher_module, "request_cleanup", then_swept)
+    monkeypatch.setattr(dispatcher_lifecycle_module, "request_cleanup", then_swept)
     value.delete_scenario("delivery")
     assert cleanup_items(value, "delivery") == [("finished", {"deleted": False}), ("queued", None)]
     value.sweeper.sweep()
