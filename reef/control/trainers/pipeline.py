@@ -28,6 +28,21 @@ when a job takes it (``Samples.uploaded_sample``), and it waits in the store wit
 
 The trainer's record selection gives the recipe the records and the served artifacts (``Trainer.produce_samples``);
 the trainer's worker asks for each job's data. The automatic jobs leave a sample that carries a stale mark out.
+
+The path of one sample, in ``auto`` mode:
+
+1. ``Trainer.read_records`` reads a record and gives it to ``push``, which gives it to the recipe (``RecordArrived``,
+   ``give``).
+2. The recipe decides ``MakeSamples``, now or at a later ``produce``. ``carry_out`` stores the sample
+   (``write_record_samples``), and ``read_store`` holds its listing in ``held``.
+3. ``Trainer.reserve_job_data`` asks ``ready`` and ``build_job_data`` (``PipelineJobDataMixin``). The recipe plans
+   the job from ``held`` (``JobSlotFree``, ``StartJob``), and the pipeline keeps the data in ``pending``, with the
+   sample's ID in ``reserved_sample_ids``.
+4. ``Trainer.submit_job`` submits the job. ``Trainer.prepare_commit`` calls ``acknowledge``: the sample leaves
+   ``held`` for ``trained_sample_ids``, and the commit counts it trained.
+
+In ``manual`` mode the pipeline holds no listing: a queued request names its samples (``request_entries``), and
+step 3 plans the request's job (``TrainingRequested``).
 """
 
 from __future__ import annotations
@@ -161,42 +176,40 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
         ``InProcessHost``, the recipe runs where the host starts it (``RecipeHost.start``), and reads the scenario
         through ``data_service``, the data service of control's recipe reads, when one is given."""
         stages = stages.with_max_artifact_lag(stages.max_artifact_lag)
-        run_key = RUNS_KEY if stages.runs is not None else STATE_KEY
+        recipe: RecipeAlgorithm
         if host is not None and not isinstance(host, InProcessHost):
-            return cls(
-                context,
-                recipe=host.start(stages, context, data_service),
-                has_procedure=stages.has_runs,
-                run_key=run_key,
-                staleness_rule=staleness_rule(stages),
-                max_artifact_lag=stages.max_artifact_lag,
-                stores=stores,
+            recipe = host.start(stages, context, data_service)
+        else:
+            if (
+                stages.source is not None
+                or isinstance(stages.samples, NamedStage)
+                or isinstance(stages.jobs, NamedStage)
+            ):
+                raise PluginConfigError(
+                    "a recipe with pipeline.source runs in a process of its own: the deployment sets reef.recipe_host"
+                )
+            samples = Samples.referenced_class(stages.samples).from_config(
+                stages.samples.config, context=context, environ=stages.environ
             )
-        if stages.source is not None or isinstance(stages.samples, NamedStage) or isinstance(stages.jobs, NamedStage):
-            raise PluginConfigError(
-                "a recipe with pipeline.source runs in a process of its own: the deployment sets reef.recipe_host"
+            jobs = Jobs.referenced_class(stages.jobs).from_config(
+                stages.jobs.config, context=context, samples=samples, environ=stages.environ
             )
-        samples = Samples.referenced_class(stages.samples).from_config(
-            stages.samples.config, context=context, environ=stages.environ
-        )
-        jobs = Jobs.referenced_class(stages.jobs).from_config(
-            stages.jobs.config, context=context, samples=samples, environ=stages.environ
-        )
-        if stages.has_runs:
-            classic = ClassicRecipe(samples, jobs, context, max_artifact_lag=stages.max_artifact_lag)
-            return cls(
-                context,
-                recipe=with_runs(classic, stages),
-                has_procedure=stages.has_runs,
-                run_key=run_key,
-                staleness_rule=staleness_rule(stages),
-                max_artifact_lag=stages.max_artifact_lag,
-                stores=stores,
-            )
+            if not stages.has_runs:
+                # Without a procedure, the pipeline makes the classic recipe of the two classes itself.
+                return cls(
+                    context,
+                    samples=samples,
+                    jobs=jobs,
+                    staleness_rule=staleness_rule(stages),
+                    max_artifact_lag=stages.max_artifact_lag,
+                    stores=stores,
+                )
+            recipe = with_runs(ClassicRecipe(samples, jobs, context, max_artifact_lag=stages.max_artifact_lag), stages)
         return cls(
             context,
-            samples=samples,
-            jobs=jobs,
+            recipe=recipe,
+            has_procedure=stages.has_runs,
+            run_key=RUNS_KEY if stages.runs is not None else STATE_KEY,
             staleness_rule=staleness_rule(stages),
             max_artifact_lag=stages.max_artifact_lag,
             stores=stores,
@@ -219,6 +232,8 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
         self.scenario = context.scenario
         if recipe is not None and (samples is not None or jobs is not None):
             raise ValueError("a pipeline takes a recipe, or its samples and jobs classes, not both")
+
+        # The recipe and its procedure.
         #: The trainer's recipe, which control reaches only through ``RecipeAlgorithm``: the ``recipe`` given, such as
         #: one in another process, else the classic recipe of the samples class and the jobs class, which judges the
         #: samples against ``max_artifact_lag``.
@@ -232,24 +247,29 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
             if recipe is None
             else recipe
         )
-        #: Whether this recipe runs a procedure, including when a recipe host runs it in another process.
-        self.has_procedure = has_procedure
-        self.run_key = run_key
-        self.transitions: ProcedureTransitions | None = None
+        #: What the recipe told control when it was mounted (``RecipeAlgorithm.facts``). Control reads no object
+        #: of the recipe.
+        self.facts = self.recipe.facts
+        self.supported_training_modes = self.facts.training_modes
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)
+        #: Whether this recipe runs a procedure, including when a recipe host runs it in another process.
+        self.has_procedure = has_procedure
+        #: The key of the recipe state that holds the procedure's runs (``RUNS_KEY``) or its state (``STATE_KEY``).
+        self.run_key = run_key
+        #: The durable transitions of the procedure, which the dispatcher opens; None for a recipe without one.
+        self.transitions: ProcedureTransitions | None = None
+        #: The recipe's own state by key (``PutState``), for a pipeline without the task storage of a scenario session:
+        #: such a pipeline keeps the state in memory, as it keeps its samples.
+        self.memory_state: dict[str, JsonValue] = {}
+
+        # The work that control runs for the recipe outside the trainer's lock; ``produce`` gives back its ends.
         #: Where control queues the record sets of the recipe's ``RequestSamples`` for the samples service
         #: (``use_sample_queue``); None while the stage makes its samples itself.
         self.sample_sets: QueuedSampleSets | None = None
         #: Runs the generation and delivery jobs of the recipe's ``GenerateTasks`` (``use_generations``); None until
         #: the first such job, which then runs in this process (``LocalGenerations``).
         self.generations: GenerationRequests | None = None
-        #: Where control keeps the calls that it makes for the recipe outside the trainer's lock (``StartEvaluation``,
-        #: ``RequestTraining``, ``ProcessTrajectories``; ``use_recipe_calls``); None in a process that makes none.
-        self.recipe_calls: RecipeCalls | None = None
-        #: The recipe's own state by key (``PutState``), for a pipeline without the task storage of a scenario session:
-        #: such a pipeline keeps the state in memory, as it keeps its samples.
-        self.memory_state: dict[str, JsonValue] = {}
         #: The jobs that ``generations`` refused, because it was closed; ``produce`` gives them back as failed.
         self.refused_jobs: list[str] = []
         #: The runner of the recipe's generated-task samples class on the scenario's task store, which control opens,
@@ -259,72 +279,89 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
         #: The runner with the task generator, on the same store, which runs the stage's jobs in this process when
         #: no samples queue runs them (``task_generations``); None until first used.
         self.local_generation_runner: GenerationRunner | None = None
-        #: The name of the stage's staleness rule (``staleness_rule``); without one, the recipe's
-        #: samples class (``RecipeFacts.samples_class``). A judgment holds for one served commit under one rule.
-        self.staleness_rule = self.recipe.facts.samples_class if staleness_rule is None else staleness_rule
+        #: Where control keeps the calls that it makes for the recipe outside the trainer's lock (``StartEvaluation``,
+        #: ``RequestTraining``, ``ProcessTrajectories``; ``use_recipe_calls``); None in a process that makes none.
+        self.recipe_calls: RecipeCalls | None = None
+
+        # The stores.
+        #: The stores that control writes for this pipeline (``use_stores``).
+        self.stores = PipelineStores()
+        #: The scenario's samples as this trainer reads them (``store``); None until ``use_stores`` gives them or the
+        #: first use makes them in memory, for a trainer without a scenario session.
+        self.trainer_samples: TrainerSamples | None = None
+        #: The data store of the memory samples, which the pipeline made and closes; None before their first use.
+        self.memory_store: DataStore | None = None
+        if stores is not None:
+            self.use_stores(stores)
+
+        # The step of the record selection that runs now (``Trainer.produce_samples``).
         #: The selection whose step runs now, which checks that its worker still holds the work before each write;
         #: None outside a step.
         self.selection: Selection | None = None
+        #: The ID of the sample processing task whose step runs now, or None.
+        self.selection_task: str | None = None
+        #: The read number and the task of each of the last ``MAX_READ_RECORDS`` records that a task read, by record
+        #: ID, oldest first. The read number counts the reads of this pipeline (``reads``).
+        self.read_by: OrderedDict[str, tuple[int, str]] = OrderedDict()
+        self.reads = 0
+        #: Whether the pipeline stored a new sample or read a new training request since ``produce`` returned.
+        self.received_input = False
+        #: The number of new samples that this pipeline stored.
+        self.stored_sample_count = 0
+        #: The records that the recipe skipped (``SkipRecords``) and that no commit named yet.
+        self.skipped_record_ids: set[str] = set()
+        #: The skipped records that this pipeline ended in the store and that no commit named yet.
+        self.stored_ended_record_ids: set[str] = set()
+
+        # Staleness: the judgment of the stored samples against the served artifacts (``mark_stale``).
+        #: The name of the stage's staleness rule (``staleness_rule``); without one, the recipe's
+        #: samples class (``RecipeFacts.samples_class``). A judgment holds for one served commit under one rule.
+        self.staleness_rule = self.facts.samples_class if staleness_rule is None else staleness_rule
         #: Whether this pipeline judged the stored samples once. A new pipeline (a process start, a reload) judges
         #: once whatever the stored judgments say, so a stage whose code changed under the same class and config
         #: judges the stored samples again.
         self.judged_once = False
-        #: What the recipe told control when it was mounted (``RecipeAlgorithm.facts``). Control reads no object
-        #: of the recipe.
-        self.facts = self.recipe.facts
-        self.supported_training_modes = self.facts.training_modes
+
+        # The untrained samples of automatic jobs (``read_store``).
+        #: The sequence of the last stored sample that the pipeline read.
+        self.store_sequence = 0
+        #: The metadata listings of the stored samples that this trainer has not trained, in store order. Content is
+        #: read lazily when building job data or answering ``PipelineQueries.samples``.
+        self.held: dict[str, ListedSample] = {}
+        #: The stored samples that job data of this process consumed; their train count may not be durable yet.
+        self.trained_sample_ids: set[str] = set()
+
+        # The training requests that the scenario queued (``queue_requests``).
+        #: The queued requests that this pipeline did not consume, by ID, oldest first.
         self.training_requests: dict[str, TrainingRequest] = {}
         #: Whether this trainer takes each queued request, by ID. ``count_request_entries`` decides it once: it reads
         #: every sample of the request, and ``holds_job_data`` runs on each poll.
         self.takes_request: dict[str, bool] = {}
-        self.consumed_requests: set[str] = set()
         #: What the failed step of each failed request said, by request ID.
         self.failed_requests: dict[str, str] = {}
+        #: The requests that job data of this process consumed and whose commit is not durable yet
+        #: (``release_requests``).
+        self.consumed_requests: set[str] = set()
+
+        # The job data handed out (``build_job_data``) until the trainer acknowledges or releases it.
         #: The job data handed out and not yet acknowledged. While it exists the
         #: pipeline is ready, hands out the same object, and must not
         #: reshuffle what it references.
         self.pending: JobData | None = None
+        #: The IDs of the stored samples in the handed out job data.
+        self.reserved_sample_ids: tuple[str, ...] = ()
+        #: The parameters of the handed out job data's job, which the recipe gave with it (``StartJob``); empty for
+        #: the data of a failed request.
+        self.pending_parameters: Mapping[str, Any] = {}
         #: The job data directory that ``request_job_data`` wrote for ``pending``, or None when the pending
         #: data holds its samples. The job loop submits the job with it and writes no directory again.
         self.pending_directory: JobDataRef | None = None
         #: What ``request_job_data`` last wrote, so that a poll of a job that waits for its check reads no
         #: sample again; None before it wrote any, and after the request it names was consumed or discarded.
         self.written_request: WrittenRequestJobData | None = None
+        #: The number of job data that this pipeline built; the ID of automatic job data holds it.
         self.data_number = 0
-        #: The scenario's samples as this trainer reads them; in memory for a trainer without a scenario session.
-        #: The stores that control writes for this pipeline (``use_stores``).
-        self.stores = PipelineStores()
-        self.trainer_samples: TrainerSamples | None = None
-        #: The data store of the memory samples, which the pipeline made and closes; None before their first use.
-        self.memory_store: DataStore | None = None
-        if stores is not None:
-            self.use_stores(stores)
-        #: The sequence of the last stored sample that the pipeline read.
-        self.store_sequence = 0
-        #: Whether the pipeline stored a new sample or read a new training request since ``produce`` returned.
-        self.received_input = False
-        #: The number of new samples that this pipeline stored.
-        self.stored_sample_count = 0
-        #: The ID of the sample processing task whose step runs now, or None (``Trainer.produce_samples``).
-        self.selection_task: str | None = None
-        #: The read number and the task of each of the last ``MAX_READ_RECORDS`` records that a task read, by record
-        #: ID, oldest first. The read number counts the reads of this pipeline.
-        self.read_by: OrderedDict[str, tuple[int, str]] = OrderedDict()
-        self.reads = 0
-        #: The metadata listings of the stored samples that this trainer has not trained, in store order. Content is
-        #: read lazily when building job data or answering ``PipelineQueries.samples``.
-        self.held: dict[str, ListedSample] = {}
-        #: The IDs of the stored samples in the handed out job data.
-        self.reserved_sample_ids: tuple[str, ...] = ()
-        #: The stored samples that job data of this process consumed; their train count may not be durable yet.
-        self.trained_sample_ids: set[str] = set()
-        #: The ended records of the stage that this pipeline stored and no commit named yet.
-        self.stored_ended_record_ids: set[str] = set()
-        #: The records that the recipe skipped (``SkipRecords``) and that no commit named yet.
-        self.skipped_record_ids: set[str] = set()
-        #: The parameters of the handed out job data's job, which the recipe gave with it (``StartJob``); empty for
-        #: the data of a failed request.
-        self.pending_parameters: Mapping[str, Any] = {}
+
         self.set_training_mode(context.training_mode)
 
     @property
@@ -473,7 +510,7 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
             # The request trains no more job, so what was written for it is of no use.
             self.written_request = None
 
-    # ------------------------------------------------------------- records
+    # ---------------------------------------------------- recipe events and decisions
 
     def note_read(self, record_id: str) -> None:
         """Remember that the task whose step runs now read ``record_id``; nothing happens outside a task."""
@@ -528,47 +565,42 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
             raise RuntimeError("reload the trainer after an interrupted recipe commit")
         self.queries.forget()
         decisions = self.recipe.handle(event, self.queries)
-        if transitions is not None and (
+        # A procedure's step is durable when a queued command caused it, when it restores the procedure, or when the
+        # procedure's state changed.
+        persists = transitions is not None and (
             item is not None
             or (transitions.restoring and isinstance(event, TimePassed))
-            or any(isinstance(d, PutState) and d.key == self.run_key for d in decisions)
-        ):
-            # The recipe already changed in memory. A failed write must reload its durable state.
-            transitions.invalid = True
-            self.check_lease()
-            if self.recipe_calls is None and any(isinstance(d, CALLS) for d in decisions):
-                raise ValueError("no worker takes the procedure's calls")
-            remaining = transitions.persist(self.recipe.status().get(STATE_KEY), decisions, item)
-            self.carry_out(remaining)
-            transitions.invalid = False
-        else:
+            or any(isinstance(decision, PutState) and decision.key == self.run_key for decision in decisions)
+        )
+        if transitions is None or not persists:
             self.carry_out(decisions)
+            return decisions
+        # The recipe already changed in memory. A failed write must reload its durable state.
+        transitions.invalid = True
+        self.check_lease()
+        if self.recipe_calls is None and any(isinstance(decision, CALLS) for decision in decisions):
+            raise ValueError("no worker takes the procedure's calls")
+        remaining = transitions.persist(self.recipe.status().get(STATE_KEY), decisions, item)
+        self.carry_out(remaining)
+        transitions.invalid = False
         return decisions
 
     def carry_out(self, decisions: Sequence[RecipeDecision]) -> None:
-        """Carry out the recipe's decisions about samples, records and metrics, in order; ``StartJob`` is the caller's.
+        """Carry out the recipe's decisions, in order; ``StartJob`` is the caller's.
+
+        The decisions that make samples store them here:
 
         - ``MakeSamples``: sample ``i`` of record set ``s`` gets the ID ``<trainer>:<s>:<i>``, or ``<s>:<i>`` for
           the only trainer of a scenario. The samples of more than one sample share the group ``<trainer>:<first
           set>`` (or ``<first set>``): a record set's ID is a record ID, which forms one set only, so the group names
           these samples and no later ones. Storing them consumes the records.
         - ``MakeNamedSample``: the sample ``<trainer>:<name>`` (or ``<name>``), of no group and no record.
-        - ``SkipRecords``: the records end without samples; the trainer's next commit names them
-          (``TrainerSamples.end_records``), so they never train after a restart.
-        - ``MarkStale``: the samples carry the stale mark (``TrainerSamples.mark_stale``).
-        - ``RequestSamples``: the sets wait for the next ``produce``, which queues them (``use_sample_queue``).
-        - ``GenerateTasks``: the job runs (``task_generations``); ``produce`` gives back how it ended. The results
-          whose save failed are saved again first.
-        - ``StartEvaluation``, ``RequestTraining``, ``ProcessTrajectories``: the call waits for the object that makes
-          it (``use_recipe_calls``);
-          ``produce`` gives back how it ended.
-        - ``WriteTaskDocuments``: each document is written to the trainer's task store, once.
-        - ``WithdrawSamples``: each named sample that is the trainer's own and that no job of the trainer trained is
-          removed (``TrainerSamples.delete_samples``).
-        - ``SaveTaskResults``: each result is saved in the trainer's task store unless its task has one
-          (``GenerationRunner.save_result``).
         - ``StorePublishedTasks``: the sample of each task's use, read from the task store, is stored as
           ``MakeNamedSample`` stores a sample, under ``sample_name``.
+
+        The other decisions change stored records and samples (``change_stored_samples``), start work outside the
+        trainer's lock (``start_work``), write the trainer's task store (``write_task_store``), or:
+
         - ``PutState``: the value is stored under its key in the trainer's recipe state (``write_state``), and a
           None value removes the key.
         - ``LogMetrics``: the values go to the scenario's experiment logger (``PipelineContext.experiment_logger``).
@@ -591,57 +623,6 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
                 named = ((f"{prefix}{decision.name}", decision.sample),)
                 stored = self.write_record_samples(None, (), named, stale=decision.stale) or stored
                 made = True
-            elif isinstance(decision, SkipRecords):
-                self.skipped_record_ids |= set(decision.record_ids)
-                ended = set(decision.record_ids) - self.stored_ended_record_ids
-                if ended:
-                    self.check_lease()
-                    self.store.end_records(ended)
-                    self.stored_ended_record_ids |= ended
-            elif isinstance(decision, MarkStale):
-                self.check_lease()
-                self.store.mark_stale(decision.sample_ids)
-            elif isinstance(decision, RequestSamples):
-                if self.sample_sets is None:
-                    raise ValueError(
-                        f"scenario {self.scenario!r}: the recipe asks for samples, and no queue takes them"
-                    )
-                self.sample_sets.keep(decision.sets)
-            elif isinstance(decision, GenerateTasks):
-                job = job_from_json(decision.request)
-                if self.generation_runner is not None:
-                    # A delivery reads the saved results: the ones whose write failed are saved again first.
-                    self.generation_runner.save_unsaved_results()
-                if not self.task_generations().submit(job):
-                    self.refused_jobs.append(decision.call_id)
-            elif isinstance(decision, (StartEvaluation, RequestTraining, ProcessTrajectories)):
-                if self.recipe_calls is None:
-                    raise ValueError(
-                        f"scenario {self.scenario!r}: the recipe asks control for a call ({decision.kind}), and this "
-                        "process makes none"
-                    )
-                self.recipe_calls.submit(RecipeCall(self.scenario, self.store.trainer, decision))
-            elif isinstance(decision, WriteTaskDocuments):
-                task_store = self.task_runner().task_store
-                if task_store is None:
-                    raise ValueError(f"scenario {self.scenario!r}: task documents need the scenario's task store")
-                self.check_lease()
-                for key, document in decision.documents:
-                    task_store.write_document(key=key, document=document)
-            elif isinstance(decision, WithdrawSamples):
-                trainer = self.store.trainer
-                removable = [
-                    entry.sample_id
-                    for entry in self.store.listed(decision.sample_ids)
-                    if entry.component == trainer and not entry.train_counts.get(trainer)
-                ]
-                if removable:
-                    self.check_lease()
-                    self.store.delete_samples(removable)
-            elif isinstance(decision, SaveTaskResults):
-                runner = self.task_runner()
-                for result in decision.results:
-                    runner.save_result(result)
             elif isinstance(decision, StorePublishedTasks):
                 task_store = self.task_runner().task_store
                 if task_store is None:
@@ -654,6 +635,14 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
                         named = ((f"{prefix}{sample_name(task)}", task),)
                         stored = self.write_record_samples(None, (), named, stale=False) or stored
                         made = True
+            elif isinstance(decision, (SkipRecords, MarkStale, WithdrawSamples)):
+                self.change_stored_samples(decision)
+            elif isinstance(
+                decision, (RequestSamples, GenerateTasks, StartEvaluation, RequestTraining, ProcessTrajectories)
+            ):
+                self.start_work(decision)
+            elif isinstance(decision, (WriteTaskDocuments, SaveTaskResults)):
+                self.write_task_store(decision)
             elif isinstance(decision, PutState):
                 self.write_state(decision.key, decision.value)
             elif isinstance(decision, LogMetrics):
@@ -661,6 +650,89 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
         if made:
             self.read_store()
         self.received_input = self.received_input or stored
+
+    def change_stored_samples(self, decision: SkipRecords | MarkStale | WithdrawSamples) -> None:
+        """Carry out a decision that changes the trainer's stored records or samples, and makes no sample.
+
+        - ``SkipRecords``: the records end without samples; the trainer's next commit names them
+          (``TrainerSamples.end_records``), so they never train after a restart.
+        - ``MarkStale``: the samples carry the stale mark (``TrainerSamples.mark_stale``).
+        - ``WithdrawSamples``: each named sample that is the trainer's own and that no job of the trainer trained is
+          removed (``TrainerSamples.delete_samples``).
+
+        Each write checks the lease first (``check_lease``).
+        """
+        if isinstance(decision, SkipRecords):
+            self.skipped_record_ids |= set(decision.record_ids)
+            ended = set(decision.record_ids) - self.stored_ended_record_ids
+            if ended:
+                self.check_lease()
+                self.store.end_records(ended)
+                self.stored_ended_record_ids |= ended
+        elif isinstance(decision, MarkStale):
+            self.check_lease()
+            self.store.mark_stale(decision.sample_ids)
+        else:
+            trainer = self.store.trainer
+            removable = [
+                entry.sample_id
+                for entry in self.store.listed(decision.sample_ids)
+                if entry.component == trainer and not entry.train_counts.get(trainer)
+            ]
+            if removable:
+                self.check_lease()
+                self.store.delete_samples(removable)
+
+    def start_work(
+        self, decision: RequestSamples | GenerateTasks | StartEvaluation | RequestTraining | ProcessTrajectories
+    ) -> None:
+        """Hand a decision's work to the object that runs it outside the trainer's lock; ``produce`` gives back how
+        the work ended.
+
+        - ``RequestSamples``: the sets wait for the next ``produce``, which queues them (``use_sample_queue``).
+        - ``GenerateTasks``: the job runs (``task_generations``). The results whose save failed are saved again
+          first. A job that the generations refuse ends as failed (``refused_jobs``).
+        - ``StartEvaluation``, ``RequestTraining``, ``ProcessTrajectories``: the call waits for the object that makes
+          it (``use_recipe_calls``).
+
+        Raise ``ValueError`` when no object of this process runs the work.
+        """
+        if isinstance(decision, RequestSamples):
+            if self.sample_sets is None:
+                raise ValueError(f"scenario {self.scenario!r}: the recipe asks for samples, and no queue takes them")
+            self.sample_sets.keep(decision.sets)
+        elif isinstance(decision, GenerateTasks):
+            job = job_from_json(decision.request)
+            if self.generation_runner is not None:
+                # A delivery reads the saved results: the ones whose write failed are saved again first.
+                self.generation_runner.save_unsaved_results()
+            if not self.task_generations().submit(job):
+                self.refused_jobs.append(decision.call_id)
+        else:
+            if self.recipe_calls is None:
+                raise ValueError(
+                    f"scenario {self.scenario!r}: the recipe asks control for a call ({decision.kind}), and this "
+                    "process makes none"
+                )
+            self.recipe_calls.submit(RecipeCall(self.scenario, self.store.trainer, decision))
+
+    def write_task_store(self, decision: WriteTaskDocuments | SaveTaskResults) -> None:
+        """Write a decision's documents or results to the trainer's task store (``task_runner``).
+
+        - ``WriteTaskDocuments``: each document is written, once. Raise ``ValueError`` without a task store.
+        - ``SaveTaskResults``: each result is saved unless its task has one (``GenerationRunner.save_result``).
+        """
+        runner = self.task_runner()
+        if isinstance(decision, SaveTaskResults):
+            for result in decision.results:
+                runner.save_result(result)
+            return
+        task_store = runner.task_store
+        if task_store is None:
+            raise ValueError(f"scenario {self.scenario!r}: task documents need the scenario's task store")
+        self.check_lease()
+        for key, document in decision.documents:
+            task_store.write_document(key=key, document=document)
 
     def write_state(self, key: str, value: JsonValue) -> None:
         """Store ``value`` under ``key`` of the recipe's own state, or remove ``key`` when ``value`` is None. With
@@ -753,10 +825,10 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
         if self.selection is not None:
             self.selection.check_lease()
 
-    # --------------------------------------------------------- job data cycle
+    # ------------------------------------------------------------ untrained samples
 
-    # Make job data when the trainer's sample count waits (auto) or a request is queued (manual),
-    # hand the same data out until it is acknowledged, then count its samples trained.
+    # ``PipelineReadsMixin`` (``pipeline_queries``) reads the samples that this trainer can train, and
+    # ``PipelineJobDataMixin`` (``pipeline_job_data``) builds each job's data from them.
 
     def advance(self) -> None:
         """Read the samples stored since the last call; the record selection makes them (``produce``).
@@ -764,6 +836,8 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
         Call it on the same serialized path as other pipeline operations; it starts no new thread.
         """
         self.read_store()
+
+    # ------------------------------------------- stores and work outside the lock
 
     def use_sample_queue(self, sample_sets: QueuedSampleSets) -> None:
         """Have the samples service make the samples of the record sets that the recipe forms from now on: the
@@ -838,14 +912,23 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
             self.generations = LocalGenerations(self.local_generation_runner)
         return self.generations
 
-    def produce(self) -> bool:
-        """Give the recipe the samples that the samples service made since the last call (``SamplesMade``), and how
-        each generation job and each call of the recipe that ended since the last call ended (``CallFinished``), then the time (``TimePassed``): the stage takes in background work and the samples that came, forms the sets that are
-        due, and the pipeline stores what it made. Then the pipeline queues the sets that the recipe asked for in this
-        step together (``QueuedSampleSets.flush``). Return whether the trainer received new input since the last
-        call: a sample stored here or by ``push``, or a training request that the pipeline read.
+    # ------------------------------------------------------ record selection step
 
-        The trainer's record selection calls it (``Trainer.produce_samples``); ``advance`` only reads the sample store.
+    def produce(self) -> bool:
+        """Give the recipe the ends of the work that ``start_work`` started, then the time, and queue what it asks for.
+
+        The steps, in order:
+
+        1. The samples that the samples service made since the last call (``SamplesMade``).
+        2. How each generation job ended since the last call, and each job that the generations refused
+           (``CallFinished``).
+        3. How each call that control made for the recipe ended (``CallFinished``, ``RecipeCalls.take``).
+        4. The time (``TimePassed``): the stage forms the sets that are due, and the pipeline stores what it made.
+        5. The pipeline queues the sets that the recipe asked for in this step together (``QueuedSampleSets.flush``).
+
+        Return whether the trainer received new input since the last call: a sample stored here or by ``push``, or a
+        training request that the pipeline read. The trainer's record selection calls it
+        (``Trainer.produce_samples``); ``advance`` only reads the sample store.
         """
         if self.sample_sets is not None:
             made = self.sample_sets.take_results()
@@ -853,6 +936,7 @@ class TrainingPipeline(PipelineReadsMixin, PipelineJobDataMixin):
                 self.give(SamplesMade(tuple(sent for sent, _ in made), tuple(result for _, result in made)))
         ended = [] if self.generations is None else self.generations.poll()
         refused, self.refused_jobs = self.refused_jobs, []
+        # A refused job ends as a job that did not finish.
         for outcome in [*ended, *(Failed(receipt) for receipt in refused)]:
             if isinstance(outcome, Failed):
                 self.give(
