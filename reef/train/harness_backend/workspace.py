@@ -237,9 +237,9 @@ class Workspace:
         for index, record in enumerate(runs, start=len(samples)):
             write_run_trace(material / TRACES_DIR / str(index), record, task_directories)
         if request is not None:
-            write_json(material / REQUEST_FILE, {"id": request.id, **request.to_json()})
-        write_json(material / EVALUATION_FILE, {"tasks": list(tasks), "repeats": repeats})
-        write_json(material / HOST_FILE, host_facts(descriptor, task_directories))
+            write_indented_json(material / REQUEST_FILE, {"id": request.id, **request.to_json()})
+        write_indented_json(material / EVALUATION_FILE, {"tasks": list(tasks), "repeats": repeats})
+        write_indented_json(material / HOST_FILE, host_facts(descriptor, task_directories))
         return workspace
 
     def tree(self) -> HarnessTree:
@@ -309,9 +309,9 @@ class Workspace:
         if summary.strip():
             (self.output / SUMMARY_FILE).write_text(summary.strip() + "\n", encoding="utf-8")
         if checked.notes:
-            write_json(self.output / NOTES_FILE, dict(checked.notes))
+            write_indented_json(self.output / NOTES_FILE, dict(checked.notes))
         if checked.requires:
-            write_json(self.output / REQUIRES_FILE, [dict(item) for item in checked.requires])
+            write_indented_json(self.output / REQUIRES_FILE, [dict(item) for item in checked.requires])
 
     def read_output(self) -> JobOutput:
         """What the method said about its job; a ``notes.json`` or ``requires.json`` that is not valid is refused."""
@@ -354,7 +354,7 @@ def output_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace").strip() if path.is_file() else ""
 
 
-def write_json(path: Path, value: Any) -> None:
+def write_indented_json(path: Path, value: Any) -> None:
     """``value`` as indented JSON at ``path``, creating its directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
@@ -379,8 +379,8 @@ def write_traffic_trace(directory: Path, sample: TrajectorySample) -> None:
         record=source_record_id(sample),
         client=client_of(sample),
     )
-    write_json(directory / TRACE_FILE, trace.to_json())
-    write_json(directory / TRAJECTORY_FILE, dict(sample.trajectory))
+    write_indented_json(directory / TRACE_FILE, trace.to_json())
+    write_indented_json(directory / TRAJECTORY_FILE, dict(sample.trajectory))
 
 
 def write_run_trace(directory: Path, record: RunRecord, task_directories: bool) -> None:
@@ -401,7 +401,7 @@ def write_run_trace(directory: Path, record: RunRecord, task_directories: bool) 
         record=record.run_id,
         client="untagged",
     )
-    write_json(directory / TRACE_FILE, trace.to_json())
+    write_indented_json(directory / TRACE_FILE, trace.to_json())
 
 
 def host_facts(descriptor: AdapterDescriptor, task_directories: bool) -> dict[str, Any]:
