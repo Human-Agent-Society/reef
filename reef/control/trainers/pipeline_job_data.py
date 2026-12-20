@@ -308,16 +308,19 @@ class PipelineJobData:
         if start is None:
             raise ValueError(f"the recipe planned no job for training request {request.id!r}")
         plan = start.plan
-        self.reserved_sample_ids = plan.taken_sample_ids
-        self.parameters = start.parameters
+        # Reserve the samples only after the read: a failed read leaves them to later jobs.
         if not batches:
             stored = {sample.sample_id: sample for sample in store.read(plan.sample_ids)}
             samples = {sample_id: sample.sample for sample_id, sample in stored.items()}
             groups = {sample_id: sample.group for sample_id, sample in stored.items()}
+            self.reserved_sample_ids = plan.taken_sample_ids
+            self.parameters = start.parameters
             return plan.job_data(samples, groups, data_id, request)
 
         plan_batches = PlanBatches(store, tuple(batched(plan.entries, REQUEST_BATCH_SAMPLES)), data_id)
         directory = store.data.job_directories.write_batches(data_id, plan_batches)
+        self.reserved_sample_ids = plan.taken_sample_ids
+        self.parameters = start.parameters
         self.directory = directory
         written_samples = WrittenSamples(directory.kind, directory.sample_count)
         self.written_request = WrittenRequestJobData(

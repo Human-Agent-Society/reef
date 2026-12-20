@@ -10,10 +10,18 @@ from typing import Any
 import pytest
 
 from reef.control.recipe.classic import ClassicRecipe
-from reef.control.recipe.interface import JobSlotFree, SampleSummary, StartJob
+from reef.control.recipe.interface import (
+    JobPlan,
+    JobPlanEntry,
+    JobSlotFree,
+    SampleSummary,
+    StartJob,
+    TrainingRequested,
+)
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineJobData
 from reef.control.trainers.pipeline_queries import PipelineQueries
+from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import TrajectorySample
 from reef.storage.scenario.samples import ListedSample
 
@@ -432,3 +440,66 @@ def test_classic_recipe_does_not_drain_stage_when_job_sample_read_fails() -> Non
     with pytest.raises(ConnectionError, match="sample store unavailable"):
         recipe.handle(JobSlotFree("s:data:1", 1), control)  # type: ignore[arg-type]
     assert drained == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("batches", [False, True])
+def test_build_job_data_keeps_no_reservation_when_request_read_fails(batches: bool) -> None:
+    listings = [
+        ListedSample(1, "s1", "trajectory", "d1", "train", {}, "model", "g1", None, False),
+        ListedSample(2, "s2", "trajectory", "d2", "train", {}, "model", "g1", None, False),
+    ]
+    contents = {
+        "s1": FakeStored(1, "s1", "train", {"body": "one"}),
+        "s2": FakeStored(2, "s2", "train", {"body": "two"}),
+    }
+    store = RecordingStore(listings, contents)
+    reads = RecordingStore.read
+
+    def fail_once(sample_ids: Sequence[str]) -> tuple[FakeStored, ...]:
+        if len(store.read_calls) == 0:
+            store.read_calls.append(list(sample_ids))
+            raise ConnectionError("sample store unavailable")
+        return reads(store, sample_ids)
+
+    def write_batches(data_id: str, plan_batches: Any) -> Any:
+        return [plan_batches.read_batch(index) for index in range(plan_batches.batch_count)]
+
+    store.read = fail_once  # type: ignore[method-assign]
+    store.identity_digest = lambda sample_ids: "digest"  # type: ignore[attr-defined]
+    store.data = SimpleNamespace(job_directories=SimpleNamespace(write_batches=write_batches))  # type: ignore[attr-defined]
+    request = TrainingRequest("train s1", "", "", id="r1", samples=("s1",))
+
+    def plan_request(event: Any, queries: PipelineQueries) -> tuple[StartJob, ...]:
+        if not isinstance(event, TrainingRequested):
+            return ()
+        plan = JobPlan((JobPlanEntry("s1"),))
+        return (StartJob(plan, {"objective": "sft"}, request_id=event.request.id),)
+
+    pipeline = make_pipeline(store)
+    pipeline.facts = SimpleNamespace(  # type: ignore[assignment]
+        accepts_trajectories=True,
+        accepts_imported_tasks=True,
+        buffer_size=None,
+        builds_job_data_in_batches=batches,
+        reads_requests=False,
+    )
+    pipeline.job_data = PipelineJobData(pipeline, "s", pipeline.facts, pipeline.held, pipeline.trained_sample_ids)
+    pipeline.recipe = SimpleNamespace(
+        trains_upload=lambda sample_id, sample: True,
+        automatic_job_samples=lambda queries: [],
+        status=dict,
+        handle=plan_request,
+    )
+    pipeline.training_requests = {"r1": request}
+    pipeline.takes_request = {"r1": True}
+
+    with pytest.raises(ConnectionError, match="sample store unavailable"):
+        pipeline.build_job_data(None)
+    assert pipeline.job_data.pending is None
+    assert pipeline.job_data.reserved_sample_ids == ()
+    assert pipeline.job_data.parameters == {}
+    # The samples of the failed read are untrained again, and an automatic job can take them.
+    assert [summary.sample_id for summary in pipeline.queries.untrained()] == ["s1", "s2"]
+    automatic = StartJob(JobPlan((JobPlanEntry("s1"),)))
+    pipeline.job_data.check_plan(automatic, JobSlotFree("s:data:2", 1))
