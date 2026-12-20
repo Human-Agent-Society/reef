@@ -19,13 +19,14 @@ from reef.artifact.sources import SourceFiles
 from reef.control import ingest
 from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
 from reef.control.candidates import ScenarioCandidates
+from reef.control.dispatcher_records import DispatcherRecordsMixin
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
-from reef.control.scenario.live_objects import LiveObjects, close_runtimes, refuses_images
+from reef.control.scenario.live_objects import LiveObjects, close_runtimes
 from reef.control.scenario.registry import CommitFollower, InstanceState, ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
@@ -44,16 +45,13 @@ from reef.control.workers.training_manager import ManagedTraining
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
-from reef.core.job_data import SAMPLE_KINDS, SampleKind
+from reef.core.job_data import SAMPLE_KINDS
 from reef.core.recipe_commands import CommandReply, RecipeCommandResult
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import ItemIdentity
-from reef.core.trajectory.atif import has_image_content
 from reef.core.values import JsonValue, deep_merge
 from reef.core.work.commands import RECIPE_COMMAND
 from reef.core.work.jobs import JobRequestSummary
-from reef.core.work.requests import RequestCancel
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers, WorkerStoppedError
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.samples.service import request_selection
@@ -66,7 +64,6 @@ from reef.storage.data.metadata import check_owner
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.scenario.records import RecordAccess, RecordRetention
-from reef.storage.scenario.samples import ListedSample, StoredSample
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 from reef.train.manager import (
     MANAGER_REQUEST_PREFIX,
@@ -79,13 +76,7 @@ from reef.train.manager import (
     TrainFrom,
     TrainingManager,
 )
-from reef.train.service.job_queue import (
-    JobExperimentRecorder,
-    JobQueueComponent,
-    cancel_request_jobs,
-    cancel_scenario_job,
-    unended_jobs,
-)
+from reef.train.service.job_queue import JobExperimentRecorder, JobQueueComponent, cancel_scenario_job, unended_jobs
 from reef.train.training_requests import TrainingRequestQueue
 
 logger = logging.getLogger(__name__)
@@ -122,7 +113,14 @@ def managed_request(request: JobRequestSummary | None) -> bool:
 
 
 class Dispatcher(
-    CommandTarget, ScenarioLifecycle, StoreChanges, ControlInstance, ItemSync, ScenarioUses, ManagedTraining
+    DispatcherRecordsMixin,
+    CommandTarget,
+    ScenarioLifecycle,
+    StoreChanges,
+    ControlInstance,
+    ItemSync,
+    ScenarioUses,
+    ManagedTraining,
 ):
     """Coordinate scenario creation, inference state, training, and model commits.
 
@@ -768,46 +766,6 @@ class Dispatcher(
         with self.locked_scenario(scenario) as current:
             return current.artifacts()
 
-    def read_records(
-        self, scenario: str, *, after_sequence: int = 0, limit: int = 50, request_type: RequestType | None = None
-    ) -> dict[str, Any]:
-        """Read retained summaries, optionally of one request type, without changing the training queue."""
-        from reef.control.scenario.history import read_records
-
-        if self.record_access is not None:
-            return self.record_access.read_many(
-                scenario, after_sequence=after_sequence, limit=limit, request_type=request_type
-            )
-        with self.registry.lock_for(scenario):
-            return read_records(
-                self.registry.require(scenario),
-                after_sequence=after_sequence,
-                limit=limit,
-                request_type=request_type,
-            )
-
-    def read_record(self, scenario: str, record_id: str) -> dict[str, Any] | None:
-        """Read a retained trace within its scenario, including consumed records."""
-        from reef.control.scenario.history import read_record
-
-        if self.record_access is not None:
-            return self.record_access.read(scenario, record_id)
-        with self.registry.lock_for(scenario):
-            return read_record(self.registry.require(scenario), record_id)
-
-    def read_commits(
-        self, scenario: str, *, after_commit_number: int = 0, limit: int = 50, record_ids: tuple[str, ...] = ()
-    ) -> dict[str, Any]:
-        from reef.control.scenario.history import read_commits
-
-        with self.registry.lock_for(scenario):
-            return read_commits(
-                self.registry.require(scenario),
-                after_commit_number=after_commit_number,
-                limit=limit,
-                record_ids=record_ids,
-            )
-
     def scenario_contract(self, scenario: str) -> dict[str, Any]:
         """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
         kind of its samples: only the kinds whose schema the training backend's facts declare
@@ -969,90 +927,6 @@ class Dispatcher(
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         return Artifact(current.repository.require_current_artifact(), current.repository)
 
-    # -- Record acceptance -----------------------------------------------
-
-    def accept_record(self, item: AgentRecord) -> AgentRecord:
-        self.check_record_images((item,))
-        with self.registry.lock_for(item.scenario):
-            current = self.get_or_create_scenario(item.scenario)
-            if current is None:
-                raise ScenarioNotFoundError(f"unknown scenario {item.scenario!r}")
-            if self.record_access is not None:
-                stored, inserted = self.record_access.append(item)
-            else:
-                stored, inserted = ingest.append_record(current, item)
-            if inserted:
-                self.process_accepted_records(current)
-            return stored
-
-    def accept_request(
-        self,
-        scenario: str,
-        payload: Mapping[str, Any],
-        *,
-        request_id: str | None = None,
-    ) -> WorkItem:
-        """Queue a training request of ``scenario`` (``ingest.file_request``) and wake its workers.
-
-        The scenario must exist. ``request_id`` makes the request retry-safe; without it the request gets a new
-        ID. Return the request's queue item.
-        """
-        with self.registry.lock_for(scenario):
-            current = self.get_or_create_scenario(scenario, allow_implicit_creation=False)
-            if current is None:
-                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            samples = self.storage.sample_store(scenario, current.store)
-            item = ingest.file_request(current, request_id or uuid.uuid4().hex, payload, samples)
-            self.local_workers.wake(current)
-            return item
-
-    def cancel_request(self, scenario: str, request_id: str) -> RequestCancel | None:
-        """Cancel the training request ``request_id`` of ``scenario``, so that it trains no job, or no further.
-
-        A queued request fails with ``REQUEST_CANCELLED_ERROR`` (``ScenarioTrainingRequests.cancel``), and the
-        scenario's workers wake to consume it with a skip row. Each job of the request that has not ended is
-        cancelled (``cancel_request_jobs``). Return None when the scenario has no such request. The scenario must
-        exist.
-        """
-        with self.locked_scenario(scenario) as current:
-            item = None if current.training_requests is None else current.training_requests.cancel(request_id)
-            if item is None:
-                return None
-            self.local_workers.wake(current)
-            return RequestCancel(not item.final, cancel_request_jobs(self.queue, scenario, request_id))
-
-    def check_record_images(self, items: Sequence[AgentRecord]) -> None:
-        """Raise ``ValueError`` for an inference record that holds an image (``has_image_content``) when the
-        deployment refuses image content (``reef.control.scenario.live_objects.refuses_images``), before any record is stored.
-        """
-        if not refuses_images(self.live):
-            return
-        for item in items:
-            if item.request_type is RequestType.INFERENCE and has_image_content(item.payload):
-                raise ValueError(
-                    f"record {item.agent_record_id!r} holds an image, and the deployment does not train on images"
-                )
-
-    def accept_records(self, items: Sequence[AgentRecord]) -> tuple[AgentRecord, ...]:
-        """Validate an ordered import batch, commit it, then wake its consumer."""
-        if not items:
-            raise ValueError("a record batch must not be empty")
-        scenario = items[0].scenario
-        if any(item.scenario != scenario for item in items):
-            raise ValueError("a record batch must contain records from one scenario")
-        self.check_record_images(items)
-        with self.registry.lock_for(scenario):
-            current = self.get_or_create_scenario(scenario)
-            if current is None:
-                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            if self.record_access is not None:
-                stored, inserted = self.record_access.append_many(items)
-            else:
-                stored, inserted = ingest.append_records(current, items)
-            if inserted:
-                self.process_accepted_records(current)
-            return stored
-
     def scenario_owner(self, scenario: str) -> str | None:
         """The owner of ``scenario`` in the data store, or None when the scenario does not exist.
 
@@ -1120,21 +994,6 @@ class Dispatcher(
             if component is None and len(current.trainers) > 1:
                 raise ValueError(f"scenario {current.name!r} has several components: name one with component")
             return current.next_job_listing(component)
-
-    def stored_samples(self, scenario: str, *, after_sequence: int, limit: int) -> tuple[StoredSample, ...]:
-        """The scenario's stored samples after ``after_sequence``, at most ``limit``, in arrival order."""
-        with self.locked_scenario(scenario) as current:
-            samples = self.storage.sample_store(scenario, current.store)
-            return () if samples is None else samples.page(after_sequence=after_sequence, limit=limit)
-
-    def listed_samples(
-        self, scenario: str, *, after_sequence: int, limit: int, kind: SampleKind | None = None
-    ) -> tuple[ListedSample, ...]:
-        """The listing of the scenario's stored samples after ``after_sequence``, at most ``limit``, only ``kind``'s
-        if given, without content."""
-        with self.locked_scenario(scenario) as current:
-            samples = self.storage.sample_store(scenario, current.store)
-            return () if samples is None else samples.listing(after_sequence=after_sequence, limit=limit, kind=kind)
 
     def locked_scenario(
         self, scenario: str, *, wait_for_newest_commit: bool = True
@@ -1247,23 +1106,6 @@ class Dispatcher(
                     for kind, parameters in job_parameters.items()
                 },
             }
-
-    def listed_imported_tasks(self, scenario: str) -> tuple[ListedSample, ...]:
-        """The listing of the scenario's imported tasks in the order they arrived, each with its train counts."""
-        with self.locked_scenario(scenario) as current:
-            samples = self.storage.sample_store(scenario, current.store)
-            return () if samples is None else samples.listed_imported_tasks()
-
-    def process_accepted_records(self, current: Scenario) -> None:
-        """Start consumption only after the accepted records are durable."""
-        # Every component's trainer sees the record. A record selection makes the samples of a trainer that
-        # trains, and its worker builds jobs from them. A trainer that trains nothing only advances its record
-        # cursor, here.
-        self.request_samples(current, "records")
-        self.local_workers.wake(current)
-        for component_trainer in current.trainers:
-            if not component_trainer.trainer.trains:
-                component_trainer.trainer.read_new_records()
 
     def control_lease_lost(self) -> None:
         """Another control instance took the lease: no local cycle of this instance runs or commits any more, and
