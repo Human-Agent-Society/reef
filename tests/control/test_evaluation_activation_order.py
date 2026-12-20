@@ -146,7 +146,7 @@ class FakeDispatcher:
 
     def __init__(self, scenario: FakeScenario) -> None:
         self.scenario = scenario
-        self.queue = SimpleNamespace(items=lambda *_a, **_kw: (), read_items=lambda *_a, **_kw: {})
+        self.queue = SimpleNamespace(items=lambda *args, **kwargs: (), read_items=lambda *args, **kwargs: {})
         self.activated: list[tuple[str, str, str | None]] = []
         self.pending_on: set[str] = set()
         self.serving = SimpleNamespace(activate=self.record_activation)
@@ -372,7 +372,7 @@ def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
         fake = SimpleNamespace(
             store=session,
             snapshot_queries=SimpleNamespace(
-                creation_components=lambda _c: {"weights": "w0", "harness": "h0"},
+                creation_components=lambda commit_number: {"weights": "w0", "harness": "h0"},
                 creation_artifact=SimpleNamespace(revision="w0"),
             ),
             _committer=SimpleNamespace(commit_number=4),

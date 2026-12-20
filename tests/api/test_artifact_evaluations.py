@@ -4142,7 +4142,7 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
     results.open()
     try:
         for _ in range(200):
-            if not results.due_activations:
+            if called and not results.due_activations:
                 break
             time.sleep(0.01)
         # The reader took the waiting activation, logged its failure, and goes on reading.
