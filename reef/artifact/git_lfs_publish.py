@@ -38,8 +38,9 @@ class _GitLFSPublishBase(RepositoryBackend):
 
     Hook contracts (implemented by ``GitLFSRepositoryBackend``; never instantiated alone):
     - ``stored_snapshot(commit)`` returns the ``Artifact`` recorded at fetched Git ``commit`` (with its
-      metadata and without its files). It raises ``ArtifactSourceError`` when the manifest or metadata is
-      invalid, and ``ArtifactPublicationError`` when reading ``commit`` locally fails.
+      metadata and without its files). It raises ``ArtifactSourceError`` for invalid manifest or metadata
+      structure, ``ValueError`` for invalid snapshot or artifact ID values, and ``ArtifactPublicationError``
+      when reading ``commit`` locally fails.
     - ``bind_artifact_ids(snapshot, *, uploads_lfs=True)`` writes artifact IDs for ``snapshot``; when
       ``uploads_lfs`` is true, it also ensures referenced LFS objects are pushed.
     - ``artifact_ref_name(artifact_id)`` returns the Git ref name that holds ``artifact_id``.
