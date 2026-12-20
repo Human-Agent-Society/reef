@@ -74,6 +74,14 @@ class ArtifactEvaluationRequest:
     than 1, above which Reef stops the evaluation; None for no limit. ``log_probs`` is a bool: True asks the
     candidate's engine for the sampled tokens' log probabilities and token IDs in every model call of the
     evaluation (``ArtifactEndpoint``), so that the kept calls hold them.
+    ``stop_when_decided`` is a bool (default ``False``): when ``True`` and the scenario's activation rule is
+    ``EvaluatedActivation``, settlement stops the evaluation early with ``stop_reason="decided_stop"`` once
+    remaining rollouts cannot satisfy the rule. Only decided failures stop execution; decided passes keep running
+    so remaining rollouts contribute to the final score. Because ``RolloutScore`` permits any finite number and
+    requests do not declare an enforced score bound, settlement checks only whether ``min_scored_share`` remains
+    reachable (valid for all score ranges and for ``collection.average="benchmark"``). It does not assume
+    ``[0, 1]`` bounds for ``min_mean_score``. An explicit ``resume()`` disables decided early stopping for that
+    evaluation.
     For a pinned evaluation, ``task_digests`` holds one lowercase hex SHA-256 per accepted task, in task order.
     An unpinned request has no digests. A list view can omit them for a pinned request.
     Purpose: the evaluation service makes the request, stores it (``to_json``), and runs it.
@@ -91,6 +99,7 @@ class ArtifactEvaluationRequest:
     collection: EvaluationCollection | None = None
     log_probs: bool = False
     task_digests: tuple[str, ...] | None = None
+    stop_when_decided: bool = False
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -170,6 +179,8 @@ class ArtifactEvaluationRequest:
             raise ValueError("an artifact evaluation's max_failed_fraction is a number between 0 and 1, or null")
         if not isinstance(self.log_probs, bool):
             raise ValueError("an artifact evaluation's log_probs is true or false")
+        if not isinstance(self.stop_when_decided, bool):
+            raise ValueError("an artifact evaluation's stop_when_decided is true or false")
 
     def task_digest(self, index: int) -> str | None:
         """The files digest of the task at ``index``, or None if this request has no task digests."""
@@ -193,6 +204,7 @@ class ArtifactEvaluationRequest:
                 if include_task_digests and self.task_digests is not None
                 else {}
             ),
+            **({"stop_when_decided": True} if self.stop_when_decided else {}),
         }
 
     @classmethod
@@ -207,7 +219,14 @@ class ArtifactEvaluationRequest:
         if (
             not isinstance(value, Mapping)
             or set(value)
-            - {"max_concurrent_rollouts", "max_failed_fraction", "collection", "log_probs", "task_digests"}
+            - {
+                "max_concurrent_rollouts",
+                "max_failed_fraction",
+                "collection",
+                "log_probs",
+                "task_digests",
+                "stop_when_decided",
+            }
             != keys
             or not isinstance(value["task_names"], list)
             or ("task_digests" in value and not isinstance(value["task_digests"], list))
@@ -226,6 +245,7 @@ class ArtifactEvaluationRequest:
             None if value.get("collection") is None else EvaluationCollection.from_json(value["collection"]),
             value.get("log_probs", False),
             tuple(value["task_digests"]) if "task_digests" in value else None,
+            value.get("stop_when_decided", False),
         )
 
 
@@ -246,6 +266,9 @@ class ArtifactEvaluationSettings:
     ``log_probs`` is whether to capture token log probabilities.
     ``supersede_older`` is whether an automatic evaluation cancels older queued or running automatic evaluations
     of the same component when a newer artifact is committed.
+    ``stop_when_decided`` is a bool (default ``False``) passed through to ``ArtifactEvaluationRequest``; see
+    ``ArtifactEvaluationRequest`` for supported rules, decided-failure-only stopping, scored-share checks without
+    assumed score bounds, and explicit ``resume()`` override behavior.
     Purpose: a client's evaluation request is these settings and an artifact ID, and a scenario keeps settings to
     evaluate each new artifact with; ``request`` makes the request of one artifact.
     """
@@ -263,6 +286,7 @@ class ArtifactEvaluationSettings:
     sample_seed: int | None = None
     log_probs: bool = False
     supersede_older: bool = False
+    stop_when_decided: bool = False
 
     def __post_init__(self) -> None:
         if self.component is not None and (not isinstance(self.component, str) or not self.component):
@@ -279,6 +303,8 @@ class ArtifactEvaluationSettings:
             raise ValueError("an artifact evaluation gives collection or task_names, not both")
         if not isinstance(self.supersede_older, bool):
             raise ValueError("an artifact evaluation's supersede_older is a boolean")
+        if not isinstance(self.stop_when_decided, bool):
+            raise ValueError("an artifact evaluation's stop_when_decided is a boolean")
         # The request of any snapshot checks every other field.
         checked = self.request("any", self.component or "any", task_sandbox_provider="docker")
         object.__setattr__(self, "harness", checked.harness)
@@ -299,6 +325,7 @@ class ArtifactEvaluationSettings:
             self.max_concurrent_rollouts,
             self.max_failed_fraction,
             log_probs=self.log_probs,
+            stop_when_decided=self.stop_when_decided,
         )
 
     def sampled_task_names(
@@ -340,6 +367,8 @@ class ArtifactEvaluationSettings:
         }
         if self.supersede_older:
             encoded["supersede_older"] = True
+        if self.stop_when_decided:
+            encoded["stop_when_decided"] = True
         return encoded
 
     @classmethod
@@ -369,6 +398,7 @@ class ArtifactEvaluationSettings:
             "sample_seed",
             "log_probs",
             "supersede_older",
+            "stop_when_decided",
         }
         unknown = sorted(set(value) - known)
         if unknown:
@@ -390,6 +420,7 @@ class ArtifactEvaluationSettings:
             value.get("sample_seed"),
             value.get("log_probs", False),
             value.get("supersede_older", False),
+            value.get("stop_when_decided", False),
         )
 
 

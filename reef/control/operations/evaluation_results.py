@@ -39,11 +39,13 @@ from reef.core.evaluation import (
 from reef.core.messages import MessageError
 from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
+    DECIDED_STOP_BYPASS_METADATA,
     EVALUATION_ROLLOUT_KIND,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
     FAILURE_CAUSE_METADATA,
     RETRY_STOP_METADATA,
+    RETRY_STOP_REASON_METADATA,
     RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND,
     TASK_TEMPLATE_KIND_CONTRACT,
@@ -56,6 +58,7 @@ from reef.core.work.evaluation import (
     template_item_id,
 )
 from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
+from reef.evaluation.activation import EvaluatedActivation
 from reef.evaluation.service.harnesses import rollout_harness
 from reef.evaluation.service.worker import SERVE_POLL_S, SERVE_WAIT_S
 from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
@@ -69,11 +72,15 @@ STOPPED_ERROR = "the service that held this evaluation stopped before it ended"
 CANCELLED_ERROR = "cancelled by request"
 #: The error of each rollout that was not final when its evaluation stopped for failed rollouts.
 FAILURES_ERROR = "stopped: too many rollouts failed"
+#: The error of each rollout that was not final when its activation outcome was already decided.
+DECIDED_ERROR = "stopped: activation outcome decided"
 #: The error of an evaluation, and of each of its rollouts that was not final, when the queue lost a rollout that the
 #: evaluation added: a settle must not add it again and run it a second time.
 ROLLOUTS_LOST_ERROR = "Reef no longer keeps its rollouts"
 #: The start of the error of an evaluation that the failure check stopped.
 FAILURE_STOP_PREFIX = "too many rollouts failed:"
+#: The start of the error of an evaluation stopped because its activation outcome was mathematically decided.
+DECIDED_STOP_PREFIX = "activation outcome decided:"
 #: The rollouts that must end before Reef checks ``max_failed_fraction``; a smaller evaluation checks at its end.
 FAILURE_CHECK_ROLLOUTS = 10
 #: The ``trial_exception`` of a rollout whose agent ran out of the task's time (``RolloutResult``).
@@ -157,6 +164,8 @@ def evaluation_stop_reason(stored: StoredEvaluation) -> str | None:
         return "cancelled"
     if error.startswith(FAILURE_STOP_PREFIX):
         return "failure_stop"
+    if error.startswith(DECIDED_STOP_PREFIX):
+        return "decided_stop"
     if error == STOPPED_ERROR:
         return "service_stopped"
     if error == ROLLOUTS_LOST_ERROR:
@@ -167,7 +176,11 @@ def evaluation_stop_reason(stored: StoredEvaluation) -> str | None:
 def rollout_cancelled(item: WorkItem) -> bool:
     """Whether a cancel or a stop of its evaluation ended ``item``, and not the rollout's own work. A rollout that the
     cancel or the stop found parked for want of capacity gets its error too (``clear_wait_marks``)."""
-    return rollout_ended(item) and item.state == "failed" and item.error in (CANCELLED_ERROR, FAILURES_ERROR)
+    return (
+        rollout_ended(item)
+        and item.state == "failed"
+        and item.error in (CANCELLED_ERROR, FAILURES_ERROR, DECIDED_ERROR)
+    )
 
 
 def rollout_waits(item: WorkItem) -> bool:
@@ -568,6 +581,8 @@ class EvaluationResults:
         # A finished item can hold a failed score. Read its result once the failure check can stop the evaluation.
         if request.max_failed_fraction is not None and finished >= min(FAILURE_CHECK_ROLLOUTS, total):
             return None
+        if request.stop_when_decided and finished > 0:
+            return None
         started = bool(counts.keys() & {"assigned", "running"})
         if held == total and active and (request.sandbox != "e2b" or started or stored.state == "running"):
             return started
@@ -684,6 +699,14 @@ class EvaluationResults:
                 ),
                 0,
             )
+            unstarted_stop_reason = next(
+                (
+                    cast(str, item.metadata[RETRY_STOP_REASON_METADATA])
+                    for item in items
+                    if item.metadata.get(RETRY_STOP_REASON_METADATA)
+                ),
+                "failure_stop",
+            )
             waits_for_resume = bool(cancelled or unstarted_at_stop)
             ended = [item for item in items if rollout_ended(item) and not rollout_cancelled(item)]
             failed = sum(rollout_failed(item) for item in ended)
@@ -706,6 +729,30 @@ class EvaluationResults:
                 )
                 self.keep_progress(scenario, current.store.evaluations, stopped)
                 return
+            decided_stop_bypassed = any(
+                item.metadata.get(DECIDED_STOP_BYPASS_METADATA) for item in (*items, *templates.values())
+            )
+            if not decided_stop_bypassed and request.stop_when_decided and 0 < len(ended) < total:
+                rule = current.activation_rule
+                if type(rule) is EvaluatedActivation:
+                    ended_scores = [
+                        None if rollout_failed(item) else rollout_result(item).score.value for item in ended
+                    ]
+                    if rule.decided_outcome(total, ended_scores, score_bounds=None) == "fail":
+                        error = (
+                            f"{DECIDED_STOP_PREFIX} cannot reach activation threshold "
+                            f"after {len(ended)} of {total} rollouts"
+                        )
+                        logger.info("evaluation %s of %s stopped early: %s", evaluation_id, scenario, error)
+                        self.queue.cancel_items(
+                            EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], DECIDED_ERROR
+                        )
+                        self.clear_wait_marks(scenario, evaluation_id, DECIDED_ERROR)
+                        stopped = current.store.evaluations.fail(
+                            evaluation_id, error=error, finished_at=time.time(), stop_reason="decided_stop"
+                        )
+                        self.keep_progress(scenario, current.store.evaluations, stopped)
+                        return
             # Each rollout has a fixed ID, so two settles at once add it once. The rollouts to add are those that the
             # queue does not hold, in task and repeat order.
             held = {item_position(item.id)[1:] for item in items}
@@ -792,10 +839,13 @@ class EvaluationResults:
                     current.store.evaluations.begin(evaluation_id)
                 return
             if cancelled:
-                # The error says again what ended the evaluation: a cancel, or the failure check with its usual prefix.
+                # The error says again what ended the evaluation: a cancel, a decided stop, or the failure check.
                 if any(item.error == CANCELLED_ERROR for item in cancelled):
                     end_error: str | None = CANCELLED_ERROR
                     end_reason: str | None = "cancelled"
+                elif any(item.error == DECIDED_ERROR for item in cancelled):
+                    end_error = f"{DECIDED_STOP_PREFIX} {len(cancelled)} rollouts stopped and wait for a resume"
+                    end_reason = "decided_stop"
                 else:
                     end_error = (
                         f"{FAILURE_STOP_PREFIX} the stop ended {len(cancelled)} rollouts, which wait for a resume"
@@ -805,8 +855,12 @@ class EvaluationResults:
             elif unstarted_at_stop:
                 # An older marker was true and kept no count.
                 count = len(missing) if unstarted_at_stop is True else unstarted_at_stop
-                end_error = f"{FAILURE_STOP_PREFIX} {count} unstarted rollouts wait for a resume"
-                end_reason = "failure_stop"
+                if unstarted_stop_reason == "decided_stop":
+                    end_error = f"{DECIDED_STOP_PREFIX} {count} unstarted rollouts wait for a resume"
+                    end_reason = "decided_stop"
+                else:
+                    end_error = f"{FAILURE_STOP_PREFIX} {count} unstarted rollouts wait for a resume"
+                    end_reason = "failure_stop"
                 result = None
             else:
                 first = rollout_of(seed or items[0])
@@ -1342,6 +1396,8 @@ class EvaluationResults:
 __all__ = [
     "ACTIVATION_ATTEMPTS",
     "CANCELLED_ERROR",
+    "DECIDED_ERROR",
+    "DECIDED_STOP_PREFIX",
     "FAILURES_ERROR",
     "FAILURE_CHECK_ROLLOUTS",
     "ROLLOUTS_LOST_ERROR",

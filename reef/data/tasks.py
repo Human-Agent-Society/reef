@@ -388,11 +388,11 @@ def producer_operation(
         elif name == JOBS_QUEUE:
             JobMetadata.of(replace(item, metadata=updates))
         else:
-            checked_metadata(CONTRACTS[name], item, updates)
+            checked_metadata(CONTRACTS[name], item, updates, allow_control_keys=(role == "control"))
         changed = queue.write_metadata(name, item_id, key, value)
     else:
         metadata = read_object(body, "metadata", {})
-        checked_metadata(CONTRACTS[name], item, metadata)
+        checked_metadata(CONTRACTS[name], item, metadata, allow_control_keys=(role == "control"))
         if action == "retry":
             check_fields(body, *preconditions, "metadata", "keep_deferrals")
             changed = queue.retry(

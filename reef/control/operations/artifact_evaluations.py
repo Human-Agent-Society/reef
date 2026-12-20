@@ -44,6 +44,7 @@ from reef.control.operations.collections import collection_tasks
 from reef.control.operations.data import DataAccess, DataStoreUnavailableError
 from reef.control.operations.evaluation_results import (
     CANCELLED_ERROR,
+    DECIDED_ERROR,
     EvaluationResults,
     evaluation_stop_reason,
     rollout_cancelled,
@@ -69,8 +70,10 @@ from reef.core.evaluation.requests import request_settings
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.core.work.evaluation import (
+    DECIDED_STOP_BYPASS_METADATA,
     EVALUATIONS_QUEUE,
     RETRY_STOP_METADATA,
+    RETRY_STOP_REASON_METADATA,
     RETRY_WAIT_METADATA,
     EvaluationRollout,
     candidate_work,
@@ -548,12 +551,32 @@ class ArtifactEvaluations(AutomaticEvaluationsMixin):
                     scenario,
                     request.max_concurrent_rollouts,
                 )
+            bypass_decided_stop = False
             if resumes:
                 for item in items:
                     if item.metadata.get(RETRY_STOP_METADATA):
                         self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_STOP_METADATA, False)
+                    if item.metadata.get(RETRY_STOP_REASON_METADATA):
+                        self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_STOP_REASON_METADATA, False)
+                bypass_decided_stop = (
+                    request.stop_when_decided
+                    or evaluation_stop_reason(stored) == "decided_stop"
+                    or any(item.error == DECIDED_ERROR for item in items)
+                    or any(item.metadata.get(RETRY_STOP_REASON_METADATA) == "decided_stop" for item in items)
+                )
+                if bypass_decided_stop:
+                    # Persist the override on retained/resumed rollouts (or template items if no rollouts exist).
+                    targets = (*items[:1], *again) if (items or again) else tuple(templates.values())
+                    for item_id in dict.fromkeys(item.id for item in targets):
+                        if (
+                            self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, DECIDED_STOP_BYPASS_METADATA, True)
+                            is None
+                        ):
+                            raise EvaluationStateConflictError(
+                                f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts"
+                            )
             elif (
-                evaluation_stop_reason(stored) == "failure_stop"
+                (stop_reason := evaluation_stop_reason(stored)) in ("failure_stop", "decided_stop")
                 and len(items) < total
                 and not any(rollout_cancelled(item) for item in items)
             ):
@@ -561,11 +584,34 @@ class ArtifactEvaluations(AutomaticEvaluationsMixin):
                 # also retain the stop if queue retention removes an older completed item during the retry.
                 for item_id in dict.fromkeys(item.id for item in (items[0], *again)):
                     self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_STOP_METADATA, total - len(items))
+                    if stop_reason == "decided_stop":
+                        self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_STOP_REASON_METADATA, stop_reason)
             # An ended evaluation runs before its rollouts change, so the settle that follows each change sees it
             # running.
             reopened = current.store.evaluations.reopen(evaluation_id) if ended else stored
             if start_store is not None and first_work_json is not None:
-                self.queue.append(NewWork(**json.loads(first_work_json)))
+                first_work = NewWork(**json.loads(first_work_json))
+                self.queue.append(first_work)
+                if bypass_decided_stop and first_work.queue == EVALUATIONS_QUEUE:
+
+                    def _cancel_unbypassed() -> None:
+                        try:
+                            self.queue.cancel_items(EVALUATIONS_QUEUE, [first_work.id], CANCELLED_ERROR)
+                        except Exception as cancel_exc:
+                            logger.warning("could not cancel pending-start item %s: %s", first_work.id, cancel_exc)
+
+                    try:
+                        written = self.queue.write_metadata(
+                            EVALUATIONS_QUEUE, first_work.id, DECIDED_STOP_BYPASS_METADATA, True
+                        )
+                    except Exception:
+                        _cancel_unbypassed()
+                        raise
+                    if written is None:
+                        _cancel_unbypassed()
+                        raise EvaluationStateConflictError(
+                            f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts"
+                        )
                 start_store.complete_start(evaluation_id)
             if ended and preparation is not None:
                 # Retry the same serving item under a fresh lease. Mark the selected rollouts as waiting
