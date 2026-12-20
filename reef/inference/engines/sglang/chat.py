@@ -15,18 +15,20 @@ from reef.core.reasoning import ReasoningStreamSplitter
 from reef.inference.chat import (
     CapturedGeneration,
     ChatCall,
-    ChatStreamRelay,
     EngineAnswerError,
     NativeGenerateClient,
-    StreamedToolCall,
-    StreamingToolParser,
     TokenNativeChatHandler,
-    argument_text,
     finite_log_prob,
     normalize_finish_reason,
     positive_max_tokens,
-    sse_json_events,
     stream_ids,
+)
+from reef.inference.chat_streaming import (
+    ChatStreamRelay,
+    StreamedToolCall,
+    StreamingToolParser,
+    argument_text,
+    sse_json_events,
 )
 from reef.inference.contracts import InferenceArtifact, InferenceStream
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
