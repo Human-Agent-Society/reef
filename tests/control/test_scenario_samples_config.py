@@ -162,6 +162,9 @@ def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher
     assert dropped is not None
     dropped.close()
 
+    # Keep the existing training reservation check explicit.
+    dispatcher.registry._training_scenarios.append("s")
+
     def fail_on_loaded(instance):
         raise RuntimeError("lifecycle hook failed")
 
@@ -170,6 +173,7 @@ def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher
         dispatcher.set_samples_config("s", {"records": {"window": 2}})
     assert dispatcher.stored_settings("s").samples_config == broken
     assert dispatcher.registry.get_optional("s") is None
+    assert "s" in dispatcher.registry._training_scenarios
 
     monkeypatch.undo()
     assert dispatcher.set_samples_config("s", {"records": {"window": 2}}) == {
@@ -177,3 +181,64 @@ def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher
     }
     assert dispatcher.stored_settings("s").samples_config == {"records": {"window": 2}}
     assert window(dispatcher) == 2
+
+
+def test_repair_unloads_published_instance_when_restore_write_fails(dispatcher, monkeypatch):
+    settings = dispatcher.storage.read_settings("s")
+    broken = {"records": {"max_staleness": 1}}
+    dispatcher.storage.write_settings("s", replace(settings, samples_config=broken))
+    with dispatcher.registry.lock_for("s"):
+        dropped = dispatcher.registry.unload("s")
+    assert dropped is not None
+    dropped.close()
+
+    def fail_on_loaded(instance):
+        raise RuntimeError("lifecycle hook failed")
+
+    real_write = dispatcher.storage.write_settings
+    writes = 0
+
+    def fail_on_restore(scenario: str, value):
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            raise OSError("disk full")
+        real_write(scenario, value)
+
+    monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_loaded", fail_on_loaded)
+    monkeypatch.setattr(dispatcher.storage, "write_settings", fail_on_restore)
+    with pytest.raises(OSError, match="disk full"):
+        dispatcher.set_samples_config("s", {"records": {"window": 2}})
+    assert writes == 2
+    assert dispatcher.registry.get_optional("s") is None
+
+
+def test_repair_preserves_load_error_when_close_fails(dispatcher, monkeypatch):
+    settings = dispatcher.storage.read_settings("s")
+    broken = {"records": {"max_staleness": 1}}
+    dispatcher.storage.write_settings("s", replace(settings, samples_config=broken))
+    with dispatcher.registry.lock_for("s"):
+        dropped = dispatcher.registry.unload("s")
+    assert dropped is not None
+    dropped.close()
+
+    published = []
+
+    def fail_on_loaded(instance):
+        published.append((instance, instance.close))
+
+        def fail_close():
+            raise OSError("close failed")
+
+        monkeypatch.setattr(instance, "close", fail_close)
+        raise RuntimeError("lifecycle hook failed")
+
+    monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_loaded", fail_on_loaded)
+    try:
+        with pytest.raises(RuntimeError, match="lifecycle hook failed"):
+            dispatcher.set_samples_config("s", {"records": {"window": 2}})
+        assert dispatcher.stored_settings("s").samples_config == broken
+        assert dispatcher.registry.get_optional("s") is None
+    finally:
+        for _, real_close in published:
+            real_close()
