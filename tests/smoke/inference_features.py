@@ -25,9 +25,10 @@ from typing import Any
 
 from aiohttp import ClientSession
 
+from reef.core.http.scenarios import BUCKET_COUNT
 from reef.core.records_types import AgentRecord
 from reef.core.values import JsonValue
-from reef.inference.api.service import BUCKET_COUNT, RECORD_HEADER
+from reef.inference.api.service import RECORD_HEADER
 
 #: The largest accepted difference between an engine's log probability and the Hugging Face float32 score.
 LOGPROB_TOLERANCE = 1e-3

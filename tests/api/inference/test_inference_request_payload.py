@@ -24,12 +24,12 @@ from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import trained_turns
 from reef.core.values import JsonValue
 from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE
+from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import (
     ATTEMPT_HEADER,
     BINDING_HEADER,
     RECORD_HEADER,
     InferenceReplica,
-    ServedModelsCache,
     add_inference_routes,
 )
 from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream

@@ -1,0 +1,220 @@
+"""Served-model caching, traffic bucketing, and provider response helpers for the inference service."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from aiohttp import web
+from sqlalchemy.exc import SQLAlchemyError
+
+from reef.core.errors import ReefError
+from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
+from reef.core.serving import ServedArtifact
+from reef.core.values import JsonValue
+from reef.core.work.inference import ACTIVE, CACHE_SECONDS
+from reef.inference.startup import STARTUP_FAILED_PREFIX
+from reef.storage.coordination.served_models import ServedModels
+
+logger = logging.getLogger(__name__)
+
+
+def startup_error(error: str | None) -> str:
+    """What a failed startup status says: the message of a runtime's ``StartupFailedError`` (RFC #1299), else a fixed
+    text, since other errors can hold paths or secrets."""
+    if error is not None and error.startswith(STARTUP_FAILED_PREFIX):
+        return error.removeprefix(STARTUP_FAILED_PREFIX)
+    return "The inference engine did not start. Check the service logs."
+
+
+class NotServedError(ReefError):
+    """The scenario serves no model under the request's name."""
+
+
+class StaleServedModelsError(ReefError):
+    """The replica could not read ``served_models`` for longer than it may serve from its cache."""
+
+
+@dataclass(frozen=True)
+class TrafficChoice:
+    """The artifact that a traffic split gives one request.
+
+    Values: ``artifact_id`` is the artifact of ``bucket`` under ``weights``, which are a split. Purpose:
+    ``InferenceReplica.route`` makes it, and ``InferenceReplica.record`` stores ``bucket`` and ``weights``.
+    """
+
+    artifact_id: str
+    bucket: int
+    weights: TrafficWeights
+
+
+def message_text(content: object) -> str:
+    """The text of a message's ``content``: a string, or the ``text`` of each of its blocks.
+
+    Clients change other block fields between turns, for example ``cache_control``, so only the text counts.
+    """
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        block["text"] for block in content if isinstance(block, Mapping) and isinstance(block.get("text"), str)
+    )
+
+
+def conversation_bucket(scenario: str, payload: Mapping[str, object], session_key: str | None = None) -> int | None:
+    """The bucket of a provider-native request, or None when Reef cannot identify its conversation.
+
+    With ``session_key``, the bucket is a hash of ``scenario`` and that key. Without it, the bucket is a hash of
+    ``scenario``, the system text, the first message and the first user message. The later turns of a conversation
+    repeat these messages.
+
+    The result is None for a request without a message. It is also None for a request with ``previous_response_id``
+    and no ``session_key``, because that request holds only its new input. The system text comes from ``system``,
+    ``instructions`` or the first system or developer message. The messages come from ``messages`` or ``input``.
+    """
+    if session_key:
+        head = [scenario, session_key]
+    else:
+        if payload.get("previous_response_id"):
+            return None
+        entries = payload.get("messages", payload.get("input"))
+        if isinstance(entries, str):
+            entries = [{"role": "user", "content": entries}]
+        messages = [entry for entry in entries if isinstance(entry, Mapping)] if isinstance(entries, list) else []
+        if not messages:
+            return None
+
+        def first_text(*roles: str) -> str:
+            found = next((message for message in messages if message.get("role") in roles), None)
+            return "" if found is None else message_text(found.get("content"))
+
+        system = message_text(payload.get("system", payload.get("instructions"))) or first_text("system", "developer")
+        head = [scenario, system, message_text(messages[0].get("content")), first_text("user")]
+    digest = hashlib.sha256(json.dumps(head, ensure_ascii=False).encode()).digest()
+    return int.from_bytes(digest[:8], "big") % BUCKET_COUNT
+
+
+@dataclass(frozen=True)
+class ScenarioServing:
+    """What a replica read of one scenario's serving state.
+
+    Values: ``read_at`` is a ``time.monotonic`` reading and ``sequence`` is the table's ``changed_sequence`` at the
+    read. ``rows``, ``serving_config`` and ``traffic_weights`` are the scenario's values at the read. Purpose:
+    ``ServedModelsCache`` makes and keeps it.
+    """
+
+    read_at: float
+    sequence: int
+    rows: Mapping[str, ServedArtifact]
+    serving_config: Mapping[str, JsonValue]
+    traffic_weights: TrafficWeights
+
+
+def row_for_model(scenario: str, rows: Mapping[str, ServedArtifact], model: object) -> ServedArtifact:
+    """The row that answers a request for ``model``: the row of that name, else the active row. Raise
+    ``NotServedError`` when that row does not exist."""
+    name = model if isinstance(model, str) and model in rows else ACTIVE
+    served = rows.get(name)
+    if served is None:
+        raise NotServedError(f"scenario {scenario!r} serves no model {name!r}")
+    return served
+
+
+@dataclass
+class ServedModelsCache:
+    """A replica's cache of ``served_models``, by scenario.
+
+    Values: ``table`` is the table; ``cache_seconds`` is how long a read stays fresh while the table's
+    ``changed_sequence`` stays the same, so a change reaches the next request at once; ``max_cache_age_seconds`` is
+    how long the replica serves from an old read while the table cannot be read; ``reads`` holds the last read of
+    each scenario.
+
+    Purpose: each request of a replica reads its ``ServedArtifact`` (``read``) and the serving config that its
+    handler applies (``serving_config``) through it.
+    """
+
+    table: ServedModels
+    cache_seconds: float = CACHE_SECONDS
+    max_cache_age_seconds: float = 300.0
+    reads: dict[str, ScenarioServing] = field(default_factory=dict)
+
+    def serving(self, scenario: str, *, refresh: bool = False) -> ScenarioServing:
+        """The serving state of ``scenario``, from the cache while it is fresh."""
+        now = time.monotonic()
+        held = self.reads.get(scenario)
+        try:
+            sequence = self.table.changed_sequence()
+            if (
+                held is not None
+                and not refresh
+                and now - held.read_at < self.cache_seconds
+                and sequence == held.sequence
+            ):
+                return held
+            rows = self.table.read_scenario(scenario)
+            serving_config = self.table.read_serving_config(scenario)
+            weights = TrafficWeights(self.table.read_traffic_weights(scenario))
+        except (SQLAlchemyError, ReefError, OSError) as exc:
+            if held is not None and now - held.read_at < self.max_cache_age_seconds:
+                logger.warning("serving %s from a cached read of served_models: %s", scenario, exc)
+                return held
+            raise StaleServedModelsError(f"served_models cannot be read: {exc}") from exc
+        self.reads[scenario] = ScenarioServing(now, sequence, rows, serving_config, weights)
+        return self.reads[scenario]
+
+    def scenario_rows(self, scenario: str, *, refresh: bool = False) -> Mapping[str, ServedArtifact]:
+        return self.serving(scenario, refresh=refresh).rows
+
+    def serving_config(self, scenario: str) -> Mapping[str, JsonValue]:
+        """The override that ``scenario``'s routes serve with (``ServedModels.read_serving_config``)."""
+        return self.serving(scenario).serving_config
+
+    def read(self, scenario: str, model: object, *, refresh: bool = False) -> ServedArtifact:
+        """The ``ServedArtifact`` that answers a request for ``model`` of ``scenario``."""
+        return row_for_model(scenario, self.scenario_rows(scenario, refresh=refresh), model)
+
+    def read_named(self, scenario: str, name: str, *, refresh: bool = False) -> ServedArtifact:
+        """The ``ServedArtifact`` of the row ``name`` of ``scenario``; ``NotServedError`` when there is none."""
+        served = self.scenario_rows(scenario, refresh=refresh).get(name)
+        if served is None:
+            raise NotServedError(f"scenario {scenario!r} serves no artifact {name!r}")
+        return served
+
+
+async def read_object(request: web.Request) -> dict[str, Any]:
+    """The request's JSON object; 400 for a body that is not one."""
+    try:
+        payload = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="request body must be valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise web.HTTPBadRequest(text="request body must be a JSON object")
+    return payload
+
+
+def provider_response(response: Mapping[str, Any]) -> dict[str, Any]:
+    """``response`` as the client gets it and the record keeps it: without a ``training`` block, which an engine
+    handler may return. Serving returns no training tensors; a training component computes the ones it needs. The
+    record names the artifact that answered by its ``artifact_id``."""
+    return {key: value for key, value in response.items() if key != "training"}
+
+
+__all__ = [
+    "NotServedError",
+    "ScenarioServing",
+    "ServedModelsCache",
+    "StaleServedModelsError",
+    "TrafficChoice",
+    "conversation_bucket",
+    "message_text",
+    "provider_response",
+    "read_object",
+    "row_for_model",
+    "startup_error",
+]
