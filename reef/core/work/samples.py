@@ -44,28 +44,46 @@ SETS_PER_ITEM = 32
 
 
 @dataclass(frozen=True)
-class SetToMake(Message):
+class SetToMake(DeclarativeMessage):
     """One record set of a ``make_samples`` item: its ID, its kind, its records, and the call after a run.
-
-    JSON keys:
-
-    - ``set_id`` (string): the non-empty ID of the set in its stage.
-    - ``kind`` (string): one of ``SET_KINDS``. ``record`` is a ``SingleRecordSet``: one record, whose ID is
-      ``set_id``. ``trajectory`` is a ``TrajectorySet``: the calls of one run, oldest first, the last named
-      ``set_id``. ``report`` is a ``ReportCandidate``: the calls of the report's trajectories in reference order, then
-      the report, which is named ``set_id``.
-    - ``record_ids`` (list of string): the non-empty, distinct IDs of the set's records, in the order of the set.
-    - ``next_record_id`` (string or null): for a ``trajectory`` set, the ID of the call after the run that the class
-      reads (``TrajectorySet.next_call``), which is not one of ``record_ids``; null when the class reads none, and
-      for another kind. An item without the key has none.
 
     Purpose: control writes it in a ``SampleWork``; ``SampleMaker`` reads it and builds the set.
     """
 
-    set_id: str
-    kind: str
-    record_ids: tuple[str, ...]
-    next_record_id: str | None = None
+    set_id: str = message_field(
+        "set_id",
+        kind="text",
+        doc_type="string",
+        description="the non-empty ID of the set in its stage.",
+    )
+    kind: str = message_field(
+        "kind",
+        kind="text",
+        doc_type="string",
+        description=(
+            "one of ``SET_KINDS``. ``record`` is a ``SingleRecordSet``: one record, whose ID is ``set_id``. "
+            "``trajectory`` is a ``TrajectorySet``: the calls of one run, oldest first, the last named ``set_id``. "
+            "``report`` is a ``ReportCandidate``: the calls of the report's trajectories in reference order, then the "
+            "report, which is named ``set_id``."
+        ),
+    )
+    record_ids: tuple[str, ...] = message_field(
+        "record_ids",
+        kind="texts",
+        doc_type="list of string",
+        description="the non-empty, distinct IDs of the set's records, in the order of the set.",
+    )
+    next_record_id: str | None = message_field(
+        "next_record_id",
+        kind="optional_text",
+        default=None,
+        doc_type="string or null",
+        description=(
+            "for a ``trajectory`` set, the ID of the call after the run that the class reads "
+            "(``TrajectorySet.next_call``), which is not one of ``record_ids``; null when the class reads none, and "
+            "for another kind. An item without the key has none."
+        ),
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.set_id, str) or not self.set_id:
@@ -89,23 +107,6 @@ class SetToMake(Message):
             or self.next_record_id in self.record_ids
         ):
             raise MessageError("only a trajectory set names a next record, and it is not one of the set's records")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "set_id": self.set_id,
-            "kind": self.kind,
-            "record_ids": list(self.record_ids),
-            "next_record_id": self.next_record_id,
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(
-            read_text(value, "set_id"),
-            read_text(value, "kind"),
-            read_texts(value, "record_ids"),
-            read_optional_text(value, "next_record_id"),
-        )
 
 
 @dataclass(frozen=True)
