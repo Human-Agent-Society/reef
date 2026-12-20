@@ -384,7 +384,7 @@ class ArtifactEvaluations(AutomaticEvaluationsMixin):
 
         ``ValueError`` for any other ``changes``. ``EvaluationStateConflictError`` for an evaluation with no rollout
         to run again, and for an ended one whose
-        rollouts the queue no longer keeps (``WorkQueue.delete_final``).
+        rollouts the queue no longer keeps (``WorkMaintenance.delete_final``).
         """
         changes = {} if changes is None else changes
         if set(changes) - {"max_concurrent_rollouts"}:

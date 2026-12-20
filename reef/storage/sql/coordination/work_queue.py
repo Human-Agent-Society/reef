@@ -55,6 +55,8 @@ from reef.storage.coordination.work_queue import (
     WorkItem,
     WorkLeaseLostError,
     WorkLogLine,
+    WorkLogs,
+    WorkMaintenance,
     WorkQueue,
     check_id_prefix,
     check_log_page,
@@ -116,17 +118,17 @@ def item_from_row(row: RowMapping) -> WorkItem:
 
 
 def queue_operation[
-    **P, R
-](operation: Callable[Concatenate[SQLWorkQueue, P], R],) -> Callable[Concatenate[SQLWorkQueue, P], R]:
+    S: SQLWorkQueue | SQLWorkLogs | SQLWorkMaintenance, **P, R
+](operation: Callable[Concatenate[S, P], R],) -> Callable[Concatenate[S, P], R]:
     """Abort the enclosing request even if its callback catches a pre-SQL validation failure."""
 
     @wraps(operation)
-    def guarded(queue: SQLWorkQueue, /, *args: P.args, **kwargs: P.kwargs) -> R:
+    def guarded(part: S, /, *args: P.args, **kwargs: P.kwargs) -> R:
         try:
-            return operation(queue, *args, **kwargs)
+            return operation(part, *args, **kwargs)
         except BaseException:
-            if isinstance(queue.database, TransactionCoordinationDatabase):
-                queue.database.failed = True
+            if isinstance(part.database, TransactionCoordinationDatabase):
+                part.database.failed = True
             raise
 
     return guarded
@@ -158,6 +160,8 @@ class SQLWorkQueue(WorkQueue):
         super().__init__(lease_seconds=lease_seconds, max_attempts=max_attempts, default_attempts=default_attempts)
         self.database = database
         self.table = database.tables.work_item
+        self.logs: SQLWorkLogs = SQLWorkLogs(database)
+        self.maintenance: SQLWorkMaintenance = SQLWorkMaintenance(self)
 
     @contextmanager
     def transaction(self) -> Iterator[SQLWorkQueue]:
@@ -462,46 +466,6 @@ class SQLWorkQueue(WorkQueue):
         if added is None:
             raise ReefError(f"work item {work.queue}/{work.id} was not added")
         return added
-
-    @queue_operation
-    def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
-        newer = self.table.alias("newer_serving")
-        latest_serving = and_(
-            self.table.c.queue == SERVING_QUEUE,
-            self.table.c.kind == SERVING_KIND,
-            not_(
-                exists(
-                    select(newer.c.item_id).where(
-                        newer.c.queue == SERVING_QUEUE,
-                        newer.c.kind == SERVING_KIND,
-                        newer.c.scenario == self.table.c.scenario,
-                        newer.c.created_sequence > self.table.c.created_sequence,
-                    )
-                )
-            ),
-        )
-        statement = delete(self.table).where(
-            self.table.c.state.in_(sorted(FINAL_STATES)), self.table.c.ended_at < finished_before, not_(latest_serving)
-        )
-        for queue, item_ids in (keep or {}).items():
-            if item_ids:
-                statement = statement.where(
-                    not_(and_(self.table.c.queue == queue, self.table.c.item_id.in_(sorted(item_ids))))
-                )
-        log = self.database.tables.work_log
-        orphan_lines = delete(log).where(
-            not_(
-                exists(
-                    select(self.table.c.item_id).where(
-                        self.table.c.queue == log.c.queue, self.table.c.item_id == log.c.item_id
-                    )
-                )
-            )
-        )
-        with self.database.write(WORK_SEQUENCE) as (connection, _counter):
-            deleted = int(connection.execute(statement).rowcount or 0)
-            connection.execute(orphan_lines)
-            return deleted
 
     @staticmethod
     def _group_key(col: ColumnElement[str], dialect: str) -> ColumnElement[str]:
@@ -901,43 +865,6 @@ class SQLWorkQueue(WorkQueue):
             )
 
     @queue_operation
-    def requeue_expired(self, *, now: float | None = None, limit: int | None = None) -> tuple[WorkItem, ...]:
-        """Recover expired leases, optionally bounding the transaction for a REST response."""
-        moment = clock(now)
-        query = select(self.table).where(
-            self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < moment
-        )
-        if limit is not None:
-            if limit < 1:
-                raise ValueError("the recovery limit must be positive")
-            query = query.order_by(self.table.c.lease_expires_at, self.table.c.created_sequence).limit(limit)
-        # As in ``take``: no write lock when no lease expired.
-        with self.database.read() as connection:
-            if connection.execute(query.limit(1)).first() is None:
-                return ()
-        if self.database.locks_rows:
-            query = query.with_for_update(skip_locked=True)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            expired = [item_from_row(row) for row in connection.execute(query).mappings().all()]
-            changed = []
-            for item in expired:
-                again = self.has_attempts_left(item)
-                changed.append(
-                    self.write_item(
-                        connection,
-                        counter,
-                        item,
-                        moment,
-                        state="queued" if again else "failed",
-                        error="the worker's lease expired",
-                        worker_id=None,
-                        lease_expires_at=None,
-                        ended_at=None if again else moment,
-                    )
-                )
-            return tuple(changed)
-
-    @queue_operation
     def read(self, queue: str, item_id: str) -> WorkItem | None:
         with self.database.read() as connection:
             return self.row(connection, queue, item_id)
@@ -1071,8 +998,21 @@ class SQLWorkQueue(WorkQueue):
             counts.update(connection.execute(query).tuples().all())
         return counts
 
+
+class SQLWorkLogs(WorkLogs):
+    """The log lines of the attempts in the ``work_log`` table of a coordination database.
+
+    Values: ``database`` is the coordination database of one ``SQLWorkQueue``. A line names its item by queue and ID;
+    the item row is in the ``work_item`` table of the same database.
+
+    Purpose: ``SQLWorkQueue.logs``.
+    """
+
+    def __init__(self, database: CoordinationDatabase) -> None:
+        self.database = database
+
     @queue_operation
-    def append_log(
+    def append(
         self,
         queue: str,
         item_id: str,
@@ -1097,17 +1037,20 @@ class SQLWorkQueue(WorkQueue):
             }
             for line in lines
         ]
+        items = self.database.tables.work_item
         with self.database.connection(write=True) as connection:
             if created_sequence is not None:
                 current = connection.scalar(
-                    select(self.table.c.created_sequence).where(*self.key(queue, item_id)).with_for_update(read=True)
+                    select(items.c.created_sequence)
+                    .where(items.c.queue == queue, items.c.item_id == item_id)
+                    .with_for_update(read=True)
                 )
                 if current != created_sequence:
                     return
             connection.execute(insert(log), rows)
 
     @queue_operation
-    def read_log(
+    def read(
         self, queue: str, item_id: str, attempt: int, *, after: int = -1, limit: int = 500
     ) -> tuple[WorkLogLine, ...]:
         check_log_page(after, limit)
@@ -1125,4 +1068,96 @@ class SQLWorkQueue(WorkQueue):
             )
 
 
-__all__ = ["SQLWorkQueue"]
+class SQLWorkMaintenance(WorkMaintenance):
+    """The sweeps over the items of one ``SQLWorkQueue``.
+
+    Values: ``work_queue`` is the queue that holds this part; ``database`` and ``table`` are its database and its item
+    table. Each numbered change holds the ``WORK_SEQUENCE`` counter row, as the changes of ``work_queue`` do.
+
+    Purpose: ``SQLWorkQueue.maintenance``.
+    """
+
+    def __init__(self, work_queue: SQLWorkQueue) -> None:
+        self.work_queue = work_queue
+        self.database = work_queue.database
+        self.table = work_queue.table
+
+    @queue_operation
+    def requeue_expired(self, *, now: float | None = None, limit: int | None = None) -> tuple[WorkItem, ...]:
+        """Recover expired leases, optionally bounding the transaction for a REST response."""
+        moment = clock(now)
+        query = select(self.table).where(
+            self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < moment
+        )
+        if limit is not None:
+            if limit < 1:
+                raise ValueError("the recovery limit must be positive")
+            query = query.order_by(self.table.c.lease_expires_at, self.table.c.created_sequence).limit(limit)
+        # As in ``take``: no write lock when no lease expired.
+        with self.database.read() as connection:
+            if connection.execute(query.limit(1)).first() is None:
+                return ()
+        if self.database.locks_rows:
+            query = query.with_for_update(skip_locked=True)
+        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+            expired = [item_from_row(row) for row in connection.execute(query).mappings().all()]
+            changed = []
+            for item in expired:
+                again = self.work_queue.has_attempts_left(item)
+                changed.append(
+                    self.work_queue.write_item(
+                        connection,
+                        counter,
+                        item,
+                        moment,
+                        state="queued" if again else "failed",
+                        error="the worker's lease expired",
+                        worker_id=None,
+                        lease_expires_at=None,
+                        ended_at=None if again else moment,
+                    )
+                )
+            return tuple(changed)
+
+    @queue_operation
+    def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
+        newer = self.table.alias("newer_serving")
+        latest_serving = and_(
+            self.table.c.queue == SERVING_QUEUE,
+            self.table.c.kind == SERVING_KIND,
+            not_(
+                exists(
+                    select(newer.c.item_id).where(
+                        newer.c.queue == SERVING_QUEUE,
+                        newer.c.kind == SERVING_KIND,
+                        newer.c.scenario == self.table.c.scenario,
+                        newer.c.created_sequence > self.table.c.created_sequence,
+                    )
+                )
+            ),
+        )
+        statement = delete(self.table).where(
+            self.table.c.state.in_(sorted(FINAL_STATES)), self.table.c.ended_at < finished_before, not_(latest_serving)
+        )
+        for queue, item_ids in (keep or {}).items():
+            if item_ids:
+                statement = statement.where(
+                    not_(and_(self.table.c.queue == queue, self.table.c.item_id.in_(sorted(item_ids))))
+                )
+        log = self.database.tables.work_log
+        orphan_lines = delete(log).where(
+            not_(
+                exists(
+                    select(self.table.c.item_id).where(
+                        self.table.c.queue == log.c.queue, self.table.c.item_id == log.c.item_id
+                    )
+                )
+            )
+        )
+        with self.database.write(WORK_SEQUENCE) as (connection, _counter):
+            deleted = int(connection.execute(statement).rowcount or 0)
+            connection.execute(orphan_lines)
+            return deleted
+
+
+__all__ = ["SQLWorkLogs", "SQLWorkMaintenance", "SQLWorkQueue"]

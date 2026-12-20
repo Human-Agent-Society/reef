@@ -464,7 +464,7 @@ def test_a_failure_cause_holds_only_when_its_attempt_ends_the_rollout(tmp_path):
     # late failure and its cause change nothing.
     last = queue.take(EVALUATIONS_QUEUE, "c", [EVALUATION_ROLLOUT_KIND])
     assert last is not None and last.attempt_count == 3
-    queue.requeue_expired(now=time.time() + 3600)
+    queue.maintenance.requeue_expired(now=time.time() + 3600)
     failure = failed_attempt(ItemFailedError("no credit"), 3, "provider_credit")
     workers[2].fail_attempt(last, failure.error, failure.metadata)
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())

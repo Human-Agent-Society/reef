@@ -312,16 +312,16 @@ def test_worker_can_flush_logs_after_completion_but_cannot_replace_history(tmp_p
                 await asyncio.to_thread(training.start, "jobs", claim.id, "worker-1", claim=claim)
                 first = WorkLogLine(0, 123.5, "INFO", "training", "step 1")
                 second = replace(first, number=1, message="done")
-                await asyncio.to_thread(training.append_log, "jobs", claim.id, 1, [first])
+                await asyncio.to_thread(training.logs.append, "jobs", claim.id, 1, [first])
                 done = await asyncio.to_thread(
                     training.finish, "jobs", claim.id, "worker-1", JobResult().to_json(), claim=claim
                 )
-                await asyncio.to_thread(training.append_log, "jobs", claim.id, 1, [first, second])
+                await asyncio.to_thread(training.logs.append, "jobs", claim.id, 1, [first, second])
                 with pytest.raises(WorkConflictError):
                     await asyncio.to_thread(
-                        training.append_log, "jobs", claim.id, 1, [replace(first, message="other")]
+                        training.logs.append, "jobs", claim.id, 1, [replace(first, message="other")]
                     )
-                assert await asyncio.to_thread(control.read_log, "jobs", claim.id, 1, after=0) == (second,)
+                assert await asyncio.to_thread(control.logs.read, "jobs", claim.id, 1, after=0) == (second,)
                 assert local.read("jobs", claim.id) == done
 
     asyncio.run(run())
@@ -400,7 +400,7 @@ def test_expired_claim_cannot_renew_or_overwrite_a_new_attempt_with_the_same_wor
                 await asyncio.sleep(max(0, old.lease_expires_at - time.time()) + 0.03)
                 with pytest.raises(WorkLeaseLostError):
                     await asyncio.to_thread(old_worker.extend_lease, "jobs", old.id, "same-worker", claim=old)
-                await asyncio.to_thread(new_worker.requeue_expired)
+                await asyncio.to_thread(new_worker.maintenance.requeue_expired)
                 current = await asyncio.to_thread(new_worker.take, "jobs", "same-worker", [KIND])
                 assert current is not None and current.attempt_count == 2
                 before = local.read("jobs", queued.id)
@@ -767,10 +767,10 @@ def test_recovery_splits_a_batch_that_exceeds_the_response_budget(tmp_path, monk
             # Each resource fits on its own. Rolling back all three must not stall the reaper.
             monkeypatch.setattr("reef.data.routes.MAX_REQUEST_BYTES", 5000)
             with closing(remote(server, "training")) as training:
-                recovered = await asyncio.to_thread(training.requeue_expired)
+                recovered = await asyncio.to_thread(training.maintenance.requeue_expired)
                 assert [item.id for item in recovered] == [item.id for item in jobs]
                 assert all(item.state == "queued" for item in recovered)
-                assert await asyncio.to_thread(training.requeue_expired) == ()
+                assert await asyncio.to_thread(training.maintenance.requeue_expired) == ()
             assert local.items("jobs") == recovered
 
     asyncio.run(run())
@@ -790,7 +790,7 @@ def test_diagnostic_pages_require_the_original_allocation(tmp_path):
                 response = await client.get(path + endpoint, params=params, headers=headers())
                 assert response.status == 200, await response.text()
             local.take("jobs", "reporter", [KIND])
-            local.append_log(
+            local.logs.append(
                 "jobs",
                 created.id,
                 1,
@@ -805,7 +805,7 @@ def test_diagnostic_pages_require_the_original_allocation(tmp_path):
             assert result["has_more"] and result["next_number"] == 0
             assert [line["message"] for line in result["lines"]] == ["first"]
             local.cancel("jobs", created.id, "test")
-            local.delete_final(finished_before=time.time() + 10)
+            local.maintenance.delete_final(finished_before=time.time() + 10)
             replacement = local.append(job("diagnostics"))
             assert task_incarnation(replacement) != token
             for endpoint in ("/progress", "/logs"):
@@ -847,7 +847,7 @@ def test_oversized_sql_item_does_not_block_independent_claims_or_recovery(tmp_pa
             local.append(replace(job("independent"), serial_key="other"))
             monkeypatch.setattr("reef.data.routes.MAX_REQUEST_BYTES", 5000)
             with closing(remote(server, "training")) as training:
-                await asyncio.to_thread(training.requeue_expired)
+                await asyncio.to_thread(training.maintenance.requeue_expired)
             assert local.read("jobs", "large").state == "queued"
             request = {"worker_id": "training", "backends": ["tinker"], "limit": 2}
             for _ in range(2):

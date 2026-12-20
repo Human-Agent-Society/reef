@@ -376,9 +376,9 @@ class QueueWorker(ServiceWorker):
                 self.stopped.wait(self.poll_seconds)
 
     def requeue_expired(self) -> None:
-        """Return the expired items of every queue (``WorkQueue.requeue_expired``) and log a warning for each one
+        """Return the expired items of every queue (``WorkMaintenance.requeue_expired``) and log a warning for each one
         that failed because it has no attempts left."""
-        for item in self.queue.requeue_expired():
+        for item in self.queue.maintenance.requeue_expired():
             if item.state == "failed":
                 log_failed_item(item)
 

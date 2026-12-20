@@ -398,7 +398,7 @@ def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_re
     abandoned = queue.take(SERVING_QUEUE, "previous-process", [SERVING_KIND])
     assert abandoned is not None
     queue.start(SERVING_QUEUE, abandoned.id, "previous-process")
-    assert queue.requeue_expired(now=abandoned.lease_expires_at + 1)[0].state == "queued"
+    assert queue.maintenance.requeue_expired(now=abandoned.lease_expires_at + 1)[0].state == "queued"
     runtime.release.set()
 
     async def run() -> None:

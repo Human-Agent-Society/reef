@@ -769,7 +769,7 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
         assert scenario_files(tmp_path / "data", "demo")
         control.delete_scenario("demo")
         control.sweeper.sweep()
-        control.queue.delete_final(finished_before=time.time() + 1)
+        control.queue.maintenance.delete_final(finished_before=time.time() + 1)
         assert control.queue.items(DELETES_QUEUE) == ()
 
         service_storage = data_storage(tmp_path / "records")

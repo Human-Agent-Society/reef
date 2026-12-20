@@ -404,7 +404,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
                     )
                     with monkeypatch.context() as patch:
                         patch.setattr(dispatcher, "work_retention_seconds", 0.000001)
-                        dispatcher.queue.delete_final(finished_before=time.time())
+                        dispatcher.queue.maintenance.delete_final(finished_before=time.time())
                         assert dispatcher.queue.read(EVALUATIONS_QUEUE, first.id) is None
                         replay = evaluations.start("s", restored_body)
                         assert replay.evaluation_id == stored.evaluation_id
@@ -687,7 +687,7 @@ def test_an_evaluation_keeps_the_calls_and_trajectories_that_its_verifier_wrote(
             exported = (await (await client.get(export_route, headers=AUTH)).text()).splitlines()
             assert len(exported) == 1, "the export holds the agent's trajectories only"
 
-            dispatcher.queue.delete_final(finished_before=time.time())
+            dispatcher.queue.maintenance.delete_final(finished_before=time.time())
             item_id = rollout_item_id(accepted["evaluation_id"], 0, 0)
             assert dispatcher.queue.read(EVALUATIONS_QUEUE, item_id) is None
             [unpaged] = (await (await client.get(rollouts_route, headers=AUTH)).json())["rollouts"]
@@ -1111,7 +1111,7 @@ def test_a_resume_of_an_e2b_evaluation_needs_the_rollouts_of_the_tasks_before_it
             # had template items. Its rollout goes too when the retention deleted it.
             deleted = {add_template.id} if rollout_kept else {add_template.id, rollout_item_id(evaluation_id, 0, 0)}
             kept = [item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s") if item.id not in deleted]
-            queue.delete_final(finished_before=time.time() + 1, keep={EVALUATIONS_QUEUE: kept})
+            queue.maintenance.delete_final(finished_before=time.time() + 1, keep={EVALUATIONS_QUEUE: kept})
             resumed = await client.post(f"{route}/resume", headers=AUTH)
             if rollout_kept:
                 assert resumed.status == 202, await resumed.text()
@@ -2139,7 +2139,7 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(tmp
             evaluations.results.settle("s", evaluation_id)
             peer = queue.take(EVALUATIONS_QUEUE, "peer", [EVALUATION_ROLLOUT_KIND])
             evaluations.results.settle("s", evaluation_id)
-            queue.delete_final(finished_before=time.time() + 1)
+            queue.maintenance.delete_final(finished_before=time.time() + 1)
             before = evaluation_reads.get("s", evaluation_id)
             assert before.state == "running"
             with pytest.raises(RetrySelectionConflictError):
@@ -2186,7 +2186,7 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
             peer = queue.take(EVALUATIONS_QUEUE, "peer", [EVALUATION_ROLLOUT_KIND])
             evaluations.results.settle("s", evaluation_id)
             # The queue loses the first rollout while its evaluation runs, as an older retention did (issue #1888).
-            queue.delete_final(finished_before=time.time() + 1)
+            queue.maintenance.delete_final(finished_before=time.time() + 1)
             queue.finish(EVALUATIONS_QUEUE, peer.id, "peer", {"score": RolloutScore(1.0).to_json()})
             evaluations.results.settle("s", evaluation_id)
             assert queue.take(EVALUATIONS_QUEUE, "again", [EVALUATION_ROLLOUT_KIND]) is None
@@ -2225,7 +2225,7 @@ def test_a_rollout_that_the_queue_loss_ended_has_no_cause_of_its_earlier_attempt
                 metadata={FAILURE_CAUSE_METADATA: record},
             )
             assert (again.state, again.attempt_count) == ("queued", 1)
-            queue.delete_final(finished_before=time.time() + 1)
+            queue.maintenance.delete_final(finished_before=time.time() + 1)
             evaluations.results.settle("s", evaluation_id)
             # Control ended the peer because the queue lost the first rollout, not the provider.
             rows = evaluation_reads.rollouts_json("s", evaluation_id, calls=False)
@@ -2959,7 +2959,7 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
             if expire_completed:
                 # The queue lost the scored rollout of the running evaluation: the next settle fails the evaluation,
                 # and no rollout runs on (issue #1888).
-                queue.delete_final(finished_before=cutoff)
+                queue.maintenance.delete_final(finished_before=cutoff)
                 item = await taken(queue)
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
                 lost = await finished(client, evaluation_id)
@@ -3334,7 +3334,7 @@ def test_retention_after_read_preserves_legacy_rollout_names_and_scores(tmp_path
 
         def expire_after_read(*args, **kwargs):
             rows = items(*args, **kwargs)
-            queue.delete_final(finished_before=time.time() + 1)
+            queue.maintenance.delete_final(finished_before=time.time() + 1)
             return rows
 
         monkeypatch.setattr(queue, "items", expire_after_read)
