@@ -32,7 +32,8 @@ from reef.samples.generated_tasks.generator import (
     TaskGenerator,
     TaskValidationResult,
 )
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.settings import GeneratedTaskSettings
 from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskReads, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.commits import CommitRecord
