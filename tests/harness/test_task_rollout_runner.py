@@ -1044,3 +1044,26 @@ def test_run_rollouts_refuses_a_harness_a_model_or_a_record_dir_it_cannot_use(
         with pytest.raises(ValueError, match=message):
             running.run_rollouts([RolloutRequest(running.harness, running.policy_model, task), request])
     assert lab.calls == [], "a refused request runs no rollout"
+
+
+def test_run_rollouts_async_records_stats_on_shared_async_rollout_scheduler(reef: StandInReef, tmp_path: Path) -> None:
+    import asyncio
+
+    from reef.execution.scheduler import AsyncRolloutScheduler
+
+    task = str(written_task(tmp_path / "tasks", "t1"))
+    lab = StandInLab({"reward": 1.0})
+    running = runner(reef, tmp_path, lab, concurrency=2)
+    req = RolloutRequest(running.harness, running.policy_model, task)
+
+    async def run() -> None:
+        scheduler = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=2)
+        results = await running.run_rollouts_async([req, req], scheduler)
+        assert len(results) == 2
+        assert all(result.reward == 1.0 for result in results)
+        stats = scheduler.stats()
+        assert stats.completed == 2
+        assert stats.failed == 0
+        assert await scheduler.drain(1.0) is True
+
+    asyncio.run(run())

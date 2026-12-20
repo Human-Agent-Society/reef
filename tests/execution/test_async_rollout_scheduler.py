@@ -359,3 +359,49 @@ def test_drain_does_not_recancel_cleanup_handles_reentrant_child_and_concurrent_
         assert t_short.done()
 
     asyncio.run(run())
+
+
+def test_external_sandbox_semaphore_and_run_sandbox_once() -> None:
+    async def run() -> None:
+        shared = asyncio.Semaphore(1)
+        scheduler = AsyncRolloutScheduler(max_sandboxes=4, max_model_calls=2, sandbox_semaphore=shared)
+        active = 0
+        peak = 0
+
+        async def work() -> int:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return 1
+
+        results = await asyncio.gather(
+            scheduler.run_sandbox(work),
+            scheduler.run_sandbox(work),
+            scheduler.run_sandbox(work),
+        )
+        assert results == [1, 1, 1]
+        assert peak == 1
+        assert scheduler.stats().completed == 3
+
+        calls: dict[str, int] = {"a": 0, "b": 0}
+
+        async def build(key: str) -> str:
+            calls[key] += 1
+            await asyncio.sleep(0.01)
+            return f"built-{key}"
+
+        once_results = await asyncio.gather(
+            scheduler.run_sandbox_once("a", lambda: build("a")),
+            scheduler.run_sandbox_once("a", lambda: build("a")),
+            scheduler.run_sandbox_once("b", lambda: build("b")),
+        )
+        assert once_results == ["built-a", "built-a", "built-b"]
+        assert calls == {"a": 1, "b": 1}
+        assert await scheduler.drain(1.0) is True
+
+        with pytest.raises(TypeError, match=r"asyncio\.Semaphore"):
+            AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=1, sandbox_semaphore="bad")  # type: ignore[arg-type]
+
+    asyncio.run(run())

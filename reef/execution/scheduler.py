@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import contextvars
 import math
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Hashable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -60,14 +60,22 @@ class AsyncRolloutScheduler:
         max_sandboxes: int,
         max_model_calls: int,
         request_timeout_seconds: float = 60.0,
+        sandbox_semaphore: asyncio.Semaphore | None = None,
     ) -> None:
         self.max_sandboxes = _require_positive_int(max_sandboxes, "max_sandboxes")
         self.max_model_calls = _require_positive_int(max_model_calls, "max_model_calls")
         self.request_timeout_seconds = _require_positive_finite(request_timeout_seconds, "request_timeout_seconds")
-        self._sandbox_semaphore = asyncio.Semaphore(self.max_sandboxes)
+        if sandbox_semaphore is not None and not isinstance(sandbox_semaphore, asyncio.Semaphore):
+            raise TypeError(
+                f"sandbox_semaphore must be an asyncio.Semaphore or None, got {type(sandbox_semaphore).__name__}"
+            )
+        self._sandbox_semaphore = (
+            asyncio.Semaphore(self.max_sandboxes) if sandbox_semaphore is None else sandbox_semaphore
+        )
         self._model_call_semaphore = asyncio.Semaphore(self.max_model_calls)
         self._session: aiohttp.ClientSession | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._once_tasks: dict[Hashable, asyncio.Task[Any]] = {}
         self._counted_cancels: set[asyncio.Task[Any]] = set()
         self._admitted: contextvars.ContextVar[bool] = contextvars.ContextVar("reef_scheduler_admitted", default=False)
         self._draining = False
@@ -182,6 +190,14 @@ class AsyncRolloutScheduler:
         if self._draining:
             raise RuntimeError("scheduler is draining")
         return self.submit(self._run_sandbox(fn))
+
+    async def run_sandbox_once(self, key: Hashable, fn: Callable[[], Awaitable[T]]) -> T:
+        """Run ``fn`` under ``max_sandboxes`` once per ``key`` and share its task among callers."""
+        existing = self._once_tasks.get(key)
+        if existing is None:
+            existing = self.submit_sandbox(fn)
+            self._once_tasks[key] = existing
+        return await existing
 
     def submit_model_call(self, fn: Callable[[aiohttp.ClientSession], Awaitable[T]]) -> asyncio.Task[T]:
         """Admit and schedule one model call immediately; refuse once draining."""

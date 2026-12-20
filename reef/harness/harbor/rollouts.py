@@ -40,6 +40,7 @@ from reef.core.tasks import HarborTaskError, TaskSplitError, manifest_task_paths
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
+from reef.execution.scheduler import AsyncRolloutScheduler
 from reef.harness.capture import CaptureObserver, CaptureProxy
 from reef.protocol.samples.generator import RolloutTurn, TaskRollout
 
@@ -401,12 +402,16 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         """Run one rollout of each request's task directory, ``concurrency`` at a time, in request order."""
 
         async def run_all() -> list[TaskRollout]:
-            return await self.run_rollouts_async(requests, asyncio.Semaphore(self.concurrency))
+            scheduler = AsyncRolloutScheduler(max_sandboxes=self.concurrency, max_model_calls=self.concurrency)
+            try:
+                return await self.run_rollouts_async(requests, scheduler)
+            finally:
+                await scheduler.close()
 
         return asyncio.run(run_all())
 
     async def run_rollouts_async(
-        self, requests: Sequence[RolloutRequest], slots: asyncio.Semaphore
+        self, requests: Sequence[RolloutRequest], slots: asyncio.Semaphore | AsyncRolloutScheduler
     ) -> list[TaskRollout]:
         """``run_rollouts`` in a running event loop: each rollout holds one of ``slots`` while it runs.
 
@@ -436,9 +441,18 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             if self.task_images is not None:
                 # The lookup raises for a task that the images do not list, before any rollout or build starts.
                 self.task_images.for_task(Path(request.task))
+        scheduler = (
+            slots
+            if isinstance(slots, AsyncRolloutScheduler)
+            else AsyncRolloutScheduler(
+                max_sandboxes=self.concurrency,
+                max_model_calls=self.concurrency,
+                sandbox_semaphore=slots,
+            )
+        )
         task_paths = [Path(request.task) for request in requests]
         builds = {
-            task_path: asyncio.ensure_future(self.build_task_environment(task_path, slots))
+            task_path: asyncio.ensure_future(self.build_task_environment(task_path, scheduler))
             for task_path, count in Counter(task_paths).items()
             if count > 1 and self.builds_environment_first(task_path)
         }
@@ -458,8 +472,11 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                     report_agent_record_ids=(),
                     trial_uri=None,
                 )
-            async with slots:
+
+            async def execute_rollout() -> TaskRollout:
                 return await self.run_async(task_path)
+
+            return await scheduler.run_sandbox(execute_rollout)
 
         return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
 
@@ -483,7 +500,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             return False
         return self.task_images is None or not self.task_images.has_images(task_path)
 
-    async def build_task_environment(self, task_path: Path, slots: asyncio.Semaphore) -> str:
+    async def build_task_environment(self, task_path: Path, slots: asyncio.Semaphore | AsyncRolloutScheduler) -> str:
         """Start and stop the task's environment, holding one of ``slots``: "", or the error of the second failed try.
 
         The build gets the environment config of the task's rollouts (``trial_environment``).
@@ -491,8 +508,13 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         error = ""
         environment = self.trial_environment(task_path)
         for _ in range(2):
-            async with slots:
-                error = await self.lab.build_environment(task_path, overrides={"environment": environment})
+            if isinstance(slots, AsyncRolloutScheduler):
+                error = await slots.run_sandbox(
+                    lambda: self.lab.build_environment(task_path, overrides={"environment": environment})
+                )
+            else:
+                async with slots:
+                    error = await self.lab.build_environment(task_path, overrides={"environment": environment})
             if not error:
                 break
         return error
