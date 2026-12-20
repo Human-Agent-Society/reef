@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import time
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Literal, get_args
 from urllib.parse import urlencode
 
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from reef.core.http.downloads import MAX_DOWNLOAD_URL_SECONDS
+from reef.protocol.base import canonical_json
 
 
 def normalize_tokens(tokens: str | Iterable[str] | None) -> frozenset[str]:
@@ -159,12 +165,82 @@ def evaluation_token_for(tokens: str | Iterable[str] | None) -> str | None:
     return hmac.new(token_digest(accepted[0]), EVALUATION_TOKEN_CONTEXT, hashlib.sha256).hexdigest()
 
 
+#: What a round token's HMAC covers before its claims, so the token is good for the round routes alone.
+ROUND_TOKEN_CONTEXT = b"reef-recipe-round\n"
+ROUND_TOKEN_PREFIX = "reef-round."
+RoundPhase = Literal["src", "tests"]
+
+
+@dataclass(frozen=True)
+class RoundCredential:
+    """What a round token claims: the script of one attempt of one round of a scenario's recipe (RFC #2370).
+
+    Values: ``scenario`` is a non-empty scenario name. ``round`` is an integer from 0 and ``attempt`` an integer
+    from 1. ``phase`` is ``src`` or ``tests``: the script that holds the token. ``expires_at`` is a positive Unix
+    time in whole seconds, after which the token opens nothing. Purpose: control makes one for each script of a
+    round (``round_token_for``); the authentication middleware reads it back from a valid token, and the round
+    routes read it (``round_credential``) to decide what the script may do.
+    """
+
+    scenario: str
+    round: int
+    attempt: int
+    phase: RoundPhase
+    expires_at: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.scenario, str) or not self.scenario:
+            raise ValueError("a round credential names a scenario")
+        for name, value, minimum in (
+            ("round", self.round, 0),
+            ("attempt", self.attempt, 1),
+            ("expires_at", self.expires_at, 1),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(f"the {name} of a round credential is an integer from {minimum}")
+        if self.phase not in get_args(RoundPhase):
+            raise ValueError(f"the phase of a round credential is one of {list(get_args(RoundPhase))}")
+
+    def claims(self) -> bytes:
+        """The canonical JSON of the five values, in order: what the token carries and its HMAC covers."""
+        return canonical_json([self.scenario, self.round, self.attempt, self.phase, self.expires_at]).encode()
+
+
+def round_token_for(tokens: str | Iterable[str] | None, credential: RoundCredential) -> str | None:
+    """The round token of ``credential``, or None without service ``tokens``.
+
+    The token is ``reef-round.<claims>.<signature>``: the base64url claims (``RoundCredential.claims``) and an HMAC
+    of them keyed by the digest of the first of the sorted service tokens, as hex. Every process of a deployment
+    reads the same tokens, so each one can check the token without storing it, and the service token cannot be read
+    back from it.
+    """
+    accepted = sorted(normalize_tokens(tokens))
+    if not accepted:
+        return None
+    claims = credential.claims()
+    signature = hmac.new(token_digest(accepted[0]), ROUND_TOKEN_CONTEXT + claims, hashlib.sha256).hexdigest()
+    return f"{ROUND_TOKEN_PREFIX}{base64.urlsafe_b64encode(claims).decode().rstrip('=')}.{signature}"
+
+
+#: Where the middleware keeps the credential of a request that presented a valid round token (``round_credential``).
+ROUND_CREDENTIAL = web.RequestKey("reef_round_credential", RoundCredential)
+
+
+def round_credential(request: web.Request) -> RoundCredential | None:
+    """The credential of the round token that ``request`` presented, or None when it presented no round token."""
+    return request.get(ROUND_CREDENTIAL)
+
+
 #: The harness pages a person opens by a link: the only routes that read a credential from the query string.
 PAGE_ROUTES = re.compile(r"^/reef/harness/(requests/[^/]+|artifacts/\d{1,9})/page$")
 
 #: The routes a recipe's own evaluation calls reach, matched on the raw path so an escaped scenario name stays one
 #: segment: the only routes an evaluation token opens.
 EVALUATION_ROUTES = re.compile(r"^/reef/scenarios/[^/]+(/components/[^/]+|/artifacts/[^/]+)?/evaluation/v1/.+$")
+
+#: The routes of the scripts of a recipe's rounds, matched on the raw path: the only routes a round token opens, and
+#: only for the scenario that the router reads from the path.
+ROUND_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/rounds/v1/.+$")
 
 
 def create_authentication_middleware(
@@ -196,6 +272,9 @@ def create_authentication_middleware(
     its raw path, its ``DOWNLOAD_PARAMETERS`` and ``expires`` for an accepted token
     (``download_signature``): a signed URL that a browser or another service
     fetches without the token (``signed_download_url``).
+
+    A round token (``round_token_for``) opens the round routes (``ROUND_ROUTES``) of its own scenario alone, on any
+    method, until it expires; the route reads its claims (``round_credential``) and checks that its round is open.
 
     ``evaluation_tokens`` open the evaluation routes (``EVALUATION_ROUTES``)
     only, on POST. The service hands one to the recipe for its evaluation
@@ -263,6 +342,32 @@ def create_authentication_middleware(
             matched |= secrets.compare_digest(presented, expected.encode("utf-8"))
         return matched
 
+    def _round_token_opens(request: web.Request, credential: str) -> bool:
+        """Whether ``credential`` is a valid, unexpired round token of the scenario that the router resolved."""
+        route = ROUND_ROUTES.match(request.rel_url.raw_path)
+        if route is None or not credential.startswith(ROUND_TOKEN_PREFIX):
+            return False
+        encoded, separator, signature = credential.removeprefix(ROUND_TOKEN_PREFIX).partition(".")
+        if not separator:
+            return False
+        try:
+            claims = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        except (binascii.Error, ValueError):
+            return False
+        matched = False
+        for digest in accepted:
+            expected = hmac.new(digest, ROUND_TOKEN_CONTEXT + claims, hashlib.sha256).hexdigest()
+            matched |= secrets.compare_digest(signature.encode("utf-8"), expected.encode("utf-8"))
+        if not matched:
+            return False
+        # The signature holds, so Reef made the claims: they parse.
+        round_token = RoundCredential(*json.loads(claims))
+        # The router's scenario, not a decoding of the raw path: the two differ for an invalid escape such as %FF.
+        if round_token.expires_at < time.time() or round_token.scenario != request.match_info.get("scenario"):
+            return False
+        request[ROUND_CREDENTIAL] = round_token
+        return True
+
     def _authorized(request: web.Request) -> bool:
         if _page_key_opens(request) or _signature_opens(request):
             return True
@@ -279,7 +384,7 @@ def create_authentication_middleware(
         if request.method == "POST" and EVALUATION_ROUTES.match(request.rel_url.raw_path):
             for digest in evaluation_accepted:
                 matched |= secrets.compare_digest(presented, digest)
-        return matched
+        return matched or _round_token_opens(request, credential)
 
     @web.middleware
     async def authenticate(request: web.Request, handler):
@@ -300,8 +405,10 @@ __all__ = [
     "EVALUATION_ROUTES",
     "PAGE_KEY_CONTEXT",
     "PAGE_ROUTES",
+    "ROUND_ROUTES",
     "SERVICE_CREDENTIAL",
     "SIGNED_DOWNLOADS",
+    "RoundCredential",
     "add_signed_download",
     "create_authentication_middleware",
     "download_signature",
@@ -311,5 +418,7 @@ __all__ = [
     "normalize_tokens",
     "page_key_for_digest",
     "page_query",
+    "round_credential",
+    "round_token_for",
     "signed_download_url",
 ]
