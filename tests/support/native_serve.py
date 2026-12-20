@@ -16,10 +16,10 @@ from urllib.parse import parse_qs, urlsplit
 from tests.support.harness_render import native_json, native_tool
 
 from reef.harness.adapters import get_adapter
-from reef.harness.runners.native import serve
-from reef.harness.runners.native.serve import HARNESS_SNAPSHOT_FILE, Server
+from reef.harness.runners.native import serve, serve_types
+from reef.harness.runners.native.serve import Server
+from reef.harness.runners.native.serve_types import HARNESS_SNAPSHOT_FILE
 from reef.harness.tree import HarnessTree, render_tree
-
 
 SCENARIO = "serve-demo"
 
@@ -220,7 +220,7 @@ def typed(events: list[dict[str, Any]], type_: str) -> list[dict[str, Any]]:
     return [event["data"] for event in events if event["type"] == type_]
 
 
-class Lines(serve.EventSink):
+class Lines(serve_types.EventSink):
     def __init__(self) -> None:
         self.lines: list[str] = []
 
