@@ -31,7 +31,8 @@ from reef.control.recipe import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
-from reef.control.scenario.scenario import SNAPSHOT_ROW_KEYS, Scenario
+from reef.control.scenario.scenario import Scenario
+from reef.control.scenario.scenario_artifacts import SNAPSHOT_ROW_KEYS
 from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.evaluation import CandidateEvaluationPlugin
