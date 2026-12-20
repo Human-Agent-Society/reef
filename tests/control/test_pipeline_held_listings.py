@@ -239,3 +239,29 @@ def test_untrainable_recheck_uses_listed_without_reading_content() -> None:
     assert store.read_calls == []
     assert store.listed_calls == [["t1"]]
     assert pipeline.held == {}
+
+
+@pytest.mark.unit
+def test_untrained_reconciles_deleted_held_samples_and_samples_still_raises_for_unknown() -> None:
+    kept = ListedSample(1, "s1", "trajectory", "d1", "train", {}, "model", "g1", None, False)
+    deleted = ListedSample(2, "s2", "trajectory", "d2", "train", {}, "model", "g1", None, False)
+    contents = {
+        "s1": FakeStored(1, "s1", "train", {"body": "kept"}),
+        "s2": FakeStored(2, "s2", "train", {"body": "deleted"}),
+    }
+    store = RecordingStore([kept, deleted], contents)
+    pipeline = make_pipeline(store)
+    pipeline.read_store()
+    assert list(pipeline.held) == ["s1", "s2"]
+
+    # Delete s2 from listings without advancing the sequence cursor; untrained() must prune s2 before reading content.
+    store.replace_listings([kept])
+    summaries = pipeline.queries.untrained()
+    assert [summary.sample_id for summary in summaries] == ["s1"]
+    assert list(pipeline.held) == ["s1"]
+    assert store.read_calls == []
+    assert store.listed_calls == [["s1", "s2"]]
+
+    # samples() still raises KeyError for genuinely unknown IDs.
+    with pytest.raises(KeyError):
+        pipeline.queries.samples(("unknown",))

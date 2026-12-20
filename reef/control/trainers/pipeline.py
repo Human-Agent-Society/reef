@@ -820,6 +820,7 @@ class TrainingPipeline:
             return False
         if self.judged_once and self.store.judged_commit(self.staleness_rule) >= served.commit_number:
             return False
+        self.reconcile_held()
         self.give(ServedChanged(served))
         self.check_lease()
         self.store.write_judged(served.commit_number, self.staleness_rule)
@@ -844,6 +845,16 @@ class TrainingPipeline:
 
     # Make job data when the trainer's sample count waits (auto) or a request is queued (manual),
     # hand the same data out until it is acknowledged, then count its samples trained.
+
+    def reconcile_held(self) -> None:
+        """Remove held sample IDs that left the store, left ``train``, or became stale."""
+        if not self.held:
+            return
+        ids = tuple(self.held)
+        live = {entry.sample_id for entry in self.store.listed(ids) if entry.split == "train" and not entry.stale}
+        for sample_id in ids:
+            if sample_id not in live:
+                self.held.pop(sample_id, None)
 
     def read_store(self) -> None:
         """Read sample listings after the store cursor that this trainer reads: hold metadata for each untrained
@@ -1447,6 +1458,7 @@ class PipelineQueries(ControlQueries):
         untrained: list[SampleSummary] = []
         if pipeline.training_mode == "auto":
             pipeline.read_store()
+            pipeline.reconcile_held()
             untrained = [
                 self.summary(listed.sample_id, listed.kind, listed.group, listed.component, listed.split)
                 for sample_id, listed in pipeline.held.items()
