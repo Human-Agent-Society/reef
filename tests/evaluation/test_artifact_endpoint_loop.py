@@ -35,7 +35,7 @@ def test_artifact_endpoint_reuses_one_event_loop_across_calls() -> None:
 
     endpoint.answer = fake_answer  # type: ignore[method-assign]
     with endpoint:
-        loop = endpoint.loop
+        loop = endpoint.server.loop
         assert loop is not None and not loop.is_closed()
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = [pool.submit(_post_json, endpoint.url, {"index": i}) for i in range(6)]
@@ -43,7 +43,7 @@ def test_artifact_endpoint_reuses_one_event_loop_across_calls() -> None:
         assert len(seen_loops) == 6
         assert set(seen_loops) == {id(loop)}
         assert {entry["loop_id"] for entry in results} == {id(loop)}
-    assert endpoint.loop is None
+    assert endpoint.server.loop is None
     assert loop.is_closed()
 
 
@@ -72,7 +72,7 @@ def test_artifact_endpoint_streams_and_closes_on_shared_loop() -> None:
 
     endpoint.answer = fake_answer  # type: ignore[method-assign]
     with endpoint:
-        loop = endpoint.loop
+        loop = endpoint.server.loop
         assert loop is not None
         status, body = _post_json(endpoint.url, {"stream": True})
         assert status == 200
@@ -220,7 +220,7 @@ def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler(
 
         endpoint.answer = call_upstream  # type: ignore[method-assign]
         with endpoint:
-            assert endpoint.connections.session is not None
+            assert endpoint.server.connections.session is not None
             status1, body1 = _post_json(endpoint.url, {"stream": False})
             assert status1 == 200 and json.loads(body1) == {"ok": True}
             status2, body2 = _post_json(endpoint.url, {"stream": True})
@@ -230,7 +230,7 @@ def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler(
             assert handler.connections is foreign_pool
             assert foreign_pool.session is None
             assert len(accepted_connections) == 1
-        assert endpoint.connections.session is None
+        assert endpoint.server.connections.session is None
     finally:
         server.shutdown()
         server.server_close()
