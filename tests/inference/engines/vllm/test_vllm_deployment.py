@@ -122,7 +122,7 @@ def test_engine_group_probes_ports_from_the_configured_base_per_host(monkeypatch
 
     hosts = iter(["node-a", "node-a", "node-b"])
     monkeypatch.setattr(launch_module.ray, "get", lambda value: value)
-    monkeypatch.setattr(launch_module.VLLMEngineGroup, "_launch_actor", lambda self, index: Actor(next(hosts)))
+    monkeypatch.setattr(launch_module.VLLMEngineGroup, "launch_actor", lambda self, index: Actor(next(hosts)))
     config = VLLMSettings("model", 3, 1, 3, router_url="http://router", engine_port_base=20000)
     group = launch_module.VLLMEngineGroup(config, placement=None)
     group.start_engines({})
