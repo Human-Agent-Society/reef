@@ -29,7 +29,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
 from reef.control.trainers.memory_store import memory_data_store
-from reef.control.trainers.pipeline import RECIPE_STATE_STORE_NAME
+from reef.control.trainers.pipeline_decisions import RECIPE_STATE_STORE_NAME
 from reef.control.trainers.procedure import ProcedureCommitGuard, ProcedureTransitions, read_receipt
 from reef.control.training_errors import TrainingErrors
 from reef.control.workers.data_sync import ItemSync

@@ -21,6 +21,8 @@ from reef.artifact.snapshot_chain import ArtifactSnapshotChain
 from reef.artifact.sources import SourceFiles
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.scenario.binding import ScenarioBinding
+from reef.control.scenario.committer_artifacts import ArtifactHeadSync, CommitterArtifactMixin, ComponentArtifact
+from reef.control.scenario.committer_commits import CommitterCommitsMixin
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer import ComponentTrainer
 from reef.core.artifact_selection import ArtifactSelection
@@ -34,9 +36,6 @@ from reef.storage.scenario.store import ScenarioStore
 from reef.train.types import SavedArtifactPublication
 
 logger = logging.getLogger(__name__)
-
-from reef.control.scenario.committer_artifacts import ArtifactHeadSync, CommitterArtifactMixin, ComponentArtifact
-from reef.control.scenario.committer_commits import CommitterCommitsMixin
 
 
 class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
@@ -112,7 +111,7 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
             None,
         )
         self._artifact_head_sync = ArtifactHeadSync("synchronized")
-        self._commit_status = (commit_number, self._latest_training_record, self._artifact_head_sync)
+        self.record_commit_status()
 
     @property
     def lock(self) -> RLock:
@@ -144,7 +143,13 @@ class ScenarioCommitter(CommitterArtifactMixin, CommitterCommitsMixin):
         if commit_number != self._commit_number + 1:
             raise ValueError(f"commit number must advance from {self._commit_number} to {self._commit_number + 1}")
         self._commit_number = commit_number
-        self._commit_status = (commit_number, self._latest_training_record, self._artifact_head_sync)
+        self.record_commit_status()
+
+    def record_commit_status(self) -> None:
+        """Copy the commit number, the latest training record and the head's sync state to ``commit_status``.
+
+        ``commit_status`` reads the three values without a lock, so they change together, in one assignment."""
+        self._commit_status = (self._commit_number, self._latest_training_record, self._artifact_head_sync)
 
     def activate(self, artifact_id: str, component: str | None = None) -> ComponentArtifact:
         """Make ``artifact_id`` the active artifact of ``component``; return its component and ID.

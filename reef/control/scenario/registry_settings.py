@@ -5,6 +5,7 @@ Split out from ``reef.control.scenario.registry`` with zero back-references.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
@@ -19,6 +20,8 @@ from reef.core.errors import ScenarioNotFoundError
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import activation_setting, scenario_activation_reference
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, checked_recipe, recipe_sha256
+
+logger = logging.getLogger(__name__)
 
 
 class _ScenarioRegistrySettingsBase:
@@ -44,6 +47,9 @@ class _ScenarioRegistrySettingsBase:
         raise NotImplementedError
 
     def remove(self, scenario: str) -> Scenario | None:
+        raise NotImplementedError
+
+    def unload(self, scenario: str) -> Scenario | None:
         raise NotImplementedError
 
     def _resolve(
@@ -152,15 +158,28 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
         self, scenario: str, settings: ScenarioSettings, changed: ScenarioSettings
     ) -> Scenario:
         """Store ``changed`` in place of ``settings``, whose samples config the scenario refuses to load
-        with, and load the scenario with it. Raise ``ValueError``, and store ``settings`` again, when the scenario
-        refuses ``changed`` too or when it names a component that has no trainer. The caller holds the scenario's
+        with, and load the scenario with it. Restore ``settings`` and unload any published instance when
+        loading fails, keeping the scenario's training reservation. Restore ``settings`` and remove the
+        instance when ``changed`` names a component that has no trainer. Raise ``ValueError`` when the
+        scenario refuses ``changed`` or names an unknown component. The caller holds the scenario's
         lock."""
         self._storage.write_settings(scenario, changed)
         try:
             current = self.require(scenario)
-        except (PluginConfigError, RecipeConfigError) as exc:
-            self._storage.write_settings(scenario, settings)
-            raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
+        except BaseException as exc:
+            try:
+                self._storage.write_settings(scenario, settings)
+            finally:
+                # _resolve publishes before lifecycle.scenario_loaded runs; unload keeps _training_scenarios.
+                dropped = self.unload(scenario)
+                if dropped is not None:
+                    try:
+                        dropped.close()
+                    except Exception:
+                        logger.exception("failed to close rolled-back scenario %r", scenario)
+            if isinstance(exc, PluginConfigError | RecipeConfigError):
+                raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
+            raise
         trainers = {component_trainer.component for component_trainer in current.trainers}
         unknown = sorted(set(changed.samples_config) - trainers)
         if unknown:

@@ -50,7 +50,6 @@ class _CommitterCommitsBase:
     _commit_number: int
     _latest_training_record: CommitRecord | None
     _artifact_head_sync: ArtifactHeadSync
-    _commit_status: tuple[int, CommitRecord | None, ArtifactHeadSync]
 
     def component_trainer(self, component: str | None) -> ComponentTrainer:
         raise NotImplementedError
@@ -97,6 +96,9 @@ class _CommitterCommitsBase:
     def advance_to(self, commit_number: int) -> None:
         raise NotImplementedError
 
+    def record_commit_status(self) -> None:
+        raise NotImplementedError
+
 
 class CommitterCommitsMixin(_CommitterCommitsBase):
     """Training commit execution, retry settlement, and commit record appends for ``ScenarioCommitter``."""
@@ -106,11 +108,23 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
         component_trainer.trainer.start_from(self.training_start(component_trainer, snapshot))
 
     def commit(self, result: TrainingCommit, *, component: str | None = None) -> Any:
-        """Commit ``component``'s pending training result as one atomic version record.
+        """Commit ``component``'s pending training result ``result`` as one record at the next commit number; return
+        ``result.state``.
 
-        The trainers of one scenario run one step at a time, so no other
-        trainer's commit lands while this step runs. The head is the snapshot
-        that the step was prepared against.
+        The steps, under the operation lock:
+
+        1. Ask the experiment tracker for the commit's correlation fields (``prepare_experiment``), unless the
+           commit history holds the record already: then this call retries after a lost acknowledgment.
+        2. The trainer prepares the commit (``Trainer.prepare_commit``). The recipe's activation decides whether
+           the step's artifact serves (``activates``).
+        3. A record that an earlier attempt left settles again (``recorded_retry``, ``finish_recorded_retry``).
+        4. Else, a durable store first moves the backend's head to the chain tip (``synchronize_checkpoint``).
+           A step without an artifact records the active snapshot. A step with an artifact publishes and records
+           it (``commit_saved_artifact``). ``finish_commit`` then completes the commit.
+
+        The trainers of one scenario run one step at a time, so no other trainer's commit lands while this step
+        runs. The head is the snapshot that the step was prepared against. Raise ``ScenarioStoreConflictError``
+        when the record on file at the next commit number is not this commit's.
         """
         with self._lock:
             with self._publication_lock:
@@ -144,13 +158,25 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
                     return result.state
 
                 if self._store.durable:
-                    self._synchronize_checkpoint()
+                    self.synchronize_checkpoint()
                 publication = result.publication
                 if isinstance(publication, NoArtifactPublication):
-                    self.commit_without_artifact(prepared, trainer, component)
-                    return result.state
-
-                self.commit_saved_artifact(publication, prepared, trainer, component, activated=activated)
+                    record = self.append_training_record(
+                        commit_number=next_commit_number,
+                        snapshot=self._artifacts.current,
+                        checkpoint=False,
+                        prepared=prepared,
+                        component=component,
+                    )
+                    self.finish_commit(
+                        prepared,
+                        record,
+                        trainer,
+                        expected=self._artifacts.current,
+                        expected_checkpoint=self._artifacts.checkpoint,
+                    )
+                else:
+                    self.commit_saved_artifact(publication, prepared, trainer, component, activated=activated)
                 return result.state
 
     def prepare_experiment(
@@ -179,19 +205,6 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
             component=self.component_on_record(component),
         )
         return observer.prepare(context, repository=None if result.artifact is None else self._artifacts.repository)
-
-    def commit_without_artifact(self, prepared: PreparedCommit, trainer: Trainer, component: str | None) -> None:
-        next_commit_number = self._commit_number + 1
-        record = self._append_commit_record(
-            commit_number=next_commit_number,
-            snapshot=self._artifacts.current,
-            checkpoint=False,
-            prepared=prepared,
-            component=component,
-        )
-        self.finish_commit(
-            prepared, record, trainer, expected=self._artifacts.current, expected_checkpoint=self._artifacts.checkpoint
-        )
 
     def activates(self, made: ArtifactMade) -> bool:
         """Whether the recipe's activation answers ``made`` with ``Activate`` of its artifact. ``ValueError``: the
@@ -247,7 +260,7 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
                 )
             else:
                 artifacts.discard(local_artifact)
-            record = self._append_commit_record(
+            record = self.append_training_record(
                 commit_number=next_commit_number,
                 snapshot=published_ref,
                 checkpoint=True,
@@ -273,23 +286,10 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
             except ArtifactError:
                 logger.warning("scenario %s: could not discard the stored content %s", self.name, content)
 
-    def _install_committed_checkpoint(
-        self, ref: SnapshotRef, *, expected: SnapshotRef, expected_checkpoint: SnapshotRef, activate: bool
-    ) -> None:
-        """Install the refs already committed in the store, then synchronize artifact storage."""
-        self._artifacts.install_checkpoint(
-            ref, expected=expected, expected_checkpoint=expected_checkpoint, activate=activate
-        )
-        self._refresh_committed_checkpoint()
-
-    def _refresh_committed_checkpoint(self) -> None:
-        # The commit is already recorded. Expose the pointer failure in
-        # commit_status without making the caller repeat a successful step.
-        # A new commit must synchronize first and propagates any failure.
-        with suppress(ArtifactPublicationError, ArtifactConflictError):
-            self._synchronize_checkpoint()
-
-    def _synchronize_checkpoint(self) -> None:
+    def synchronize_checkpoint(self) -> None:
+        """Move the backend's head to the chain tip (``Repository.synchronize_checkpoint``), and keep the result in
+        ``commit_status``: ``"synchronized"``, or ``"conflict"`` or ``"pending"`` with the error, which is raised
+        again."""
         try:
             self._artifacts.repository.synchronize_checkpoint()
         except ArtifactConflictError as exc:
@@ -301,7 +301,7 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
         else:
             self._artifact_head_sync = ArtifactHeadSync("synchronized")
         finally:
-            self._commit_status = (self._commit_number, self._latest_training_record, self._artifact_head_sync)
+            self.record_commit_status()
 
     def finish_commit(
         self,
@@ -312,28 +312,30 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
         expected: SnapshotRef,
         expected_checkpoint: SnapshotRef,
     ) -> None:
-        """Complete a recorded commit before exposing trainer state; callers hold both commit locks.
+        """Complete the commit of ``record``, which is on file already; callers hold both commit locks.
 
-        Install heads and settle the trainer before advancing the commit number.
-        Failed completion retries the same record. A step that made no
-        artifact records the active one and moves no head. A made artifact
-        becomes the chain tip. It also becomes the active artifact when the
-        record is ``activated``.
+        Move the heads, settle the trainer's ``prepared`` commit, then advance the commit number. ``expected`` and
+        ``expected_checkpoint`` are the active snapshot and the chain tip before the commit. A failed completion
+        retries the same record. A step that made no artifact records the active one and moves no head. A made
+        artifact becomes the chain tip. It also becomes the active artifact when the record is ``activated``.
         """
         if record.trained_artifact:
-            if self._artifacts.checkpoint == record.snapshot:
-                if self._store.durable:
-                    self._refresh_committed_checkpoint()
-                elif record.activated:
-                    # Publication moved the chain tip alone; the snapshot serves now that its record landed.
-                    self._artifacts.activate(record.snapshot, expected=expected)
-            else:
-                self._install_committed_checkpoint(
+            installed = self._artifacts.checkpoint != record.snapshot
+            if installed:
+                self._artifacts.install_checkpoint(
                     record.snapshot,
                     expected=expected,
                     expected_checkpoint=expected_checkpoint,
                     activate=record.activated,
                 )
+            if installed or self._store.durable:
+                # The commit is on file. A failure to move the backend's head shows in commit_status, and the
+                # caller does not repeat a step that succeeded. The next commit synchronizes first and raises.
+                with suppress(ArtifactPublicationError, ArtifactConflictError):
+                    self.synchronize_checkpoint()
+            elif record.activated:
+                # Publication moved the chain tip alone; the snapshot serves now that its record landed.
+                self._artifacts.activate(record.snapshot, expected=expected)
         trainer.settle_commit(prepared)
         if not self._store.durable:
             self._artifact_head_sync = ArtifactHeadSync("synchronized")
@@ -341,14 +343,14 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
             self._latest_training_record = record
         self.advance_to(record.commit_number)
 
-    def finish_recorded_retry(self, record: CommitRecord, prepared: PreparedCommit, trainer: Trainer) -> CommitRecord:
-        """Retry storage settlement, then complete the exact snapshot already on record."""
+    def finish_recorded_retry(self, record: CommitRecord, prepared: PreparedCommit, trainer: Trainer) -> None:
+        """Append ``record`` again, which an earlier attempt left on file, so that the store settles it; then
+        complete the commit of its snapshot (``finish_commit``)."""
         record = self._store.append_commit(expected_commit_number=self._commit_number, commit=record)
         previous = active_snapshot(self._store.history()[:-1], self.snapshot_queries.creation_artifact)
         self.finish_commit(
             prepared, record, trainer, expected=previous, expected_checkpoint=self._artifacts.checkpoint
         )
-        return record
 
     def recorded_retry(
         self,
@@ -366,24 +368,10 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
         if (
             record.activated != activated
             or not self.own_record(record, self.component_on_record(component))
-            or not self._record_matches_prepared(record, prepared)
+            or not record_matches_prepared(record, prepared)
         ):
             raise ScenarioStoreConflictError(f"commit {next_commit_number} conflicts with the pending training commit")
         return record
-
-    @staticmethod
-    def _record_matches_prepared(record: CommitRecord, prepared: PreparedCommit) -> bool:
-        # A record holds JSON values, where the prepared commit can hold tuples.
-        return (
-            record.algorithm_state == to_json_value(prepared.algorithm_state)
-            and record.high_water_sequence == prepared.high_water_sequence
-            and record.high_water_offset == prepared.high_water_offset
-            and record.consumed_ids == prepared.consumed_ids
-            and record.metrics == to_json_value(prepared.metrics)
-            and record.training_job_id == prepared.training_job_id
-            and record.isolated == prepared.isolated
-            and record.train_from == prepared.train_from
-        )
 
     def append_operation_record(
         self,
@@ -418,7 +406,7 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
         )
         return self._store.append_commit(expected_commit_number=self._commit_number, commit=record)
 
-    def _append_commit_record(
+    def append_training_record(
         self,
         *,
         commit_number: int,
@@ -429,6 +417,8 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
         component: str | None = None,
         components: Mapping[str, str] | None = None,
     ) -> CommitRecord:
+        """Append the training record of the trainer's ``prepared`` commit at ``commit_number``, the next commit
+        number. ``snapshot`` is the published artifact when ``checkpoint`` is true, else the active snapshot."""
         record = CommitRecord(
             scenario=self.name,
             commit_number=commit_number,
@@ -448,3 +438,20 @@ class CommitterCommitsMixin(_CommitterCommitsBase):
             selection=self.recorded_selection(snapshot),
         )
         return self._store.append_commit(expected_commit_number=self._commit_number, commit=record)
+
+
+def record_matches_prepared(record: CommitRecord, prepared: PreparedCommit) -> bool:
+    """Whether the training record ``record`` holds the trainer state of the prepared commit ``prepared``.
+
+    A record holds JSON values, where the prepared commit can hold tuples: the state and the metrics are compared
+    as JSON values."""
+    return (
+        record.algorithm_state == to_json_value(prepared.algorithm_state)
+        and record.high_water_sequence == prepared.high_water_sequence
+        and record.high_water_offset == prepared.high_water_offset
+        and record.consumed_ids == prepared.consumed_ids
+        and record.metrics == to_json_value(prepared.metrics)
+        and record.training_job_id == prepared.training_job_id
+        and record.isolated == prepared.isolated
+        and record.train_from == prepared.train_from
+    )
