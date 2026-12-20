@@ -59,6 +59,25 @@ class StubDataSourceWithBuffer:
         self.sample_group_index = 0
         self.sample_index = 0
         self.sample_offset = 0
+        self.metadata: dict[str, Any] = {}
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "sample_offset": self.sample_offset,
+            "epoch_id": self.epoch_id,
+            "sample_group_index": self.sample_group_index,
+            "sample_index": self.sample_index,
+            "metadata": dict(self.metadata),
+            "buffer": list(self.buffer),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.sample_offset = state["sample_offset"]
+        self.epoch_id = state["epoch_id"]
+        self.sample_group_index = state["sample_group_index"]
+        self.sample_index = state["sample_index"]
+        self.metadata = dict(state.get("metadata", {}))
+        self.buffer = list(state.get("buffer", []))
 
     def get_samples(self, num_samples: int) -> list[list[Any]]:
         """Return ``num_samples`` deep-copied prompt groups starting at ``sample_offset``.
@@ -314,3 +333,360 @@ def test_dataset_source_respects_shuffle_and_legacy_skip_rollouts(
         assert legacy_reader.cursor_snapshot() is None
         assert legacy_reader.finish_prompt("e0-c0", status="completed") is None
         assert legacy_reader.advance_prompt_turns("e0-c0", 1) is None
+
+
+@pytest.mark.unit
+def test_dataset_source_state_dict_persists_cursor_without_mutating_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with load_dataset_source_module(monkeypatch) as dataset_source:
+        root = tmp_path / "save"
+        root.mkdir()
+        record_path = root / DATASET_FILE
+        source_record = make_task_source(tmp_path, token="tok-1", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(source_record.to_record()))
+
+        reader = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        reader.metadata["existing"] = "value"
+        batch1 = reader.get_samples(2)
+        assert [[s.metadata["prompt_id"] for s in group] for group in batch1] == [
+            ["e0-c0", "e0-c0"],
+            ["e0-c1", "e0-c1"],
+        ]
+        reader.finish_prompt("e0-c0", status="completed")
+        reader.advance_prompt_turns("e0-c1", 3)
+
+        saved = reader.state_dict()
+        # Live metadata must not be mutated by state_dict().
+        assert dataset_source.CURSOR_STATE_METADATA_KEY not in reader.metadata
+        assert reader.metadata == {"existing": "value"}
+        assert saved["metadata"]["existing"] == "value"
+        assert saved["epoch_id"] == 0
+        assert saved["sample_offset"] == 2
+        assert dataset_source.CURSOR_STATE_METADATA_KEY in saved["metadata"]
+
+        restored = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        restored.refresh()
+        restored.load_state_dict(json.loads(json.dumps(saved)))
+        assert restored.metadata == {"existing": "value"}
+        assert restored.cursor_state is not None
+        assert tuple(restored.cursor_state.pending) == ("e0-c1",)
+        assert restored.cursor_state.pending["e0-c1"].completed_turns == 3
+
+        # Resuming re-emits e0-c1 with its pending state before advancing to e0-c2.
+        batch2 = restored.get_samples(2)
+        assert [[s.metadata["prompt_id"] for s in group] for group in batch2] == [
+            ["e0-c1", "e0-c1"],
+            ["e0-c2", "e0-c2"],
+        ]
+        assert [[s.group_index for s in group] for group in batch2] == [[2, 2], [3, 3]]
+        assert [[s.index for s in group] for group in batch2] == [[4, 5], [6, 7]]
+
+        # Legacy source without cursor_state omits reef_cursor_state from state_dict().
+        legacy = TaskJobSource(
+            job_id="job-legacy",
+            token="tok-legacy",
+            tasks=tuple((name, str(tmp_path / "tasks" / name)) for name in ("t0", "t1", "t2")),
+            harbor=HarborSettings(agent=None, concurrency=2),
+            job_directory=str(tmp_path / "job"),
+            timeout_seconds=30.0,
+            skip_rollouts=0,
+        )
+        record_path.write_text(json.dumps(legacy.to_record()))
+        legacy_reader = dataset_source.ReefDatasetSource(make_args(root, rollout_batch_size=1, rollout_shuffle=False))
+        legacy_reader.metadata[dataset_source.CURSOR_STATE_METADATA_KEY] = {"stale": True}
+        legacy_reader.refresh()
+        legacy_saved = legacy_reader.state_dict()
+        assert dataset_source.CURSOR_STATE_METADATA_KEY not in legacy_saved["metadata"]
+
+
+@pytest.mark.unit
+def test_dataset_source_load_state_dict_rejects_invalid_state_without_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with load_dataset_source_module(monkeypatch) as dataset_source:
+        root = tmp_path / "save"
+        root.mkdir()
+        record_path = root / DATASET_FILE
+        source_record = make_task_source(tmp_path, token="tok-1", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(source_record.to_record()))
+
+        reader = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        reader.get_samples(1)
+        prior_cursor = reader.cursor_state.to_record()
+        prior_epoch = reader.epoch_id
+        prior_offset = reader.sample_offset
+
+        with pytest.raises(ValueError, match="state must be a mapping"):
+            reader.load_state_dict(["not-a-mapping"])  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError, match="metadata must be a mapping"):
+            reader.load_state_dict({"metadata": "bad"})
+
+        bad_state = reader.state_dict()
+        bad_state["metadata"][dataset_source.CURSOR_STATE_METADATA_KEY] = {"epoch": -1}
+        bad_state["epoch_id"] = 99
+        bad_state["sample_offset"] = 99
+        with pytest.raises(ValueError, match="invalid reef_cursor_state"):
+            reader.load_state_dict(bad_state)
+
+        bad_epoch = reader.state_dict()
+        bad_epoch["metadata"][dataset_source.CURSOR_STATE_METADATA_KEY] = {"dataset_cursor": 0, "epoch": -1}
+        with pytest.raises(ValueError):
+            reader.load_state_dict(bad_epoch)
+
+        # Existing state remains untouched after failed validation.
+        assert reader.cursor_state.to_record() == prior_cursor
+        assert reader.epoch_id == prior_epoch
+        assert reader.sample_offset == prior_offset
+
+        # A failed base load on an uninitialized cursor-bearing source rolls back the refresh binding.
+        uninit = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        bad_cursor_base = {"metadata": {dataset_source.CURSOR_STATE_METADATA_KEY: RolloutCursorState().to_record()}}
+        with pytest.raises(KeyError, match="sample_offset"):
+            uninit.load_state_dict(bad_cursor_base)
+        assert uninit.token is None
+        assert uninit.job_id is None
+        assert uninit.dataset is None
+        assert uninit.cursor_state is None
+
+        # Invalid reef_cursor_job_id is rejected before mutating live state.
+        bad_job_id = reader.state_dict()
+        bad_job_id["metadata"][dataset_source.CURSOR_STATE_JOB_ID_KEY] = ""
+        with pytest.raises(ValueError, match="reef_cursor_job_id"):
+            reader.load_state_dict(bad_job_id)
+        assert reader.cursor_state.to_record() == prior_cursor
+
+        # A failing base load rolls back every attribute on both cold and warm paths.
+        def failing_base_load(self: Any, state: dict[str, Any]) -> None:
+            self.sample_group_index = state["sample_group_index"]
+            self.sample_index = state["sample_index"]
+            self.metadata = dict(state["metadata"])
+            self.epoch_id = state["epoch_id"]
+            self.sample_offset = state["sample_offset"]
+            self._restored_consumers = {"poisoned"}
+            raise TypeError("bad epoch_id")
+
+        partial_state: dict[str, Any] = {
+            "sample_offset": 99,
+            "epoch_id": None,
+            "sample_group_index": 77,
+            "sample_index": 88,
+            "metadata": {
+                "poisoned": True,
+                dataset_source.CURSOR_STATE_METADATA_KEY: RolloutCursorState().to_record(),
+            },
+            "buffer": [],
+        }
+        monkeypatch.setattr(StubDataSourceWithBuffer, "load_state_dict", failing_base_load)
+
+        cold_fail = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        cold_fail.metadata = {"initial": "cold"}
+        with pytest.raises(TypeError, match="bad epoch_id"):
+            cold_fail.load_state_dict(partial_state)
+        assert cold_fail.token is None
+        assert cold_fail.job_id is None
+        assert cold_fail.dataset is None
+        assert cold_fail.cursor_state is None
+        assert cold_fail.sample_group_index == 0
+        assert cold_fail.sample_index == 0
+        assert cold_fail.metadata == {"initial": "cold"}
+        assert not hasattr(cold_fail, "_restored_consumers")
+
+        reader.metadata = {"initial": "warm"}
+        reader._restored_consumers = {"initial"}
+        prior_group_index = reader.sample_group_index
+        prior_sample_index = reader.sample_index
+        with pytest.raises(TypeError, match="bad epoch_id"):
+            reader.load_state_dict(partial_state)
+        assert reader.cursor_state.to_record() == prior_cursor
+        assert reader.epoch_id == prior_epoch
+        assert reader.sample_offset == prior_offset
+        assert reader.sample_group_index == prior_group_index
+        assert reader.sample_index == prior_sample_index
+        assert reader.metadata == {"initial": "warm"}
+        assert reader._restored_consumers == {"initial"}
+
+
+@pytest.mark.unit
+def test_dataset_source_load_state_dict_checks_job_id_and_allows_cold_legacy_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with load_dataset_source_module(monkeypatch) as dataset_source:
+        root = tmp_path / "save"
+        root.mkdir()
+        record_path = root / DATASET_FILE
+
+        # Legacy cold restore works before DATASET_FILE exists.
+        cold_legacy = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        cold_legacy.load_state_dict(
+            {
+                "sample_offset": 1,
+                "epoch_id": 0,
+                "sample_group_index": 1,
+                "sample_index": 2,
+                "metadata": {"existing": "value"},
+                "buffer": [],
+            }
+        )
+        assert cold_legacy.token is None
+        assert cold_legacy.sample_offset == 1
+        assert cold_legacy.metadata == {"existing": "value"}
+
+        # Save cursor checkpoint for job-1.
+        job1 = make_task_source(tmp_path, token="tok-1", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(job1.to_record()))
+        reader = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        reader.get_samples(1)
+        reader.advance_prompt_turns("e0-c0", 2)
+        saved = reader.state_dict()
+        assert saved["metadata"][dataset_source.CURSOR_STATE_JOB_ID_KEY] == "job-1"
+
+        # Mismatched job_id is rejected on both cold and already-refreshed sources without mutation.
+        job2 = TaskJobSource(
+            job_id="job-2",
+            token="tok-2",
+            tasks=tuple((name, str(tmp_path / "tasks" / name)) for name in ("t0", "t1", "t2")),
+            harbor=HarborSettings(agent=None, concurrency=2),
+            job_directory=str(tmp_path / "job"),
+            timeout_seconds=30.0,
+            skip_rollouts=0,
+            cursor_state=RolloutCursorState(),
+        )
+        record_path.write_text(json.dumps(job2.to_record()))
+
+        cold_mismatch = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        with pytest.raises(ValueError, match="does not match active job 'job-2'"):
+            cold_mismatch.load_state_dict(saved)
+        assert cold_mismatch.token is None
+        assert cold_mismatch.job_id is None
+        assert cold_mismatch.dataset is None
+        assert cold_mismatch.cursor_state is None
+
+        warm_mismatch = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        warm_mismatch.refresh()
+        with pytest.raises(ValueError, match="does not match active job 'job-2'"):
+            warm_mismatch.load_state_dict(saved)
+        assert warm_mismatch.job_id == "job-2"
+        assert warm_mismatch.cursor_state is not None
+        assert warm_mismatch.cursor_state.dataset_cursor == 0
+
+        # Same job_id with a new driver token succeeds and restores the cursor.
+        job1_restarted = make_task_source(tmp_path, token="tok-1-new-driver", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(job1_restarted.to_record()))
+        restarted = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        restarted.load_state_dict(saved)
+        assert restarted.token == "tok-1-new-driver"
+        assert restarted.job_id == "job-1"
+        assert dataset_source.CURSOR_STATE_JOB_ID_KEY not in restarted.metadata
+        assert restarted.cursor_state is not None
+        assert restarted.cursor_state.pending["e0-c0"].completed_turns == 2
+
+        # Legacy checkpoint with reef_cursor_state but no reef_cursor_job_id still loads.
+        no_job_id = json.loads(json.dumps(saved))
+        no_job_id["metadata"].pop(dataset_source.CURSOR_STATE_JOB_ID_KEY)
+        legacy_cursor_reader = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        legacy_cursor_reader.load_state_dict(no_job_id)
+        assert legacy_cursor_reader.cursor_state is not None
+        assert legacy_cursor_reader.cursor_state.pending["e0-c0"].completed_turns == 2
+
+        # A warm source refreshes to a replacement driver's token for the same job before restoring the cursor.
+        job1_third_driver = make_task_source(tmp_path, token="tok-1-third-driver", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(job1_third_driver.to_record()))
+        restarted.load_state_dict(saved)
+        assert restarted.token == "tok-1-third-driver"
+        batch = restarted.get_samples(1)
+        assert [[s.metadata["prompt_id"] for s in group] for group in batch] == [["e0-c0", "e0-c0"]]
+        assert restarted.cursor_state is not None
+        assert restarted.cursor_state.pending["e0-c0"].completed_turns == 2
+
+
+@pytest.mark.unit
+def test_dataset_source_load_state_dict_before_refresh_preserves_cursor_until_token_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with load_dataset_source_module(monkeypatch) as dataset_source:
+        root = tmp_path / "save"
+        root.mkdir()
+        record_path = root / DATASET_FILE
+        source_record = make_task_source(tmp_path, token="tok-1", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(source_record.to_record()))
+
+        reader = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        reader.get_samples(2)
+        reader.finish_prompt("e0-c0", status="completed")
+        reader.advance_prompt_turns("e0-c1", 3)
+        saved = reader.state_dict()
+
+        # Fresh source loads checkpoint before any refresh() while the record on disk still holds an older cursor.
+        restored = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        assert restored.token is None
+        restored.load_state_dict(json.loads(json.dumps(saved)))
+        assert restored.token == "tok-1"
+        assert restored.cursor_state is not None
+        assert restored.cursor_state.pending["e0-c1"].completed_turns == 3
+
+        batch = restored.get_samples(2)
+        assert [[s.metadata["prompt_id"] for s in group] for group in batch] == [
+            ["e0-c1", "e0-c1"],
+            ["e0-c2", "e0-c2"],
+        ]
+        assert [[s.group_index for s in group] for group in batch] == [[2, 2], [3, 3]]
+        assert [[s.index for s in group] for group in batch] == [[4, 5], [6, 7]]
+        assert restored.cursor_state.pending["e0-c1"].completed_turns == 3
+
+        # A real job token change still resets to the new job's cursor.
+        new_job = make_task_source(tmp_path, token="tok-2", cursor_state=RolloutCursorState())
+        record_path.write_text(json.dumps(new_job.to_record()))
+        next_batch = restored.get_samples(1)
+        assert [[s.metadata["prompt_id"] for s in group] for group in next_batch] == [["e0-c0", "e0-c0"]]
+        assert restored.token == "tok-2"
+
+
+@pytest.mark.unit
+def test_dataset_source_load_state_dict_legacy_omission_preserves_active_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with load_dataset_source_module(monkeypatch) as dataset_source:
+        root = tmp_path / "save"
+        root.mkdir()
+        record_path = root / DATASET_FILE
+        active_cursor = RolloutCursorState()
+        active_cursor.begin("e0-c0", dataset_cursor=0, epoch=0)
+        active_cursor.begin("e0-c1", dataset_cursor=1, epoch=0)
+        active_cursor.finish("e0-c0", status="completed")
+        active_cursor.advance_turns("e0-c1", 3)
+        source_record = make_task_source(tmp_path, token="tok-1", cursor_state=active_cursor)
+        record_path.write_text(json.dumps(source_record.to_record()))
+
+        reader = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
+        reader.refresh()
+        legacy_state = {
+            "sample_offset": 9,
+            "epoch_id": 9,
+            "sample_group_index": 2,
+            "sample_index": 4,
+            "metadata": {"existing": "value"},
+            "buffer": [],
+        }
+        reader.load_state_dict(legacy_state)
+        assert reader.metadata == {"existing": "value"}
+        assert reader.cursor_state is not None
+        assert tuple(reader.cursor_state.pending) == ("e0-c1",)
+        assert reader.cursor_state.pending["e0-c1"].completed_turns == 3
+        assert reader.epoch_id == 0
+        assert reader.sample_offset == 2
+
+        batch = reader.get_samples(1)
+        assert [[s.metadata["prompt_id"] for s in group] for group in batch] == [["e0-c1", "e0-c1"]]
+        finished = reader.finish_prompt("e0-c1", status="completed")
+        assert finished is not None
+        assert finished.status == "completed"
+
+        # Explicit None still clears the cursor.
+        explicit_clear = dict(legacy_state)
+        explicit_clear["metadata"] = {dataset_source.CURSOR_STATE_METADATA_KEY: None}
+        reader.load_state_dict(explicit_clear)
+        assert reader.cursor_state is None
+        assert reader.epoch_id == 9
+        assert reader.sample_offset == 9

@@ -16,6 +16,7 @@ the rollout manager's process imports this module.
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 from typing import Any
 
 from slime.data.data_source import RolloutDataSourceWithBuffer
@@ -32,6 +33,9 @@ from reef.train.slime_backend.rollouts import (
     TaskJobSource,
     TaskPrompts,
 )
+
+CURSOR_STATE_JOB_ID_KEY = "reef_cursor_job_id"
+CURSOR_STATE_METADATA_KEY = "reef_cursor_state"
 
 
 class ReefDatasetSource(RolloutDataSourceWithBuffer):
@@ -56,6 +60,7 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         self.record_path = save_root(args.save_hf) / DATASET_FILE
         # The token of the driver whose job this source serves.
         self.token: str | None = None
+        self.job_id: str | None = None
         self.tokenizer: Any = None
         self.processor: Any = None
         self.cursor_state: RolloutCursorState | None = None
@@ -141,6 +146,8 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         if args.rollout_shuffle:
             self.dataset.shuffle(self.epoch_id)
         self.token = record["token"]
+        record_job_id = record.get("job_id")
+        self.job_id = record_job_id if isinstance(record_job_id, str) and record_job_id else None
 
     def get_samples(self, num_samples: int) -> list[list[Any]]:
         """Read up to ``num_samples`` prompt groups (a nonnegative count) from the current job.
@@ -204,6 +211,82 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
             return None
         return self.cursor_state.to_record()
 
+    def state_dict(self) -> dict[str, Any]:
+        """Include ``cursor_state`` in Slime's data-source checkpoint without mutating live metadata."""
+        state = dict(super().state_dict())
+        metadata_raw = state.get("metadata")
+        metadata = dict(metadata_raw) if isinstance(metadata_raw, Mapping) else {}
+        if self.cursor_state is not None:
+            metadata[CURSOR_STATE_METADATA_KEY] = self.cursor_state.to_record()
+            if self.job_id is not None:
+                metadata[CURSOR_STATE_JOB_ID_KEY] = self.job_id
+            state["epoch_id"] = self.cursor_state.epoch
+            state["sample_offset"] = self.cursor_state.dataset_cursor
+        else:
+            metadata.pop(CURSOR_STATE_METADATA_KEY, None)
+            metadata.pop(CURSOR_STATE_JOB_ID_KEY, None)
+        state["metadata"] = metadata
+        return state
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore Slime's data-source checkpoint and validate ``cursor_state`` before mutating live state.
+
+        Bind the current job record before applying an active cursor so the next ``refresh()`` does not overwrite
+        the restored cursor, including when a warm source has not seen a replacement driver's token for the same job. Defer ``refresh()`` for legacy checkpoints without a
+        cursor so cold restore does not require a published record. Reject checkpoints whose ``reef_cursor_job_id``
+        does not match the active job. Keep an active cursor when a legacy checkpoint omits ``reef_cursor_state``;
+        clear it only when the key is explicitly None.
+        """
+        if not isinstance(state, Mapping):
+            raise ValueError("state must be a mapping")
+        metadata_raw = state.get("metadata")
+        if metadata_raw is not None and not isinstance(metadata_raw, Mapping):
+            raise ValueError("state metadata must be a mapping or None")
+        metadata = dict(metadata_raw) if isinstance(metadata_raw, Mapping) else {}
+        saved_job_id: str | None = None
+        if CURSOR_STATE_JOB_ID_KEY in metadata:
+            raw_job_id = metadata.pop(CURSOR_STATE_JOB_ID_KEY)
+            if raw_job_id is not None:
+                if not isinstance(raw_job_id, str) or not raw_job_id:
+                    raise ValueError("reef_cursor_job_id must be a non-empty string or None")
+                saved_job_id = raw_job_id
+        has_cursor_key = CURSOR_STATE_METADATA_KEY in metadata
+        parsed_cursor: RolloutCursorState | None = None
+        if has_cursor_key:
+            raw_cursor = metadata.pop(CURSOR_STATE_METADATA_KEY)
+            if raw_cursor is not None:
+                if not isinstance(raw_cursor, Mapping):
+                    raise ValueError("reef_cursor_state must be a mapping or None")
+                try:
+                    parsed_cursor = RolloutCursorState.from_record(raw_cursor)
+                except (KeyError, TypeError) as exc:
+                    raise ValueError(f"invalid reef_cursor_state: {exc}") from exc
+        clean_state = dict(state)
+        clean_state["metadata"] = metadata
+        should_refresh = has_cursor_key and parsed_cursor is not None
+        prior_dict = {
+            key: copy.copy(value) if isinstance(value, (dict, list, set)) else value
+            for key, value in self.__dict__.items()
+        }
+        try:
+            if should_refresh:
+                self.refresh()
+            if saved_job_id is not None and parsed_cursor is not None and saved_job_id != self.job_id:
+                raise ValueError(f"reef_cursor_job_id {saved_job_id!r} does not match active job {self.job_id!r}")
+            refreshed_epoch = self.epoch_id
+            super().load_state_dict(clean_state)
+        except Exception:
+            self.__dict__.clear()
+            self.__dict__.update(prior_dict)
+            raise
+        if has_cursor_key:
+            self.cursor_state = parsed_cursor
+        if self.cursor_state is not None:
+            self.epoch_id = self.cursor_state.epoch
+            self.sample_offset = self.cursor_state.dataset_cursor
+        if self.args.rollout_shuffle and self.dataset is not None and self.epoch_id != refreshed_epoch:
+            self.dataset.shuffle(self.epoch_id)
+
     def __len__(self) -> int:
         """Refresh the job and return its prompt count, independent of the cursor and buffer.
 
@@ -213,4 +296,4 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         return len(self.dataset)
 
 
-__all__ = ["ReefDatasetSource"]
+__all__ = ["CURSOR_STATE_JOB_ID_KEY", "CURSOR_STATE_METADATA_KEY", "ReefDatasetSource"]
