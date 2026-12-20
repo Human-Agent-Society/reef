@@ -1,10 +1,11 @@
-"""Read and pagination mixin for ``RemoteWorkQueue``.
+"""Read and pagination collaborator for ``RemoteWorkQueue``.
 
-Split out from ``reef.data.client`` with zero back-references.
+Split out from ``reef.data.client`` with an explicit ABC transport and zero back-references.
 """
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -27,12 +28,19 @@ from reef.storage.coordination.work_queue import (
 READ_PAGE_SIZE = 200
 
 
-class _RemoteWorkQueueReadsBase:
-    """Typed attributes and hooks that ``RemoteWorkQueue`` provides to ``RemoteWorkQueueReadsMixin``."""
+class RemoteQueueReadTransport(ABC):
+    """Transport operations and shared state that ``RemoteWorkQueueReads`` requires.
 
-    lock_queue: WorkQueue | None
+    Values: ``size_error`` is the exception raised on HTTP 413 responses that triggers batch halving.
+    ``lock_queue``, when set, backs ``locked_item`` for ``JOBS_QUEUE`` only.
+    Purpose: ``RemoteWorkQueue`` implements this contract so ``RemoteWorkQueueReads`` depends on
+    one cohesive object without mixin inheritance or import cycles.
+    """
+
     size_error: ClassVar[type[Exception]]
+    lock_queue: WorkQueue | None
 
+    @abstractmethod
     def request_json(
         self,
         method: str,
@@ -41,46 +49,55 @@ class _RemoteWorkQueueReadsBase:
         *,
         params: Mapping[str, str | int] | None = None,
         missing_ok: bool = False,
-    ) -> dict[str, object] | None:
-        raise NotImplementedError
+    ) -> dict[str, object] | None: ...
 
-    def resource(self, queue: str) -> Resource:
-        raise NotImplementedError
+    @abstractmethod
+    def resource(self, queue: str) -> Resource: ...
 
-    def collection_path(self, queue: str, action: str) -> str:
-        raise NotImplementedError
+    @abstractmethod
+    def collection_path(self, queue: str, action: str) -> str: ...
 
-    def item_path(self, queue: str, item_id: str, action: str = "read") -> str:
-        raise NotImplementedError
+    @abstractmethod
+    def item_path(self, queue: str, item_id: str, action: str = "read") -> str: ...
 
-    def response_item(self, value: object) -> WorkItem:
-        raise NotImplementedError
+    @abstractmethod
+    def response_item(self, value: object) -> WorkItem: ...
 
-    def response_items(self, value: object, field: str = "items") -> tuple[WorkItem, ...]:
-        raise NotImplementedError
+    @abstractmethod
+    def response_items(self, value: object, field: str = "items") -> tuple[WorkItem, ...]: ...
 
-    def check_identifier(self, value: str, name: str) -> None:
-        raise NotImplementedError
+    @abstractmethod
+    def check_identifier(self, value: str, name: str) -> None: ...
 
 
-class RemoteWorkQueueReadsMixin(_RemoteWorkQueueReadsBase):
-    """Read, locking, batch, pagination, and counting methods of ``RemoteWorkQueue``."""
+class RemoteWorkQueueReads:
+    """Read, locking, batch, pagination, and counting collaborator for ``RemoteWorkQueue``.
+
+    Values: ``transport`` is the ``RemoteQueueReadTransport`` supplying HTTP requests, route
+    resolution, item decoding, identifier validation, HTTP 413 exception type, and optional local
+    locking queue.
+    Purpose: ``RemoteWorkQueue`` constructs one instance in ``__init__`` and delegates read
+    operations to it without mixin inheritance.
+    """
+
+    def __init__(self, transport: RemoteQueueReadTransport) -> None:
+        self.transport = transport
 
     def read(self, queue: str, item_id: str) -> WorkItem | None:
-        value = self.request_json("GET", self.item_path(queue, item_id), missing_ok=True)
-        return None if value is None else self.response_item(value)
+        value = self.transport.request_json("GET", self.transport.item_path(queue, item_id), missing_ok=True)
+        return None if value is None else self.transport.response_item(value)
 
     @contextmanager
     def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
-        if queue != JOBS_QUEUE or self.lock_queue is None:
+        if queue != JOBS_QUEUE or self.transport.lock_queue is None:
             raise ValueError("locked_item requires an explicitly configured local training jobs queue")
-        with self.lock_queue.locked_item(queue, item_id) as item:
+        with self.transport.lock_queue.locked_item(queue, item_id) as item:
             yield item
 
     def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
-        path = self.collection_path(queue, "read-batch")
+        path = self.transport.collection_path(queue, "read-batch")
         for item_id in item_ids:
-            self.check_identifier(item_id, "item_id")
+            self.transport.check_identifier(item_id, "item_id")
         pending = deque(
             list(item_ids[start : start + READ_PAGE_SIZE]) for start in range(0, len(item_ids), READ_PAGE_SIZE)
         )
@@ -88,19 +105,19 @@ class RemoteWorkQueueReadsMixin(_RemoteWorkQueueReadsBase):
         while pending:
             batch = pending.popleft()
             try:
-                value = self.request_json(
+                value = self.transport.request_json(
                     "POST",
                     path,
                     {"ids": batch, "payload": payload},
                 )
-            except self.size_error:
+            except self.transport.size_error:
                 if len(batch) == 1:
                     raise
                 middle = len(batch) // 2
                 pending.appendleft(batch[middle:])
                 pending.appendleft(batch[:middle])
                 continue
-            found.extend(self.response_items(value))
+            found.extend(self.transport.response_items(value))
         return tuple(found)
 
     def read_pages(
@@ -118,17 +135,17 @@ class RemoteWorkQueueReadsMixin(_RemoteWorkQueueReadsBase):
         while limit is None or len(found) < limit:
             page_limit = page_size if limit is None else min(page_size, limit - len(found))
             try:
-                value = self.request_json(
+                value = self.transport.request_json(
                     "POST",
-                    self.collection_path(queue, action),
+                    self.transport.collection_path(queue, action),
                     {**filters, "after_sequence": after_sequence, "limit": page_limit},
                 )
-            except self.size_error:
+            except self.transport.size_error:
                 if page_limit == 1:
                     raise
                 page_size = max(1, page_limit // 2)
                 continue
-            page = self.response_items(value)
+            page = self.transport.response_items(value)
             has_more = value.get("has_more", False) if value is not None else False
             if not isinstance(has_more, bool):
                 raise ValueError("the queue page has_more must be a boolean")
@@ -171,7 +188,7 @@ class RemoteWorkQueueReadsMixin(_RemoteWorkQueueReadsBase):
             check_id_prefix(id_prefix)
         body: dict[str, JsonValue] = {
             "scenario": scenario,
-            "operation": None if kind is None else self.resource(queue).operation(kind),
+            "operation": None if kind is None else self.transport.resource(queue).operation(kind),
             "id_prefix": id_prefix,
             "payload": payload,
         }
@@ -190,12 +207,12 @@ class RemoteWorkQueueReadsMixin(_RemoteWorkQueueReadsBase):
         marker: str,
     ) -> dict[str, tuple[int, str, bool]]:
         check_prefix_state_counts(queue, scenario, kind, id_prefix, marker)
-        value = self.request_json(
+        value = self.transport.request_json(
             "POST",
-            self.collection_path(queue, "prefix-state-counts"),
+            self.transport.collection_path(queue, "prefix-state-counts"),
             {
                 "scenario": scenario,
-                "operation": self.resource(queue).operation(kind),
+                "operation": self.transport.resource(queue).operation(kind),
                 "id_prefix": id_prefix,
                 "marker": marker,
             },
@@ -228,25 +245,28 @@ class RemoteWorkQueueReadsMixin(_RemoteWorkQueueReadsBase):
         kind: str | None = None,
     ) -> tuple[WorkItem, ...]:
         check_page(state, before_sequence, limit)
-        return self.response_items(
-            self.request_json(
+        return self.transport.response_items(
+            self.transport.request_json(
                 "POST",
-                self.collection_path(queue, "page"),
+                self.transport.collection_path(queue, "page"),
                 {
                     "scenario": scenario,
                     "state": state,
                     "before_sequence": before_sequence,
                     "limit": limit,
-                    "operation": None if kind is None else self.resource(queue).operation(kind),
+                    "operation": None if kind is None else self.transport.resource(queue).operation(kind),
                 },
             )
         )
 
     def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:
-        value = self.request_json(
+        value = self.transport.request_json(
             "POST",
-            self.collection_path(queue, "counts"),
-            {"scenario": scenario, "operation": None if kind is None else self.resource(queue).operation(kind)},
+            self.transport.collection_path(queue, "counts"),
+            {
+                "scenario": scenario,
+                "operation": None if kind is None else self.transport.resource(queue).operation(kind),
+            },
         )
         entries = None if value is None else value.get("counts")
         if not isinstance(entries, dict):

@@ -11,7 +11,8 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from ipaddress import ip_address
 from typing import ClassVar
 from urllib.parse import quote, urlsplit
@@ -22,7 +23,7 @@ from reef.core.errors import ReefError
 from reef.core.http.data import CLAIM_FIELDS, log_line, parse_log_line, task_incarnation, utc_time, work_item
 from reef.core.http.resources import RESOURCES, ROOT, Resource, data_path
 from reef.core.values import JsonValue, require_text, strict_json_object
-from reef.data.client_reads import RemoteWorkQueueReadsMixin
+from reef.data.client_reads import RemoteQueueReadTransport, RemoteWorkQueueReads
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import (
     FairGroup,
@@ -70,7 +71,7 @@ class RemoteQueueSizeError(ReefError, ValueError):
     """An HTTP 413 rejects a queue request or response exceeding the server's size limit."""
 
 
-class RemoteWorkQueue(RemoteWorkQueueReadsMixin, WorkQueue):
+class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
     """A synchronous, thread-safe HTTP implementation of every work queue operation.
 
     Values: ``url`` is an absolute HTTP(S) origin with an optional literal base path and no credentials, query or
@@ -143,8 +144,81 @@ class RemoteWorkQueue(RemoteWorkQueueReadsMixin, WorkQueue):
             follow_redirects=False,
             transport=transport,
         )
+        self.reads = RemoteWorkQueueReads(self)
         self.logs = RemoteWorkLogs(self)
         self.maintenance = RemoteWorkMaintenance(self)
+
+    def read(self, queue: str, item_id: str) -> WorkItem | None:
+        return self.reads.read(queue, item_id)
+
+    @contextmanager
+    def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
+        with self.reads.locked_item(queue, item_id) as item:
+            yield item
+
+    def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
+        return self.reads.read_items(queue, item_ids, payload=payload)
+
+    def read_changes(self, queue: str, after_sequence: int, *, limit: int = 1000) -> tuple[WorkItem, ...]:
+        return self.reads.read_changes(queue, after_sequence, limit=limit)
+
+    def items(
+        self,
+        queue: str,
+        *,
+        scenario: str | None = None,
+        kind: str | None = None,
+        id_prefix: str | None = None,
+        states: Collection[str] | None = None,
+        payload: bool = True,
+    ) -> tuple[WorkItem, ...]:
+        return self.reads.items(
+            queue,
+            scenario=scenario,
+            kind=kind,
+            id_prefix=id_prefix,
+            states=states,
+            payload=payload,
+        )
+
+    def prefix_state_counts(
+        self,
+        queue: str,
+        *,
+        scenario: str,
+        kind: str,
+        id_prefix: str,
+        marker: str,
+    ) -> dict[str, tuple[int, str, bool]]:
+        return self.reads.prefix_state_counts(
+            queue,
+            scenario=scenario,
+            kind=kind,
+            id_prefix=id_prefix,
+            marker=marker,
+        )
+
+    def page(
+        self,
+        queue: str,
+        *,
+        scenario: str,
+        state: str | None = None,
+        before_sequence: int | None = None,
+        limit: int = 50,
+        kind: str | None = None,
+    ) -> tuple[WorkItem, ...]:
+        return self.reads.page(
+            queue,
+            scenario=scenario,
+            state=state,
+            before_sequence=before_sequence,
+            limit=limit,
+            kind=kind,
+        )
+
+    def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:
+        return self.reads.counts(queue, scenario=scenario, kind=kind)
 
     def close(self) -> None:
         """Release this client's connections once; the separately owned local queue remains open."""
@@ -727,5 +801,6 @@ __all__ = [
     "RemoteWorkLogs",
     "RemoteWorkMaintenance",
     "RemoteWorkQueue",
+    "RemoteWorkQueueReads",
     "RevisionConflictError",
 ]
