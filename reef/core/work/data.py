@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, Self, get_args
 
-from reef.core.messages import Message, MessageError, read_int, read_text
+from reef.core.messages import DeclarativeMessage, Message, MessageError, message_field, read_int, read_text
 from reef.core.work.queue import EmptyMessage, QueueContract, WorkKind
 from reef.protocol.base import JsonValue
 
@@ -70,30 +70,23 @@ def request_body(value: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 @dataclass(frozen=True)
-class ItemCount(Message):
+class ItemCount(DeclarativeMessage):
     """A count of data items: the result of an ``artifact_copy`` or ``data_import`` item, or a progress entry of a
     ``data_import`` item.
-
-    JSON keys:
-
-    - ``items`` (integer): the number of items, from 0: the artifact items that a copy stored, the items that an
-      import stored, or, in a progress entry of a trajectory import, the items stored so far.
 
     Purpose: the data service's ``ArtifactCopy`` and ``DataImport`` store it; the transfer status route
     (``transfer_json``) shows the result and the last progress entry of an import.
     """
 
-    items: int
-
-    def __post_init__(self) -> None:
-        read_int({"items": self.items}, "items")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"items": self.items}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(read_int(value, "items"))
+    items: int = message_field(
+        "items",
+        kind="int",
+        doc_type="integer",
+        description=(
+            "the number of items, from 0: the artifact items that a copy stored, the items that an import stored, "
+            "or, in a progress entry of a trajectory import, the items stored so far."
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -297,29 +290,22 @@ class ExportResult(Message):
 
 
 @dataclass(frozen=True)
-class DataSyncRequest(Message):
+class DataSyncRequest(DeclarativeMessage):
     """The payload of a ``data_sync`` item: a sync of the item's scenario with the items of one owner.
-
-    JSON keys:
-
-    - ``owner`` (string): the non-empty name of the owner whose items the scenario of the item reads. A scenario of
-      another owner does not sync.
 
     Purpose: the data service stores it in ``request_data_sync`` after a data write; control's ``DataSyncWorker``
     reads it.
     """
 
-    owner: str
-
-    def __post_init__(self) -> None:
-        read_text({"owner": self.owner}, "owner")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"owner": self.owner}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(read_text(value, "owner"))
+    owner: str = message_field(
+        "owner",
+        kind="text",
+        doc_type="string",
+        description=(
+            "the non-empty name of the owner whose items the scenario of the item reads. A scenario of another "
+            "owner does not sync."
+        ),
+    )
 
 
 @dataclass(frozen=True)
