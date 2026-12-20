@@ -1,0 +1,127 @@
+"""Tests for declarative message field codecs and service-reference derivation (Part of #2169)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+from reef.core.messages import DeclarativeMessage, MessageError, message_field, message_field_specs
+from reef.core.work.data import DataSyncRequest, ItemCount
+
+
+@dataclass(frozen=True)
+class SampleDeclarative(DeclarativeMessage):
+    name: str = message_field("name", kind="text", doc_type="string", description="Required name.")
+    note: str | None = message_field("note", kind="optional_text", default=None, omit_none=True)
+    label: str = message_field("label", kind="string", default="default", omit_default=True)
+    alias: str | None = message_field("alias", kind="optional_string", default=None)
+    enabled: bool = message_field("enabled", kind="bool", default=False)
+    count: int = message_field("count", kind="int", minimum=1, default=1)
+    limit: int | None = message_field("limit", kind="optional_int", minimum=0, default=None)
+    weight: float = message_field("weight", kind="number", default=1.0)
+    ratio: float | None = message_field("ratio", kind="optional_number", default=None)
+    config: dict[str, Any] = message_field("config", kind="object", default_factory=dict)  # noqa: RUF009
+    extra: Any = message_field("extra", kind="optional_object", default=None, omit_none=True)  # noqa: RUF009
+    tags: tuple[str, ...] = message_field("tags", kind="texts", default_factory=tuple)
+    labels: dict[str, str] = message_field("labels", kind="text_map", default_factory=dict)  # noqa: RUF009
+
+
+@pytest.mark.unit
+def test_declarative_message_round_trip_and_omission_flags() -> None:
+    minimal = SampleDeclarative.from_json({"name": "job-1", "labels": {"env": "test"}})
+    assert minimal.to_json() == {
+        "name": "job-1",
+        "alias": None,
+        "enabled": False,
+        "count": 1,
+        "limit": None,
+        "weight": 1.0,
+        "ratio": None,
+        "config": {},
+        "tags": [],
+        "labels": {"env": "test"},
+    }
+    full = SampleDeclarative.from_json(
+        {
+            "name": "job-2",
+            "note": "hello",
+            "label": "custom",
+            "alias": "",
+            "enabled": True,
+            "count": 3,
+            "limit": 0,
+            "weight": 2,
+            "ratio": 0.5,
+            "config": {"k": 1},
+            "extra": {"a": True},
+            "tags": ["alpha", "beta"],
+            "labels": {"team": "ml"},
+        }
+    )
+    assert full.tags == ("alpha", "beta")
+    assert full.weight == 2.0
+    assert full.to_json() == {
+        "name": "job-2",
+        "note": "hello",
+        "label": "custom",
+        "alias": "",
+        "enabled": True,
+        "count": 3,
+        "limit": 0,
+        "weight": 2.0,
+        "ratio": 0.5,
+        "config": {"k": 1},
+        "extra": {"a": True},
+        "tags": ["alpha", "beta"],
+        "labels": {"team": "ml"},
+    }
+
+
+@pytest.mark.unit
+def test_declarative_message_validation_and_specs() -> None:
+    specs = {spec.attr: spec for spec in message_field_specs(SampleDeclarative)}
+    assert specs["name"].json_key == "name"
+    assert specs["count"].minimum == 1
+    assert specs["note"].omit_none is True
+    assert specs["label"].omit_default is True
+
+    with pytest.raises(MessageError) as exc_info:
+        SampleDeclarative.from_json({"name": "", "labels": {}})
+    assert exc_info.value.key == "name"
+
+    with pytest.raises(MessageError) as exc_info:
+        SampleDeclarative(name="ok", count=0, labels={})
+    assert exc_info.value.key == "count"
+
+    with pytest.raises(MessageError, match="SampleDeclarative must be a JSON object"):
+        SampleDeclarative.from_json("not-an-object")  # type: ignore[arg-type]
+
+    with pytest.raises(MessageError) as exc_info:
+        SampleDeclarative(name="ok", tags=["list-not-tuple"], labels={})  # type: ignore[arg-type]
+    assert exc_info.value.key == "tags"
+
+    with pytest.raises(ValueError, match="non-empty string"):
+        message_field("", kind="text")
+    with pytest.raises(ValueError, match="kind must be one of"):
+        message_field("x", kind="unknown")
+    with pytest.raises(ValueError, match="both default and default_factory"):
+        message_field("x", kind="object", default={}, default_factory=dict)
+
+
+@pytest.mark.unit
+def test_pilot_messages_preserve_wire_format_and_errors() -> None:
+    count = ItemCount.from_json({"items": 7})
+    assert count.items == 7
+    assert count.to_json() == {"items": 7}
+    with pytest.raises(MessageError, match="items must be an integer from 0") as exc_info:
+        ItemCount(-1)
+    assert exc_info.value.key == "items"
+
+    sync = DataSyncRequest.from_json({"owner": "team-a"})
+    assert sync.owner == "team-a"
+    assert sync.to_json() == {"owner": "team-a"}
+    with pytest.raises(MessageError, match="owner must be a non-empty string") as exc_info:
+        DataSyncRequest("")
+    assert exc_info.value.key == "owner"

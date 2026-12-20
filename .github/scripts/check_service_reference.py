@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 from reef.core.http.public import ROUTES
-from reef.core.messages import Message
+from reef.core.messages import Message, message_field_specs
 from reef.core.work.catalog import QUEUES
 from reef.core.work.queue import AnyWorkKind, EmptyMessage, QueueContract
 from reef.data.contracts import SERVICES, ServiceContract
@@ -35,10 +35,14 @@ KEY_LINE = re.compile(r"^- ``(?P<key>[^`]+)`` \((?P<type>.+?)\): (?P<text>.+)$")
 
 
 def json_keys(message: type[Message]) -> list[tuple[str, str, str]]:
-    """The (key, type, text) of each item of the ``JSON keys:`` block of the message's docstring.
+    """The (key, type, text) of each declared ``message_field`` or ``JSON keys:`` docstring item.
 
-    An item's text continues on the following lines that are indented more than its ``-``.
+    When every declared field carries ``doc_type`` and ``description``, those declarations drive the reference.
+    Otherwise the ``JSON keys:`` docstring block is parsed, continuing lines indented more than ``-``.
     """
+    specs = message_field_specs(message)
+    if specs and all(spec.doc_type and spec.description for spec in specs):
+        return [(spec.json_key, spec.doc_type, spec.description) for spec in specs]
     lines = inspect.cleandoc(message.__doc__ or "").splitlines()
     if "JSON keys:" not in lines:
         return []

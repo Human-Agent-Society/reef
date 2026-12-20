@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Self
+from typing import Any, Self
 
 from reef.protocol.base import JsonValue, MessageError
 
@@ -171,10 +173,195 @@ def read_text_map(value: Mapping[str, JsonValue], key: str) -> dict[str, str]:
     return {name: str(item) for name, item in mapping.items()}
 
 
+MESSAGE_FIELD_METADATA = "reef_message_field"
+MESSAGE_FIELD_KINDS = frozenset(
+    {
+        "text",
+        "optional_text",
+        "string",
+        "optional_string",
+        "bool",
+        "int",
+        "optional_int",
+        "number",
+        "optional_number",
+        "object",
+        "optional_object",
+        "texts",
+        "text_map",
+    }
+)
+
+
+@dataclass(frozen=True)
+class MessageFieldSpec:
+    """Wire specification stored on a ``DeclarativeMessage`` dataclass field.
+
+    Values: ``attr`` is the Python field name; ``json_key`` is the non-empty JSON member name; ``kind`` is one of
+    ``MESSAGE_FIELD_KINDS``; ``minimum`` bounds ``int`` and ``optional_int``; ``has_default`` says whether a missing
+    key falls back to ``default`` or ``default_factory()``; ``omit_none`` and ``omit_default`` control ``to_json()``;
+    ``doc_type`` and ``description`` feed the service reference generator when both are non-empty.
+    """
+
+    attr: str
+    json_key: str
+    kind: str
+    minimum: int = 0
+    has_default: bool = False
+    default: Any = None
+    omit_none: bool = False
+    omit_default: bool = False
+    doc_type: str = ""
+    description: str = ""
+
+    def default_value(self) -> Any:
+        """Return a fresh copy of the default value for this field."""
+        return copy.deepcopy(self.default)
+
+
+def message_field(
+    json_key: str,
+    *,
+    kind: str,
+    minimum: int = 0,
+    default: Any = dataclasses.MISSING,
+    default_factory: Any = dataclasses.MISSING,
+    omit_none: bool = False,
+    omit_default: bool = False,
+    doc_type: str = "",
+    description: str = "",
+) -> Any:
+    """Declare a ``DeclarativeMessage`` field's JSON key, reader kind, default, and reference docs once."""
+    if not isinstance(json_key, str) or not json_key:
+        raise ValueError(f"json_key must be a non-empty string, got {json_key!r}")
+    if kind not in MESSAGE_FIELD_KINDS:
+        raise ValueError(f"kind must be one of {sorted(MESSAGE_FIELD_KINDS)}, got {kind!r}")
+    if isinstance(minimum, bool) or not isinstance(minimum, int):
+        raise ValueError(f"minimum must be an integer, got {minimum!r}")
+    if not isinstance(omit_none, bool) or not isinstance(omit_default, bool):
+        raise TypeError("omit_none and omit_default must be booleans")
+    if default is not dataclasses.MISSING and default_factory is not dataclasses.MISSING:
+        raise ValueError("cannot specify both default and default_factory")
+    has_default = default is not dataclasses.MISSING or default_factory is not dataclasses.MISSING
+    default_snapshot = (
+        None
+        if not has_default
+        else (default_factory() if default_factory is not dataclasses.MISSING else copy.deepcopy(default))
+    )
+    spec = MessageFieldSpec(
+        attr="",
+        json_key=json_key,
+        kind=kind,
+        minimum=minimum,
+        has_default=has_default,
+        default=default_snapshot,
+        omit_none=omit_none,
+        omit_default=omit_default,
+        doc_type=doc_type,
+        description=description,
+    )
+    return dataclasses.field(
+        default=default,
+        default_factory=default_factory,
+        metadata={MESSAGE_FIELD_METADATA: spec},
+    )
+
+
+def message_field_specs(cls: type[Message]) -> tuple[MessageFieldSpec, ...]:
+    """Return the declared ``MessageFieldSpec`` entries for dataclass message ``cls``."""
+    if not dataclasses.is_dataclass(cls):
+        return ()
+    specs: list[MessageFieldSpec] = []
+    for item in dataclasses.fields(cls):
+        raw = item.metadata.get(MESSAGE_FIELD_METADATA)
+        if isinstance(raw, MessageFieldSpec):
+            specs.append(dataclasses.replace(raw, attr=item.name))
+    return tuple(specs)
+
+
+def _read_declared_field(value: Mapping[str, JsonValue], spec: MessageFieldSpec) -> Any:
+    key = spec.json_key
+    default = spec.default_value() if spec.has_default else None
+    kind = spec.kind
+    if kind == "text":
+        return read_text(value, key)
+    if kind == "optional_text":
+        return read_optional_text(value, key)
+    if kind == "string":
+        return read_string(value, key, default if spec.has_default else None)
+    if kind == "optional_string":
+        return read_optional_string(value, key)
+    if kind == "bool":
+        return read_bool(value, key, default if spec.has_default else None)
+    if kind == "int":
+        return read_int(value, key, minimum=spec.minimum, default=default if spec.has_default else None)
+    if kind == "optional_int":
+        return read_optional_int(value, key, minimum=spec.minimum)
+    if kind == "number":
+        return read_number(value, key, default if spec.has_default else None)
+    if kind == "optional_number":
+        return read_optional_number(value, key)
+    if kind == "object":
+        return read_object(value, key, default if spec.has_default else None)
+    if kind == "optional_object":
+        return read_optional_object(value, key)
+    if kind == "texts":
+        return read_texts(value, key, default if spec.has_default else None)
+    if kind == "text_map":
+        return read_text_map(value, key)
+    raise ValueError(f"unsupported message field kind {kind!r}")
+
+
+def _encode_declared_value(raw: Any, spec: MessageFieldSpec) -> JsonValue:
+    if raw is None:
+        return None
+    if spec.kind == "texts":
+        if not isinstance(raw, tuple):
+            raise MessageError(f"{spec.json_key} must be a list of non-empty strings", key=spec.json_key)
+        return list(raw)
+    if spec.kind in ("object", "optional_object", "text_map"):
+        if not isinstance(raw, Mapping):
+            raise MessageError(f"{spec.json_key} must be a JSON object", key=spec.json_key)
+        return dict(raw)
+    return raw
+
+
+class DeclarativeMessage(Message):
+    """A ``Message`` dataclass whose validation, ``to_json``, and ``from_json`` come from ``message_field`` specs."""
+
+    def __post_init__(self) -> None:
+        for spec in message_field_specs(type(self)):
+            encoded = _encode_declared_value(getattr(self, spec.attr), spec)
+            _read_declared_field({spec.json_key: encoded}, spec)
+
+    def to_json(self) -> dict[str, JsonValue]:
+        payload: dict[str, JsonValue] = {}
+        for spec in message_field_specs(type(self)):
+            raw = getattr(self, spec.attr)
+            if spec.omit_none and raw is None:
+                continue
+            if spec.omit_default and spec.has_default and raw == spec.default_value():
+                continue
+            payload[spec.json_key] = _encode_declared_value(raw, spec)
+        return payload
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+        stored = stored_object(value, cls.__name__)
+        kwargs = {spec.attr: _read_declared_field(stored, spec) for spec in message_field_specs(cls)}
+        return cls(**kwargs)
+
+
 __all__ = [
+    "MESSAGE_FIELD_KINDS",
+    "MESSAGE_FIELD_METADATA",
+    "DeclarativeMessage",
     "EmptyMessage",
     "Message",
     "MessageError",
+    "MessageFieldSpec",
+    "message_field",
+    "message_field_specs",
     "read_bool",
     "read_int",
     "read_number",
