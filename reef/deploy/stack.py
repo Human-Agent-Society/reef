@@ -28,7 +28,8 @@ from reef.execution.executor.config import ExecutorSelection, role_executor_sett
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.ray_runtime import RayRuntimeLease, acquire_ray_runtime
 from reef.routing.managed.containers import ContainerCommandError
-from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
 from reef.routing.managed.policy import RouterPolicyError
 from reef.routing.managed.reef_lifecycle_client import RoutingControlError
 from reef.routing.managed.registry import RoutingOwnershipError

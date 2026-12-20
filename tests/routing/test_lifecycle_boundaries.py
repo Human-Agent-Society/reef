@@ -22,7 +22,8 @@ from reef.deploy import orchestrator
 from reef.deploy.stack import _Stack
 from reef.routing.lifecycle import REQUEST_ACCEPTANCE
 from reef.routing.managed.containers import ContainerEvent
-from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError
 from reef.routing.managed.registry import DeploymentOwnership
 from reef.routing.managed.settings import RoutingDeploymentSettings
