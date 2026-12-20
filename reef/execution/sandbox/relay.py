@@ -22,10 +22,13 @@ import argparse
 import base64
 import json
 import queue
+import re
 import threading
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Mapping
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -35,6 +38,32 @@ POLL_SECONDS = 20.0
 ANSWER_SECONDS = 3600.0
 #: How long a request that ``/next`` gave out can go without a reply piece before ``/next`` gives it out again.
 REOFFER_SECONDS = 60.0
+_CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
+
+
+def parse_content_length(headers: Mapping[str, str] | Message) -> int:
+    """Parse a non-negative integer ``Content-Length`` header value, or 0 when absent.
+
+    This relay runs standalone in remote sandboxes with the standard library only, so this helper
+    mirrors ``reef.core.http.wire.parse_content_length`` without importing ``reef``.
+    """
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        values = get_all("Content-Length")
+        if not values:
+            return 0
+        if len(values) != 1:
+            raise ValueError("multiple Content-Length headers are not allowed")
+        raw = values[0]
+    else:
+        found = next((value for key, value in headers.items() if key.lower() == "content-length"), None)
+        if found is None:
+            return 0
+        raw = found
+    stripped = str(raw).strip()
+    if not _CONTENT_LENGTH_DIGITS.fullmatch(stripped):
+        raise ValueError(f"invalid Content-Length: {raw!r}")
+    return int(stripped)
 
 
 class Pending:
@@ -110,7 +139,14 @@ class Relay:
             protocol_version = "HTTP/1.1"
 
             def relay_request(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = parse_content_length(self.headers)
+                except ValueError:
+                    self.close_connection = True
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 headers = {name: value for name, value in self.headers.items() if name.lower() != "host"}
                 pending = relay.enqueue(self.command, self.path, headers, self.rfile.read(length) if length else b"")
                 first = None
@@ -200,7 +236,12 @@ class Relay:
                 self.answer(200, json.dumps(request).encode())
 
             def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = parse_content_length(self.headers)
+                except ValueError:
+                    self.close_connection = True
+                    self.answer(400)
+                    return
                 raw = self.rfile.read(length) if length else b""
                 if not self.allowed():
                     return

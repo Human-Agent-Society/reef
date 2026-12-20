@@ -1069,3 +1069,31 @@ def test_an_endpoint_with_log_probs_streams_and_the_capture_adds_up_the_token_id
     assert response["choices"][0]["token_ids"] == [11, 12]
     assert [entry["token"] for entry in response["choices"][0]["logprobs"]["content"]] == ["fi", "ve"]
     assert response["choices"][0]["message"]["content"] == "five"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "header_lines",
+    [
+        b"Content-Length: abc\r\n",
+        b"Content-Length: -1\r\n",
+        b"Content-Length: 2\r\nContent-Length: 2\r\n",
+    ],
+    ids=["non-numeric", "negative", "duplicate"],
+)
+def test_endpoint_rejects_invalid_content_length_with_400(header_lines: bytes) -> None:
+    import socket
+    from urllib.parse import urlsplit
+
+    runtime = Runtime(any_artifact=True)
+    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+        parsed = urlsplit(endpoint.url)
+        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n" + header_lines + b"\r\n{}")
+            response = b""
+            while chunk := sock.recv(4096):
+                response += chunk
+    status_line = response.split(b"\r\n", 1)[0]
+    assert b" 400 " in status_line, f"unexpected response: {response!r}"
+    assert json.loads(response.split(b"\r\n\r\n", 1)[1])["error"]["message"]

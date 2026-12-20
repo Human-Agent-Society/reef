@@ -38,6 +38,7 @@ from reef_client.provider_protocol import (
 
 from reef_client.serve import CapturedTurn, Exchange, Relay
 
+from reef.core.http.wire import parse_content_length
 from reef.harness.capture import CaptureObserver
 from reef.harness.runs.model_binding import ModelBinding
 
@@ -158,7 +159,12 @@ class AgentGateway:
                     self.close_connection = True
                     respond(self, 404, {"error": "not found"})
                     return
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = parse_content_length(self.headers)
+                except ValueError as exc:
+                    self.close_connection = True
+                    respond(self, 400, {"error": str(exc)})
+                    return
                 raw = self.rfile.read(length) if length else b""
                 try:
                     payload = json.loads(raw or b"{}")

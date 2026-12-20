@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 import urllib.error
@@ -10,6 +11,7 @@ import urllib.request
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
+from urllib.parse import urlsplit
 
 import pytest
 from reef_client.serve import CapturedTurn
@@ -227,3 +229,33 @@ def test_a_call_is_recorded_when_the_agent_has_its_answer(provider):
             assert (len(calls.entries), len(turns.turns)) == (count, count)
     finally:
         gateway.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "header_lines",
+    [b"Content-Length: abc\r\n", b"Content-Length: -1\r\n"],
+    ids=["non-numeric", "negative"],
+)
+def test_agent_gateway_rejects_invalid_content_length_with_400(provider, header_lines: bytes) -> None:
+    calls, turns = Calls(cap=2), Turns()
+    gateway = AgentGateway(ModelBinding(provider, "bound", "provider-key", api="openai"), calls, observer=turns)
+    gateway.start()
+    try:
+        parsed = urlsplit(gateway.base_url)
+        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(
+                f"POST {parsed.path}/v1/chat/completions HTTP/1.1\r\n".encode()
+                + b"Host: 127.0.0.1\r\n"
+                + header_lines
+                + b"\r\n{}"
+            )
+            response = b""
+            while chunk := sock.recv(4096):
+                response += chunk
+    finally:
+        gateway.stop()
+    status_line = response.split(b"\r\n", 1)[0]
+    assert b" 400 " in status_line, f"unexpected response: {response!r}"
+    assert json.loads(response.split(b"\r\n\r\n", 1)[1])["error"]

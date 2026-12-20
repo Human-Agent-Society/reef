@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
 
 from reef.artifact.artifact import Artifact
+from reef.core.http.wire import parse_content_length
 from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ProviderConnections
 from reef.inference.contracts import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceStream
 
@@ -242,7 +243,13 @@ class ArtifactCallHandler(BaseHTTPRequestHandler):
             self.reply(404, {"error": {"message": f"no route {self.path}"}})
             return
         try:
-            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            length = parse_content_length(self.headers)
+        except ValueError as exc:
+            self.close_connection = True
+            self.reply(400, {"error": {"message": str(exc)}})
+            return
+        try:
+            payload = json.loads((self.rfile.read(length) if length else b"") or b"{}")
         except json.JSONDecodeError as exc:
             self.reply(400, {"error": {"message": f"the request is not JSON: {exc}"}})
             return

@@ -29,6 +29,7 @@ from typing import Any
 from reef_client.sse import synthesize_sse_events
 
 from reef.core.evaluation import LEGACY_SANDBOX_KEY, RolloutRequest, RolloutScores
+from reef.core.http.wire import parse_content_length
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
 from reef.protocol.records import AgentRecord, RequestType
@@ -302,7 +303,13 @@ class ChatEndpoint:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 try:
-                    payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                    length = parse_content_length(self.headers)
+                except ValueError as exc:
+                    self.close_connection = True
+                    self.reply(400, {"error": {"message": str(exc)}})
+                    return
+                try:
+                    payload = json.loads((self.rfile.read(length) if length else b"") or b"{}")
                 except json.JSONDecodeError as exc:
                     self.reply(400, {"error": {"message": f"the request is not JSON: {exc}"}})
                     return
