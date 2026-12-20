@@ -29,7 +29,7 @@ from reef.evaluation.harness import History
 from reef.harness.adapters import get_adapter
 from reef.harness.tree import HarnessTree, render_tree
 from reef.inference.http import InferenceProxyRuntime
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

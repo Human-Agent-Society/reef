@@ -85,7 +85,7 @@ Creates task items from Harbor task directories. A task name is its item ID and 
    reference : application/json
        ``{"tasks": [{"name", "digest"}], "metadata": {...}}``, at most 10 MiB. Each directory is already complete
        in the owner's partition of the task file store (``data/<owner>``), under the task's name. ``digest`` is its
-       64-character lowercase hex files digest (``reef.storage.data.tasks.TaskDirectoryDigest``). Reef copies no
+       64-character lowercase hex files digest (``reef.storage.data.local_tasks.TaskDirectoryDigest``). Reef copies no
        files and runs neither Harbor nor the limits.
 
 ``metadata`` has ``kind`` ``task``. A ``train`` assignment needs a recipe that trains on imported tasks; ``eval``

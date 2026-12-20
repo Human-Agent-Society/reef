@@ -37,7 +37,8 @@ from urllib.parse import quote
 import aiohttp
 
 from reef.core.values import JsonValue
-from reef.storage.data.tasks import TaskStoreError, task_directory_digest
+from reef.storage.data.local_tasks import task_directory_digest
+from reef.storage.data.tasks import TaskStoreError
 
 #: The states of a run, and those in which it ended.
 RUN_STATES = frozenset({"queued", "running", "finished", "failed", "cancelled"})
