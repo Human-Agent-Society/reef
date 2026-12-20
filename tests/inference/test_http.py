@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import sys
 import zlib
 from collections.abc import Awaitable, Callable
 from email.utils import formatdate
@@ -109,6 +110,17 @@ def test_a_returned_stream_owns_its_session_until_it_is_closed(monkeypatch: pyte
 def test_shared_connections_open_as_many_connections_as_concurrent_streams_need() -> None:
     # More streams than aiohttp's default limit of 100 connections; the provider answers none before all arrive.
     stream_count = 150
+    saved_limit: tuple[int, int] | None = None
+    if sys.platform != "win32":
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        needed = 512
+        if soft < needed:
+            target = min(1024, hard) if hard != resource.RLIM_INFINITY else 1024
+            if target > soft:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+                saved_limit = (soft, hard)
 
     async def run() -> None:
         arrived: list[asyncio.BaseTransport | None] = []
@@ -138,7 +150,11 @@ def test_shared_connections_open_as_many_connections_as_concurrent_streams_need(
                 await connections.close()
         assert len(set(arrived)) == stream_count
 
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    finally:
+        if saved_limit is not None:
+            resource.setrlimit(resource.RLIMIT_NOFILE, saved_limit)
 
 
 def test_shared_connections_serve_only_the_event_loop_that_opened_them() -> None:

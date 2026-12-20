@@ -44,6 +44,7 @@ RECIPE_ACTIONS = frozenset(
 NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}(/[a-z0-9][a-z0-9._-]{0,99})?$")
 TARGET_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 SECRET_NAME_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
+RESERVED_VARIABLE_PREFIX = "REEF_"
 TOP_KEYS = frozenset(
     {"schema", "name", "version", "target", "environment", "src", "tests", "carry", "config", "permissions"}
     | {"budget", "report"}
@@ -101,7 +102,8 @@ class SrcLimits(ScriptLimits):
 
     Values: ``egress`` holds distinct hostnames, IP addresses or CIDR ranges that Harbor's allowlist accepts, beyond
     the recipe API and the model gateway. ``secrets`` holds distinct names of workspace secrets, each in upper case
-    letters, digits and ``_``; the round gives each as an environment variable of the same name.
+    letters, digits and ``_``, none starting with ``REEF_``; the round gives each as an environment variable of the same
+    name.
     """
 
     egress: tuple[str, ...] = ()
@@ -119,6 +121,10 @@ class SrcLimits(ScriptLimits):
             isinstance(name, str) and SECRET_NAME_PATTERN.fullmatch(name) for name in self.secrets
         ):
             raise RecipeManifestError("src.secrets holds distinct names of upper case letters, digits and _")
+        # Reef's own variables of a round, such as its tokens, start with REEF_: a secret must not replace one.
+        reserved = sorted(name for name in self.secrets if name.startswith(RESERVED_VARIABLE_PREFIX))
+        if reserved:
+            raise RecipeManifestError(f"src.secrets names {reserved}: names that start with REEF_ are Reef's")
 
 
 @dataclass(frozen=True)

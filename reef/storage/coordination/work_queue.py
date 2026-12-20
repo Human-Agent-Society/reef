@@ -13,8 +13,8 @@ Two fields order the work:
   when every earlier item with that key is final. The training jobs of one trainer use this.
 - A worker can take an item only at or after its ``available_at`` time. A polling item uses this to wait.
 
-A worker can also keep the log lines of each attempt of an item (``append_log``, ``read_log``). They go with the item
-when ``delete_final`` deletes it.
+A worker can also keep the log lines of each attempt of an item (``WorkQueue.logs``). They go with the item when
+``WorkQueue.maintenance`` deletes it.
 """
 
 from __future__ import annotations
@@ -59,6 +59,66 @@ class WorkLeaseLostError(ReefError):
     """The worker no longer holds the lease of the item, so it must stop work on it."""
 
 
+class WorkLogs(ABC):
+    """The log lines of the attempts of the items in one store's work queues.
+
+    Values: the state is a finite set of ``WorkLogLine`` values. Each line belongs to one attempt (from 1) of one
+    item ``(queue, id)``, and no two lines of one attempt have the same ``number``. The lines of an item go when
+    ``WorkMaintenance.delete_final`` deletes the item.
+
+    Purpose: a worker keeps the lines of the attempt that it runs (``append``, through ``reef.execution.work_logs``);
+    readers read them (``read``).
+    """
+
+    @abstractmethod
+    def append(
+        self,
+        queue: str,
+        item_id: str,
+        attempt: int,
+        lines: Sequence[WorkLogLine],
+        *,
+        created_sequence: int | None = None,
+    ) -> None:
+        """Keep ``lines`` as log lines of attempt ``attempt`` (from 1) of the item. Each line's number is new in the
+        attempt. A flush can follow completion. With a creation sequence, discard lines for a deleted or replaced item.
+        """
+
+    @abstractmethod
+    def read(
+        self, queue: str, item_id: str, attempt: int, *, after: int = -1, limit: int = 500
+    ) -> tuple[WorkLogLine, ...]:
+        """Up to ``limit`` log lines of attempt ``attempt`` of the item with a number above ``after``, in number
+        order. ``limit`` is 1 to 1000 and ``after`` is from -1; ``ValueError`` otherwise."""
+
+
+class WorkMaintenance(ABC):
+    """The two sweeps over all the queues of one store: return expired work, and delete old final items.
+
+    Values: an instance changes the items of the one ``WorkQueue`` that holds it (``WorkQueue.maintenance``). It
+    uses the attempt settings of that queue.
+
+    Purpose: a worker returns expired work before it takes an item (``requeue_expired``); control deletes old final
+    items (``delete_final``).
+    """
+
+    @abstractmethod
+    def requeue_expired(self, *, now: float | None = None) -> tuple[WorkItem, ...]:
+        """Return each held item whose lease expired to ``queued``, or make it ``failed``, ended at ``now``, when it
+        has no attempts left; return the changed items."""
+
+    @abstractmethod
+    def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
+        """Delete final items whose ``ended_at`` is before ``finished_before``, and their log lines; return how many
+        items. ``keep`` maps a queue to the IDs of its items that stay, for a caller that could not yet finish what
+        it does before an item goes.
+
+        A reader of a final item, such as the trainer of a job, reads it within the retention that control keeps,
+        so a deleted item is one that no reader needs.
+        Keep each scenario's newest serving request: its status remains readable until another selection replaces it.
+        """
+
+
 class WorkQueue(ABC):
     """A set of work queues in one store.
 
@@ -68,10 +128,11 @@ class WorkQueue(ABC):
     queue ``max_attempts[queue]`` times, or ``default_attempts`` times for a queue that ``max_attempts`` does not
     name; each is a positive int. An attempt that its worker gave back (``give_back``) is not one of these times.
 
+    ``logs`` keeps the log lines of the attempts. ``maintenance`` returns expired work and deletes old final items.
+
     Purpose: control and the services add work (``append``, ``request``); workers take, extend, progress, finish,
-    fail and give it back; any service returns expired work (``requeue_expired``); readers follow it (``read_changes``, ``read``)
-    and record facts about it (``write_metadata``); a producer queues a final item again (``retry``); control deletes
-    old final items (``delete_final``).
+    fail and give it back; readers follow it (``read_changes``, ``read``) and record facts about it
+    (``write_metadata``); a producer queues a final item again (``retry``).
 
     A held mutation requires an assigned or running item held by the given worker through the operation's time.
     With ``claim=None``, only the worker's lease and any supplied ``attempt`` constrain the mutation.
@@ -82,6 +143,10 @@ class WorkQueue(ABC):
 
     #: Store access failures that can also prevent cleanup after a queue operation failed.
     unavailable_errors: ClassVar[tuple[type[Exception], ...]] = (OSError,)
+    #: The log lines of the attempts of the items.
+    logs: WorkLogs
+    #: The sweeps that return expired work and delete old final items.
+    maintenance: WorkMaintenance
 
     def __init__(
         self,
@@ -139,17 +204,6 @@ class WorkQueue(ABC):
         Return a matching item with its ``available_at`` moved to this request's (``now`` when None) if earlier. Otherwise add a
         queued item with the ID ``<serial_key>:<n>``, where ``n`` is the store's next change sequence, which no
         earlier item used, and return it. The look and the add are one change, so two requests at once add one item.
-        """
-
-    @abstractmethod
-    def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
-        """Delete final items whose ``ended_at`` is before ``finished_before``; return how many. ``keep`` maps a
-        queue to the IDs of its items that stay, for a caller that could not yet finish what it does before an
-        item goes.
-
-        A reader of a final item, such as the trainer of a job, reads it within the retention that control keeps,
-        so a deleted item is one that no reader needs.
-        Keep each scenario's newest serving request: its status remains readable until another selection replaces it.
         """
 
     @abstractmethod
@@ -337,32 +391,6 @@ class WorkQueue(ABC):
         """
 
     @abstractmethod
-    def append_log(
-        self,
-        queue: str,
-        item_id: str,
-        attempt: int,
-        lines: Sequence[WorkLogLine],
-        *,
-        created_sequence: int | None = None,
-    ) -> None:
-        """Keep ``lines`` as log lines of attempt ``attempt`` (from 1) of the item. Each line's number is new in the
-        attempt. A flush can follow completion. With a creation sequence, discard lines for a deleted or replaced item.
-        """
-
-    @abstractmethod
-    def read_log(
-        self, queue: str, item_id: str, attempt: int, *, after: int = -1, limit: int = 500
-    ) -> tuple[WorkLogLine, ...]:
-        """Up to ``limit`` log lines of attempt ``attempt`` of the item with a number above ``after``, in number
-        order. ``limit`` is 1 to 1000 and ``after`` is from -1; ``ValueError`` otherwise."""
-
-    @abstractmethod
-    def requeue_expired(self, *, now: float | None = None) -> tuple[WorkItem, ...]:
-        """Return each held item whose lease expired to ``queued``, or make it ``failed``, ended at ``now``, when it
-        has no attempts left; return the changed items."""
-
-    @abstractmethod
     def read(self, queue: str, item_id: str) -> WorkItem | None:
         """The item, or None."""
 
@@ -497,7 +525,7 @@ def check_page(state: str | None, before_sequence: int | None, limit: int) -> No
 
 
 def check_log_page(after: int, limit: int) -> None:
-    """Raise ValueError for ``after`` below -1 or ``limit`` outside 1 to 1000 (``WorkQueue.read_log``)."""
+    """Raise ValueError for ``after`` below -1 or ``limit`` outside 1 to 1000 (``WorkLogs.read``)."""
     if after < -1 or not 1 <= limit <= 1000:
         raise ValueError("after must be -1 or more and limit must be 1 to 1000")
 
@@ -578,6 +606,8 @@ __all__ = [
     "WorkItem",
     "WorkLeaseLostError",
     "WorkLogLine",
+    "WorkLogs",
+    "WorkMaintenance",
     "WorkQueue",
     "WorkState",
     "check_log_page",

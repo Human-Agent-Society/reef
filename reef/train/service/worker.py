@@ -1001,7 +1001,7 @@ def discard_ended_content(
     """Discard the stored content of every checkpoint of the job items that ended before ``ended_before``
     (seconds), and return the IDs of those items that must stay because their content could not be discarded.
 
-    These are the items that ``WorkQueue.delete_final`` deletes next. The names are those that the training worker
+    These are the items that ``WorkMaintenance.delete_final`` deletes next. The names are those that the training worker
     wrote into the item before it stored each checkpoint (``STORED_CONTENT_KEY``), so the content of a checkpoint
     that no commit took, or that no progress entry names, goes with its item. Discarding content that a commit
     discarded already changes nothing. A failure of one item, whatever it raises, is logged and leaves the other

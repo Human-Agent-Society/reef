@@ -658,9 +658,12 @@ def test_maintenance_uses_resource_paths_and_bulk_cancellation_uses_ids():
     with closing(
         RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
     ) as queue:
-        assert queue.delete_final(finished_before=0, keep={"jobs": ["job-1"], "evaluations": ["rollout-1"]}) == 2
+        assert (
+            queue.maintenance.delete_final(finished_before=0, keep={"jobs": ["job-1"], "evaluations": ["rollout-1"]})
+            == 2
+        )
         assert queue.cancel_items("jobs", ["job-1", "job-2"], "scenario removed") == 2
-        assert queue.requeue_expired() == ()
+        assert queue.maintenance.requeue_expired() == ()
     assert requests == [
         (
             "/internal/v1/maintenance/retention",

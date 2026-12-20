@@ -11,8 +11,7 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.messages import EmptyMessage, MessageError
 from reef.core.served_models import ScheduledStop, ServedArtifact, ServedBesideArtifact
 from reef.core.work import inference
-from reef.execution.workers import SERVICE_NAMES
-from reef.storage.coordination.served_models import (
+from reef.core.work.inference import (
     INFERENCE_OWNER_CONTRACT,
     INFERENCE_OWNER_QUEUE,
     SERVE_ARTIFACT_KIND,
@@ -31,6 +30,8 @@ from reef.storage.coordination.served_models import (
     ServeResult,
     StartupReport,
 )
+from reef.execution.workers import SERVICE_NAMES
+from reef.storage.coordination import served_models
 from reef.storage.coordination.work_queue import WorkItem
 
 SERVED = ServedArtifact("artifact-1", "http://engine:8000", "math-v1")
@@ -156,9 +157,6 @@ def test_serving_and_owner_imports_share_the_protocol_objects() -> None:
     assert ScheduledStop is inference.ScheduledStop
     assert ServedArtifact is runtime.ServedArtifact
     assert ServedBesideArtifact is inference.ServedBesideArtifact
-    assert SERVING_CONTRACT is inference.SERVING_CONTRACT
-    assert INFERENCE_OWNER_CONTRACT is inference.INFERENCE_OWNER_CONTRACT
-    assert ServePayload is inference.ServePayload
-    assert StartupReport is inference.StartupReport
-    assert WITHDRAWAL is inference.WITHDRAWAL
+    for name in ("SERVING_CONTRACT", "INFERENCE_OWNER_CONTRACT", "ServePayload", "StartupReport", "WITHDRAWAL"):
+        assert name not in served_models.__all__
     assert inference.INFERENCE_OWNER_CONTRACT.work_kind("inference-owner").payload is EmptyMessage

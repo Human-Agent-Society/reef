@@ -501,10 +501,10 @@ def test_replacement_outputs_survive_when_the_first_worker_resumes(tmp_path, mon
         assert first_stored.wait(WAIT_SECONDS)
         if paused == "recreated-checkpoint":
             queue.cancel(JOBS_QUEUE, "j1", "cancelled")
-            queue.delete_final(finished_before=time.time() + 1)
+            queue.maintenance.delete_final(finished_before=time.time() + 1)
             assert queue.append(work).created_sequence != original.created_sequence
         else:
-            assert queue.requeue_expired(now=time.time() + 60)
+            assert queue.maintenance.requeue_expired(now=time.time() + 60)
         assert replacement.run_once()
         view = JobQueueComponent(StepFacts(), queue)
         assert view.status("j1").state == "finished"
@@ -545,7 +545,7 @@ def test_a_worker_that_continues_a_job_reports_each_checkpoint_step_once(tmp_pat
     (legacy / "weights.txt").write_text("legacy step 1")
     backend.contents.store("j1:1", legacy)
     queue.write_metadata(JOBS_QUEUE, "j1", STORED_CONTENT_KEY, ["j1:1"])
-    queue.requeue_expired(now=time.time() + 60)
+    queue.maintenance.requeue_expired(now=time.time() + 60)
 
     worker = TrainingJobWorker(
         StepComponent(tmp_path / "jobs"),
@@ -633,12 +633,12 @@ def test_only_a_control_cancellation_stops_the_current_local_run(tmp_path, monke
             queue.cancel(JOBS_QUEUE, job_id, "cancelled")
         elif takeover in ("cancel-after-takeover", "cancel-after-loss") and not taken:
             # The next attempt shares the run, and control cancels it before its slot starts it.
-            assert queue.requeue_expired(now=time.time() + 60)
+            assert queue.maintenance.requeue_expired(now=time.time() + 60)
             taken.append(queue.take(JOBS_QUEUE, "training", [job_kind("steps")], run_scope=component.run_scope))
             if takeover == "cancel-after-takeover":
                 queue.cancel(JOBS_QUEUE, job_id, "cancelled")
         elif not taken:
-            assert queue.requeue_expired(now=time.time() + 60)
+            assert queue.maintenance.requeue_expired(now=time.time() + 60)
             worker_id = "other" if other is not None else "training"
             scope = other.run_scope if other is not None else component.run_scope
             taken.append(queue.take(JOBS_QUEUE, worker_id, [job_kind("steps")], run_scope=scope))
@@ -687,7 +687,7 @@ def test_a_remote_takeover_stops_only_the_run_in_the_first_jobs_directory(tmp_pa
     new_worker = TrainingJobWorker(replacement, queue, store, backends, checks=ACCEPT_ALL, worker_id="replacement")
 
     def take_remotely(job_id):
-        assert queue.requeue_expired(now=time.time() + 60)
+        assert queue.maintenance.requeue_expired(now=time.time() + 60)
         if not claim_later:
             assert new_worker.run_once()
         return {"step": 1}
@@ -889,7 +889,7 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
                 control.archive_registration("s")
                 if deleted == "while a different scenario reuses the ID":
                     queue.cancel(JOBS_QUEUE, "j1", SCENARIO_DELETED_ERROR)
-                    queue.delete_final(finished_before=time.time() + 1)
+                    queue.maintenance.delete_final(finished_before=time.time() + 1)
                     control("other").register(Artifact.local(root), metadata={})
                     new_job = replace(job("j1"), scenario="other")
                     queue.append(
@@ -1034,7 +1034,7 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
 
     def sweep(now: float) -> int:
         kept = discard_ended_content(queue, backends, ended_before=now - 100, give_up_before=now - 200)
-        return queue.delete_final(finished_before=now - 100, keep={JOBS_QUEUE: kept})
+        return queue.maintenance.delete_final(finished_before=now - 100, keep={JOBS_QUEUE: kept})
 
     # The store of one scenario is down: its item stays with the names, and every other ended item goes.
     assert sweep(ended_at + 101) == 2
@@ -1057,17 +1057,22 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     assert sweeper.sweep() == 0
 
 
+class UnansweringMaintenance:
+    """The queue maintenance of a sweep whose store fails when it deletes the ended items."""
+
+    def delete_final(self, *, finished_before, keep):
+        raise ConnectionError("the store did not answer")
+
+
 class UnansweringQueue:
     """The work queue of a sweep whose store fails when it deletes the ended items."""
 
     def __init__(self, queue) -> None:
         self.queue = queue
+        self.maintenance = UnansweringMaintenance()
 
     def __getattr__(self, name: str):
         return getattr(self.queue, name)
-
-    def delete_final(self, *, finished_before, keep):
-        raise ConnectionError("the store did not answer")
 
 
 @pytest.mark.unit

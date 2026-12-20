@@ -184,8 +184,8 @@ class WorkLogLine:
     the finite time in seconds when the line was logged. ``level`` is the name of a ``logging`` level, such as
     ``INFO``. ``logger`` is the name of the logger. ``message`` is the text, at most ``MAX_LOG_MESSAGE`` characters.
 
-    Purpose: a worker writes the lines of the attempt that it runs (``WorkQueue.append_log``); readers read them
-    (``WorkQueue.read_log``).
+    Purpose: a worker writes the lines of the attempt that it runs (``WorkLogs.append``); readers read them
+    (``WorkLogs.read``).
     """
 
     number: int

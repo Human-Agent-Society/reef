@@ -20,7 +20,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 3
    * - `data_store`_
      - The data of a deployment: its items, and the files and segments beside them.
-     - 3
+     - 4
    * - `evaluation`_
      - The evaluation of an artifact: the templates of its tasks, the run of one rollout, and what a deployment reads from each trial.
      - 2
@@ -125,14 +125,16 @@ Import from ``reef.plugins.control_policies``.
 data_store
 ----------
 
-Reef keeps the items of each owner (trajectories, tasks, records and artifacts of the library) in its own ``DataStore``, in SQLite or PostgreSQL (``storage.data_store``). A plugin and a deployment's own service read and write items through it. ``TaskFileStore`` keeps the directories of tasks, and ``SegmentStore`` the content that items keep outside their rows: implement them for another object store. ``DataServiceCredentials`` gives the tokens of the data service's reads.
+Reef keeps the items of each owner (trajectories, tasks, records and artifacts of the library) in its own ``DataStore``, in SQLite or PostgreSQL (``storage.data_store``). A plugin and a deployment's own service read and write items through it. ``TaskFileStore`` keeps the directories of tasks, ``SegmentStore`` the content that items keep outside their rows, and the ``DirectoryStore`` of a segment store the data directories of training jobs: implement them for another object store. ``DataServiceCredentials`` gives the tokens of the data service's reads.
 
 Import from ``reef.plugins.data_store``.
 
 **Base classes to implement**
 
-- ``SegmentStore``: Keeps segments, each an immutable byte string in one partition, and directories of files (``DirectoryStore``).
-  Abstract: ``delete``, ``delete_directory``, ``from_config``, ``open_directory``, ``read``, ``read_directory_uri``, ``write``, ``write_directory``.
+- ``SegmentStore``: Keeps segments, each an immutable byte string in one partition, beside a store of directories of files.
+  Abstract: ``delete``, ``from_config``, ``read``, ``write``.
+- ``DirectoryStore``: Keeps directories of files, such as the data directories of training jobs (``reef.storage.data.job_data``).
+  Abstract: ``delete_directory``, ``open_directory``, ``read_directory_uri``, ``write_directory``.
 - ``TaskFileStore``: Keeps the directory of each saved candidate, published task and imported task, addressed by the digest of its files.
   Abstract: ``archive``, ``contains``, ``from_config``, ``path``, ``write``.
 - ``DataServiceCredentials``: Where a data service read of recipe code takes its bearer token.
@@ -148,7 +150,7 @@ Import from ``reef.plugins.data_store``.
 
 **Other classes and values**
 
-``DataStore``, ``DeletedItem``, ``DeletedItems``, ``DirectoryStore``, ``Dispatcher``, ``EvaluationCallTotalStore``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemGroup``, ``ItemUse``, ``ItemUses``, ``JobDataReader``, ``JobDataRef``, ``JobDirectories``, ``JobDirectoryUses``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RecordRetentionStore``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioHolds``, ``ScenarioUses``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``StoredSets``, ``TaskCollection``, ``TaskCollectionStore``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TrainingJob``.
+``DataStore``, ``DeletedItem``, ``DeletedItems``, ``Dispatcher``, ``EvaluationCallTotalStore``, ``EvaluationCallTotals``, ``FilesDigest``, ``ItemGroup``, ``ItemUse``, ``ItemUses``, ``JobDataReader``, ``JobDataRef``, ``JobDirectories``, ``JobDirectoryUses``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RecordRetentionStore``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioHolds``, ``ScenarioUses``, ``SegmentLine``, ``StoredItem``, ``StoredSet``, ``StoredSets``, ``TaskCollection``, ``TaskCollectionStore``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TrainingJob``.
 
 **Constants**
 
@@ -448,7 +450,7 @@ Import from ``reef.plugins.training_backend``.
 work_queue
 ----------
 
-The services of Reef talk only through queues: one service appends a work item, and a worker of another service takes it, runs it and writes its result. ``WorkQueue`` is Reef's store of the queues, in SQLite or PostgreSQL (``storage.coordination_backend``); a deployment's service appends and reads items through it. Implement a ``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a ``Message``.
+The services of Reef talk only through queues: one service appends a work item, and a worker of another service takes it, runs it and writes its result. ``WorkQueue`` is Reef's store of the queues, in SQLite or PostgreSQL (``storage.coordination_backend``); a deployment's service appends and reads items through it. Its part ``logs`` (``WorkLogs``) keeps the log lines of the attempts, and its part ``maintenance`` (``WorkMaintenance``) returns expired work and deletes old final items. Implement a ``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a ``Message``.
 
 Import from ``reef.plugins.work_queue``.
 
@@ -467,7 +469,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Other classes and values**
 
-``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``ServiceWorker``, ``SetToMake``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkItem``, ``WorkLogLine``, ``WorkQueue``.
+``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``ServiceWorker``, ``SetToMake``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
 
 **Constants**
 

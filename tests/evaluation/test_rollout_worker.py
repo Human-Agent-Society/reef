@@ -51,6 +51,7 @@ from reef.core.work.evaluation import (
     template_item_id,
 )
 from reef.core.work.harnesses import TreeHarnessSpec
+from reef.core.work.inference import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service import calls as service_calls
 from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
@@ -98,7 +99,6 @@ from reef.execution.workers import ItemDeferredError, ItemFailedError, ServiceWo
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.http import HttpInferenceHandler
-from reef.storage.coordination.served_models import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.storage.coordination.work_queue import NewWork, WorkItem, WorkLeaseLostError, WorkQueue
 from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
@@ -464,7 +464,7 @@ def test_a_failure_cause_holds_only_when_its_attempt_ends_the_rollout(tmp_path):
     # late failure and its cause change nothing.
     last = queue.take(EVALUATIONS_QUEUE, "c", [EVALUATION_ROLLOUT_KIND])
     assert last is not None and last.attempt_count == 3
-    queue.requeue_expired(now=time.time() + 3600)
+    queue.maintenance.requeue_expired(now=time.time() + 3600)
     failure = failed_attempt(ItemFailedError("no credit"), 3, "provider_credit")
     workers[2].fail_attempt(last, failure.error, failure.metadata)
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())

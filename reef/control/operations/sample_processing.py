@@ -92,7 +92,7 @@ def read_processing_log(
     if item.attempt_count and not 1 <= chosen <= item.attempt_count:
         raise ValueError(f"attempt must be 1 to {item.attempt_count}")
     lines = (
-        dispatcher.queue.read_log(SAMPLES_QUEUE, task_id, chosen, after=after, limit=limit)
+        dispatcher.queue.logs.read(SAMPLES_QUEUE, task_id, chosen, after=after, limit=limit)
         if item.attempt_count
         else ()
     )

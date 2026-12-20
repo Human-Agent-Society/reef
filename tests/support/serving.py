@@ -5,8 +5,8 @@ import time
 from reef.control.dispatcher import Dispatcher
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.served_models import ServedBesideArtifact
+from reef.core.work.inference import SERVE_KIND_CONTRACT, ServePayload, ServeRequest
 from reef.inference.contracts import InferenceBackend
-from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServePayload, ServeRequest
 
 
 class Engines(InferenceBackend):

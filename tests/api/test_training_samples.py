@@ -309,7 +309,7 @@ def test_sample_processing_reads_the_log_of_each_attempt_of_a_task(tmp_path):
 
             take_idle(queue)
             lines = [WorkLogLine(n, 1.0, "INFO", "reef.test", f"line {n}") for n in range(3)]
-            queue.append_log(SAMPLES_QUEUE, "task", 1, lines)
+            queue.logs.append(SAMPLES_QUEUE, "task", 1, lines)
             page = await (await client.get(path + "?limit=2", headers=AUTH)).json()
             assert [line["message"] for line in page["lines"]] == ["line 0", "line 1"]
             assert (page["attempt"], page["attempt_count"], page["running"], page["next"]) == (1, 1, True, 1)

@@ -30,8 +30,8 @@ from pathlib import Path
 from reef.core.errors import InternalError
 from reef.core.tasks import HarborTask, primary_reward
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
+from reef.execution.sandbox.harbor_cli import harbor_command
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.execution.sandbox.task_environment import environment_config
 from reef.protocol.samples.generator import OracleResult
 from reef.samples.generator.designer import SKILL_PATTERN, HarborReply
 
@@ -353,44 +353,12 @@ def run_harbor_agent(
     """Run ``agent`` on the task through the harbor command line in Harbor's ``environment``, and read the trial.
 
     The child runs in its own process group and inherits this process's environment, so the credentials of the
-    environment (``reef.execution.sandbox.task_environment``) reach Harbor. On ``e2b``, the child gets the
-    environment class, the sandbox lifetime and the prepared images of an in-process trial (``environment_config``).
-    ``-e e2b`` would select Harbor's own class, so ``-e`` names the import path of the class that deletes the sandbox
-    at its timeout, and each ``--ek`` gives it one keyword argument. Harbor's command line makes an environment config
-    with that import path and no type. ``agent`` is an agent name with no time limit of its own, so the lifetime comes
-    from the task's time limits.
-
-    ``task_images``, when given, holds the prepared images of the task (``TaskImages.for_task``). The trial then
-    starts each environment that has an image from it, and builds no template for it. Raise ``ValueError`` when
+    environment (``reef.execution.sandbox.task_environment``) reach Harbor. ``harbor_command`` makes the command
+    line, with the environment class, sandbox lifetime and prepared images of an ``e2b`` trial. ``agent`` is an agent
+    name with no time limit of its own, so the lifetime comes from the task's time limits. Raise ``ValueError`` when
     ``task_images`` lists no entry for ``task_path``, or when it is given for an environment other than ``e2b``.
     """
-    environment_spec = environment
-    environment_kwargs: list[str] = []
-    if task_images is not None and environment != "e2b":
-        raise ValueError(f"only an e2b trial starts from prepared images, not a {environment!r} trial")
-    if environment == "e2b":
-        prepared_images = () if task_images is None else task_images.for_task(task_path)
-        config = environment_config(environment, task_path, prepared_images=prepared_images)
-        environment_spec = config["import_path"]
-        for name, value in config.get("kwargs", {}).items():
-            # Harbor reads each value as JSON, and as a string when it is not JSON.
-            text = value if isinstance(value, str) else json.dumps(value)
-            environment_kwargs += ["--ek", f"{name}={text}"]
-    command = [
-        harbor,
-        "run",
-        "-p",
-        str(task_path),
-        "-a",
-        agent,
-        "-e",
-        environment_spec,
-        "-o",
-        str(jobs_path),
-        "-n",
-        "1",
-        *environment_kwargs,
-    ]
+    command = harbor_command(harbor, task_path, agent, jobs_path, environment=environment, task_images=task_images)
     scope = CURRENT_PROCESS_SCOPE.get()
     if scope is None:
         scope = ProcessScope()

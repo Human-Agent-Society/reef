@@ -127,7 +127,7 @@ class EndedWorkSweeper(ServiceWorker):
                 give_up_before=ended_before - self.retention_seconds,
             )
             keep = {JOBS_QUEUE: kept, **self.kept_evaluation_items(ended_before)}
-            deleted = self.queue.delete_final(finished_before=ended_before, keep=keep)
+            deleted = self.queue.maintenance.delete_final(finished_before=ended_before, keep=keep)
         except Exception:
             logger.exception("could not delete the ended work items")
             deleted = 0

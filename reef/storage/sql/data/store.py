@@ -52,7 +52,7 @@ from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.items import ItemGroup, ItemKind, NewItem, StoredItem
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
 from reef.storage.data.queries import MAX_QUERY_LIMIT
-from reef.storage.data.segments import DirectoryStore, LocalSegmentStore, SegmentStore
+from reef.storage.data.segments import DirectoryStore, LocalDirectoryStore, SegmentStore
 from reef.storage.data.store import DataStore, RecordLink
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.call_totals import CallTotals
@@ -297,7 +297,7 @@ class SQLiteDataStore(SQLDataStore):
         metadata = MetaData()
         tables = data_tables(metadata, sqlite=True)
         if directory is not None and segments is None and job_directories is None:
-            job_directories = LocalSegmentStore(directory / "job-directories")
+            job_directories = LocalDirectoryStore(directory / "job-directories" / "directories")
         super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers)
         if directory is None:
             database = ":memory:"

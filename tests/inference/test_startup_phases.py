@@ -1,8 +1,8 @@
 import pytest
 
+from reef.core.work.inference import StartupReport
 from reef.inference.contracts import StartupStep, StartupSteps
 from reef.inference.startup import report_startup, reported_steps
-from reef.storage.coordination.served_models import StartupReport
 
 
 def entry(artifact_id: str, phase: str, at: float, detail: str | None = None, estimate: float | None = None) -> dict:

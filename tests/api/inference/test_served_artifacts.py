@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import closing
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -30,9 +31,9 @@ from reef.control.trainers.trainer import Trainer
 from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ReefError
 from reef.core.served_models import ScheduledStop, ServedArtifact
+from reef.core.work.inference import WITHDRAWAL
 from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
 from reef.inference.contracts import FixedEngineClients
-from reef.storage.coordination.served_models import WITHDRAWAL
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -302,18 +303,19 @@ def test_a_scenario_that_serves_nothing_serves_nothing_after_a_restart(tmp_path)
     value.close()
 
     component = NamedComponent(tmp_path / "restarted-export")
-    restarted = Dispatcher(
-        backend_factory,
-        live=live_objects(component, component.inference),
-        local_artifact_dir=tmp_path / "restarted-staged",
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
-    )
-    assert not restarted.get_or_create_scenario("math").serves
-    assert restarted.publisher.desired("math") == WITHDRAWAL
-    assert restarted.scenario_settings("math")["served"] == {"weights": {}}
-    restarted.close()
+    with closing(
+        Dispatcher(
+            backend_factory,
+            live=live_objects(component, component.inference),
+            local_artifact_dir=tmp_path / "restarted-staged",
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
+            coordination=memory_coordination(),
+            recipes=FixedRecipe(TestPolicyRecipe()),
+        )
+    ) as restarted:
+        assert not restarted.get_or_create_scenario("math").serves
+        assert restarted.publisher.desired("math") == WITHDRAWAL
+        assert restarted.scenario_settings("math")["served"] == {"weights": {}}
 
 
 @pytest.mark.unit
@@ -357,18 +359,21 @@ def test_the_served_artifacts_survive_a_restart(tmp_path) -> None:
 
     component = ImportingComponent(tmp_path / "restarted-export")
     answering_each_artifact(component)
-    restarted = Dispatcher(
-        backend_factory,
-        live=live_objects(component, component.inference),
-        local_artifact_dir=tmp_path / "restarted-staged",
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
-    )
-    scenario = restarted.get_or_create_scenario("math")
-    assert scenario.served_beside()[older["artifact_id"]].selection.components == {"weights": older["artifact_id"]}
-    assert [row["artifact_id"] for row in restarted.list_artifacts("math") if row["served"]] == [older["artifact_id"]]
-    restarted.close()
+    with closing(
+        Dispatcher(
+            backend_factory,
+            live=live_objects(component, component.inference),
+            local_artifact_dir=tmp_path / "restarted-staged",
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
+            coordination=memory_coordination(),
+            recipes=FixedRecipe(TestPolicyRecipe()),
+        )
+    ) as restarted:
+        scenario = restarted.get_or_create_scenario("math")
+        assert scenario.served_beside()[older["artifact_id"]].selection.components == {"weights": older["artifact_id"]}
+        assert [row["artifact_id"] for row in restarted.list_artifacts("math") if row["served"]] == [
+            older["artifact_id"]
+        ]
 
 
 @pytest.mark.unit
