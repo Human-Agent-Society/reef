@@ -150,7 +150,7 @@ class ItemUse:
     gives. So a scenario has at most one use of an item with None, and at most one for each set of the item and
     split.
 
-    Purpose: ``DataStore.scenario_items`` returns it. A trainer reads its scenario's items by the sequences.
+    Purpose: ``ItemUses.page`` returns it. A trainer reads its scenario's items by the sequences.
     """
 
     sequence: int

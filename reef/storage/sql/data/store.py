@@ -49,7 +49,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.errors import ReefError
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
-from reef.storage.data.items import ItemGroup, ItemKind, ItemUse, NewItem, StoredItem
+from reef.storage.data.items import ItemGroup, ItemKind, NewItem, StoredItem
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
 from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.segments import DirectoryStore, LocalSegmentStore, SegmentStore
@@ -74,7 +74,7 @@ from reef.storage.sql.data.schema import (
 )
 from reef.storage.sql.data.sets import ItemSets
 from reef.storage.sql.data.stored_sets import SQLStoredSets
-from reef.storage.sql.data.uses import ItemUses
+from reef.storage.sql.data.uses import SQLItemUses
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.pool_holders import PoolHolders
 from reef.storage.sql.schema_upgrades import upgrade_schema
@@ -135,7 +135,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
             writers=job_data_writers,
         )
         self.item_sets = ItemSets(self)
-        self.item_uses = ItemUses(self, self.item_sets)
+        self.item_uses = SQLItemUses(self, self.item_sets)
         self.call_totals: CallTotals = CallTotals(self)
         self.item_reads = ItemReads(self)
         self.item_deletes = ItemDeletes(self, self.item_uses, self.item_sets, self.call_totals)
@@ -144,6 +144,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         self.segment_compaction = SegmentCompaction(self)
         self.deleted_items = self.item_deletes
         self.task_collections = SQLTaskCollections(self)
+        self.uses = self.item_uses
         self.holds = self.item_sets
         self.stored_sets = SQLStoredSets(self)
 
@@ -245,30 +246,6 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:
         return self.item_sets.benchmark_item_ids(owner, benchmarks)
-
-    def scenario_items(
-        self,
-        owner: str,
-        scenario: str,
-        *,
-        kinds: Sequence[str],
-        after: int = 0,
-        limit: int = MAX_QUERY_LIMIT,
-        content: bool = True,
-        excluding_origin: str | None = None,
-    ) -> tuple[ItemUse, ...]:
-        return self.item_reads.scenario_items(
-            owner, scenario, kinds=kinds, after=after, limit=limit, content=content, excluding_origin=excluding_origin
-        )
-
-    def item_splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]:
-        return self.item_uses.item_splits(owner, scenario, item_ids)
-
-    def record_watermarks(self, owner: str) -> dict[str, int]:
-        return self.item_uses.record_watermarks(owner)
-
-    def last_use_sequence(self, owner: str, scenario: str) -> int:
-        return self.item_uses.last_use_sequence(owner, scenario)
 
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
         return self.item_writes.update(owner, item_ids, patch)

@@ -36,7 +36,7 @@ from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json
-from reef.storage.sql.data.uses import ItemUses, scenarios_of
+from reef.storage.sql.data.uses import SQLItemUses, scenarios_of
 from reef.storage.sql.tables import batches
 
 #: The content bytes of the new trajectory items of one ``create`` call from which the call writes them as a segment.
@@ -93,7 +93,7 @@ class ItemWrites:
     def __init__(
         self,
         database: SQLDataDatabase,
-        item_uses: ItemUses,
+        item_uses: SQLItemUses,
         item_sets: ItemSets,
         call_totals: CallTotals,
         item_deletes: ItemDeletes,

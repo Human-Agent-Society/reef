@@ -354,6 +354,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.training_job",
         ),
         "reef.storage.data.deleted_items": ("reef.storage.data.items", "reef.storage.data.queries"),
+        "reef.storage.data.item_uses": ("reef.storage.data.items", "reef.storage.data.queries"),
         "reef.storage.data.call_totals": ("reef.storage.data.metadata",),
         "reef.storage.data.record_retention": ("reef.core.records_types",),
         "reef.storage.data.store": (
@@ -361,6 +362,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.call_totals",
             "reef.storage.data.deleted_items",
             "reef.storage.data.item_kinds",
+            "reef.storage.data.item_uses",
             "reef.storage.data.items",
             "reef.storage.data.job_directories",
             "reef.storage.data.metadata",

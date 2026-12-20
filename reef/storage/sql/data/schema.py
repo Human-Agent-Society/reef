@@ -176,7 +176,7 @@ def data_tables(
     ``sequence`` orders the items as they arrived. ``data_item_use`` has one row per use of an item by a
     scenario, with its split and its held set: the name of the held benchmark or trajectory set that gives the use,
     or "" for the use of the item's own ``scenarios`` metadata. Its own ``sequence`` orders the uses as they began, and a use whose split
-    changes is a new row (``DataStore.scenario_items``). ``item_sequence`` is the ``sequence`` of the used item, so
+    changes is a new row (``ItemUses.page``). ``item_sequence`` is the ``sequence`` of the used item, so
     that a query of the items that a scenario uses reads them in item order from the index ``data_item_use_by_item``.
     ``content_json`` is the canonical JSON of a trajectory's or a
     record's content, and NULL for a task. ``message_field`` names the message list of a record payload that the

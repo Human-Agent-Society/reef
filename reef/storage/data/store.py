@@ -29,7 +29,8 @@ from reef.core.trajectory.index import RecordLink
 from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.deleted_items import DeletedItems
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
-from reef.storage.data.items import ItemGroup, ItemKind, ItemNotFoundError, ItemUse, NewItem, StoredItem
+from reef.storage.data.item_uses import ItemUses
+from reef.storage.data.items import ItemGroup, ItemKind, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.job_directories import JobDirectories
 from reef.storage.data.metadata import check_item_id, check_owner, created_metadata, group_value
 from reef.storage.data.queries import MAX_QUERY_LIMIT, check_groups, check_sets
@@ -81,18 +82,8 @@ class DataStore(ABC):
       with these filters and no limit gives.
     * ``last_sequence(owner, kind, scenario, origin, request_type)`` returns the largest sequence of those items,
       or 0 when there is none.
-    * A scenario holds sets of items (``hold``, RFC #1420): benchmarks, which are sets of tasks, and trajectory
-      sets (``held_sets``). It uses an item once for the item's own mark, when ``scenario`` is in its ``scenarios``
-      metadata, and once for each set of the item that it holds. So a task in two held benchmarks has two uses, and
-      a task can have a ``train`` use and an ``eval`` use.
-    * ``scenario_items(owner, scenario, kinds, after, limit)`` returns the uses (``ItemUse``) by ``scenario`` of the
-      items of ``kinds`` of ``owner``, with content, in the order of their sequences: the uses after ``after``, at
-      most ``limit``. The store reads no item of another kind; without ``content``, each item's ``content`` is None,
-      and the store does not read it. Each use has its own sequence, which increases across the store: a new use,
-      also of an older item, and a use whose split changes get a new one. A trainer reads its scenario's items with
-      it. With ``excluding_origin``, the record items that this scenario made are left out.
-    * ``item_splits(owner, scenario, item_ids)`` maps each ID of ``item_ids`` that ``scenario`` uses to the set of
-      the splits of its uses. An ID that the scenario does not use is not a key.
+    * ``uses`` reads the uses of items by scenarios (``ItemUses``): a scenario uses an item for the item's own
+      ``scenarios`` metadata and for each set of the item that it holds.
     * ``holds`` keeps the holds of sets by scenarios (``ScenarioHolds``).
     * ``sets(owner, kind, scenario, before, before_name, limit)`` returns the sets of ``kind`` (a key of
       ``HOLD_ITEM_KINDS``) that have an item of ``owner``, as ``ItemGroup`` with the set's name as ``value``, at most
@@ -104,12 +95,6 @@ class DataStore(ABC):
       items that the scenario uses, and a set without one is left out. The set listing route gives ``before_name``
       only when its client sends it, so an override of ``sets`` without it serves each other listing.
     * ``stored_sets`` keeps the stored sets of items (``StoredSets``, RFC #2047).
-    * ``last_use_sequence(owner, scenario)`` returns the sequence of the newest use by ``scenario``, or 0.
-    * ``record_watermarks(owner)`` maps each scenario that uses a record item of ``owner`` to the largest item
-      ``sequence`` of the record items that it uses: the ``last_sequence(owner, kind="record", scenario=...)`` of each,
-      in one read. A durable reader of record items keeps one cursor for each scenario, because a ``sequence``
-      orders the items of one scenario and not those of several (RFC #1219). It queries only the scenarios whose
-      watermark is past its cursor (RFC #1842).
     * ``update(owner, item_ids, patch)`` applies one JSON merge patch to the metadata of each item, all or none
       (``patched_metadata``). An unknown ID is an ``ItemNotFoundError``. It returns the updated items, without content.
     * ``replace_task(owner, item_id, files)`` gives the task item ``item_id`` new files. ``files`` is a task
@@ -243,28 +228,6 @@ class DataStore(ABC):
         origin: str | None = None,
         request_type: str | None = None,
     ) -> int: ...
-
-    @abstractmethod
-    def scenario_items(
-        self,
-        owner: str,
-        scenario: str,
-        *,
-        kinds: Sequence[str],
-        after: int = 0,
-        limit: int = MAX_QUERY_LIMIT,
-        content: bool = True,
-        excluding_origin: str | None = None,
-    ) -> tuple[ItemUse, ...]: ...
-
-    @abstractmethod
-    def item_splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]: ...
-
-    @abstractmethod
-    def last_use_sequence(self, owner: str, scenario: str) -> int: ...
-
-    @abstractmethod
-    def record_watermarks(self, owner: str) -> dict[str, int]: ...
 
     @abstractmethod
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]: ...
@@ -429,6 +392,8 @@ class DataStore(ABC):
     deleted_items: DeletedItems
     #: The collections of task items of the store.
     task_collections: TaskCollectionStore
+    #: The uses of items by scenarios.
+    uses: ItemUses
     #: The holds of sets by scenarios.
     holds: ScenarioHolds
     #: The stored sets of items.

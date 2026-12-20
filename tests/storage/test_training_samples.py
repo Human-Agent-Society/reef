@@ -102,13 +102,13 @@ def test_a_listing_shows_the_samples_without_reading_their_content(scenario, mon
     scenario.data.create("acme", [upload("t1", math="train")])
     scenario.task("task-a", "eval")
     stored = scenario.samples.page()
-    read = scenario.data.scenario_items
+    read = scenario.data.uses.page
 
     def without_content(*args, **options):
         assert options["content"] is False
         return read(*args, **options)
 
-    monkeypatch.setattr(scenario.data, "scenario_items", without_content)
+    monkeypatch.setattr(scenario.data.uses, "page", without_content)
     listed = scenario.samples.listing()
     assert [(row.sequence, row.sample_id, row.kind, row.split, row.component, row.group) for row in listed] == [
         (row.sequence, row.sample_id, row.kind, row.split, row.component, row.group) for row in stored

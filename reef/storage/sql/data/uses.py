@@ -9,9 +9,10 @@ from typing import Any
 from sqlalchemy import bindparam, delete, func, insert, select
 from sqlalchemy.engine import Connection
 
-from reef.storage.data.items import StoredItem
+from reef.storage.data.item_uses import ItemUses
+from reef.storage.data.items import ItemUse, StoredItem
 from reef.storage.data.metadata import check_owner, record_link_scope
-from reef.storage.data.queries import MAX_QUERY_LIMIT
+from reef.storage.data.queries import MAX_QUERY_LIMIT, check_query
 from reef.storage.data.sets import held_sets
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
@@ -51,14 +52,14 @@ def shared_scenarios(metadata: Iterable[Mapping[str, Any]]) -> set[str]:
     return scoped - own
 
 
-class ItemUses:
+class SQLItemUses(ItemUses):
     """The uses of the items of a data store by scenarios.
 
     Values: ``database`` is the data store's database, and ``item_sets`` the sets of its items, whose holds give uses.
     ``data_item_use`` has one row for each use of an item by a scenario: its split, its held set (``""`` for the use
     of the item's own ``scenarios`` metadata), its own sequence and the sequence of the item.
 
-    Purpose: ``SQLDataStore`` delegates the reads of the uses of ``DataStore`` to it. The item writes and deletes take
+    Purpose: ``SQLDataStore`` gives it as ``DataStore.uses``. The item writes and deletes take
     the locks of a write with ``lock_uses`` and write the uses of their items with ``write_uses``, so that a use gets
     its sequence under the lock of its scenario.
     """
@@ -67,7 +68,51 @@ class ItemUses:
         self.database = database
         self.item_sets = item_sets
 
-    def item_splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]:
+    def page(
+        self,
+        owner: str,
+        scenario: str,
+        *,
+        kinds: Sequence[str],
+        after: int = 0,
+        limit: int = MAX_QUERY_LIMIT,
+        content: bool = True,
+        excluding_origin: str | None = None,
+    ) -> tuple[ItemUse, ...]:
+        check_query(owner, None, scenario, after, limit)
+        items, uses = self.database.items_table, self.database.uses_table
+        # The join reads each item by ``item_sequence``, the primary key of ``data_item``, as ``filtered`` does.
+        # A join on (``owner``, ``item_id``) made the database read every use of the scenario, of any kind, and
+        # discard the uses of the other kinds after the join.
+        statement = (
+            select(
+                items,
+                uses.c.sequence.label("use_sequence"),
+                uses.c.split.label("use_split"),
+                uses.c.held_set.label("use_held_set"),
+            )
+            .select_from(uses.join(items, items.c.sequence == uses.c.item_sequence))
+            .where(
+                items.c.owner == owner,
+                uses.c.owner == owner,
+                uses.c.scenario == scenario,
+                uses.c.sequence > after,
+                items.c.kind.in_(kinds),
+            )
+            .order_by(uses.c.sequence)
+            .limit(limit)
+        )
+        if excluding_origin is not None:
+            statement = statement.where(~uses.c.item_id.startswith(f"{excluding_origin}/", autoescape=True))
+        with self.database.transaction(read_only=True, segment_access="read" if content else None) as connection:
+            found = connection.execute(statement).mappings().all()
+            stored = self.database.stored_items(connection, owner, found, content=content)
+        return tuple(
+            ItemUse(int(row["use_sequence"]), item, row["use_split"], row["use_held_set"] or None)
+            for row, item in zip(found, stored, strict=True)
+        )
+
+    def splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]:
         check_owner(owner)
         uses = self.database.uses_table
         found: dict[str, set[str]] = {}
@@ -94,7 +139,7 @@ class ItemUses:
         with self.database.transaction(read_only=True) as connection:
             return {scenario: int(sequence) for scenario, sequence in connection.execute(statement)}
 
-    def last_use_sequence(self, owner: str, scenario: str) -> int:
+    def last_sequence(self, owner: str, scenario: str) -> int:
         check_owner(owner)
         uses = self.database.uses_table
         statement = select(func.max(uses.c.sequence)).where(uses.c.owner == owner, uses.c.scenario == scenario)
