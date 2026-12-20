@@ -36,15 +36,16 @@ from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import ProviderRequestHeaders
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
-from reef.inference.remote import server as server_module
+from reef.inference.remote import engine_group as engine_group_module
 from reef.inference.remote.config import (
     DEFAULT_ENGINE_GROUP,
     RemoteComponent,
     RemoteInferenceSettings,
     engine_group_url,
 )
+from reef.inference.remote.engine_group import EngineGroup
 from reef.inference.remote.runtime import ComponentEngines, RemoteServingRuntimeFactory
-from reef.inference.remote.server import EngineGroup, RemoteInferenceServer
+from reef.inference.remote.server import RemoteInferenceServer
 from reef.inference.remote.service import RemoteControl, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
@@ -325,7 +326,7 @@ def component(server, tmp_path, monkeypatch):
             services.append(FakeService({"backend": name, **config}, events, engine_url))
             return services[-1]
 
-        monkeypatch.setattr(server_module, "inference_service_for", create_service)
+        monkeypatch.setattr(engine_group_module, "inference_service_for", create_service)
         monkeypatch.setattr(deployment_module, "reserve_model_gpus", lambda layout: FakeReservation(layout, events))
         with serving(server.application()) as url:
             yield url, events, tmp_path / "work", services
@@ -2183,7 +2184,7 @@ def test_cancelled_upload_extraction_waits_for_thread_before_cleanup(server, tmp
     from pathlib import Path
     from types import SimpleNamespace
 
-    from reef.inference.remote import server as remote_server
+    from reef.inference.remote import server_weights
 
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     created_dirs: list[Path] = []
@@ -2196,7 +2197,7 @@ def test_cancelled_upload_extraction_waits_for_thread_before_cleanup(server, tmp
         (directory / "late.txt").write_text("late")
         finished.set()
 
-    monkeypatch.setattr(remote_server, "unpack_archive", slow_unpack)
+    monkeypatch.setattr(server_weights, "unpack_archive", slow_unpack)
     server.work_dir.mkdir(parents=True, exist_ok=True)
     group = default_group(server)
 

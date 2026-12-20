@@ -1,0 +1,107 @@
+"""Per-group engine stack state for ``RemoteInferenceServer``.
+
+Split out from ``reef.inference.remote.server`` with zero back-references.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+from collections.abc import Mapping
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+
+from reef.inference.contracts import InferenceBackend
+from reef.inference.deployment import InferenceResources, InferenceService, inference_service_for
+from reef.inference.remote.config import ENGINE_GROUP_NAME
+from reef.inference.remote.pins import RequestPins
+
+logger = logging.getLogger(__name__)
+
+
+class EngineGroup:
+    """The engines of one engine group on a component, and the state that keeps each request on its weights.
+
+    Values: ``name`` matches ``ENGINE_GROUP_NAME``. ``lock`` orders the group's control operations. ``pins``
+    tracks the acknowledged bindings and the admitted requests of these engines; once a start turns pinning on, it
+    stays on for the group until the component restarts. ``resources``, ``service``, ``backend`` and
+    ``inference_url`` are all None (no engines run) or all set (one started engine stack). Each ``adapters``
+    entry maps the name of an adapter that the engines loaded to the directory under the component's
+    ``work_dir`` it was loaded from; the map is empty when no engines run. ``reserved_gpus`` is the number of the
+    component's GPUs that the group holds: from the check of a start until that start fails, it is the start's
+    GPU count; otherwise it is the GPU count of the running stack, or 0 when no engines run. Only the event loop
+    writes it, so the check of a start and its reservation happen with no other check between them.
+
+    Purpose: ``RemoteInferenceServer`` makes one the first time a control route names the group, and keeps it
+    until the component stops. Its control routes call ``start_stack`` and ``stop_stack`` in a worker thread.
+    """
+
+    def __init__(self, name: str) -> None:
+        if not ENGINE_GROUP_NAME.fullmatch(name):
+            raise ValueError(f"engine group name {name!r} must match {ENGINE_GROUP_NAME.pattern}")
+        self.name = name
+        self.lock = asyncio.Lock()
+        self.pins = RequestPins()
+        self.resources: InferenceResources | None = None
+        self.service: InferenceService | None = None
+        self.backend: InferenceBackend | None = None
+        self.inference_url: str | None = None
+        self.adapters: dict[str, Path] = {}
+        self.reserved_gpus = 0
+
+    def running_backend(self) -> InferenceBackend:
+        if self.backend is None:
+            raise web.HTTPConflict(
+                text=f"engine group {self.name!r} runs no engines; the control plane starts them with PUT engines"
+            )
+        return self.backend
+
+    def settle_reserved_gpus(self) -> None:
+        """Set ``reserved_gpus`` to the GPUs of the running stack, or 0, after an operation that ended."""
+        self.reserved_gpus = 0 if self.resources is None else self.resources.num_gpus
+
+    def start_stack(self, backend_name: str, config: Mapping[str, Any], num_gpus: int) -> None:
+        self.stop_stack()
+        resources = InferenceResources(num_gpus)
+        service: InferenceService | None = None
+        try:
+            resources.start()
+            service = inference_service_for(backend_name, config)
+            connection = service.start(resources)
+            service.check_health()
+            backend = service.backend(connection)
+            # The engines start paused; the control plane decides when they serve.
+            backend.pause()
+            inference_url = backend.inference_url().rstrip("/")
+        except BaseException:
+            if service is not None:
+                with suppress(Exception):
+                    service.close()
+            with suppress(Exception):
+                resources.close()
+            raise
+        self.resources, self.service, self.backend, self.inference_url = resources, service, backend, inference_url
+        logger.info(
+            "engine group %s started %s engines on %d GPUs; serving %s",
+            self.name,
+            backend_name,
+            num_gpus,
+            inference_url,
+        )
+
+    def stop_stack(self) -> None:
+        service, resources = self.service, self.resources
+        self.service = self.resources = self.backend = self.inference_url = None
+        try:
+            if service is not None:
+                service.close()
+        finally:
+            if resources is not None:
+                resources.close()
+            for directory in self.adapters.values():
+                shutil.rmtree(directory, ignore_errors=True)
+            self.adapters.clear()
