@@ -28,15 +28,12 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.evaluation import (
-    EVALUATION_SIDES,
     CandidateEvaluator,
     EvaluationResult,
     PolicyHarness,
     PolicyModel,
     RolloutRequest,
     RolloutRunner,
-    RolloutScore,
-    RolloutScores,
     UpdateCandidate,
 )
 from reef.evaluation.harness.history import History, RunRecord
@@ -53,6 +50,8 @@ from reef.harness.runs.run import TrajectoryKeepError
 from reef.harness.runs.trajectory import sum_agents
 from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.harness.tree.checks import clip_record_text
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.protocol.evaluation.selection import EVALUATION_SIDES
 from reef.storage.data.local_tasks import files_digest
 
 #: How many candidate runs an evaluation summarizes, and how much of each text it keeps: a summary for the
@@ -512,7 +511,6 @@ def keep_remote_record(archive: bytes, record_dir: Path) -> None:
 
 
 __all__ = [
-    "EVALUATION_SIDES",
     "RUN_SUMMARIES",
     "RUN_SUMMARY_CHARS",
     "EvaluationContext",

@@ -7,8 +7,9 @@ import threading
 import time
 
 from reef.control.dispatcher import Dispatcher
-from reef.core.errors import CommitPendingError, InternalError, ReefError, ScenarioNotFoundError
+from reef.core.errors import CommitPendingError, InternalError, ScenarioNotFoundError
 from reef.core.evaluation import ArtifactEvaluationRequest, harness_item
+from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)
 

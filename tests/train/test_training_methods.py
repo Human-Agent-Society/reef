@@ -16,15 +16,14 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.protocol.training.job_data import JobOutcome, TaskFiles, TaskSample
-from reef.storage.scenario.samples import SampleKind
-from reef.train.component import job_id_for
+from reef.core.work.jobs import job_id_for
+from reef.protocol.samples import SampleKind, TaskFiles, TaskSample
+from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.train.learning_rate import (
     LearningRateSchedule,
     LearningRateScheduleState,
     resolve_learning_rate_schedule_state,
 )
-from reef.train.types import JobData
 
 SFT = LearningRateSchedule("sft", 2e-5, warmup_steps=4, decay_style="cosine", decay_steps=8, min_learning_rate=2e-6)
 RL = LearningRateSchedule("rl", 1e-6, warmup_steps=2)

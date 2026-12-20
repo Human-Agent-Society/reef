@@ -151,4 +151,4 @@ def main(argv: Sequence[str]) -> None:
     print(json.dumps({"scenario": answer.get("scenario"), "recipe": answer.get("recipe")}, indent=2))
 
 
-__all__ = ["RECIPE_FILE_SECTIONS", "RecipeFile", "main", "mount", "read_recipe_file", "recipe_object"]
+__all__ = ["RecipeFile", "main", "mount", "read_recipe_file", "recipe_object"]

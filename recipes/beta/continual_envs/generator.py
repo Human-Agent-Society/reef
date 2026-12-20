@@ -103,7 +103,8 @@ from recipes.beta.continual_envs.generation_service import (
 from recipes.beta.continual_envs.sessions import record_files, traffic_sessions
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
+from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
@@ -115,7 +116,6 @@ from reef.samples.generated_tasks.generator import (
     TaskValidationResult,
 )
 from reef.samples.generator.harbor import oracle_check
-from reef.samples.generator.inputs import TaskGenerationRequest
 
 logger = logging.getLogger(__name__)
 

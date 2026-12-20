@@ -22,7 +22,8 @@ from typing import Any, get_type_hints
 
 from reef.control.recipe.errors import RecipeConfigError
 from reef.core.config import Settings, config_arguments, config_option, parse_config_values
-from reef.core.errors import InternalError, ReefError
+from reef.core.errors import InternalError
+from reef.protocol.base import ReefError
 
 
 def config_field(

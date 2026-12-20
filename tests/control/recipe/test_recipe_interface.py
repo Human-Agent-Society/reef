@@ -55,16 +55,17 @@ from reef.control.recipe.interface import (
     event_from_json,
 )
 from reef.core.activation import MadeArtifact
-from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel, RolloutScore, RolloutScores
+from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
+from reef.core.work.samples import MadeSet, SetToMake
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobOutcome
 from reef.samples.generated_tasks.results import TaskRolloutResult
 from reef.samples.generated_tasks.settings import GenerationSettings
 from reef.samples.generated_tasks.training import TaskToStore
-from reef.samples.service.making import MadeSet, SetToMake
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.tasks import StoredTask
 

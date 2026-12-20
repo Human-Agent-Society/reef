@@ -30,7 +30,8 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import CompositeRecipe
 from reef.control.scenario import Scenario
 from reef.control.training_errors import local_error_source
-from reef.core.errors import CommitPendingError, ReefError, TrainingStartRefusedError
+from reef.core.errors import CommitPendingError, TrainingStartRefusedError
+from reef.protocol.base import ReefError
 
 
 class RefusingImports(WeightsJobComponent):

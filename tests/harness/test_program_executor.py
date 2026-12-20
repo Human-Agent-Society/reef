@@ -14,7 +14,6 @@ import pytest
 from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
 
 import reef
-from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.config import build_executor, host_sandbox
@@ -26,6 +25,7 @@ from reef.execution.sandbox.process import (
     SandboxUnavailableError,
 )
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
+from reef.protocol.base import ReefError
 
 
 def _script(tmp_path: Path, body: str, name: str = "prog") -> Path:

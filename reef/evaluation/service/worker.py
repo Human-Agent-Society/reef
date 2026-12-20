@@ -46,25 +46,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
-from reef.core.errors import ReefError
 from reef.core.evaluation import TRIAL_EXCEPTION_CAUSES, RolloutRequest
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
-    EVALUATION_ROLLOUT_KIND_CONTRACT,
-    EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
     FAILURE_CAUSE_METADATA,
-    RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
-    SANDBOX_REQUEUE_COUNT_METADATA,
     SANDBOX_STOP_RECORD_METADATA,
     TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRollout,
     RolloutResult,
-    agent_calls_kept,
     candidate_work,
     preparation_id,
     rollout_of,
@@ -72,13 +66,15 @@ from reef.core.work.evaluation import (
     sandbox_requeue_metadata,
     template_item_id,
 )
+from reef.core.work.images import PreparedImage
 from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
+from reef.core.work.queue import WorkItem
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
 from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
-from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages
+from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
 from reef.execution.workers import (
     ItemAttemptFailedError,
@@ -91,8 +87,9 @@ from reef.execution.workers import (
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.harness.harbor.runner import task_agent_tools, trial_directory
+from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.samples.generator import TaskRollout
-from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
 
@@ -758,23 +755,9 @@ class EvaluationRolloutWorker(QueueWorker):
 
 
 __all__ = [
-    "AGENT_CALLS_METADATA",
-    "CAPACITY_WAIT_ERROR",
-    "EVALUATIONS_CONTRACT",
-    "EVALUATIONS_QUEUE",
-    "EVALUATION_ROLLOUT_KIND_CONTRACT",
-    "RETRY_STOP_METADATA",
-    "RETRY_WAIT_METADATA",
-    "SANDBOX_REQUEUE_COUNT_METADATA",
-    "SANDBOX_STOP_RECORD_METADATA",
-    "TASK_TEMPLATE_KIND_CONTRACT",
     "EvaluationRolloutWorker",
     "MovableAttempt",
-    "agent_calls_kept",
     "check_finish_timeout",
     "prepared_task_images",
-    "rollout_of",
-    "sandbox_requeue_count",
-    "sandbox_requeue_metadata",
     "stop_sandboxes",
 ]

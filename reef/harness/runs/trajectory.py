@@ -32,8 +32,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
+from reef.protocol.base import ReefError
 
 
 class TrajectoryError(ReefError):

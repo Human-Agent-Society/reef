@@ -33,7 +33,6 @@ from tests.support.recipe_files import GENERATED_TASKS_MOUNT, flat_config, gener
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
-from reef.artifact import SnapshotRef
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
@@ -44,13 +43,16 @@ from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
+from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.core.values import deep_merge
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import JobOutcome, TaskSample
-from reef.samples import NoSamples, NoStage, RecordSet, SampleResult, Samples, SampleStage
+from reef.protocol.samples import SampleResult, TaskSample
+from reef.protocol.samples.generator import TaskGenerationRequest
+from reef.protocol.training.job_data import JobOutcome
+from reef.samples import NoSamples, NoStage, RecordSet, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks import GeneratedTaskStage
 from reef.samples.generated_tasks.generation import (
@@ -71,7 +73,6 @@ from reef.samples.generated_tasks.results import TaskRolloutResult, delivered_ge
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generated_tasks.settings import StoredGeneratorState
 from reef.samples.generated_tasks.training import train_task_names
-from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import GenerationState, TaskStorage
 from reef.storage.scenario.commits import CommitRecord

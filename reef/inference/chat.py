@@ -25,13 +25,13 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.errors import ReefError, UpstreamStatusError
+from reef.core.errors import UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
-from reef.core.values import JsonValue
-from reef.inference.anthropic import NATIVE_REQUEST_KEYS, anthropic_request, anthropic_response
+from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
 from reef.inference.contracts import InferenceArtifact, InferenceStream, parse_full_weight_name
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
+from reef.protocol.base import JsonValue, ReefError
 
 logger = logging.getLogger(__name__)
 
@@ -689,7 +689,6 @@ __all__ = [
     "ANTHROPIC_COUNT_TOKENS_PATH",
     "ANTHROPIC_MESSAGES_PATH",
     "CHAT_COMPLETIONS_PATH",
-    "NATIVE_REQUEST_KEYS",
     "CapturedGeneration",
     "ChatCall",
     "EngineAnswerError",

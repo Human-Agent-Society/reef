@@ -17,9 +17,10 @@ from reef.control.recipe import Recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.config import config_option
-from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError, PluginSettings
-from reef.samples import NoStage, SampleResult, Samples, SampleStage
+from reef.protocol.base import ReefError
+from reef.protocol.samples import SampleResult
+from reef.samples import NoStage, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet
 

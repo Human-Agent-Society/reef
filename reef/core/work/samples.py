@@ -13,8 +13,8 @@ from typing import Self
 
 from reef.core.messages import (
     DeclarativeMessage,
+    EmptyMessage,
     Message,
-    MessageError,
     message_field,
     read_bool,
     read_object,
@@ -27,8 +27,8 @@ from reef.core.messages import (
     read_texts,
     stored_object,
 )
-from reef.core.work.queue import HELD_STATES, EmptyMessage, QueueContract, WorkItem, WorkKind
-from reef.protocol.base import JsonValue
+from reef.core.work.queue import HELD_STATES, QueueContract, WorkItem, WorkKind
+from reef.protocol.base import JsonValue, MessageError
 from reef.protocol.samples import Sample, sample_from_dict, sample_to_dict
 
 #: The queue of sample work.

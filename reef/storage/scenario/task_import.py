@@ -17,8 +17,8 @@ from pathlib import Path
 
 from harbor.models.task.task import Task as HarborTaskLoader
 
-from reef.core.errors import ReefError
 from reef.core.tasks.split import read_split_manifest
+from reef.protocol.base import ReefError
 from reef.storage.data.items import NewItem
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import SplitName

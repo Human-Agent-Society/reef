@@ -8,8 +8,9 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 
-from reef.artifact.artifact import LOCAL_SNAPSHOT_PREFIX, Artifact, ArtifactPublicationError, SnapshotRef
+from reef.artifact.artifact import Artifact, ArtifactPublicationError
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
+from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SnapshotRef
 
 
 def link_or_copy(source: str, destination: str) -> None:

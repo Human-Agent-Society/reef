@@ -16,8 +16,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from reef.core.errors import ReefError
 from reef.core.tasks.harbor import TASK_NAME_PATTERN, HarborTaskError, read_harbor_task
+from reef.protocol.base import ReefError
 
 MANIFEST_VERSION = 1
 STAGING_DIRECTORY = ".staging"

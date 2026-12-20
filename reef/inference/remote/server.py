@@ -15,14 +15,10 @@ from uuid import uuid4
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
 from reef.core.http import remote
-
-from reef.inference.http import HOP_BY_HOP_HEADERS, SERVED_MODEL_HEADER
-from reef.inference.remote.config import (
-    ENGINE_GROUP_NAME,
-    ENGINE_GROUPS_PATH,
-    OWNER_SEQUENCE_HEADER,
-    require_no_external_kv_cache,
-)
+from reef.core.http.remote import ENGINE_GROUP_NAME, ENGINE_GROUPS_PATH, OWNER_SEQUENCE_HEADER
+from reef.core.http.wire import SERVED_MODEL_HEADER
+from reef.inference.http import HOP_BY_HOP_HEADERS
+from reef.inference.remote.config import require_no_external_kv_cache
 from reef.inference.remote.engine_group import EngineGroup
 from reef.inference.remote.pins import generation_stopped
 from reef.inference.remote.server_weights import RemoteInferenceControlHost, RemoteInferenceWeights

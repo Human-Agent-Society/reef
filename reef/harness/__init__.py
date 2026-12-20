@@ -50,14 +50,13 @@ from reef.harness.adapters.descriptor import AdapterDescriptor, ConfigTarget, De
 from reef.harness.adapters.descriptor_parser import load_descriptor
 from reef.harness.runs.run import TaskResult, TaskRunError, TrajectoryKeepError, run_task
 from reef.harness.runs.trajectory import TrajectoryError, read_opencode_session, read_pi_session
-from reef.harness.tree import HarnessTree, RenderError, TreePatch, render_tree, validate_tree
+from reef.harness.tree import HarnessTree, TreePatch, render_tree, validate_tree
 
 __all__ = [
     "AdapterDescriptor",
     "ConfigTarget",
     "DescriptorError",
     "HarnessTree",
-    "RenderError",
     "TaskResult",
     "TaskRunError",
     "TrajectoryError",

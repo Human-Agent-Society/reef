@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from reef.evaluation import (
+from reef.core.evaluation import (
     CandidateEvaluationPlugin,
     CandidateEvaluator,
     CandidateSelector,
@@ -18,13 +18,13 @@ from reef.evaluation import (
     UpdateCandidate,
 )
 from reef.evaluation.harness import (
-    EVALUATION_SIDES,
     ComparePolicy,
     FloorPolicy,
     HarnessCandidateEvaluator,
     NoEvaluationPolicy,
     TaskScorePolicy,
 )
+from reef.protocol.evaluation.selection import EVALUATION_SIDES
 
 
 class DecideOnlyBackend(CandidateEvaluator):

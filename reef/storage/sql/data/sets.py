@@ -8,9 +8,9 @@ from typing import Any
 from sqlalchemy import and_, delete, exists, func, insert, literal, or_, select
 from sqlalchemy.engine import Connection
 
+from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.items import ItemGroup
-from reef.storage.data.metadata import check_owner
-from reef.storage.data.queries import MAX_QUERY_LIMIT, check_sets
+from reef.storage.data.queries import check_sets
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_hold, held_sets
 from reef.storage.sql.data.database import SQLDataDatabase
 

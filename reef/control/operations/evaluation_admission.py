@@ -20,7 +20,6 @@ from reef.control.operations.data import DataAccess, DataStoreUnavailableError
 from reef.control.operations.evaluation_progress import rollout_work, template_work
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.scenario.scenario import Scenario
-from reef.core.errors import ReefError
 from reef.core.evaluation import (
     ArtifactEvaluationRequest,
     ArtifactEvaluationSettings,
@@ -39,7 +38,8 @@ from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.tree import HarnessTree, validate_tree
-from reef.storage.coordination.work_queue import JsonValue, WorkQueue
+from reef.protocol.base import JsonValue, ReefError
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,

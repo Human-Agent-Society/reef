@@ -20,8 +20,8 @@ from reef.core.evaluation import Caller, EvaluationCall
 from reef.core.trajectory.atif import TrajectoryBuilder
 from reef.core.trajectory.index import RequestValues, TrajectoryIndex
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, EvaluationRollout, rollout_of
+from reef.core.work.queue import WorkItem
 from reef.protocol.records import AgentRecord, RequestType
-from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.items import StoredItem
 from reef.storage.data.store import DataStore

@@ -18,9 +18,10 @@ from reef.config.layout import SECTION_PATHS, component_config_arguments, deploy
 from reef.config.parsing import service_override
 from reef.config.settings import service_config_arguments
 from reef.core.config import ConfigArgument
-from reef.core.errors import DeployConfigError, ReefError
+from reef.core.errors import DeployConfigError
 from reef.execution.executor.arguments import normalize_native_options
 from reef.execution.workers import SERVICE_NAMES
+from reef.protocol.base import ReefError
 
 _DESCRIPTION = """reef serve — connect an external provider or start a configured stack.
 

@@ -25,9 +25,6 @@ from collections.abc import Mapping
 
 from aiohttp import web
 
-from reef.artifact.git_lfs import GitLFSRepositoryBackend
-from reef.config.loading import PROJECT_ROOT, DeployConfigError, load_config
-from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.deploy.cli import build_parser
 from reef.deploy.orchestrator import DeployStartupError, load_service_settings, main, run_service
@@ -70,24 +67,11 @@ def build_app(
     )
 
 
-def build_dispatcher(settings, **kwargs):
-    from reef.deploy.server.startup import build_dispatcher as _build_dispatcher
-
-    return _build_dispatcher(settings, **kwargs)
-
-
 __all__ = [
-    "PROJECT_ROOT",
-    "DeployConfigError",
     "DeployStartupError",
-    "GitLFSRepositoryBackend",
-    "ServiceSettings",
     "build_app",
-    "build_dispatcher",
     "build_parser",
-    "load_config",
     "load_service_settings",
     "main",
     "run_service",
-    "service_config_from_mapping",
 ]

@@ -21,7 +21,7 @@ from reef.core.plugins import PluginSettings
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import flatten_content
 from reef.protocol.records import AgentRecord
-from reef.protocol.training.job_data import TrajectorySample
+from reef.protocol.samples import TrajectorySample
 from reef.samples.reports import ReportContext, reported_task
 
 #: One response position's sampler top-k: token ids and their log-probs.

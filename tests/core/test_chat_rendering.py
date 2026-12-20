@@ -10,7 +10,8 @@ from tests.support.chat_templates import CharTemplate
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import RenderedTrajectory, TeacherRequest, render_trajectory, rendered_job_data
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import JobData, TrajectorySample
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData
 
 
 def step(source: str, message: str, **fields: Any) -> dict[str, Any]:

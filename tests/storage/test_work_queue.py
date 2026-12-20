@@ -13,7 +13,7 @@ import sqlalchemy
 from tests.support.polling import wait_until
 from tests.support.serving import serve_payload
 
-from reef.core.errors import ReefError, RuntimeConfigError
+from reef.core.errors import RuntimeConfigError
 from reef.core.plugins import PluginConfigError
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import (
@@ -26,6 +26,7 @@ from reef.core.work.inference import (
     ScenarioModel,
     ScheduledStop,
 )
+from reef.core.work.queue import DEFERRED_ATTEMPTS, RUN_SCOPE, NewWork, WorkItem
 from reef.execution import workers
 from reef.execution.workers import (
     ItemAttemptFailedError,
@@ -34,16 +35,13 @@ from reef.execution.workers import (
     QueueWorker,
     WorkerStoppedError,
 )
+from reef.protocol.base import ReefError
 from reef.storage.coordination.control_lease import ControlLease
 from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter
 from reef.storage.coordination.work_queue import (
-    DEFERRED_ATTEMPTS,
     LEASE_RETRY_MAX_SECONDS,
-    RUN_SCOPE,
     LeaseExtender,
-    NewWork,
     WorkConflictError,
-    WorkItem,
     WorkLeaseLostError,
     WorkQueue,
 )
@@ -1437,7 +1435,7 @@ def test_queue_pages_and_counts_are_scoped_and_newest_first(open_coordination):
 
 @pytest.mark.unit
 def test_the_log_of_each_attempt_reads_in_pages_and_goes_with_its_item(open_coordination):
-    from reef.storage.coordination.work_queue import WorkLogLine
+    from reef.core.work.queue import WorkLogLine
 
     queue = open_coordination().queue
     queue.append(job("a"), now=0)
@@ -1796,7 +1794,7 @@ def test_fail_supports_retry_delay_and_requeue_at_back(open_coordination):
     assert failed.available_at == 33
     assert failed.created_sequence == first.created_sequence
     # Pending attempt logs still match the item's stable created_sequence after requeue_at_back.
-    from reef.storage.coordination.work_queue import WorkLogLine
+    from reef.core.work.queue import WorkLogLine
 
     line = WorkLogLine(0, 3.0, "ERROR", "worker", "temporary failure")
     queue.logs.append("jobs", "first", taken.attempt_count, [line], created_sequence=taken.created_sequence)

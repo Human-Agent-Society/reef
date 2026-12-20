@@ -18,9 +18,11 @@ from tests.support.polling import wait_for_value
 from tests.support.trajectories import recorded_trajectory
 
 from reef.artifact.files import DirectoryFiles
+from reef.core.training_jobs import JobStatus
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.protocol.training.job_data import JobData
-from reef.train.component import JobStatus, TrainingArtifactLayout, TrainingJob
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import TrainingArtifactLayout
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.component import HarnessTrainingComponent
 

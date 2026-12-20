@@ -10,12 +10,8 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.core.artifact_selection import ArtifactSelection
-from reef.observability.base import (
-    ExperimentRun,
-    TrainFromExperimentEvent,
-    TrainingExperimentContext,
-    TrainingExperimentEvent,
-)
+from reef.core.work.training import ExperimentRun
+from reef.observability.base import TrainFromExperimentEvent, TrainingExperimentContext, TrainingExperimentEvent
 from reef.observability.operations import OperationMetrics
 from reef.observability.wandb import WandbExperimentTracker, WandbSettings
 

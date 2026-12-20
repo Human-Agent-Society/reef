@@ -17,11 +17,11 @@ from reef.artifact.artifact import (
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactRepository,
-    SnapshotRef,
     artifact_components,
 )
 from reef.artifact.contents import StoredContents
 from reef.core.plugins import Plugin
+from reef.core.snapshot import SnapshotRef
 
 
 @dataclass(frozen=True)

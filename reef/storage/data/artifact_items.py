@@ -36,7 +36,8 @@ from typing import Any
 from urllib.parse import quote
 
 from reef.core.work.data import ARTIFACT_COPY_KIND, DATA_QUEUE, ArtifactCopyRequest
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
+from reef.core.work.queue import WorkItem
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.item_kinds import check_artifact_content
 from reef.storage.data.items import NewItem
 

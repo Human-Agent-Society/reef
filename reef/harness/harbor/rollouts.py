@@ -35,13 +35,14 @@ from typing import Any
 from reef_client.client import ReefClient, ReefClientError
 
 from reef.core.errors import InternalError, inference_aborted
-from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner, RolloutScore
+from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner
 from reef.core.tasks import HarborTaskError, TaskSplitError, manifest_task_paths, primary_reward, read_harbor_task
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
 from reef.execution.scheduler import AsyncRolloutScheduler
 from reef.harness.capture import CaptureObserver, CaptureProxy
+from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples.generator import RolloutTurn, TaskRollout
 
 #: Terminus 2 with its model and endpoint left to the binding, the same placeholders the adapter descriptors use.

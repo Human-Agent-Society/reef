@@ -10,6 +10,7 @@ from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.slime_launch import sao_args
 from tests.support.trajectories import policy_trajectory
 
+from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight
 from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings
 from reef.train.slime_backend.objectives.score_centering import (
@@ -22,7 +23,6 @@ from reef.train.slime_backend.objectives.score_centering import (
 )
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData
 
 
 def log_probs_fixture(*probabilities: float) -> list[float]:

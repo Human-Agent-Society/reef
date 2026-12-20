@@ -17,8 +17,8 @@ from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.trainer import Trainer
-from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.core.errors import ScenarioDeletedError
+from reef.core.work.scenario import DELETES_QUEUE
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import NoSamples
 from reef.samples.context import PipelineContext

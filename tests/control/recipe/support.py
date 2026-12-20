@@ -12,11 +12,12 @@ from typing import Any, Self
 from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
-from reef.artifact import SnapshotRef
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.core.snapshot import SnapshotRef
 from reef.core.tasks import HarborTask
 from reef.execution.jobs import Failed
+from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.protocol.training.job_data import JobOutcome
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
@@ -35,7 +36,6 @@ from reef.samples.generated_tasks.generator import (
 )
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generated_tasks.settings import GeneratedTaskSettings
-from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskReads, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore

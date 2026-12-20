@@ -31,7 +31,7 @@ from reef.control.recipe.context import Checkpoint, Finish, Invocation
 from reef.core.evaluation import request_settings
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.protocol.recipe import Await, Step, StepKind, call
 
 STEP, FINISH = "step", "finish"

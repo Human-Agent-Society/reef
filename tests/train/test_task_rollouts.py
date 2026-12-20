@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from reef.harness.harbor.rollouts import TaskRollout
+from reef.protocol.samples.generator import TaskRollout
 from reef.train.task_rollouts import ChatEndpoint, RolloutChat, training_rollout
 
 

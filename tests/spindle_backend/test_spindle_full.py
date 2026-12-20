@@ -22,15 +22,18 @@ from reef.artifact import (
     HuggingFaceRevision,
     read_reference,
 )
-from reef.config.loading import DeployConfigError
 from reef.config.training import training_deployment_for
+from reef.core.errors import DeployConfigError
 from reef.core.evaluation import PolicyModel
 from reef.core.weight_layout import ArtifactFormat
+from reef.core.work.jobs import job_id_for
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.tinker import TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
-from reef.protocol.training.job_data import JobData, TrajectorySample
-from reef.train.component import TrainingArtifactLayout, TrainingJob, job_id_for
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import TrainingArtifactLayout
 from reef.train.objectives import TrainingSignal
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
 from reef.train.spindle_backend.export import checkpoint_directory, checkpoint_upload

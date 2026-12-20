@@ -16,11 +16,11 @@ from reef_client.provider_protocol import stream_events
 
 from reef.core.errors import ServiceUnavailableError, UpstreamStatusError, inference_aborted
 from reef.core.http.wire import RequestHeaders, parse_request_headers, with_request_tags
-from reef.core.values import JsonValue
 from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import InferenceStream
 from reef.inference.http import HttpInferenceHandler
 from reef.observability.operations import OperationMeasurement, OperationMetrics
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.lifecycle import PendingWrites

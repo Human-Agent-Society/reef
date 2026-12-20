@@ -20,7 +20,8 @@ from aiohttp import ClientSession, web
 from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
 
 from reef.artifact import BASE_FILE, Artifact, BaseRoot
-from reef.core.errors import ReefError, RuntimeConfigError
+from reef.core.errors import RuntimeConfigError
+from reef.core.http.remote import DEFAULT_ENGINE_GROUP, engine_group_url
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat, WeightFiles
 from reef.inference import deployment as deployment_module
 from reef.inference.contracts import (
@@ -37,18 +38,14 @@ from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import ProviderRequestHeaders
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.inference.remote import engine_group as engine_group_module
-from reef.inference.remote.config import (
-    DEFAULT_ENGINE_GROUP,
-    RemoteComponent,
-    RemoteInferenceSettings,
-    engine_group_url,
-)
+from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
 from reef.inference.remote.engine_group import EngineGroup
 from reef.inference.remote.runtime import ComponentEngines, RemoteServingRuntimeFactory
 from reef.inference.remote.server import RemoteInferenceServer
 from reef.inference.remote.service import RemoteControl, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
+from reef.protocol.base import ReefError
 
 CONTROL_TOKEN = "control-secret"
 ADAPTER = ArtifactFormat("adapter", 16, ("all",))
@@ -2089,7 +2086,6 @@ def test_a_runtime_without_an_owner_sequence_starts_no_engine(component):
 def test_remote_control_routes_and_wire_shapes():
     from reef.core.http import remote
 
-    assert remote.engine_group_url is engine_group_url
     assert remote.unload_adapter("adapter/one") == ("DELETE", "adapters/adapter%2Fone")
     assert len({path for endpoint in remote.GROUP_ROUTES.values() for path in endpoint.paths()}) == 10
     for pinned in (False, True):

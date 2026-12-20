@@ -152,5 +152,4 @@ __all__ = [
     "ComponentEntry",
     "SnapshotComponents",
     "snapshot_components",
-    "validate_component_name",
 ]

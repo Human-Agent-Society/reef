@@ -11,8 +11,9 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from reef.core.http.web import service_application
+from reef.core.work.queue import NewWork, WorkItem
 from reef.execution.workers import QueueWorker, ServiceWorkers
-from reef.storage.coordination.work_queue import JsonValue, NewWork, WorkItem
+from reef.protocol.base import JsonValue
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 

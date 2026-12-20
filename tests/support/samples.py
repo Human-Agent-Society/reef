@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from reef.protocol.training.job_data import TaskSample
+from reef.protocol.samples import TaskSample
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
 from reef.storage.scenario.task_import import DataScenarioStorage

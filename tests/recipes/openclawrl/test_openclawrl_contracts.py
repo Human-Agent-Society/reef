@@ -21,7 +21,7 @@ from recipes.openclawrl.turns import TurnJob
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import rendered_job_data
-from reef.train.types import JobData
+from reef.protocol.training.job_data import JobData
 
 pytestmark = pytest.mark.unit
 

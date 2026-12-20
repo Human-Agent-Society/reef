@@ -30,8 +30,10 @@ from fractions import Fraction
 from typing import Any, Literal, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
-from reef.core.evaluation import Evaluation, PolicyEvaluation, RolloutScores, VersionScores
+from reef.core.evaluation import PolicyEvaluation
 from reef.core.plugins import PluginConfigError, PluginReference, import_plugin_class
+from reef.protocol.evaluation.scores import RolloutScores
+from reef.protocol.evaluation.selection import Evaluation, VersionScores
 
 
 class AlwaysActivate(ActivationRule):

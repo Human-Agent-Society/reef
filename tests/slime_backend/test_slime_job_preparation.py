@@ -10,11 +10,12 @@ from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PgAlgorithm
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
 
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData, TaskSample, trajectories
 
 SFT_OBJECTIVE = "tests.slime_backend.test_slime_job_preparation:SampleSftObjective"
 TWO_EPOCH_OBJECTIVE = "tests.slime_backend.test_slime_job_preparation:TwoEpochObjective"

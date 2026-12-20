@@ -18,8 +18,8 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
-from reef.core.errors import ReefError
 from reef.core.trajectory.atif_calls import provider_payload
+from reef.protocol.base import ReefError
 from reef.storage.data.item_kinds import LEGACY_HARNESS_KIND
 from reef.storage.data.items import StoredItem
 from reef.storage.data.segments import (

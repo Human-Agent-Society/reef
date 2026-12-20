@@ -10,7 +10,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 
 
 class TrajectoryProcessor(ABC):

@@ -21,7 +21,7 @@ from typing import Any, Self
 
 from reef.core.plugins import Plugin
 from reef.core.tasks import HarborTask
-from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.protocol.samples.generator import TaskGenerationRequest
 
 
 @dataclass(frozen=True)

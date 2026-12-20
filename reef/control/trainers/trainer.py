@@ -31,15 +31,16 @@ from reef.core.errors import TrainingStartRefusedError
 from reef.core.plugins import PluginConfigError
 from reef.core.recipe_commands import RecipeCommandResult
 from reef.core.training_request import TrainingRequest
-from reef.core.values import JsonValue
 from reef.core.work.commands import RECIPE_COMMAND
+from reef.core.work.queue import WorkItem
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
+from reef.protocol.base import JsonValue
 from reef.protocol.reports import Report
-from reef.protocol.training.job_data import SAMPLE_KINDS, SampleKind
+from reef.protocol.samples import SAMPLE_KINDS, SampleKind
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service.records import TrainerRecords
-from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.job_data import JobDataRef, StoredJobData
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskReads, TaskStorage
@@ -47,7 +48,7 @@ from reef.storage.scenario.record_items import used_records
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleListing, TrainerSamples, memory_samples
 from reef.train.component import ScenarioRoot
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types import TrainingCommit
 
 logger = logging.getLogger(__name__)
 

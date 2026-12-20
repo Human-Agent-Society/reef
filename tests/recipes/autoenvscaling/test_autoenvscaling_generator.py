@@ -62,6 +62,7 @@ from reef.config.parsing import recipe_settings_from_mapping
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generated_tasks.generation import GenerationJob, complete_generation_count
@@ -71,7 +72,6 @@ from reef.samples.generated_tasks.settings import DEFAULT_GENERATION_DEADLINE_SE
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.generator import DuplicateTaskError, GeneratorError, WrittenTask
 from reef.samples.generator.harbor import ORACLE_TIMEOUT_S
-from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.tinker_backend.objectives import resolve_objective

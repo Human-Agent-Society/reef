@@ -10,8 +10,8 @@ from reef.core.http.data import object_value
 from reef.core.http.records import record_from_json
 from reef.core.http.resources import data_path
 from reef.core.messages import read_bool
-from reef.core.values import JsonValue
 from reef.data.client import RemoteWorkQueue
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.coordination.work_queue import WorkConflictError
 from reef.storage.scenario.records import RecordAccess, RecordConflictError
@@ -88,4 +88,4 @@ class RemoteRecords(RecordAccess):
         return fields
 
 
-__all__ = ["RemoteRecords", "record_from_json"]
+__all__ = ["RemoteRecords"]

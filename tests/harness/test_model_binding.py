@@ -16,6 +16,7 @@ import pytest
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
+from reef.core.work.harness import token_limits
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.runs.model_binding import (
     DEFAULT_CONTEXT_WINDOW,
@@ -23,7 +24,6 @@ from reef.harness.runs.model_binding import (
     ModelBinding,
     ModelBindingError,
     ModelBindings,
-    token_limits,
     writes_model_metadata,
 )
 from reef.harness.tree import HarnessTree, render_tree

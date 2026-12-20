@@ -23,8 +23,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
-from reef.core.errors import ReefError
 from reef.harness.harbor.node_runtime import host_node, node_cache_directory
+from reef.protocol.base import ReefError
 
 #: The C library of a container, as npm names it.
 ContainerLibc = Literal["glibc", "musl"]

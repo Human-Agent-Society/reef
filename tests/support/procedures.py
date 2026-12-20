@@ -18,10 +18,10 @@ from reef.control.recipe.interface import (
 )
 from reef.control.recipe.run_state import RunState
 from reef.core.plugins import PluginConfigError
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.protocol.recipe import Step
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import Sample, TrajectorySample
+from reef.protocol.samples import Sample, TrajectorySample
 
 
 class ListedSteps(Recipe):

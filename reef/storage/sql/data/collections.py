@@ -6,8 +6,8 @@ import json
 
 from sqlalchemy import delete, insert, select
 
-from reef.core.values import canonical_json
-from reef.storage.data.metadata import check_owner
+from reef.core.work.data import check_owner
+from reef.protocol.base import canonical_json
 from reef.storage.data.task_collections import TaskCollection, TaskCollectionStore
 from reef.storage.sql.data.database import SQLDataDatabase
 

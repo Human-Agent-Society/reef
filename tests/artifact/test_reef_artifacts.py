@@ -3,8 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from tests.support.artifact_backend_plugin import TestArtifactBackend
+
 from reef.artifact import (
     Artifact,
     ArtifactConflictError,
@@ -14,10 +14,10 @@ from reef.artifact import (
     Repository,
     RepositoryBackend,
     RepositoryBackendContext,
-    SnapshotRef,
     download_huggingface_snapshot,
     parse_huggingface_source,
 )
+from reef.core.snapshot import SnapshotRef
 
 
 @pytest.mark.unit

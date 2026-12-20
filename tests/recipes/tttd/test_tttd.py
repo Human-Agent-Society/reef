@@ -8,7 +8,7 @@ from tests.support.runtime_stubs import STUB_ROOT
 
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe, TTTDSamples, TTTDSettings
 from recipes.tttd.samples import TTTDGrouping
-from reef.control.recipe.config import RecipeConfigError
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -17,12 +17,12 @@ from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
+from reef.protocol.training.job_data import trajectory_groups
 from reef.samples import NoSamples
-from reef.train import PipelineContext
+from reef.samples.context import PipelineContext
 from reef.train.jobs import JobsSettings
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import trajectory_groups
 
 #: The built-in name of the TTT-Discover algorithm: each job's objective on Slime and on Tinker.
 TTTD = "tttd"

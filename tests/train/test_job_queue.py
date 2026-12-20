@@ -26,38 +26,30 @@ from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.git_lfs_contents import GitLFSContents
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
-from reef.control.training_requests import REQUEST_CANCELLED_ERROR, ScenarioTrainingRequests
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
 from reef.core.snapshot import RootSource, SnapshotRef
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
-from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, job_kind
-from reef.observability.base import (
-    ExperimentRun,
-    ExperimentTracker,
-    TrainingExperimentContext,
-    TrainingExperimentEvent,
-)
-from reef.protocol.training.job_data import JobData, TaskSample
-from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
+from reef.core.work.queue import NewWork
+from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
+from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR
+from reef.observability.base import ExperimentTracker, TrainingExperimentContext, TrainingExperimentEvent
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobData
+from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination import work_queue as sql_work_queue
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
-from reef.train.component import (
-    JobCheckPendingError,
-    JobStatus,
-    SavedCheckpoint,
-    ScenarioRoot,
-    SnapshotStart,
-    TrainingJob,
-)
+from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.service.job_queue import (
-    JOB_CANCELLED_ERROR,
     SCENARIO_DELETED_ERROR,
     UNASKED_CHECK_ERROR,
     UNASKED_CHECK_SECONDS,
@@ -1283,7 +1275,7 @@ def test_the_job_of_a_request_that_was_cancelled_meanwhile_is_cancelled_when_it_
     late = request_job("late", "r1")
     assert requests.cancel("r1") is not None and requests.failures() == {"r1": REQUEST_CANCELLED_ERROR}
     submit(view, late)
-    assert (view.status("late").state, view.status("late").error) == ("failed", JOB_CANCELLED_ERROR)
+    assert (view.status("late").state, view.status("late").error) == ("failed", REQUEST_CANCELLED_ERROR)
 
     # A cancel of the jobs of a request leaves the jobs of other requests and the jobs without a request.
     submit(view, request_job("kept", "r2"))
@@ -1291,5 +1283,5 @@ def test_the_job_of_a_request_that_was_cancelled_meanwhile_is_cancelled_when_it_
     assert cancel_request_jobs(queue, "s", "missing") is None
     assert cancel_request_jobs(queue, "s", "r1")["id"] == "late"
     assert [view.status(job_id).state for job_id in ("kept", "automatic")] == ["running", "running"]
-    assert cancel_request_jobs(queue, "s", "r2")["error"] == JOB_CANCELLED_ERROR
+    assert cancel_request_jobs(queue, "s", "r2")["error"] == REQUEST_CANCELLED_ERROR
     assert requests.cancel("missing") is None

@@ -531,7 +531,7 @@ class Dispatcher(
 
     def request_samples(self, current: Scenario, trigger: str) -> None:
         """Queue a record selection of the new records of each trainer of ``current`` that trains,
-        because of ``trigger`` (``reef.samples.service.TRIGGERS``)."""
+        because of ``trigger`` (``reef.core.work.samples.TRIGGERS``)."""
         for component_trainer in current.trainers:
             if component_trainer.trainer.trains:
                 request_selection(self.queue, current.name, component_trainer.component, trigger=trigger)

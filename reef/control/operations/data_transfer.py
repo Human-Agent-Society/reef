@@ -57,10 +57,11 @@ from reef.core.work.data import (
     DataImportRequest,
     ExportResult,
     ItemCount,
+    check_owner,
 )
-from reef.storage.coordination.work_queue import JsonValue, WorkItem
+from reef.core.work.queue import WorkItem
+from reef.protocol.base import JsonValue
 from reef.storage.data.items import ItemNotFoundError, StoredItem
-from reef.storage.data.metadata import check_owner
 
 #: The files of trajectories that an import reads at the root of its URI: JSON Lines, and gzip JSON Lines.
 TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
@@ -356,7 +357,6 @@ class ArchiveWriters:
 
 
 __all__ = [
-    "TRANSFER_KINDS",
     "ArchiveWriter",
     "ArchiveWriters",
     "FileWriter",

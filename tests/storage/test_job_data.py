@@ -10,7 +10,8 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.config.settings import ServiceSettings
 from reef.deploy.server.startup import build_data_store
-from reef.protocol.training.job_data import JobData, TaskFiles, TaskSample
+from reef.protocol.samples import TaskFiles, TaskSample
+from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import (
     JOB_FILE,
     SAMPLES_FILE,

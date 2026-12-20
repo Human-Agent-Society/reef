@@ -39,10 +39,11 @@ from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.run import TaskRunError, TrajectoryKeepError, run_task
 from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.harness.tree.checks import RECORD_TEXT_CAP
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.records import JobRecord
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types import TrainingCommit
 
 # A harness shaped like the native loop: the root session, one delegated checker
 # turn under agents/, and the rendered rules echoed into the header for the scorer.

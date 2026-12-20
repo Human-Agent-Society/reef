@@ -14,7 +14,7 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
-from reef.storage.scenario.samples import SAMPLE_KINDS, SampleKind
+from reef.protocol.samples import SAMPLE_KINDS, SampleKind
 
 
 @dataclass(frozen=True)

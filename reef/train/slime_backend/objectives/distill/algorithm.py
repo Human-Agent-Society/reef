@@ -31,6 +31,7 @@ from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.protocol.samples import TrajectorySample
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight, SlimeAlgorithm
 from reef.train.slime_backend.objectives.distill.teacher_engine import (
     ENGINE_TEACHER_BATCH_KEYS,
@@ -38,7 +39,6 @@ from reef.train.slime_backend.objectives.distill.teacher_engine import (
     validate_teacher_tokenizer,
 )
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
-from reef.train.types import TrajectorySample
 
 #: ``self``: the student's own weights read a privileged prefix (the current
 #: weights at update rate 1, an EMA of them below 1, a frozen snapshot at 0).

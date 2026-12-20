@@ -13,7 +13,7 @@ from reef.control.recipe.research import AutoResearcher, TrainAndScore
 from reef.control.recipe.run_state import RunSettings
 from reef.control.recipe.runs import StepRunner
 from reef.core.plugins import PluginConfigError
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.protocol.recipe import RunRecipe, Step
 from reef.protocol.training.job_data import JobOutcome
 

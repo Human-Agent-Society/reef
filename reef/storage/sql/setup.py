@@ -10,7 +10,7 @@ from sqlalchemy import ColumnElement, and_
 from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import ArgumentError, OperationalError
 
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 
 
 def prefix_upper_bound(prefix: str) -> str | None:

@@ -18,13 +18,7 @@ from reef.control.scenario.factory import ModelStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.records import import_record, normalize_request_payload
 from reef.core.http.wire import RequestHeaders, parse_request_headers, scenario_header, with_request_tags
-from reef.inference.api.routed_inference import (
-    InferenceRetryPolicy,
-    InferenceRetryTimeoutError,
-    RoutedInference,
-    RoutedRecords,
-    RoutedScenario,
-)
+from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.inference.connections import ProviderConnections
 from reef.protocol.records import AgentRecord, RequestType
 from reef.routing.adapter import RoutingAdapter
@@ -165,9 +159,4 @@ class RequestHandling:
             raise
 
 
-__all__ = [
-    "InferenceRetryPolicy",
-    "InferenceRetryTimeoutError",
-    "RequestHandling",
-    "normalize_request_payload",
-]
+__all__ = ["RequestHandling"]

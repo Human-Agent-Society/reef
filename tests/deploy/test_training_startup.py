@@ -14,9 +14,10 @@ import pytest
 import yaml
 
 from reef.cli import main
-from reef.config.loading import DeployConfigError, interpolate_config
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.core.config import interpolate_config
+from reef.core.errors import DeployConfigError
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy import inference as inference_deploy
 from reef.deploy import orchestrator

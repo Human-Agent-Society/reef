@@ -6,16 +6,12 @@ from typing import Self
 
 import pytest
 
-from reef.core import errors, messages, training_request, values
-from reef.core.messages import Message, MessageError, read_text
-from reef.core.work import catalog, queue
+from reef.core.messages import EmptyMessage, Message, read_text
+from reef.core.work import catalog
 from reef.core.work import samples as sample_queues
-from reef.core.work.queue import EmptyMessage, QueueContract, WorkItem, WorkKind
-from reef.protocol import base, samples, training
-from reef.protocol.base import JsonValue
-from reef.protocol.training import job_data
-from reef.samples import service
-from reef.storage.coordination import work_queue
+from reef.core.work.queue import QueueContract, WorkItem, WorkKind
+from reef.protocol import samples
+from reef.protocol.base import JsonValue, MessageError
 
 
 @dataclass(frozen=True)
@@ -41,25 +37,9 @@ def stored(kind: str, payload: dict, result: dict | None = None) -> WorkItem:
 
 
 @pytest.mark.unit
-def test_old_imports_share_the_protocol_types_and_readers() -> None:
-    assert errors.ReefError is base.ReefError
-    assert values.JsonValue is base.JsonValue
-    assert values.require_text is base.require_text
-    assert training_request.TrainingSource is training.TrainingSource
-    assert training_request.command_sets is training.command_sets
-    assert training_request.request_sets is training.request_sets
-    assert messages.EmptyMessage is queue.EmptyMessage
-    assert messages.MessageError is base.MessageError
-    assert work_queue.NewWork is queue.NewWork
-    assert work_queue.WorkItem is queue.WorkItem
-    assert work_queue.WorkLogLine is queue.WorkLogLine
-    assert work_queue.WorkState is queue.WorkState
-
-
-@pytest.mark.unit
 def test_protocol_reads_results_and_progress_from_a_stored_item() -> None:
     kind = WorkKind("job", "Run a job.", Job, Job, Job)
-    item = work_queue.WorkItem(
+    item = WorkItem(
         "jobs",
         "j1",
         "s",
@@ -104,13 +84,6 @@ def test_a_contract_refuses_a_wrong_kind_a_wrong_payload_type_and_a_malformed_pa
 
 @pytest.mark.unit
 def test_sample_work_and_job_data_share_the_protocol() -> None:
-    assert service.SAMPLES_CONTRACT is sample_queues.SAMPLES_CONTRACT
-    assert service.RecordSelection is sample_queues.RecordSelection
-    assert service.SampleWork is sample_queues.SampleWork
-    assert service.TaskWork is sample_queues.TaskWork
-    assert job_data.TrajectorySample is samples.TrajectorySample
-    assert job_data.TaskSample is samples.TaskSample
-    assert job_data.sample_from_dict is samples.sample_from_dict
     stored = {
         "sets": [
             {
@@ -128,8 +101,8 @@ def test_sample_work_and_job_data_share_the_protocol() -> None:
             }
         ]
     }
-    made = service.MadeSamples.from_json(stored)
-    assert isinstance(made.sets[0].samples[0], job_data.TaskSample)
+    made = sample_queues.MadeSamples.from_json(stored)
+    assert isinstance(made.sets[0].samples[0], samples.TaskSample)
     assert made.to_json() == stored
 
 

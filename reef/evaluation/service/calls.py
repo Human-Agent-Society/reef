@@ -29,7 +29,7 @@ from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.harness.capture import CaptureObserver, call_answered
-from reef.storage.coordination.work_queue import JsonValue
+from reef.protocol.base import JsonValue
 
 logger = logging.getLogger(__name__)
 

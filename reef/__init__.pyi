@@ -5,6 +5,7 @@ from reef.control.recipe import Recipe, RecipeConfigError
 from reef.control.scenario import Scenario
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
+from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation.selection import (
     CandidateEvaluationPlugin,
     CandidateEvaluator,
@@ -14,16 +15,16 @@ from reef.core.evaluation.selection import (
     UpdateCandidate,
 )
 from reef.core.http.wire import ReportPayload, RequestHeaders, parse_request_headers
+from reef.core.snapshot import SCENARIO_METADATA_KEY
 from reef.core.version import __version__
-from reef.evaluation import ActivationRule, MadeArtifact
 from reef.inference.contracts import InferenceRuntime
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report, ReportValidationError
-from reef.storage.scenario.commits import SCENARIO_METADATA_KEY
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.records import RecordStore
 from reef.train import Jobs
-from reef.train.component import TrainingComponent, TrainingJob
+from reef.train.component import TrainingComponent
 
 __all__ = [
     "SCENARIO_METADATA_KEY",

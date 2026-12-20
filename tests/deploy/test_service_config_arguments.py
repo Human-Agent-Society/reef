@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 from reef.cli import main as cli_main
-from reef.config.loading import DeployConfigError, interpolate_environment, load_config
+from reef.config.loading import interpolate_environment, load_config
 from reef.config.parsing import (
     normalize_service_config,
     parse_service_arguments,
@@ -19,6 +19,7 @@ from reef.config.parsing import (
 )
 from reef.config.recipe_settings import recipe_config_arguments
 from reef.config.settings import ServiceSettings, service_config_arguments
+from reef.core.errors import DeployConfigError
 from reef.deploy import inference, load_service_settings, orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
 

@@ -358,14 +358,8 @@ def test_evaluate_new_continues_cancelling_when_one_cancel_fails(monkeypatch) ->
 
 
 def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_cancel_cleanup(monkeypatch) -> None:
-    from reef.core.evaluation import (
-        ArtifactEvaluationRequest,
-        PolicyEvaluation,
-        PolicyHarness,
-        PolicyModel,
-        RolloutScore,
-        RolloutScores,
-    )
+    from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation, PolicyHarness, PolicyModel
+    from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
     from reef.storage.scenario.evaluations import StoredEvaluation
 
     sample_result = PolicyEvaluation(

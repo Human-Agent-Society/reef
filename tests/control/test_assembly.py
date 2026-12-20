@@ -38,12 +38,13 @@ from reef.control.workers.training import LocalTrainingWorkers
 from reef.control.workers.training_manager import ManagedTraining, TrainingManagerWorker
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.recipe_commands import RecipeCommandResult
+from reef.core.work.queue import WorkItem
 from reef.execution.workers import ServiceSet, ServiceWorkers
 from reef.inference.null import NullInferenceRuntime
 from reef.observability import NullExperimentTracker
 from reef.samples.service import SamplesWorker
 from reef.storage.coordination.store import Coordination
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.store import ScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination

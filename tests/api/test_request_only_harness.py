@@ -19,7 +19,7 @@ from reef.evaluation.harness import EvaluationSettings
 from reef.harness.adapters import get_adapter
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
-from reef.train.component import TrainingJob
+from reef.storage.data.training_job import TrainingJob
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.harness_backend.methods import BUILTIN_METHODS
 from reef.train.harness_backend.settings import HarnessJobSettings, JobLimits

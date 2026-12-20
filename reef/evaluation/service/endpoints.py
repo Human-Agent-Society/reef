@@ -16,13 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from reef.artifact.artifact import Artifact
-from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns
 from reef.execution.workers import ItemDeferredError
 from reef.inference.contracts import InferenceRuntime
+from reef.protocol.base import ReefError
 
 
 @dataclass(frozen=True)

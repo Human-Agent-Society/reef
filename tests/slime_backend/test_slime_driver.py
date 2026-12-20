@@ -18,9 +18,10 @@ from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
 from tests.support.slime_stack import batch_for, parameters, worker_args
 
-from reef.protocol.training.job_data import JobData, TaskSample
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.component import TrainingJob
 from reef.train.local_jobs import JOB_FILE
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
@@ -31,6 +32,7 @@ from reef.train.slime_backend.arguments import (
     slime_arguments,
     with_reference_model,
 )
+from reef.train.slime_backend.checkpoints import SlimeStart
 from reef.train.slime_backend.component import (
     ARCHIVED_SCENARIO_ROOTS,
     DRIVER_FILE,
@@ -38,7 +40,6 @@ from reef.train.slime_backend.component import (
     SCENARIO_FILE,
     SCENARIO_ROOTS,
     SERVING_LOG,
-    SlimeStart,
     SlimeTrainingComponent,
     scenario_save_root,
 )

@@ -6,24 +6,21 @@ import time
 
 import pytest
 
-from reef.core.messages import MessageError
-from reef.samples.service import (
-    BACKGROUND_POLL_SECONDS,
+from reef.core.work.queue import NewWork
+from reef.core.work.samples import (
     RECORD_SELECTION_KIND,
     RECORD_SELECTION_KIND_CONTRACT,
     SAMPLES_CONTRACT,
     SAMPLES_QUEUE,
     ProducedSamples,
     RecordSelection,
-    SampleProducers,
-    SamplesWorker,
     SelectionProgress,
-    request_selection,
     running_progress,
     selection_key,
     selection_triggers,
 )
-from reef.storage.coordination.work_queue import NewWork
+from reef.protocol.base import MessageError
+from reef.samples.service import BACKGROUND_POLL_SECONDS, SampleProducers, SamplesWorker, request_selection
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue

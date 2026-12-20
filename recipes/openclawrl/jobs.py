@@ -21,10 +21,11 @@ from recipes.openclawrl.samples import OpenClawRLSamples
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.protocol.samples import Sample, TrajectorySample
+from reef.protocol.training.job_data import JobData
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 from reef.train.jobs import Jobs, JobsSettings
-from reef.train.types import JobData, Sample, TrajectorySample
 
 logger = logging.getLogger(__name__)
 

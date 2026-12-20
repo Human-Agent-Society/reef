@@ -15,8 +15,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef.protocol.training.requirements import MAX_REQUIRE_PROMPT, MAX_REQUIRES, REQUIRE_KINDS, parse_requires
-
 
 def merge_requires(base: Sequence[Mapping[str, Any]], added: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """``base`` then every ``added`` item whose name is new: the person's items stand, a proposer only adds."""
@@ -74,11 +72,4 @@ def required_by(rows: Sequence[Mapping[str, Any]], artifact_id: str | None) -> l
     return list(merged.values())
 
 
-__all__ = [
-    "MAX_REQUIRES",
-    "MAX_REQUIRE_PROMPT",
-    "REQUIRE_KINDS",
-    "merge_requires",
-    "parse_requires",
-    "required_by",
-]
+__all__ = ["merge_requires", "required_by"]

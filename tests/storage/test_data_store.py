@@ -21,13 +21,13 @@ from tests.support.records import item_records
 from tests.support.trajectories import policy_trajectory
 
 from reef.config.settings import ServiceSettings
-from reef.core.errors import ReefError
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import RecordLoss
-from reef.core.trajectory.index import TrajectoryIndex, call_key, trajectory_calls
-from reef.core.trajectory.payloads import canonical_json
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex, call_key, trajectory_calls
+from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.deploy.server.startup import build_dispatcher
+from reef.protocol.base import ReefError, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.storage.data import store as data_module
@@ -42,9 +42,7 @@ from reef.storage.data.items import (
 )
 from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
-from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.sets import ScenarioHold
-from reef.storage.data.store import RecordLink
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.record_items import (

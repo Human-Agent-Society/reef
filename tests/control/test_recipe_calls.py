@@ -19,8 +19,9 @@ from reef.control.recipe.interface import (
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
-from reef.core.values import JsonValue
-from reef.protocol.training.job_data import JobOutcome, TrajectorySample
+from reef.protocol.base import JsonValue
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import memory_samples
 

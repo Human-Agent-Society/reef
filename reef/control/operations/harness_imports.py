@@ -19,11 +19,8 @@ from collections.abc import Mapping
 from reef.artifact.artifact import ArtifactConflictError, ArtifactError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import
-from reef.core.errors import InternalError, ReefError, ScenarioNotFoundError
-from reef.core.messages import MessageError
-from reef.core.work import harness
+from reef.core.errors import InternalError, ScenarioNotFoundError
 from reef.core.work.harness import (
-    HARNESS_SYNC_CONTRACT,
     HARNESS_SYNC_KIND,
     HARNESS_SYNC_KIND_CONTRACT,
     HARNESS_SYNC_QUEUE,
@@ -32,12 +29,10 @@ from reef.core.work.harness import (
     HarnessSyncResult,
     ImportRefusal,
 )
+from reef.core.work.queue import WorkItem
 from reef.execution.workers import QueueWorker
-from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
-
-RefusalKind = harness.RefusalKind
-REFUSAL_KINDS = harness.REFUSAL_KINDS
-BASE_ARTIFACT_ERROR = harness.BASE_ARTIFACT_ERROR
+from reef.protocol.base import JsonValue, MessageError, ReefError
+from reef.storage.coordination.work_queue import WorkQueue
 
 #: How long the harness service waits for control to commit an import.
 SYNC_WAIT_SECONDS = 30.0
@@ -169,18 +164,11 @@ class HarnessSyncWorker(QueueWorker):
 
 
 __all__ = [
-    "HARNESS_SYNC_CONTRACT",
-    "HARNESS_SYNC_KIND",
-    "HARNESS_SYNC_KIND_CONTRACT",
-    "HARNESS_SYNC_QUEUE",
     "SYNC_WAIT_SECONDS",
     "DirectImports",
     "HarnessImportPendingError",
     "HarnessImports",
-    "HarnessSyncRequest",
-    "HarnessSyncResult",
     "HarnessSyncWorker",
-    "ImportRefusal",
     "QueuedImports",
     "import_answer",
 ]

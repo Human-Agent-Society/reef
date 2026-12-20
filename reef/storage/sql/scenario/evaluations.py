@@ -32,7 +32,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import RowMapping
 
 from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStart,

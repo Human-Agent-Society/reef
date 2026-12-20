@@ -25,9 +25,9 @@ from itertools import batched
 from pathlib import Path
 from typing import Any, cast
 
-from reef.protocol.training.job_data import SAMPLE_KINDS, Sample, SampleKind, TaskSample, TrajectorySample
+from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.protocol.samples import SAMPLE_KINDS, Sample, SampleKind, TaskSample, TrajectorySample
 from reef.storage.data.items import ItemConflictError, ItemUse, NewItem, StoredItem
-from reef.storage.data.queries import MAX_QUERY_LIMIT
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import SplitName
 
@@ -686,11 +686,9 @@ class TrainerSamples:
 __all__ = [
     "CONSUMED_SAMPLE_PREFIX",
     "JUDGED_KEY_PREFIX",
-    "SAMPLE_KINDS",
     "STALE_KEY",
     "ListedSample",
     "MemoryTrainingState",
-    "SampleKind",
     "SampleListing",
     "SampleStore",
     "StoredSample",

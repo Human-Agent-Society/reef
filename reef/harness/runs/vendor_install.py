@@ -23,9 +23,9 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from reef.core.errors import ReefError
 from reef.execution.sandbox.process import SandboxProgram
 from reef.harness.adapters.descriptor import AdapterDescriptor, InstallSpec
+from reef.protocol.base import ReefError
 
 #: Where per-adapter install prefixes live; ``REEF_HARNESS_PREFIX`` moves the
 #: root, and an adapter's own prefix is that root plus the adapter name.

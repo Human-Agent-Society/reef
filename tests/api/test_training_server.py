@@ -20,9 +20,9 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef import deploy
 from reef.artifact import Artifact, GitLFSArtifactBackend, InMemoryRepositoryBackend, RepositoryBackendContext
-from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping
+from reef.config.loading import PROJECT_ROOT
+from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping, service_config_from_mapping
 from reef.config.recipe_settings import RecipeSettings
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_recipe_config
@@ -33,13 +33,16 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.core.errors import DeployConfigError
 from reef.core.plugins import PluginConfigError
+from reef.core.training_jobs import JobStatus
+from reef.deploy.server.startup import build_dispatcher
 from reef.deploy.server.startup_recipes import recipe_of
 from reef.evaluation.activation import NeverActivate
 from reef.samples.context import PipelineContext
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.component import JobStatus, TrainingJob
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.service.job_queue import JobQueueComponent
 
@@ -86,7 +89,7 @@ def example_owned(relative_path: str):
     return pytest.param(
         relative_path,
         marks=pytest.mark.skipif(
-            not (deploy.PROJECT_ROOT / relative_path).exists(),
+            not (PROJECT_ROOT / relative_path).exists(),
             reason="example-owned stack: shipped with the repo, not with the package",
         ),
     )
@@ -132,10 +135,8 @@ def stub_repository(monkeypatch):
 
 
 def build(tmp_path: Path, **overrides) -> Dispatcher:
-    """``deploy.build_dispatcher`` of ``service_settings(**overrides)``, with its records under ``tmp_path``."""
-    return deploy.build_dispatcher(
-        service_settings(agent_record_dir=str(tmp_path / "agent-record"), **overrides), environ={}
-    )
+    """``build_dispatcher`` of ``service_settings(**overrides)``, with its records under ``tmp_path``."""
+    return build_dispatcher(service_settings(agent_record_dir=str(tmp_path / "agent-record"), **overrides), environ={})
 
 
 def load(**overrides):
@@ -159,14 +160,14 @@ def test_recipe_settings_expose_shared_batch_controls() -> None:
     assert not hasattr(recipe, "groups_per_step")
     assert recipe.recipe_config["batch_size"] == 4
     assert "groups_per_step" not in recipe.recipe_config
-    args = deploy.service_config_from_mapping({"reef": {}})
+    args = service_config_from_mapping({"reef": {}})
     assert args.inference_handler_factory is None
     assert args.inference_handler_config == {}
 
 
 @pytest.mark.unit
 def test_service_config_preserves_inference_handler_config() -> None:
-    args = deploy.service_config_from_mapping(
+    args = service_config_from_mapping(
         {
             "reef": {
                 "inference_handler_factory": "example:Factory",
@@ -202,7 +203,7 @@ def test_a_recipe_file_reads_the_pipeline_section() -> None:
 
 @pytest.mark.unit
 def test_service_config_interpolates_settings() -> None:
-    args = deploy.service_config_from_mapping(
+    args = service_config_from_mapping(
         {
             "reef": {
                 "port": 9000,
@@ -235,20 +236,20 @@ def test_cookbook_configs_launch_internal_service_from_reef_settings(
     config_name: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config_path = deploy.PROJECT_ROOT / config_name
+    config_path = PROJECT_ROOT / config_name
     if not config_path.exists():
         pytest.skip("repo-owned stack: shipped with the repo, not with the package")
     from tests.support.config_helpers import load_deployment
 
     # The stacks bind every address, so they refuse to start without a token.
     monkeypatch.delenv("REEF_TOKEN", raising=False)
-    with pytest.raises(deploy.DeployConfigError, match=r"reef\.tokens is empty"):
+    with pytest.raises(DeployConfigError, match=r"reef\.tokens is empty"):
         load_deployment(config_path)
 
     monkeypatch.setenv("REEF_TOKEN", "test-token")
     config = load_deployment(config_path)
     service = next(item for item in config["processes"] if item["name"] == "reef")
-    args = deploy.service_config_from_mapping(config)
+    args = service_config_from_mapping(config)
 
     assert service["command"] == [sys.executable, "-m", "reef.deploy.service_process"]
     assert "REEF_TOKEN" not in service.get("env", {})
@@ -269,7 +270,7 @@ def test_training_configs_make_checkpoint_budget_mandatory(relative_path, monkey
 
     from reef.execution.executor.arguments import native_arguments
 
-    config = load_deployment(deploy.PROJECT_ROOT / relative_path)
+    config = load_deployment(PROJECT_ROOT / relative_path)
     retention = config["training"]["checkpoint_retention"]
     command = " ".join(native_arguments(config["reef"]["training_backend_options"]))
 
@@ -290,7 +291,7 @@ def test_build_dispatcher_builds_the_training_component(monkeypatch, tmp_path) -
 
     monkeypatch.setattr(GitLFSArtifactBackend, "from_config", factory)
 
-    dispatcher = deploy.build_dispatcher(
+    dispatcher = build_dispatcher(
         service_settings(agent_record_dir=str(tmp_path / "agent-record")),
         environ={},
     )
@@ -592,9 +593,9 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
 
 def test_service_tokens_merge_token_and_tokens_and_drop_empties() -> None:
     config = {"reef": {"token": "alice", "tokens": ["bob", "", "alice", "  carol  "]}}
-    assert deploy.service_config_from_mapping(config).tokens == ("alice", "bob", "carol")
+    assert service_config_from_mapping(config).tokens == ("alice", "bob", "carol")
     with pytest.raises(ValueError, match=r"reef\.tokens must be a list"):
-        deploy.service_config_from_mapping({"reef": {"tokens": "alice,bob"}})
+        service_config_from_mapping({"reef": {"tokens": "alice,bob"}})
 
 
 def test_reef_token_is_service_owned_and_never_reaches_the_recipe() -> None:
@@ -941,13 +942,13 @@ def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, c
     monkeypatch.setenv("OPD_TEACHER_PATH", "/models/qwen3-32b")
     monkeypatch.setenv("OPD_RUN_DIR", "/tmp/opd-test")
     monkeypatch.delenv("REEF_TOKEN", raising=False)
-    config = load_deployment(deploy.PROJECT_ROOT / config_path)
-    args = deploy.service_config_from_mapping(config)
+    config = load_deployment(PROJECT_ROOT / config_path)
+    args = service_config_from_mapping(config)
     assert args.teacher_model_path == "/models/qwen3-32b"
     assert args.teacher_num_gpus == 2
     flags = native_arguments(config["reef"]["training_backend_options"])
     # The campaign's scenario mounts the recipe file beside the deployment file.
-    recipe = recipe_object((deploy.PROJECT_ROOT / config_path).with_name("recipe.yaml"))
+    recipe = recipe_object((PROJECT_ROOT / config_path).with_name("recipe.yaml"))
     mounted = mounted_recipe_settings(recipe)
     assert mounted.recipe == "reef.plugins.samples:WeightTrainingRecipe"
     parameters = recipe["config"]["job-parameters"]

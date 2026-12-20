@@ -9,14 +9,7 @@ from reef.config.training import training_recipe_config
 from reef.control.recipe import RecipeConfigError, WeightTrainingRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.core.activation import MadeArtifact
-from reef.core.evaluation import (
-    PolicyEvaluation,
-    PolicyHarness,
-    PolicyModel,
-    RolloutScore,
-    RolloutScores,
-    VersionScores,
-)
+from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.evaluation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.evaluation.activation import (
     activation_reference,
@@ -24,6 +17,8 @@ from reef.evaluation.activation import (
     build_activation_rule,
     scenario_activation_reference,
 )
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.protocol.evaluation.selection import VersionScores
 
 PLUGIN = "tests.support.activation_rule_plugin"
 

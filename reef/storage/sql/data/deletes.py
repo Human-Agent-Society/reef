@@ -10,11 +10,11 @@ from contextlib import AbstractContextManager
 from sqlalchemy import Float, bindparam, delete, exists, insert, literal, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
-from reef.core.values import canonical_json
+from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind, check_owner
+from reef.protocol.base import canonical_json
 from reef.storage.data.deleted_items import DeletedItems
-from reef.storage.data.items import DeletedItem, ItemConflictError, ItemKind, ItemNotFoundError, StoredItem
-from reef.storage.data.metadata import check_owner
-from reef.storage.data.queries import MAX_QUERY_LIMIT, check_deleted_listing
+from reef.storage.data.items import DeletedItem, ItemConflictError, ItemNotFoundError, StoredItem
+from reef.storage.data.queries import check_deleted_listing
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets

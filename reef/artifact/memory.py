@@ -15,7 +15,6 @@ from reef.artifact.artifact import (
     ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
-    SnapshotRef,
     artifact_components,
     content_metadata,
 )
@@ -23,6 +22,7 @@ from reef.artifact.backend import ArtifactBackend, RepositoryBackend, Repository
 from reef.artifact.composite import link_or_copy
 from reef.artifact.contents import StoredContents
 from reef.artifact.files import directory_checksum
+from reef.core.snapshot import SnapshotRef
 
 
 class _InMemoryStorage:

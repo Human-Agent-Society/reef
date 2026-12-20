@@ -15,7 +15,7 @@ from reef.core.trajectory.atif import recorded_payload
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.parts import Format, TreeLayout
 from reef.harness.tree import HarnessTree, TreePatch
-from reef.protocol.training.job_data import TrajectorySample
+from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.requirements import parse_requires
 from reef.train.harness_backend import Trace
 from reef.train.harness_backend.methods.reefine.harness_facts import harness_facts

@@ -38,7 +38,8 @@ from reef.evaluation.harness import EvaluationSettings, NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, validate_tree
-from reef.protocol.training.job_data import TrajectorySample
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData
 from reef.samples.reports import ReportSamples
 from reef.train.harness_backend import HarnessJob, Workspace
 from reef.train.harness_backend.methods.ace import ACE, ACESettings
@@ -47,7 +48,6 @@ from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploy
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput
 from reef.train.jobs.traces import TraceJobData
-from reef.train.types import JobData
 
 PI = get_adapter("pi")
 

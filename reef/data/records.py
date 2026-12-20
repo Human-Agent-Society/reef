@@ -10,7 +10,7 @@ from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.data import closed_fields, integer_value, object_value, text_value
 from reef.core.http.records import record_from_json
 from reef.core.messages import read_text
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 
 

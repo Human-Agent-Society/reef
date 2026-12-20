@@ -1,15 +1,5 @@
 """Worker failure causes and the scores they produce."""
 
-from reef.protocol.evaluation.scores import (
-    FAILED,
-    PairedMeans,
-    RolloutScore,
-    RolloutScores,
-    mean_benchmark_score,
-    mean_score,
-    pair_rollouts,
-)
-
 #: The cause of a rollout that ended with no score, when Reef names none: any other failure.
 OTHER_FAILURE_CAUSE = "harness_error"
 
@@ -42,15 +32,4 @@ TRIAL_EXCEPTION_CAUSES = {
 }
 
 
-__all__ = [
-    "FAILED",
-    "OTHER_FAILURE_CAUSE",
-    "ROLLOUT_FAILURE_CAUSES",
-    "TRIAL_EXCEPTION_CAUSES",
-    "PairedMeans",
-    "RolloutScore",
-    "RolloutScores",
-    "mean_benchmark_score",
-    "mean_score",
-    "pair_rollouts",
-]
+__all__ = ["OTHER_FAILURE_CAUSE", "ROLLOUT_FAILURE_CAUSES", "TRIAL_EXCEPTION_CAUSES"]

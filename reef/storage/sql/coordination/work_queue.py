@@ -33,25 +33,19 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
-from reef.core.errors import ReefError
 from reef.core.messages import read_text
-from reef.core.values import canonical_json, require_text
 from reef.core.work.data import DATA_SYNC_KIND
-from reef.storage.coordination.work_queue import (
+from reef.core.work.queue import (
     DEFERRED_ATTEMPTS,
     FINAL_STATES,
     HELD_STATES,
     RUN_SCOPE,
-    FairGroup,
-    JsonValue,
     NewWork,
-    WorkConflictError,
     WorkItem,
-    WorkLeaseLostError,
-    WorkQueue,
-    clock,
     is_finite_time,
 )
+from reef.protocol.base import JsonValue, ReefError, canonical_json, require_text
+from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError, WorkQueue, clock
 from reef.storage.sql.coordination.database import WORK_SEQUENCE, CoordinationDatabase, TransactionCoordinationDatabase
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance

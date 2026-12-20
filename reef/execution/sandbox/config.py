@@ -9,12 +9,12 @@ from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar
 
-from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError, import_plugin_class, resolve_plugin_class
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxExecutor, SandboxUnavailableError
 from reef.execution.sandbox.remote import RemoteExecutor, deployment_owner
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
+from reef.protocol.base import ReefError
 
 
 class RemoteExecutors(Mapping[str, type[RemoteExecutor]]):

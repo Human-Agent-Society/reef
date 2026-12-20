@@ -29,14 +29,15 @@ from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario import Scenario
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.plugins import PluginReference
-from reef.core.requirements import REQUIRE_KINDS, merge_requires, parse_requires, required_by
+from reef.core.requirements import merge_requires, required_by
 from reef.core.training_request import TrainingRequest
 from reef.evaluation.activation import NeverActivate
 from reef.harness.tree import TreePatch
+from reef.protocol.training.job_data import JobData
+from reef.protocol.training.requirements import REQUIRE_KINDS, parse_requires
 from reef.train.harness_backend import Workspace
 from reef.train.harness_backend.job_values import ComponentArtifacts
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData
 
 TEXT = "add a skill that texts me when the run is blocked"
 

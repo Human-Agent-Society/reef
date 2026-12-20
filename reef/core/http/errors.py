@@ -19,13 +19,13 @@ from aiohttp import web
 from reef.core.errors import (
     InternalError,
     MissingResourceError,
-    ReefError,
     RequestStatusError,
     ResourceConflictError,
     ScenarioCapacityFullError,
     ServiceUnavailableError,
     UpstreamStatusError,
 )
+from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)
 

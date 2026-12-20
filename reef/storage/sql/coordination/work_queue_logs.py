@@ -6,7 +6,8 @@ from collections.abc import Sequence
 
 from sqlalchemy import insert, select
 
-from reef.storage.coordination.work_queue import WorkLogLine, WorkLogs, check_log_page
+from reef.core.work.queue import WorkLogLine
+from reef.storage.coordination.work_queue import WorkLogs, check_log_page
 from reef.storage.sql.coordination.database import CoordinationDatabase
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, queue_operation
 

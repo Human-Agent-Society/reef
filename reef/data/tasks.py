@@ -6,7 +6,6 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
-from reef.core.errors import ReefError
 from reef.core.http.data import closed_fields, optional_time, parse_time, task_incarnation, task_response
 from reef.core.http.resources import RESOURCES
 from reef.core.messages import (
@@ -18,7 +17,6 @@ from reef.core.messages import (
     read_text,
     read_texts,
 )
-from reef.core.values import JsonValue, require_text
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.data import (
     DATA_EXPORT_KIND,
@@ -49,6 +47,7 @@ from reef.core.work.inference import (
     ServeArtifactRequest,
 )
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload
+from reef.core.work.queue import DEFERRED_ATTEMPTS, WorkItem
 from reef.core.work.samples import (
     RECORD_SELECTION_KIND,
     SAMPLES_QUEUE,
@@ -67,13 +66,8 @@ from reef.core.work.training import (
 )
 from reef.data.assignments import checked_metadata
 from reef.data.client import RevisionConflictError, check_path_identifier
-from reef.storage.coordination.work_queue import (
-    DEFERRED_ATTEMPTS,
-    WorkConflictError,
-    WorkItem,
-    WorkQueue,
-    check_states,
-)
+from reef.protocol.base import JsonValue, ReefError, require_text
+from reef.storage.coordination.work_queue import WorkConflictError, WorkQueue, check_states
 from reef.storage.data.artifact_items import artifact_copy_key
 from reef.storage.data.sync import data_sync_key
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue

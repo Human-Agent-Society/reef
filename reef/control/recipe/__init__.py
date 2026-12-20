@@ -41,11 +41,6 @@ weights or the harness*. This package holds everything a method binds to:
 - ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
   that a recipe gives control, and the job plan. A recipe that implements ``RecipeAlgorithm`` acts only through it.
 
-The package also gives the base class of each class that a weight recipe names, so that one import holds the whole
-contract: ``Report`` (``report``), ``ReportSamples`` (``samples``), ``Jobs`` (``jobs``), ``WeightAlgorithm`` or
-``HarnessAlgorithm`` (``algorithm``) and ``Evaluation`` (``evaluation``), with the ``VersionScores`` that an
-evaluation reads.
-
 The activation rule is part of this contract, not a separate subsystem:
 every ``Recipe`` carries ``activation``, built from the top-level
 ``activation`` section of its config, and the scenario asks it, through
@@ -82,27 +77,12 @@ from reef.control.recipe.context import Checkpoint
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import build_recipe, load_recipe
 from reef.control.recipe.registry import recipe_class_for
-from reef.core.activation import ActivationRule
-from reef.core.evaluation import Evaluation, VersionScores
-from reef.protocol.reports import Report
-from reef.samples import ReportSamples
-from reef.train.harness_backend.contract import HarnessAlgorithm
-from reef.train.jobs import Jobs
-from reef.train.objectives import WeightAlgorithm
 
 __all__ = [
-    "ActivationRule",
     "Checkpoint",
     "CompositeRecipe",
-    "Evaluation",
-    "HarnessAlgorithm",
-    "Jobs",
     "Recipe",
     "RecipeConfigError",
-    "Report",
-    "ReportSamples",
-    "VersionScores",
-    "WeightAlgorithm",
     "WeightTrainingRecipe",
     "build_recipe",
     "config_field",

@@ -15,8 +15,6 @@ from typing import Any
 
 from reef.core.evaluation import PolicyHarness
 from reef.core.work.evaluation import (
-    AGENT_TIMEOUT_ENV,
-    AGENT_TIMEOUT_MULTIPLIER_ENV,
     EvaluationRollout,
     TreeHarnessSpec,
     agent_timeout_multiplier,
@@ -129,13 +127,4 @@ def rollout_harness(rollout: EvaluationRollout) -> PolicyHarness:
     return agent_harness(rollout.agent)
 
 
-__all__ = [
-    "AGENT_TIMEOUT_ENV",
-    "AGENT_TIMEOUT_MULTIPLIER_ENV",
-    "TreeHarness",
-    "agent_harness",
-    "agent_timeout_multiplier",
-    "agent_timeout_seconds",
-    "harbor_agent",
-    "rollout_harness",
-]
+__all__ = ["TreeHarness", "agent_harness", "harbor_agent", "rollout_harness"]

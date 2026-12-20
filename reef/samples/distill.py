@@ -29,7 +29,7 @@ from reef.core.trajectory.rendering import (
     normalize_messages_for_template,
     trajectory_tools,
 )
-from reef.protocol.training.job_data import TrajectorySample
+from reef.protocol.samples import TrajectorySample
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import ReportContext, ReportSamples
 

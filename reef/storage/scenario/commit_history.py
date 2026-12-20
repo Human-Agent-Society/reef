@@ -15,9 +15,9 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from threading import RLock
 
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 from reef.storage.data.tasks import TaskStorage
-from reef.storage.scenario.commits import RECORD_KIND, CommitHistoryError, CommitRecord, CommitSnapshots
+from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainingState
@@ -316,11 +316,4 @@ class CommitHistoryScenarioStore(ScenarioStore):
         return located
 
 
-__all__ = [
-    "RECORD_KIND",
-    "CommitHistory",
-    "CommitHistoryError",
-    "CommitHistoryScenarioStore",
-    "CommitRecord",
-    "same_commit",
-]
+__all__ = ["CommitHistory", "CommitHistoryScenarioStore", "same_commit"]

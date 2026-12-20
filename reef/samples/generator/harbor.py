@@ -32,8 +32,8 @@ from reef.core.tasks import HarborTask, primary_reward
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.harbor_cli import harbor_command
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.protocol.samples.generator import OracleResult
-from reef.samples.generator.designer import SKILL_PATTERN, HarborReply
+from reef.protocol.samples.generator import SKILL_PATTERN, OracleResult
+from reef.samples.generator.designer import HarborReply
 
 DEFAULT_VERIFIER_TIMEOUT_S = 300
 CATEGORIES = (

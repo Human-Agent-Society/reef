@@ -26,6 +26,7 @@ from reef.core.work.jobs import (
     JobRequestSummary,
     StoredCheckpoint,
 )
+from reef.core.work.queue import WorkItem
 from reef.core.work.training import (
     ANSWER_READ_KEY,
     ASKED_AT_KEY,
@@ -55,14 +56,15 @@ from reef.observability.base import (
     TrainingExperimentContext,
     TrainingExperimentEvent,
 )
-from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
+from reef.protocol.base import JsonValue
+from reef.storage.coordination.work_queue import WorkQueue
+from reef.storage.data.training_job import TrainingJob
 from reef.train.component import (
     JobCheckPendingError,
     ScenarioRoot,
     SnapshotStart,
     TrainingBackendFacts,
     TrainingComponent,
-    TrainingJob,
 )
 
 logger = logging.getLogger(__name__)
@@ -172,10 +174,6 @@ def status_from_item(item: WorkItem) -> JobStatus:
 SCENARIO_DELETED_ERROR = "the scenario was deleted"
 
 
-#: The error of a job that a client cancelled.
-JOB_CANCELLED_ERROR = REQUEST_CANCELLED_ERROR
-
-
 def job_json(item: WorkItem) -> dict[str, JsonValue]:
     """The jobs-queue ``item`` as the JSON object that the job listing gives; ``ValueError`` for an item whose
     payload is not a ``JobPayload``.
@@ -260,14 +258,14 @@ def scenario_requests(queue: WorkQueue, scenario: str) -> list[dict[str, JsonVal
 def cancel_scenario_job(queue: WorkQueue, scenario: str, job_id: str) -> dict[str, JsonValue] | None:
     """Cancel the training job ``job_id`` of ``scenario``; return the job, as ``job_json`` gives it, after the cancel.
 
-    A job that has not ended fails with ``JOB_CANCELLED_ERROR``: a queued job at once, and a running job's training
+    A job that has not ended fails with ``REQUEST_CANCELLED_ERROR``: a queued job at once, and a running job's training
     worker cancels the run at its next poll. The trainer reads the failed job and records its end. A job that ended
     stays as it is. Return None when ``scenario`` has no job ``job_id``.
     """
     item = queue.read(JOBS_QUEUE, job_id)
     if item is None or item.scenario != scenario:
         return None
-    cancelled = queue.cancel(JOBS_QUEUE, job_id, JOB_CANCELLED_ERROR)
+    cancelled = queue.cancel(JOBS_QUEUE, job_id, REQUEST_CANCELLED_ERROR)
     return job_json(item if cancelled is None else cancelled)
 
 
@@ -493,7 +491,7 @@ class JobQueueComponent(TrainingComponent):
         if job.request_id is not None:
             held = self.queue.read(TRAINING_REQUESTS_QUEUE, job.request_id)
             if held is not None and request_failure(held) is not None:
-                self.queue.cancel(JOBS_QUEUE, job.job_id, JOB_CANCELLED_ERROR)
+                self.queue.cancel(JOBS_QUEUE, job.job_id, REQUEST_CANCELLED_ERROR)
 
     def status(self, job_id: str) -> JobStatus:
         item = self.queue.read(JOBS_QUEUE, job_id)
@@ -572,7 +570,6 @@ class JobExperimentRecorder(ExperimentTracker):
 
 
 __all__ = [
-    "JOB_CANCELLED_ERROR",
     "SCENARIO_DELETED_ERROR",
     "UNASKED_CHECK_ERROR",
     "UNASKED_CHECK_SECONDS",

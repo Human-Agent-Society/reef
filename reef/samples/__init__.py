@@ -80,7 +80,7 @@ The modules in this directory depend only on ``reef.core``, ``reef.execution.job
 and ``reef.samples.context``. Thus the trainer can use them without the generator.
 """
 
-from reef.samples.base import NoSamples, NoStage, ReadyUnit, SampleResult, Samples, SampleStage, SampleStatus
+from reef.samples.base import NoSamples, NoStage, ReadyUnit, Samples, SampleStage
 from reef.samples.reports import (
     GroupDecision,
     ReportCandidate,
@@ -107,9 +107,7 @@ __all__ = [
     "ReportSamples",
     "ReportSet",
     "ReportStage",
-    "SampleResult",
     "SampleStage",
-    "SampleStatus",
     "Samples",
     "SingleRecordSet",
     "SingleSetUnit",

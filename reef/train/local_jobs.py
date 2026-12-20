@@ -22,16 +22,11 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.storage.data.job_data import JobDataRef, LocalJobData
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import fsync_dir, read_json, write_json
-from reef.train.component import (
-    JobFailedWithMetricsError,
-    JobStatus,
-    SavedCheckpoint,
-    TrainingBackendFacts,
-    TrainingComponent,
-    TrainingJob,
-)
+from reef.train.component import JobFailedWithMetricsError, TrainingBackendFacts, TrainingComponent
 
 logger = logging.getLogger(__name__)
 
