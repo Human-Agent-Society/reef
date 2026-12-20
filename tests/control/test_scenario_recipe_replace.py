@@ -3,8 +3,7 @@ job runs the new recipe, and only the records that no job consumed train with it
 
 from __future__ import annotations
 
-import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -12,6 +11,7 @@ from typing import Any
 import pytest
 from tests.support.artifact_versions import inference, report
 from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.artifact import InMemoryRepositoryBackend
@@ -69,13 +69,6 @@ def training_start(dispatcher: Dispatcher) -> str:
     return JobLoopState.from_dict(dispatcher.registry.require("math").trainer.state).start
 
 
-def wait_until(condition: Callable[[], bool], what: str) -> None:
-    deadline = time.monotonic() + WAIT_SECONDS
-    while not condition():
-        assert time.monotonic() < deadline, what
-        time.sleep(0.01)
-
-
 @pytest.fixture
 def held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
@@ -97,7 +90,11 @@ def test_a_running_job_finishes_and_the_waiting_records_train_with_the_new_recip
     dispatcher, component = held
     served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
     dispatcher.accept_records((inference(1, served), report(1)))
-    wait_until(lambda: len(component.submitted) == 1, "the first record did not start a job")
+    wait_until(
+        lambda: len(component.submitted) == 1,
+        timeout_seconds=WAIT_SECONDS,
+        message="the first record did not start a job",
+    )
     # A continuing job runs one at a time: the second record waits for the first job.
     dispatcher.accept_records((inference(2, served), report(2)))
     loaded = dispatcher.registry.require("math")
@@ -112,13 +109,21 @@ def test_a_running_job_finishes_and_the_waiting_records_train_with_the_new_recip
     assert "marker" not in running.parameters
 
     component.finish_jobs()
-    wait_until(lambda: len(component.submitted) == 2, "the waiting record did not start a job with the new recipe")
+    wait_until(
+        lambda: len(component.submitted) == 2,
+        timeout_seconds=WAIT_SECONDS,
+        message="the waiting record did not start a job with the new recipe",
+    )
     following = component.submitted[1]
     assert following.parameters["marker"] == "new"
     # The first job consumed the first record: only the record that waited trains with the new recipe.
     assert component.records == [["i1"], ["i2"]]
     component.finish_jobs()
-    wait_until(lambda: finished_jobs(dispatcher) == 2, "the second job did not end")
+    wait_until(
+        lambda: finished_jobs(dispatcher) == 2,
+        timeout_seconds=WAIT_SECONDS,
+        message="the second job did not end",
+    )
     assert len(component.submitted) == 2
 
     # Unmount: the scenario runs the deployment's recipe again, from the same training start.

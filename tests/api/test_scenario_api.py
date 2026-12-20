@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
 from dataclasses import replace
 from unittest.mock import ANY
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.polling import became_true
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.trajectory_uploads import dispatcher_for
@@ -615,7 +615,9 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
                 lambda: any(
                     "trigger:delete" in item.metadata
                     for item in dispatcher.queue.items(SAMPLES_QUEUE, scenario="math")
-                )
+                ),
+                timeout_seconds=20.0,
+                interval_seconds=0.02,
             )
             assert [item.state for item in dispatcher.queue.items(DELETES_QUEUE)] in (["assigned"], ["running"])
         return original(pipeline, group, record_ids, samples, stale=stale)
@@ -645,16 +647,6 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
         assert state == "finished" and result["deleted"] is True
     finally:
         dispatcher.close()
-
-
-def became_true(condition, seconds: float = 20.0) -> bool:
-    """Whether ``condition`` holds within ``seconds``."""
-    deadline = time.monotonic() + seconds
-    while not condition():
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.02)
-    return True
 
 
 def test_a_process_forgets_only_a_deleted_scenario(tmp_path) -> None:
