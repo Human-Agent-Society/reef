@@ -148,6 +148,10 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         self._scenario_locks: dict[str, RLock] = {}
         self._procedure_locks: dict[str, Lock] = {}
         self._lock = Lock()
+        #: Held across the first training request of a scenario: its claim, its checks and its filing
+        #: (``training_claim``), so another scenario's first request waits for the outcome instead of failing on a
+        #: claim that a refused request releases.
+        self.training_claim = Lock()
         #: Every training scenario in binding order; the first is the one a single-scenario runtime binds.
         self._training_scenarios: list[str] = []
         self._preload_errors: dict[str, str] = {}
@@ -273,6 +277,12 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         if not self._scenario_factory.requests_only(current.name, settings) or has_training_work(current):
             self.claim_training(current)
 
+    def holds_training(self, scenario: str) -> bool:
+        """Whether ``scenario`` has bound the deployment's training (``claim_training``). The call is safe from any
+        thread."""
+        with self._lock:
+            return scenario in self._training_scenarios
+
     def release_training(self, scenario: str) -> None:
         """Undo the binding of ``claim_training`` that just bound ``scenario``, such as when its first training
         request is refused before it queues: the scenario never trained. The call is safe from any thread."""
@@ -390,14 +400,15 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         """
         with self.lock_for(scenario):
             recovered = self._scenario_factory.load_or_create(scenario)
-            try:
-                # The same rule as a first load: a refused claim keeps the instance that serves.
-                self.claim_loaded_training(recovered)
-            except BaseException:
-                recovered.close()
-                raise
             with self.procedure_lock(scenario):
+                # Settings first, as a first load: a replacement whose settings fail never claims the training.
                 self.apply_stored_settings(recovered)
+                try:
+                    # The same rule as a first load: a refused claim keeps the instance that serves.
+                    self.claim_loaded_training(recovered)
+                except BaseException:
+                    recovered.close()
+                    raise
                 with self._lock:
                     dropped = self._scenarios.get(scenario)
                     self._scenarios[scenario] = recovered

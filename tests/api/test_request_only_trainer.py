@@ -4,6 +4,8 @@ action files them, and the trainer makes a job of the samples that each request 
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from dataclasses import replace
 
 import pytest
@@ -13,6 +15,7 @@ from tests.support.trajectory_uploads import TOKEN, UploadComponent, dispatcher_
 
 from reef.artifact import DefaultStart, InMemoryRepositoryBackend
 from reef.artifact.components import ScenarioComponents
+from reef.control import ingest
 from reef.control.api.app import create_app
 from reef.control.recipe import Recipe
 from reef.control.scenario.factory import trains_requests_only, with_samples_configs
@@ -192,3 +195,58 @@ def test_an_explicitly_mounted_record_only_recipe_keeps_its_own_trainer(tmp_path
     factory = dispatcher.registry._scenario_factory
     assert factory.requests_only("s", settings)
     assert not factory.requests_only("s", replace(settings, recipe={"implementation": "recipe", "pipeline": {}}))
+
+
+@pytest.mark.integration
+def test_another_first_request_waits_for_a_first_request_that_is_refused(tmp_path, monkeypatch) -> None:
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=False)
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(UploadComponent([], DefaultStart()), runtime))
+    for name in ("s", "other"):
+        dispatcher.get_or_create_scenario(name)
+    filing = threading.Event()
+    original = ingest.file_request
+
+    def slow_refusal(current, request_id, payload, samples):
+        if current.name != "s":
+            return original(current, request_id, payload, samples)
+        filing.set()
+        time.sleep(0.5)
+        raise ValueError("refused after a while")
+
+    monkeypatch.setattr(ingest, "file_request", slow_refusal)
+    body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
+    refused: list[BaseException] = []
+
+    def first() -> None:
+        try:
+            dispatcher.accept_request("s", body)
+        except ValueError as exc:
+            refused.append(exc)
+
+    thread = threading.Thread(target=first)
+    thread.start()
+    assert filing.wait(5)
+    # other's first request comes while s holds the claim. It waits for s's refusal, then claims the training and
+    # reaches its own checks: its set is empty, so it is refused for that, not because the training is bound.
+    with pytest.raises(ValueError, match="no training samples"):
+        dispatcher.accept_request("other", body)
+    thread.join(5)
+    assert refused and not dispatcher.registry.holds_training("s")
+
+
+@pytest.mark.unit
+def test_a_reload_whose_settings_fail_claims_no_training(tmp_path, monkeypatch) -> None:
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=False)
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(UploadComponent([], DefaultStart()), runtime))
+    dispatcher.get_or_create_scenario("s")
+    registry = dispatcher.registry
+    claims: list[str] = []
+
+    def failing_settings(current) -> None:
+        raise RuntimeError("settings read failed")
+
+    monkeypatch.setattr(registry, "apply_stored_settings", failing_settings)
+    monkeypatch.setattr(registry, "claim_loaded_training", lambda current: claims.append(current.name))
+    with pytest.raises(RuntimeError, match="settings read failed"):
+        registry.reload("s")
+    assert claims == [] and not registry.holds_training("s")

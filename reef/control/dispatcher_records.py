@@ -122,16 +122,25 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
             current = self.get_or_create_scenario(scenario, allow_implicit_creation=False)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            # The first training request of a scenario that trains on requests alone binds the deployment's training,
-            # and a request that is refused before it queues leaves it unbound.
-            claimed = self.registry.claim_training(current)
-            try:
-                samples = self.storage.sample_store(scenario, current.store)
-                item = ingest.file_request(current, request_id or uuid.uuid4().hex, payload, samples)
-            except BaseException:
-                if claimed:
-                    self.registry.release_training(scenario)
-                raise
+            request_id = request_id or uuid.uuid4().hex
+            if self.registry.holds_training(scenario):
+                item = ingest.file_request(
+                    current, request_id, payload, self.storage.sample_store(scenario, current.store)
+                )
+            else:
+                # The first training request of a scenario that trains on requests alone binds the deployment's
+                # training, and a request that is refused before it queues leaves it unbound. One gate across
+                # scenarios: another scenario's first request waits for this one's outcome instead of failing on a
+                # claim that a refusal releases.
+                with self.registry.training_claim:
+                    claimed = self.registry.claim_training(current)
+                    try:
+                        samples = self.storage.sample_store(scenario, current.store)
+                        item = ingest.file_request(current, request_id, payload, samples)
+                    except BaseException:
+                        if claimed:
+                            self.registry.release_training(scenario)
+                        raise
             self.local_workers.wake(current)
             return item
 
