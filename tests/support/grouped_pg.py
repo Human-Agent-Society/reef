@@ -28,9 +28,9 @@ from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSam
 from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext
 from reef.train.jobs import Jobs, JobsSettings
+from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.schedule import next_steps
-from reef.train.slime_backend.signals import TrainingSignal
 from reef.train.types import JobData, Sample, TrajectorySample, trajectory_groups
 
 GROUPED_PG_OBJECTIVE = "tests.support.grouped_pg:GroupedPolicyObjective"

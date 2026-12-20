@@ -306,7 +306,8 @@ def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
     from reef.control.recipe.base import job_algorithm_options
     from reef.control.recipe.registry import recipe_class_for
     from reef.execution.executor.arguments import native_arguments
-    from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments, teacher_options
+    from reef.train.slime_backend.arguments import slime_arguments
+    from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, teacher_options
     from reef.train.slime_backend.objectives import resolve_objective
     from reef.train.slime_backend.objectives.loss_families import loss_family_reference
 

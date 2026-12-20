@@ -18,6 +18,7 @@ from reef.core.trajectory.atif import trajectory_reward
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.component import TrainingJob
+from reef.train.objectives import TrainingSignal
 from reef.train.task_rollouts import (
     ChatEndpoint,
     RolloutTokens,
@@ -33,7 +34,6 @@ from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.parameters import rollout_settings
 from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.settings import TinkerSettings
-from reef.train.tinker_backend.signals import TrainingSignal
 
 MODEL = "Qwen/Qwen3-8B"
 ROLLOUT = {"rollouts_per_task": 2, "concurrency": 2}

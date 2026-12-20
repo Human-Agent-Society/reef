@@ -18,8 +18,10 @@ from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
 from reef.core.weight_layout import ArtifactFormat
 from reef.train.component import ScenarioRoot, TrainingJob, training_backend_facts
+from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
-from reef.train.slime_backend.component import MODEL_FILE, startup_architecture_arguments
+from reef.train.slime_backend.arguments import startup_architecture_arguments
+from reef.train.slime_backend.component import MODEL_FILE
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.launch import SlimeDeployment, component_factory
 
@@ -43,11 +45,12 @@ def component_config(tmp_path: Path, options: dict) -> dict:
 def parsed(tmp_path, monkeypatch):
     """Slime's parse without Slime: ``parsed(values)`` sets the arguments that the component gets."""
     values: dict = {}
-    monkeypatch.setattr(
-        slime_component,
-        "prepare_slime_arguments",
-        lambda arguments, **options: (worker_args(tmp_path, **values), None),
-    )
+    for module in (slime_component, argument_module):
+        monkeypatch.setattr(
+            module,
+            "prepare_slime_arguments",
+            lambda arguments, **options: (worker_args(tmp_path, **values), None),
+        )
     monkeypatch.setattr(
         slime_component, "prepare_checkpoint_storage", lambda args, retention, check_capacity=True: None
     )

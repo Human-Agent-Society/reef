@@ -53,7 +53,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import PipelineContext
 from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.jobs import DistillJobData
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "sao" / "examples"

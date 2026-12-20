@@ -16,11 +16,10 @@ from tests.support.chat_templates import CharTemplate
 
 from reef.core.job_data import JobData, TrajectorySample
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.opsd import OpsdAlgorithm, OpsdSettings
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 
 #: The built-in name of the OPSD algorithm on Slime: each job's objective, and the workers' loss family.

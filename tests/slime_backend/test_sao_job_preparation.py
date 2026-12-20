@@ -11,11 +11,10 @@ from typing import Any
 import pytest
 from tests.support.trajectories import policy_trajectory
 
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 

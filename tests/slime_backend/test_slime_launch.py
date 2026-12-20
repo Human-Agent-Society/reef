@@ -14,7 +14,9 @@ from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy.server.serving import serving_runtime_config
 from reef.train.slime_backend import component as slime_component
-from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, component_factory, slime_arguments
+from reef.train.slime_backend.arguments import slime_arguments
+from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, component_factory
+from reef.train.slime_backend.reef_adapters.train_groups import DEFAULT_TRAIN_TIMEOUT_S
 
 
 def test_native_training_options_become_slime_flags_unread():
@@ -151,7 +153,7 @@ def test_the_factory_builds_only_the_training_component(tmp_path, created_compon
     assert "--seq-length=4096" in settings.arguments
     # Without a configured timeout the component keeps its default worker timeout.
     component_factory(runtime, MODEL, {})
-    assert created_components["settings"][1].train_timeout_s == slime_component.DEFAULT_TRAIN_TIMEOUT_S
+    assert created_components["settings"][1].train_timeout_s == DEFAULT_TRAIN_TIMEOUT_S
 
 
 def test_the_factory_hands_the_drivers_the_teacher_engines_options_by_name(tmp_path, created_components) -> None:

@@ -1,23 +1,51 @@
-"""Slime's job preparation: run the job's algorithm on its data and build Slime's training payload.
+"""Slime's job preparation: run the job's algorithm on its data, build Slime's training payload, and read it back.
 
-This module turns the algorithm's signal (loss family, advantages, next state)
-and the job's step schedule into Slime's own wire rows (``build_slime_payload``), and cuts the payload
-into the steps that one Slime rollout trains (``slime_payload_steps``).
+``prepare_slime_job`` runs the job's algorithm (``TrainingSignal``, the type that every backend shares, in
+``reef.train.objectives``) and turns its signal (loss family, advantages, next state) and the job's step schedule
+into Slime's own wire rows (``build_slime_payload``). ``PreparedJob`` is that result. ``slime_payload_steps`` cuts
+the payload into the steps that one Slime rollout trains, and ``to_slime_rollout_data`` converts it into Slime's
+external rollout data. The policy row that most loss families build is ``reef.train.slime_backend.policy_rows``.
+How the component cuts the job data into optimizer steps comes from its job parameters
+(``reef.train.step_scheduling.StepScheduling``).
 """
 
 from __future__ import annotations
 
 import bisect
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.score_centering import sampler_topk_columns
 from reef.train.slime_backend.schedule import MaterializedSchedule, schedule_job_data
-from reef.train.slime_backend.signals import PreparedJob
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, trajectories
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedJob:
+    """What the Slime component prepared from one job's data: the objective's signal as Slime's payload.
+
+    ``action`` is ``train`` exactly when ``payload`` is given. A ``skip`` step
+    (the objective skipped the job data) trains nothing. ``next_algorithm_state``
+    is the objective's state after the job data, which the component keeps with
+    the checkpoint it saves; ``metrics`` is the objective's telemetry.
+    """
+
+    action: Literal["train", "skip"]
+    next_algorithm_state: Mapping[str, Any]
+    metrics: Mapping[str, Any]
+    payload: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if self.action not in ("train", "skip"):
+            raise ValueError(f"a prepared job's action must be 'train' or 'skip', got {self.action!r}")
+        if (self.action == "train") != (self.payload is not None):
+            raise ValueError("a train job, and only a train job, carries a backend payload")
+        if not isinstance(self.next_algorithm_state, Mapping) or not isinstance(self.metrics, Mapping):
+            raise TypeError("a prepared job's next_algorithm_state and metrics must be mappings")
 
 
 def prepare_slime_job(
@@ -124,3 +152,54 @@ def slime_payload_steps(payload: Mapping[str, Any], first: int, last: int) -> di
     steps["rollout_ids"] = [rollout_id - lowest for rollout_id in rollout_ids[begin:end]]
     steps["external_step_sizes"] = list(step_sizes[first:last])
     return steps
+
+
+def to_slime_rollout_data(payload: Mapping[str, Any], family: SlimeAlgorithm) -> dict:
+    """Validate and convert Reef rows into Slime's external rollout payload, for the loss family ``family`` that
+    trains it. The payload's ``loss`` must be the family's ``loss_family``."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Reef training payload must be an object")
+
+    samples = payload.get("samples")
+    if not isinstance(samples, Sequence) or isinstance(samples, str | bytes) or not samples:
+        raise ValueError(
+            "Reef training payload contains no samples; inference responses must include non-empty training tensors"
+        )
+
+    loss = payload.get("loss")
+    if loss != family.loss_family:
+        raise ValueError(f"unsupported Reef training loss: {loss!r}; the loss family {family.loss_family!r} trains it")
+
+    data = family.build_rollout_data(payload, samples)
+    attach_producing_artifact_ids(data, payload, samples)
+    enforce_spec_advantages(family, payload)
+    return data
+
+
+def attach_producing_artifact_ids(data: dict, payload: Mapping[str, Any], samples: Sequence) -> None:
+    """Keep each sample's producing artifact beside Slime's policy rows, as training metadata."""
+    artifact_ids = payload.get("producing_artifact_ids")
+    if artifact_ids is None:
+        return
+    if (
+        not isinstance(artifact_ids, Sequence)
+        or isinstance(artifact_ids, str | bytes)
+        or len(artifact_ids) != len(samples)
+    ):
+        raise ValueError("producing_artifact_ids must contain one value per sample")
+    recorded = data.get("producing_artifact_ids")
+    if recorded is not None and list(recorded) != list(artifact_ids):
+        raise ValueError("loss-family row artifact IDs do not match the shared training payload")
+    data["producing_artifact_ids"] = list(artifact_ids)
+
+
+def enforce_spec_advantages(spec: SlimeAlgorithm, payload: Mapping[str, Any]) -> None:
+    """Enforce the spec's advantage-presence contract on the wire payload."""
+    advantages = payload.get("advantages")
+    if spec.advantages == "required" and advantages is None:
+        raise ValueError(f"{spec.loss_family} requires one Reef advantage per sample")
+    if spec.advantages == "forbidden" and advantages is not None:
+        raise ValueError(
+            spec.forbidden_advantages_message
+            or f"{spec.loss_family} advantages are computed by the training backend; the Reef payload must omit them"
+        )

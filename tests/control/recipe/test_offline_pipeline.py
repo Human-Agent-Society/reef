@@ -16,8 +16,8 @@ from reef.protocol.reports import Report, ReportValidationError
 from reef.samples import ReportContext, ReportSamples, SkippedReport
 from reef.testing import OfflineJob, OfflinePipeline
 from reef.train.jobs import DistillJobData
+from reef.train.objectives import TrainingSignal
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
-from reef.train.tinker_backend.signals import TrainingSignal
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 

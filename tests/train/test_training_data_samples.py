@@ -22,7 +22,7 @@ from reef.core.trajectory.atif import (
 )
 from reef.inference.api.streaming import stream_record
 from reef.inference.contracts import InferenceStream
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, TaskSample, TrajectorySample, trajectories, trajectory_groups
 
@@ -197,8 +197,8 @@ def test_policy_backend_reports_missing_training_data_without_inventing_tokens()
     prepared = prepare_slime_job(
         JobData("plain", (item,)), SLIME_ALGORITHMS["sao"], {}, SCHEDULING, step_size=STEP_SIZE
     )
-    from reef.train.slime_backend.data_builder import to_slime_rollout_data
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+    from reef.train.slime_backend.preparation import to_slime_rollout_data
 
     with pytest.raises(ValueError, match="training tensors"):
         to_slime_rollout_data(prepared.payload, resolve_loss_family(SLIME_ALGORITHMS["sao"]))

@@ -8,7 +8,7 @@ root, and starts the job's runner itself. This module is what it needs from the 
 - ``objective_family`` names the loss family of a job's objective.
 - ``start_single_job`` starts the runner of the job.
 
-Importing this module needs neither Ray nor Slime. ``start_single_job`` imports the component, which needs both,
+Importing this module needs neither Ray nor Slime. ``start_single_job`` imports the runner, which needs both,
 when it runs.
 """
 
@@ -19,15 +19,16 @@ from pathlib import Path
 
 from reef.storage.data.training_job import TrainingJob
 from reef.train.local_jobs import LocalJobComponent
+from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES, OptionValue, slime_arguments
 from reef.train.slime_backend.checkpoints import SlimeStart
 from reef.train.slime_backend.dataset import save_root
-from reef.train.slime_backend.launch import OptionValue, slime_arguments
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
     checkpoint_record_path,
     megatron_iteration_path,
 )
+from reef.train.slime_backend.settings import SlimeSettings
 
 #: The directory of the starts under a save root, and the name of the start that holds the startup weights.
 STARTS_DIRECTORY = "reef-starts"
@@ -125,7 +126,6 @@ def start_single_job(
     runner starts the rollout engines that the arguments give GPUs. Without it the job trains samples, and the
     runner starts no engine. The caller drives the runner with ``start_jobs``, ``submit``, ``status`` and ``close``.
     """
-    from reef.train.slime_backend.component import NO_ROLLOUT_ENGINES, SlimeSettings
     from reef.train.slime_backend.runner import start_slime_runner
 
     settings = SlimeSettings(

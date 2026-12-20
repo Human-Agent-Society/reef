@@ -17,7 +17,7 @@ from reef.train.slime_backend.objectives.score_centering import (
     ROLLOUT_KEYS,
     TOPK_INDICES_KEY,
     TOPK_LOG_PROBS_KEY,
-    ScoreCenteringSettings,
+    ScoreCentering,
 )
 
 #: Log-prob given to the placeholder head of an untrained position; its
@@ -133,9 +133,7 @@ def sampler_head(
     return head_ids, head_log_probs
 
 
-def attach_sampler_heads(
-    rollout_data: dict[str, Any], payload: Mapping[str, Any], settings: ScoreCenteringSettings
-) -> None:
+def attach_sampler_heads(rollout_data: dict[str, Any], payload: Mapping[str, Any], settings: ScoreCentering) -> None:
     """Check the payload's top-K columns and put each sample's ``[R, top_k]`` head into ``rollout_data``."""
     sample_count = len(rollout_data["tokens"])
     for key in ROLLOUT_KEYS:

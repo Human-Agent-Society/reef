@@ -12,13 +12,13 @@ from tests.support.trajectories import policy_trajectory
 from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm
 from reef.core.plugins import PluginConfigError
 from reef.train.entropic_advantages import adaptive_entropic_advantages
+from reef.train.objectives import TrainingSignal
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
 from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.preparation import prepare_tinker_job
-from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.types import JobData
 
 

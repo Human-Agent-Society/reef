@@ -18,9 +18,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.train.entropic_advantages import comparison_set_advantages
+from reef.train.objectives import TrainingSignal
 from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerAlgorithm, TokenRow
 from reef.train.tinker_backend.schedule import next_steps
-from reef.train.tinker_backend.signals import TrainingSignal
 from reef.train.types import JobData
 
 

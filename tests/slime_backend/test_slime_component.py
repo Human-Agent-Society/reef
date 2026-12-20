@@ -42,6 +42,8 @@ from reef.storage.durable_files import read_json, write_json
 from reef.train.component import ScenarioRoot, TrainingJob
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE
+from reef.train.objectives import TrainingSignal
+from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend import runner as slime_runner
 from reef.train.slime_backend.checkpoints import (
@@ -51,7 +53,7 @@ from reef.train.slime_backend.checkpoints import (
     published_start,
     write_published_start,
 )
-from reef.train.slime_backend.component import ROLLOUT_FILE, SlimeSettings, SlimeStart, continued_rollout_id
+from reef.train.slime_backend.component import ROLLOUT_FILE, SlimeStart, continued_rollout_id
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -76,7 +78,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import SlimeJobRunner, start_slime_runner
 from reef.train.slime_backend.schedule import next_steps
-from reef.train.slime_backend.signals import TrainingSignal
+from reef.train.slime_backend.settings import SlimeSettings
 from reef.train.types import JobData, trajectories
 
 #: A policy algorithm over the suite's ``pg`` family, named by dotted reference like a cookbook method's.
@@ -1680,7 +1682,7 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
         received.append((family, arguments))
         return args, None
 
-    monkeypatch.setattr(slime_component, "loss_family_arguments", apply)
+    monkeypatch.setattr(argument_module, "loss_family_arguments", apply)
     teacher = {"teacher-url": "http://teacher:30001", "teacher-model-path": "/models/teacher", "teacher-timeout": 60.0}
     opd = resolve_loss_family(SLIME_ALGORITHMS["opd"])
 
@@ -1689,7 +1691,7 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
             {"objective": SLIME_ALGORITHMS["opd"], "algorithm_options": algorithm_options}
         )
 
-    slime_component.job_slime_arguments(settings(teacher_options=teacher), opd, opd_parameters())
+    argument_module.job_slime_arguments(settings(teacher_options=teacher), opd, opd_parameters())
     [(family, arguments)] = received
     assert family is opd
     assert arguments[-3:] == [
@@ -1699,12 +1701,12 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
     ]
     # The teacher section replaces the family's own teacher options.
     with pytest.raises(ValueError, match=r"remove them from training\.options"):
-        slime_component.job_slime_arguments(
+        argument_module.job_slime_arguments(
             settings("--opd-teacher-checkpoint=/models/other", teacher_options=teacher), opd, opd_parameters()
         )
     # The teacher section also replaces the job's own teacher options.
     with pytest.raises(ValueError, match=r"remove them from the job's algorithm_options"):
-        slime_component.job_slime_arguments(
+        argument_module.job_slime_arguments(
             settings(teacher_options=teacher), opd, opd_parameters(**{"teacher-checkpoint": "/models/other"})
         )
 
@@ -1749,7 +1751,7 @@ def test_the_component_checks_each_job_with_the_jobs_own_options(tmp_path, build
     component = checked_component(tmp_path, settings())
     try:
         # The startup parse holds stand-ins for the flags that Slime requires and each job sets.
-        assert build_calls["arguments"][:2] == list(slime_component.STARTUP_JOB_ARGUMENTS)
+        assert build_calls["arguments"][:2] == list(argument_module.STARTUP_JOB_ARGUMENTS)
         job = TrainingJob(
             "job-0",
             "slime",
@@ -1899,9 +1901,9 @@ def test_a_deployment_without_a_model_checks_the_teacher_tokenizer_against_each_
         # Each job's driver parses with its scenario's model, and refuses a teacher of another vocabulary.
         parameters = SlimeJobParameters.from_parameters(job.parameters)
         root = slime_component.scenario_save_root(component.root, job.scenario)
-        slime_component.job_slime_arguments(component.save_root_settings(root, tmp_path / "student"), opd, parameters)
+        argument_module.job_slime_arguments(component.save_root_settings(root, tmp_path / "student"), opd, parameters)
         with pytest.raises(ValueError, match="token-to-ID vocabulary"):
-            slime_component.job_slime_arguments(
+            argument_module.job_slime_arguments(
                 component.save_root_settings(root, tmp_path / "other"), opd, parameters
             )
         assert checked == [str(tmp_path / "student"), str(tmp_path / "other")]

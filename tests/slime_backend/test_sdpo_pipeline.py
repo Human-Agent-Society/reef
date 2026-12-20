@@ -31,11 +31,11 @@ from reef.core.trajectory.rendering import rendered_job_data
 from reef.samples.grid import GridGrouping, GridSamples, GridSettings
 from reef.train import PipelineContext
 from reef.train.jobs.grid import SiblingDemonstrationJobData, SiblingDemonstrationSettings
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sdpo import SdpoAlgorithm, SdpoSettings
+from reef.train.slime_backend.preparation import to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 

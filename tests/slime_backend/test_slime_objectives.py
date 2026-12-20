@@ -13,7 +13,7 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.core.plugins import PluginConfigError
 from reef.train.entropic_advantages import adaptive_entropic_advantages
-from reef.train.objectives import class_reference
+from reef.train.objectives import TrainingSignal, class_reference
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import (
@@ -29,8 +29,7 @@ from reef.train.slime_backend.objectives.sdft import SdftAlgorithm
 from reef.train.slime_backend.objectives.sdpo import SdpoAlgorithm
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.signals import TrainingSignal
+from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 

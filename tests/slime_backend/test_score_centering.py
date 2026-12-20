@@ -16,11 +16,11 @@ from reef.train.slime_backend.objectives.score_centering import (
     ROLLOUT_KEYS,
     TOPK_INDICES_KEY,
     TOPK_LOG_PROBS_KEY,
-    ScoreCenteringSettings,
+    ScoreCentering,
     sampler_topk_columns,
     settings_from_args,
 )
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData
 
@@ -51,7 +51,7 @@ def test_policy_gradient_weight_rejects_invalid_values(values: dict, message: st
 )
 def test_settings_reject_invalid_values(field: str, value: object) -> None:
     with pytest.raises(ValueError, match="score centering"):
-        ScoreCenteringSettings(**{field: value})
+        ScoreCentering(**{field: value})
 
 
 @pytest.mark.unit
@@ -66,7 +66,7 @@ def test_flags_are_off_by_default_and_travel_onto_args() -> None:
     parser = add_reef_slime_arguments(parser)
     assert settings_from_args(parser.parse_args([])) is None
     args = parser.parse_args(["--score-centering", "--score-centering-top-k", "32"])
-    assert settings_from_args(args) == ScoreCenteringSettings(top_k=32, min_tail_mass=1e-6)
+    assert settings_from_args(args) == ScoreCentering(top_k=32, min_tail_mass=1e-6)
 
 
 @pytest.mark.unit
@@ -230,7 +230,7 @@ def attached(top_k: int, data: dict, payload: dict) -> dict:
     pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.score_centering.heads import attach_sampler_heads
 
-    attach_sampler_heads(data, payload, ScoreCenteringSettings(top_k=top_k))
+    attach_sampler_heads(data, payload, ScoreCentering(top_k=top_k))
     return data
 
 
@@ -302,7 +302,7 @@ def test_the_term_is_added_to_the_family_loss_and_reported(monkeypatch: pytest.M
 
     def fake_term(_args, _batch, _logits, _reduce, weight, settings):
         seen.append(weight)
-        assert settings == ScoreCenteringSettings()
+        assert settings == ScoreCentering()
         return torch.tensor(0.25), {"score_centering_term": torch.tensor(0.25)}
 
     monkeypatch.setattr(term, "score_centering_term", fake_term)

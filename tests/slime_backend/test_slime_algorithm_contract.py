@@ -193,7 +193,7 @@ def test_an_unknown_family_lists_the_built_in_names() -> None:
 
 @pytest.mark.unit
 def test_sft_spec_refuses_advantages_instead_of_silently_dropping_them() -> None:
-    from reef.train.slime_backend.data_builder import to_slime_rollout_data
+    from reef.train.slime_backend.preparation import to_slime_rollout_data
 
     sample = ["a", [10, 11, 12], [1, 1], [], 0.5]
     payload = {

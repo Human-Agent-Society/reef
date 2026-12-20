@@ -20,10 +20,10 @@ from typing import Any
 
 from reef.core.job_data import JobData, TrajectorySample, trajectories
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 from reef.train.slime_backend.schedule import next_steps
-from reef.train.slime_backend.signals import TrainingSignal
 
 HINT_SELECTIONS = ("shortest", "token_optimal", "sequence_optimal")
 SUBSET_MODES = ("student", "overlap", "teacher")

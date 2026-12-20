@@ -40,10 +40,10 @@ from numbers import Integral, Real
 from typing import Any
 
 from reef.core.job_data import JobData, TrajectorySample, trajectories
+from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight, SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.sao.rows import build_sao_rollout_data, sao_sample_row
 from reef.train.slime_backend.schedule import next_steps
-from reef.train.slime_backend.signals import TrainingSignal
 
 logger = logging.getLogger(__name__)
 
