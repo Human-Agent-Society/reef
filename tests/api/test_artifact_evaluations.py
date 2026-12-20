@@ -4128,14 +4128,17 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     results = EvaluationResults(dispatcher)
 
+    called: list[tuple[str, str, str | None]] = []
+
     def activate(scenario: str, artifact_id: str, component: str | None) -> None:
+        called.append((scenario, artifact_id, component))
         raise InternalError("the serving store failed")
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
     monkeypatch.setattr("reef.control.operations.evaluation_results.ACTIVATION_RETRY_SECONDS", 0.01)
     request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
     with results.due_settles_lock:
-        results.due_activations[("s", "weights", "a1")] = (request, 1, 0.0, 1)
+        results.due_activations[("s", "weights", "a1")] = (request, 1, 0.0, 1, None)
     results.open()
     try:
         for _ in range(200):
@@ -4143,6 +4146,7 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
                 break
             time.sleep(0.01)
         # The reader took the waiting activation, logged its failure, and goes on reading.
+        assert called == [("s", "a1", "weights")]
         assert results.due_activations == {}
         assert results.thread is not None and results.thread.is_alive()
     finally:
