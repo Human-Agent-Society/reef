@@ -3,7 +3,9 @@
 - ``schema`` defines the tables and their indexes (``coordination_tables``).
 - ``database`` holds the database of the tables (``CoordinationDatabase``): its transactions, its two change counters,
   and its SQLite and PostgreSQL subclasses.
-- ``work_queue`` holds the work queues (``SQLWorkQueue``).
+- ``work_queue`` holds the work queues (``SQLWorkQueue``). Its log store is in ``work_queue_logs``
+  (``SQLWorkLogs``) and its sweeps are in ``work_queue_maintenance`` (``SQLWorkMaintenance``). ``work_queue_rows``
+  reads item rows and holds what these parts share.
 - ``served_models`` holds ``served_models`` (``SQLServedModels``).
 - ``control_lease`` holds the control lease (``SQLControlLease``).
 - ``store`` opens the tables in a deployment's database (``open_coordination``).
