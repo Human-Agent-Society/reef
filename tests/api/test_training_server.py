@@ -40,7 +40,7 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobStatus, TrainingJob
 from reef.train.harness_backend.component import HarnessTrainingComponent
-from reef.train.service.worker import JobQueueComponent
+from reef.train.service.job_queue import JobQueueComponent
 
 OPENCLAWRL_RECIPE = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 WEIGHT_TRAINING_RECIPE = "reef.plugins.samples:WeightTrainingRecipe"

@@ -79,7 +79,7 @@ from reef.train.backend import ArtifactTextFiles, ComponentArtifacts
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs import Jobs
 from reef.train.manager import MANAGER_REQUEST_PREFIX, MANAGER_SESSION, Train, TrainFrom, TrainingManager
-from reef.train.service.worker import scenario_jobs
+from reef.train.service.job_queue import scenario_jobs
 from reef.train.training_requests import ScenarioTrainingRequests
 from reef.train.types import JobData, Sample
 
@@ -1313,8 +1313,10 @@ def test_a_training_manager_decides_the_jobs_of_a_scenario_in_auto_mode(tmp_path
         # Reef starts no job by its own rule, although the samples of a job wait: one sample, the stage's job size.
         # The selection serves once the serving worker took it, on another thread, so the wait covers both.
         assert became_true(
-            lambda: [(view.untrained_samples, view.selection_serves) for view in dispatcher.manager_views()]
-            == [(samples[:1], True)]
+            lambda: (
+                [(view.untrained_samples, view.selection_serves) for view in dispatcher.manager_views()]
+                == [(samples[:1], True)]
+            )
         )
         [view] = dispatcher.manager_views()
         assert (view.scenario, view.job_samples, view.selection_serves, view.jobs) == ("s", 1, True, ())

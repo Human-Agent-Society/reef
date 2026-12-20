@@ -816,7 +816,7 @@ def test_two_readers_of_a_seedless_component_both_get_its_directory(tmp_path: Pa
 
 
 def test_stored_snapshot_contract() -> None:
-    from reef.artifact.git_lfs import ArtifactManifest, manifest_metadata, manifest_parent
+    from reef.artifact.git_lfs_contents import ArtifactManifest, manifest_metadata, manifest_parent
     from reef.core.snapshot import SnapshotRef, decode_snapshot_ref
 
     assert decode_snapshot_ref({"kind": "snapshot", "revision": "abc"}) == SnapshotRef("abc", None)

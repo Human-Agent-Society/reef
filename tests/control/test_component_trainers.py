@@ -69,6 +69,7 @@ from reef.core.components import RECORDS_COMPONENT
 from reef.core.errors import ReefError
 from reef.core.requirements import required_by
 from reef.core.snapshot import RootSource
+from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.execution.jobs import SupportsReceipt
 from reef.execution.listener import bind_listener
 from reef.execution.workers import SERVICE_NAMES
@@ -86,14 +87,8 @@ from reef.storage.scenario.commits import (
 from reef.storage.scenario.samples import consumed_sample_id, record_samples_set, stage_item_id
 from reef.train.component import JobStatus, SnapshotStart, TrainingJob
 from reef.train.jobs.traces import TraceJobData
-from reef.train.service.worker import (
-    CHECKS_QUEUE,
-    JOBS_QUEUE,
-    SCENARIO_DELETED_ERROR,
-    TrainingCheckWorker,
-    TrainingJobWorker,
-    job_records_content,
-)
+from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, job_records_content
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types import JobData, Sample
 
 
@@ -603,8 +598,9 @@ def test_a_failing_local_cycle_runs_once_per_wake_and_keeps_its_error_in_the_sta
     # Another wake: the worker looks again, once.
     dispatcher.local_workers.start("agent", HARNESS)
     assert became_true(
-        lambda: away.attempts > 1
-        and dispatcher.build_training_status()["error"] == "agent: RuntimeError: proposer away"
+        lambda: (
+            away.attempts > 1 and dispatcher.build_training_status()["error"] == "agent: RuntimeError: proposer away"
+        )
     )
     assert away.attempts == 2
 

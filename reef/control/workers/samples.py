@@ -15,7 +15,7 @@ from reef.control.workers.training import LocalTrainingWorkers
 from reef.core.work.samples import ProducedSamples
 from reef.execution.workers import ItemFailedError
 from reef.samples.service import SampleProducers, Selection
-from reef.train.service.worker import SCENARIO_DELETED_ERROR
+from reef.train.service.job_queue import SCENARIO_DELETED_ERROR
 
 
 class UndeletedSelection(Selection):

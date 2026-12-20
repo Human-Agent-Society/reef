@@ -13,7 +13,7 @@ from pathlib import Path
 from reef.artifact.backend import RepositoryBackend
 from reef.artifact.repository import Repository
 from reef.train.component import JobStatus, SavedCheckpoint, ScenarioRoot, TrainingComponent, TrainingJob
-from reef.train.service.worker import checkpoint_content
+from reef.train.service.job_queue import checkpoint_content
 
 
 def store_checkpoints(component: TrainingComponent, scenario: str, root: ScenarioRoot | None) -> TrainingComponent:

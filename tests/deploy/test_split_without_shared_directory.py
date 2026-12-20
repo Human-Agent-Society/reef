@@ -51,19 +51,14 @@ from reef.control.scenario.live_objects import LiveObjects, deployment_checks
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.snapshot import ItemIdentity
+from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.execution.workers import SERVICE_NAMES
 from reef.harness.tree import TreePatch
 from reef.samples.service import MAKE_SAMPLES_KIND, SAMPLES_QUEUE
 from reef.storage.sql.coordination.store import open_coordination
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
-from reef.train.service.worker import (
-    CHECKS_QUEUE,
-    JOBS_QUEUE,
-    TrainingCheckWorker,
-    TrainingJobWorker,
-    discard_ended_content,
-    scenario_jobs,
-)
+from reef.train.service.job_queue import scenario_jobs
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
 
 #: The bytes that every weight file of these tests holds, which no other file holds.
 SENTINEL = b"reef-weight-bytes-that-control-must-not-hold:" + bytes(range(256)) * 64

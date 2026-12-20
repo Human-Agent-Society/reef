@@ -79,7 +79,7 @@ from reef.train.manager import (
     TrainFrom,
     TrainingManager,
 )
-from reef.train.service.worker import (
+from reef.train.service.job_queue import (
     JobExperimentRecorder,
     JobQueueComponent,
     cancel_request_jobs,
