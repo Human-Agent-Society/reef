@@ -325,20 +325,20 @@ def build_dispatcher(
     except BaseException:
         coordination.close()
         raise
-    live = with_service_connections(
-        live,
-        settings,
-        env,
-        evaluation_token=evaluation_token,
-        recipe_host=host,
-        recipe_calls=recipe_calls,
-        recipe_sources=sources,
-    )
     experiment_tracker = None
     scenario_storage: ScenarioStorage | None = None
     data_store: DataStore | None = None
     dispatcher: Dispatcher | None = None
     try:
+        live = with_service_connections(
+            live,
+            settings,
+            env,
+            evaluation_token=evaluation_token,
+            recipe_host=host,
+            recipe_calls=recipe_calls,
+            recipe_sources=sources,
+        )
         # The harness training component reads the served endpoint, so it is built after ``live`` has it.
         live = harness_components(live, settings, env, runs_training=services.runs_training)
         scenario_storage, data_store = open_scenario_storage(settings)
