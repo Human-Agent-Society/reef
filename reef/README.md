@@ -119,7 +119,7 @@ Shared building blocks that the layers above use.
 - **`artifact/`**: stores each published version of the weights or the harness.
 - **`execution/`**: schedules jobs, and starts and cleans up processes.
   - `executor/`: starts the training and inference workers.
-  - `sandbox/`: runs harnesses and Harbor tasks in isolation.
+  - `sandbox/`: runs harnesses and Harbor tasks in isolation, and one round of a recipe as a Harbor trial.
 - **`observability/`**: sends experiment metrics to W&B and traces to OpenTelemetry.
 - **`integration/`**: code for an outside service that more than one package uses.
   - `tinker/`: Tinker code that Tinker training and Tinker serving share.

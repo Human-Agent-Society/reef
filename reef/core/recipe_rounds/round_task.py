@@ -151,12 +151,15 @@ class RoundNetwork:
     """The services that a round's scripts reach.
 
     Values: ``recipe_api_url`` is the absolute http or https URL of the recipe API. ``model_gateway_url`` is the
-    absolute http or https URL of the model gateway, or None for a deployment without one. Purpose: the round writer
-    gives both URLs to the scripts and allows their hosts, and only those, beyond ``src.egress``.
+    absolute http or https URL of the model gateway, or None for a deployment without one. ``restricted`` is True
+    when each phase may reach only those hosts (and ``src.egress`` for ``src``); False leaves the network public, for
+    a local environment such as Docker that cannot enforce Harbor's allowlist. Purpose: the round writer gives both
+    URLs to the scripts and writes each phase's network policy from it.
     """
 
     recipe_api_url: str
     model_gateway_url: str | None = None
+    restricted: bool = True
 
     def __post_init__(self) -> None:
         for label, url in (("recipe_api_url", self.recipe_api_url), ("model_gateway_url", self.model_gateway_url)):
@@ -167,6 +170,12 @@ class RoundNetwork:
         """The hostnames of the recipe API and of the model gateway, without repeats."""
         urls = [self.recipe_api_url] + ([] if self.model_gateway_url is None else [self.model_gateway_url])
         return list(dict.fromkeys(str(urlsplit(url).hostname) for url in urls))
+
+    def policy(self, extra_hosts: tuple[str, ...] = ()) -> dict[str, object]:
+        """The Harbor network policy of one phase: an allowlist of ``hosts()`` and ``extra_hosts``, or public."""
+        if not self.restricted:
+            return {"network_mode": "public"}
+        return {"network_mode": "allowlist", "allowed_hosts": list(dict.fromkeys(self.hosts() + list(extra_hosts)))}
 
 
 @dataclass(frozen=True)
@@ -198,7 +207,7 @@ def write_round_task(
     - ``tests/`` holds the whole recipe under ``recipe/``, the full ``round.json`` and ``test.sh``, which runs
       ``tests.entry`` from ``/tests/recipe``.
     - ``task.toml`` sets each phase's timeout and environment variables, allows each phase only the hosts of
-      ``network`` (and ``src.egress`` for ``src``), runs the verifier in a separate container, and collects the
+      ``network`` (and ``src.egress`` for ``src``) unless it is not restricted, runs the verifier in a separate container, and collects the
       ``carry`` paths after the round.
 
     ``carried`` maps each ``carry`` path that the previous round left to its copy on this machine; a path the
@@ -261,9 +270,7 @@ def task_config(manifest: RecipeManifest, context: RoundContext, network: RoundN
         "memory_mb": manifest.environment.memory_mb,
         "storage_mb": manifest.environment.storage_mb,
     }
-    environment: dict[str, object] = {"network_mode": "allowlist", "allowed_hosts": network.hosts()} | {
-        key: value for key, value in resources.items() if value is not None
-    }
+    environment = network.policy() | {key: value for key, value in resources.items() if value is not None}
     src_env = script_env("/solution", SRC_TOKEN_VARIABLE) | {name: f"${{{name}}}" for name in manifest.src.secrets}
     config: dict[str, object] = {
         "schema_version": HARBOR_SCHEMA_VERSION,
@@ -273,11 +280,7 @@ def task_config(manifest: RecipeManifest, context: RoundContext, network: RoundN
             "round": context.round,
             "attempt": context.attempt,
         },
-        "agent": {
-            "timeout_sec": float(manifest.src.timeout_seconds),
-            "network_mode": "allowlist",
-            "allowed_hosts": list(dict.fromkeys(network.hosts() + list(manifest.src.egress))),
-        },
+        "agent": {"timeout_sec": float(manifest.src.timeout_seconds)} | network.policy(manifest.src.egress),
         "solution": {"env": src_env},
         "environment": environment,
     }
@@ -285,10 +288,8 @@ def task_config(manifest: RecipeManifest, context: RoundContext, network: RoundN
         config["verifier"] = {
             "timeout_sec": float(manifest.tests.timeout_seconds),
             "environment_mode": "separate",
-            "network_mode": "allowlist",
-            "allowed_hosts": network.hosts(),
             "env": script_env("/tests", TESTS_TOKEN_VARIABLE),
-        }
+        } | network.policy()
     if manifest.carry:
         config["artifacts"] = [str(item) for item in manifest.carry]
     return config
