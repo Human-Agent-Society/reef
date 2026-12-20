@@ -20,6 +20,7 @@ from reef.artifact.artifact import (
     content_metadata,
 )
 from reef.artifact.composite import link_or_copy
+from reef.artifact.contents import StoredContents
 from reef.artifact.files import directory_checksum
 from reef.artifact.repository import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles
 
@@ -34,9 +35,6 @@ class _InMemoryStorage:
         self.metadata: dict[str, dict[str, object]] = {}
         #: The snapshot that each artifact ID is bound to.
         self.artifacts: dict[str, SnapshotRef] = {}
-        #: The directories of each stored content, by its name: the last holds its files now, and those before
-        #: held the files that a later ``store_content`` replaced.
-        self.contents: dict[str, list[Path]] = {}
 
     def copy_artifact(self, source: Path, *, parent_revision: str | None) -> SnapshotRef:
         revision = uuid.uuid4().hex
@@ -51,15 +49,66 @@ class _InMemoryStorage:
         return ref
 
 
+class InMemoryContents(StoredContents):
+    """The stored content of one ``InMemoryRepositoryBackend`` (its ``contents``).
+
+    Values: the files of each store of a content are in a new directory under ``root``. ``lock`` is the lock of
+    the backend's storage, so a snapshot made of a content reads it in the same step.
+    """
+
+    def __init__(self, root: Path, lock: RLock) -> None:
+        self.root = root
+        self.lock = lock
+        #: The directories of each stored content, by its name: the last holds its files now, and those before
+        #: held the files that a later ``store`` replaced.
+        self.by_name: dict[str, list[Path]] = {}
+
+    def store(self, name: str, directory: Path) -> None:
+        if not isinstance(name, str) or not name:
+            raise ValueError("a content's name is a non-empty string")
+        destination = self.root / f"content-{uuid.uuid4().hex}"
+        try:
+            shutil.copytree(directory, destination)
+        except OSError as exc:
+            shutil.rmtree(destination, ignore_errors=True)
+            raise ArtifactPublicationError(f"failed to store content {name!r} from {directory}: {exc}") from exc
+        with self.lock:
+            # A reader can hold the directory of the files before, so it stays until the content is discarded.
+            self.by_name.setdefault(name, []).append(destination)
+
+    def materialize(self, name: str) -> Path:
+        with self.lock:
+            stored = self.by_name.get(name)
+        if not stored:
+            raise ArtifactNotFoundError(f"repository has no content {name!r}")
+        return stored[-1]
+
+    def discard(self, name: str) -> None:
+        with self.lock:
+            stored = self.by_name.pop(name, [])
+        for path in stored:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def discard_all(self) -> None:
+        with self.lock:
+            stored = [path for paths in self.by_name.values() for path in paths]
+            self.by_name.clear()
+        for path in stored:
+            shutil.rmtree(path, ignore_errors=True)
+
+
 class InMemoryRepositoryBackend(RepositoryBackend):
     """One scenario's snapshots in process memory, with their files under ``directory`` (a new temporary
     directory when ``None``)."""
+
+    contents: InMemoryContents
 
     def __init__(self, scenario: str, *, directory: Path | None = None) -> None:
         if not scenario:
             raise ValueError("scenario must be non-empty")
         self._storage = _InMemoryStorage(directory)
         self.root = self._storage.root
+        self.contents = InMemoryContents(self._storage.root, self._storage.lock)
         self._current: SnapshotRef | None = None
         self._metadata: dict[str, object] | None = None
 
@@ -112,7 +161,7 @@ class InMemoryRepositoryBackend(RepositoryBackend):
 
     def forget_head(self) -> None:
         """Drop the head and its metadata, so ``metadata`` is None: the scenario's registration was archived. The
-        snapshots and the stored content stay, until ``discard_all_content`` removes the content."""
+        snapshots and the stored content stay, until ``InMemoryContents.discard_all`` removes the content."""
         with self._storage.lock:
             self._current = None
             self._metadata = None
@@ -160,39 +209,6 @@ class InMemoryRepositoryBackend(RepositoryBackend):
                 self._metadata = artifact.storage_metadata
             return ref
 
-    def store_content(self, name: str, directory: Path) -> None:
-        if not isinstance(name, str) or not name:
-            raise ValueError("a content's name is a non-empty string")
-        destination = self._storage.root / f"content-{uuid.uuid4().hex}"
-        try:
-            shutil.copytree(directory, destination)
-        except OSError as exc:
-            shutil.rmtree(destination, ignore_errors=True)
-            raise ArtifactPublicationError(f"failed to store content {name!r} from {directory}: {exc}") from exc
-        with self._storage.lock:
-            # A reader can hold the directory of the files before, so it stays until the content is discarded.
-            self._storage.contents.setdefault(name, []).append(destination)
-
-    def materialize_content(self, name: str) -> Path:
-        with self._storage.lock:
-            stored = self._storage.contents.get(name)
-        if not stored:
-            raise ArtifactNotFoundError(f"repository has no content {name!r}")
-        return stored[-1]
-
-    def discard_content(self, name: str) -> None:
-        with self._storage.lock:
-            stored = self._storage.contents.pop(name, [])
-        for path in stored:
-            shutil.rmtree(path, ignore_errors=True)
-
-    def discard_all_content(self) -> None:
-        with self._storage.lock:
-            stored = [path for paths in self._storage.contents.values() for path in paths]
-            self._storage.contents.clear()
-        for path in stored:
-            shutil.rmtree(path, ignore_errors=True)
-
     def publish_parts(
         self,
         parts: Mapping[str | None, StoredFiles],
@@ -209,7 +225,7 @@ class InMemoryRepositoryBackend(RepositoryBackend):
             sources: dict[str | None, Path] = {}
             for directory, part in parts.items():
                 if part.content is not None:
-                    sources[directory] = self.materialize_content(part.content)
+                    sources[directory] = self.contents.materialize(part.content)
                 else:
                     local_path = self.resolve_artifact(str(part.artifact_id)).local_path
                     if local_path is None:
@@ -289,7 +305,7 @@ class _InMemoryArtifactBackend(ArtifactBackend):
     def archive_registration(self, scenario: str) -> tuple[str, ...]:
         """Archive as ``ArtifactBackend.archive_registration`` does, and keep the scenario's backend
         with no head (``InMemoryRepositoryBackend.forget_head``): the backend is the only holder of the scenario's
-        stored content, so a later ``discard_all_content`` of the deleted scenario finds it."""
+        stored content, so a later ``InMemoryContents.discard_all`` of the deleted scenario finds it."""
         archived = super().archive_registration(scenario)
         with self._lock:
             backend = self.built.get(scenario)

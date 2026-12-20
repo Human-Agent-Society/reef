@@ -42,11 +42,13 @@ moves the head to it. The call changes nothing when ``ref`` is the head already,
 and it rejects an unrelated head. A failed head move is repaired from the commit
 history on restart; the head never overrides committed scenario state.
 
-Every backend also holds stored content: named file trees that are no snapshot.
-The training service stores the files of a checkpoint with ``store_content``, and
-control commits them by name with ``publish_stored`` (a backend implements ``publish_parts``), which makes the snapshot of
-files that the backend holds already (``StoredFiles``). The process that commits
-reads no file. ``discard_content`` removes content; a snapshot keeps its files.
+Every backend also holds stored content (``RepositoryBackend.contents``, a
+``StoredContents``): named file trees that are no snapshot. The training service
+stores the files of a checkpoint with ``contents.store``, and control commits them
+by name with ``publish_stored`` (a backend implements ``publish_parts``), which makes
+the snapshot of files that the backend holds already (``StoredFiles``). The process
+that commits reads no file. ``contents.discard`` removes content; a snapshot keeps
+its files.
 """
 
 from reef.artifact.artifact import (

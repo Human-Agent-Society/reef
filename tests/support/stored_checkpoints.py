@@ -50,7 +50,7 @@ def store_checkpoints(component: TrainingComponent, scenario: str, root: Scenari
                 content = checkpoint_content(job_id, checkpoint.step)
                 store = stores[job.scenario]
                 if store is not None:
-                    store.store_content(content, Path(checkpoint.artifact_path))
+                    store.contents.store(content, Path(checkpoint.artifact_path))
                 stored[key] = replace(
                     checkpoint,
                     artifact_path=None,

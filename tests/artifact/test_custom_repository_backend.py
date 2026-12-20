@@ -1,7 +1,6 @@
 """A repository backend of code outside Reef serves a scenario with a durable commit history."""
 
 from collections.abc import Mapping
-from pathlib import Path
 
 import pytest
 from tests.support.artifact_backend_plugin import FixedArtifactBackend
@@ -18,6 +17,7 @@ class IncompleteBackend(RepositoryBackend):
 
     def __init__(self, delegate: InMemoryRepositoryBackend) -> None:
         self.delegate = delegate
+        self.contents = delegate.contents
 
     def resolve_snapshot(self, revision: str) -> SnapshotRef:
         return self.delegate.resolve_snapshot(revision)
@@ -42,18 +42,6 @@ class IncompleteBackend(RepositoryBackend):
 
     def publish(self, artifact: Artifact, *, expected_parent: SnapshotRef, advance_head: bool = True) -> SnapshotRef:
         return self.delegate.publish(artifact, expected_parent=expected_parent, advance_head=advance_head)
-
-    def store_content(self, name: str, directory: Path) -> None:
-        self.delegate.store_content(name, directory)
-
-    def materialize_content(self, name: str) -> Path:
-        return self.delegate.materialize_content(name)
-
-    def discard_content(self, name: str) -> None:
-        self.delegate.discard_content(name)
-
-    def discard_all_content(self) -> None:
-        self.delegate.discard_all_content()
 
     def publish_parts(
         self,

@@ -53,7 +53,7 @@ metadata of their items.
 
 A checkpoint's ``path`` is a path of the training service, which only the component reads. Control reads no
 file of a checkpoint: the training worker stores the files of the checkpoint's ``artifact_path`` as content of the
-scenario's artifact store (``RepositoryBackend.store_content``) under ``checkpoint_content``, and control commits
+scenario's artifact store (``StoredContents.store``) under ``checkpoint_content``, and control commits
 that content by name (``JobLoop.publish``). Before it stores a checkpoint, the worker writes the content's name
 into the item's ``metadata["stored_content"]``, so the item names all content of its job, also content that no
 progress entry names because the worker stopped or lost the job in between. The committer discards the content of
@@ -185,7 +185,7 @@ def job_records_content(job_id: str) -> str:
 
     The pages of control read a step's records by the step's row of the commit history, also after the job's
     queue item is gone. So this content does not end with the item: it lives until its scenario is deleted, when
-    control discards all content of the scenario (``RepositoryBackend.discard_all_content``). The training worker
+    control discards all content of the scenario (``StoredContents.discard_all``). The training worker
     stores it when the job ends, and discards it again when the job was cancelled meanwhile, so a job that ends
     after its scenario was deleted leaves none.
     """
@@ -828,7 +828,7 @@ class TrainingJobWorker(QueueWorker):
                         lease=item,
                     )
                     backend = self.backends(job.scenario)
-                    backend.store_content(content, Path(checkpoint.artifact_path))
+                    backend.contents.store(content, Path(checkpoint.artifact_path))
                     if self.refuses_deleted_scenario(item):
                         raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted")
                     stored = replace(
@@ -847,7 +847,7 @@ class TrainingJobWorker(QueueWorker):
                             claim=item,
                         )
                     except WorkLeaseLostError:
-                        backend.discard_content(content)
+                        backend.contents.discard(content)
                         raise
                     reported.add(checkpoint.step)
                     progress_count += 1
@@ -890,7 +890,7 @@ class TrainingJobWorker(QueueWorker):
             return
         self.check_job_claim(item, self.queue.read(JOBS_QUEUE, item.id))
         backend = self.backends(job.scenario)
-        backend.store_content(job_records_content(item.id), records)
+        backend.contents.store(job_records_content(item.id), records)
         if self.refuses_deleted_scenario(item):
             raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted")
         current = self.queue.read(JOBS_QUEUE, item.id)
@@ -902,7 +902,7 @@ class TrainingJobWorker(QueueWorker):
         ):
             # Control cancelled this attempt, and no step names the records. The discard runs outside the queue's
             # lock: it can be a slow push, and only a retry of the final item could reuse the name meanwhile.
-            backend.discard_content(job_records_content(item.id))
+            backend.contents.discard(job_records_content(item.id))
         self.check_job_claim(item, current)
 
     def refuses_deleted_scenario(self, item: WorkItem) -> bool:
@@ -925,7 +925,7 @@ class TrainingJobWorker(QueueWorker):
         )
         with suppress(WorkLeaseLostError):
             self.queue.fail(JOBS_QUEUE, item.id, self.worker_id, SCENARIO_DELETED_ERROR, retryable=False, claim=item)
-        self.backends(item.scenario).discard_all_content()
+        self.backends(item.scenario).contents.discard_all()
         self.backends.forget_scenario(item.scenario)
         return True
 
@@ -1020,7 +1020,7 @@ def discard_ended_content(
                 continue
             backend = backends(item.scenario)
             for name in names:
-                backend.discard_content(name)
+                backend.contents.discard(name)
         except Exception:
             # A sweep reads every scenario's backend, also a plugin's: one failure must not stop the others.
             if item.ended_at < give_up_before:

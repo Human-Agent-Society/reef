@@ -715,7 +715,7 @@ class ScenarioCommitter(CommitterArtifactMixin):
             # The snapshot keeps the files. Content that stays is removed with its job's item
             # (``reef.train.service.worker.discard_ended_content``), so a failure here loses nothing.
             try:
-                artifacts.repository.backend.discard_content(content)
+                artifacts.repository.backend.contents.discard(content)
             except ArtifactError:
                 logger.warning("scenario %s: could not discard the stored content %s", self.name, content)
 
@@ -881,12 +881,12 @@ class ScenarioCommitter(CommitterArtifactMixin):
             raise ReefError(f"scenario {self.name!r}: a staged component needs its local files")
         name = f"staged:{content.artifact_id}"
         backend = self._artifacts.repository.backend
-        backend.store_content(name, content.local_path)
+        backend.contents.store(name, content.local_path)
         try:
             stored = Artifact(content.ref, None, metadata=content.storage_metadata, content=name)
             return self.stage_stored_combination(next_commit_number, stored, component, owned=True)
         except BaseException:
-            backend.discard_content(name)
+            backend.contents.discard(name)
             raise
 
     def finish_commit(

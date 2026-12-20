@@ -28,6 +28,7 @@ from reef.artifact.artifact import (
     content_metadata,
 )
 from reef.artifact.composite import link_or_copy
+from reef.artifact.contents import StoredContents
 from reef.artifact.git_client import GitClient
 from reef.artifact.git_lfs_workspace import (
     FETCH_BATCH_COMMITS,
@@ -179,6 +180,8 @@ class GitLFSRepositoryBackend(RepositoryBackend):
     that ref; each later snapshot is a descendant of the root. Scenarios of one repository share no snapshot.
     """
 
+    contents: GitLFSContents
+
     def __init__(
         self,
         scenario: str,
@@ -195,7 +198,6 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
         self.refs = refs
         self.artifact_ref_prefix = f"{refs.fixed}artifacts/{encoded}/"
-        self.content_ref_prefix = refs.contents(encoded)
         self.ref_name = refs.scenario(encoded)
         self.work_dir = Path(work_dir)
         self.cache_dir = Path(cache_dir)
@@ -213,6 +215,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             refs=refs,
         )
         self._manifest = ArtifactManifest(self._workspace)
+        self.contents = GitLFSContents(self, self._workspace, self._git_client, refs.contents(encoded))
         self._open_repository()
         other = HUB_REFS if refs == REEF_REFS else REEF_REFS
         if self._workspace.git("ls-remote", "origin", *other.patterns):
@@ -585,103 +588,6 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 raise ArtifactConflictError(f"repository advanced from {expected_parent.revision}") from exc
             raise
 
-    def content_ref(self, name: str) -> str:
-        """The Git ref of the stored content ``name`` of this scenario."""
-        if not isinstance(name, str) or not name:
-            raise ValueError("a content's name is a non-empty string")
-        return self.content_ref_prefix + hashlib.sha256(name.encode()).hexdigest()
-
-    def store_content(self, name: str, directory: Path) -> None:
-        """Commit the files of ``directory`` under ``CONTENT_DIRECTORY``, with no parent, and push the commit to
-        the content's ref.
-
-        The files keep every name, also ``.gitattributes`` and the manifest's: the backend's own LFS attributes
-        are at the commit's root, outside the content. Weight files are LFS objects, so Git LFS keeps one object
-        for equal bytes, whatever content or snapshot holds them. A weight file with no other name becomes its
-        object by a hard link (``GitWorkspace.write_tree``), and a local repository links it again. So the caller
-        must not change such a file in place afterwards; it may remove the file or replace it by a rename. The
-        push uploads the LFS objects before the ref moves, so content that exists has its objects on the remote.
-        Then the clone drops its links to them (``GitWorkspace.drop_objects``): the repository holds the bytes.
-        """
-        ref_name = self.content_ref(name)
-        if not directory.is_dir():
-            raise ArtifactPublicationError(f"content {name!r} needs an existing directory, not {directory}")
-        with self._workspace.lock:
-            paths = self._workspace.source_files(directory)
-            if any((directory / path).is_symlink() for path in paths):
-                # A symlinked tree is stored by its targets' bytes, which only a copy into the work tree resolves.
-                self._workspace.orphan_checkout()
-                self._workspace.replace_tree(directory, subdirectory=CONTENT_DIRECTORY)
-                self._workspace.write_lfs_attributes()
-                commit = self._workspace.commit("store content")
-            else:
-                commit = self._workspace.commit_trees(
-                    {CONTENT_DIRECTORY: self._workspace.write_tree(directory, paths)},
-                    parent=None,
-                    files={".gitattributes": LFS_ATTRIBUTES},
-                    message="store content",
-                )
-            with self._workspace.writing_objects():
-                self._workspace.push(f"+{commit}:{ref_name}")
-            self._workspace.drop_objects(commit)
-
-    def content_commit(self, name: str) -> str:
-        """The commit of the stored content ``name``; ``ArtifactNotFoundError`` when the repository has none."""
-        commit = self._workspace.ls_remote(self.content_ref(name))
-        if commit is None:
-            raise ArtifactNotFoundError(f"repository has no content {name!r}")
-        return commit
-
-    def materialize_content(self, name: str) -> Path:
-        with self._workspace.lock:
-            commit = self.content_commit(name)
-        path = self.materialize(SnapshotRef(commit, None)).local_path
-        if path is None:
-            raise ArtifactMaterializationError(f"content {name!r} was not made local")
-        # Git keeps no directory for content with no file.
-        (path / CONTENT_DIRECTORY).mkdir(exist_ok=True)
-        return path / CONTENT_DIRECTORY
-
-    def discard_content(self, name: str) -> None:
-        """Delete the content's ref, and mark its cache entry discarded (``mark_discarded``). The discard removes
-        no file: the LFS objects that only this content held, and its cache entry, stay until control's sweep
-        removes them (``GitLFSArtifactBackend.reclaim_discarded``)."""
-        ref_name = self.content_ref(name)
-        with self._workspace.lock:
-            commit = self._workspace.ls_remote(ref_name)
-            if commit is None:
-                return
-            try:
-                self._workspace.push(f":{ref_name}")
-            except ArtifactPublicationError:
-                # Another process can remove the ref between the two calls.
-                if self._workspace.ls_remote(ref_name) is not None:
-                    raise
-            self.mark_discarded((commit,))
-
-    def discard_all_content(self) -> None:
-        """Delete every content ref of the scenario, in groups that fit on a command line, and mark their cache
-        entries discarded (``mark_discarded``). Then remove the LFS objects of a local repository that no ref
-        references (``LocalLFSObjects.reclaim``), as control's sweep does: the cleanup of a deleted scenario calls
-        this, so its checkpoints do not wait for the next sweep. When a write runs meanwhile, the next sweep
-        removes them."""
-        with self._workspace.lock:
-            stored = self._workspace.ls_remote_prefix(self.content_ref_prefix)
-            names = sorted(stored)
-            for start in range(0, len(names), FETCH_BATCH_COMMITS):
-                self._workspace.push(*(f":{name}" for name in names[start : start + FETCH_BATCH_COMMITS]))
-            self.mark_discarded(stored.values())
-        if self._workspace.local_repository is not None:
-            LocalLFSObjects(self._workspace.local_repository).reclaim(self._git_client)
-
-    def mark_discarded(self, commits: Collection[str]) -> None:
-        """Write the marker ``<commit>.discarded`` beside each cache entry of the discarded content ``commits``.
-        Another process that shares the cache directory can still read the entry, so the discard does not remove
-        it: a later sweep does (``GitLFSArtifactBackend.reclaim_discarded``)."""
-        for commit in commits:
-            if (self.cache_dir / commit).is_dir():
-                (self.cache_dir / f"{commit}{DISCARDED_SUFFIX}").touch()
-
     def publish_parts(
         self,
         parts: Mapping[str | None, StoredFiles],
@@ -694,7 +600,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
 
         The commit points at the Git trees and LFS pointers that the remote holds already. This clone fetches the
         commits of those trees, not their LFS objects, and it uploads none: the push of the content
-        (``store_content``), or of the snapshot that bound an artifact, uploaded them before its ref moved. A
+        (``GitLFSContents.store``), or of the snapshot that bound an artifact, uploaded them before its ref moved. A
         component's tree is carried byte for byte. At the root of a flat snapshot, the backend's own two files
         replace files of their names, as ``publish`` does. From the read of the trees to the push, the objects
         lock is held shared, so a reclamation does not take the objects of content discarded meanwhile.
@@ -728,7 +634,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         """The fetched Git tree of ``files``, or None for no file, and whether it is the root of a flat snapshot,
         which also holds the backend's own two files."""
         if files.content is not None:
-            content = self.content_commit(files.content)
+            content = self.contents.commit(files.content)
             self._workspace.git("fetch", "origin", content)
             holds_files = bool(self._workspace.git("ls-tree", content, CONTENT_DIRECTORY))
             return (f"{content}:{CONTENT_DIRECTORY}" if holds_files else None), False
@@ -809,6 +715,120 @@ class GitLFSRepositoryBackend(RepositoryBackend):
     def _open_repository(self) -> None:
         with self._workspace.lock:
             self._workspace.open_repository()
+
+
+class GitLFSContents(StoredContents):
+    """The stored content of one ``GitLFSRepositoryBackend`` (its ``contents``).
+
+    Values: each content is a commit with no parent, which holds the files under ``CONTENT_DIRECTORY``. The ref
+    of the content ``name`` is ``ref_prefix`` and the SHA-256 of ``name``. The content shares the clone
+    ``workspace``, its lock and the snapshot cache with ``backend``.
+    """
+
+    def __init__(
+        self, backend: GitLFSRepositoryBackend, workspace: GitWorkspace, git_client: GitClient, ref_prefix: str
+    ) -> None:
+        self.backend = backend
+        self.workspace = workspace
+        self.git_client = git_client
+        self.ref_prefix = ref_prefix
+
+    def ref(self, name: str) -> str:
+        """The Git ref of the stored content ``name`` of this scenario."""
+        if not isinstance(name, str) or not name:
+            raise ValueError("a content's name is a non-empty string")
+        return self.ref_prefix + hashlib.sha256(name.encode()).hexdigest()
+
+    def store(self, name: str, directory: Path) -> None:
+        """Commit the files of ``directory`` under ``CONTENT_DIRECTORY``, with no parent, and push the commit to
+        the content's ref.
+
+        The files keep every name, also ``.gitattributes`` and the manifest's: the backend's own LFS attributes
+        are at the commit's root, outside the content. Weight files are LFS objects, so Git LFS keeps one object
+        for equal bytes, whatever content or snapshot holds them. A weight file with no other name becomes its
+        object by a hard link (``GitWorkspace.write_tree``), and a local repository links it again. So the caller
+        must not change such a file in place afterwards; it may remove the file or replace it by a rename. The
+        push uploads the LFS objects before the ref moves, so content that exists has its objects on the remote.
+        Then the clone drops its links to them (``GitWorkspace.drop_objects``): the repository holds the bytes.
+        """
+        ref_name = self.ref(name)
+        if not directory.is_dir():
+            raise ArtifactPublicationError(f"content {name!r} needs an existing directory, not {directory}")
+        with self.workspace.lock:
+            paths = self.workspace.source_files(directory)
+            if any((directory / path).is_symlink() for path in paths):
+                # A symlinked tree is stored by its targets' bytes, which only a copy into the work tree resolves.
+                self.workspace.orphan_checkout()
+                self.workspace.replace_tree(directory, subdirectory=CONTENT_DIRECTORY)
+                self.workspace.write_lfs_attributes()
+                commit = self.workspace.commit("store content")
+            else:
+                commit = self.workspace.commit_trees(
+                    {CONTENT_DIRECTORY: self.workspace.write_tree(directory, paths)},
+                    parent=None,
+                    files={".gitattributes": LFS_ATTRIBUTES},
+                    message="store content",
+                )
+            with self.workspace.writing_objects():
+                self.workspace.push(f"+{commit}:{ref_name}")
+            self.workspace.drop_objects(commit)
+
+    def commit(self, name: str) -> str:
+        """The commit of the stored content ``name``; ``ArtifactNotFoundError`` when the repository has none."""
+        commit = self.workspace.ls_remote(self.ref(name))
+        if commit is None:
+            raise ArtifactNotFoundError(f"repository has no content {name!r}")
+        return commit
+
+    def materialize(self, name: str) -> Path:
+        with self.workspace.lock:
+            commit = self.commit(name)
+        path = self.backend.materialize(SnapshotRef(commit, None)).local_path
+        if path is None:
+            raise ArtifactMaterializationError(f"content {name!r} was not made local")
+        # Git keeps no directory for content with no file.
+        (path / CONTENT_DIRECTORY).mkdir(exist_ok=True)
+        return path / CONTENT_DIRECTORY
+
+    def discard(self, name: str) -> None:
+        """Delete the content's ref, and mark its cache entry discarded (``mark_discarded``). The discard removes
+        no file: the LFS objects that only this content held, and its cache entry, stay until control's sweep
+        removes them (``GitLFSArtifactBackend.reclaim_discarded``)."""
+        ref_name = self.ref(name)
+        with self.workspace.lock:
+            commit = self.workspace.ls_remote(ref_name)
+            if commit is None:
+                return
+            try:
+                self.workspace.push(f":{ref_name}")
+            except ArtifactPublicationError:
+                # Another process can remove the ref between the two calls.
+                if self.workspace.ls_remote(ref_name) is not None:
+                    raise
+            self.mark_discarded((commit,))
+
+    def discard_all(self) -> None:
+        """Delete every content ref of the scenario, in groups that fit on a command line, and mark their cache
+        entries discarded (``mark_discarded``). Then remove the LFS objects of a local repository that no ref
+        references (``LocalLFSObjects.reclaim``), as control's sweep does: the cleanup of a deleted scenario calls
+        this, so its checkpoints do not wait for the next sweep. When a write runs meanwhile, the next sweep
+        removes them."""
+        with self.workspace.lock:
+            stored = self.workspace.ls_remote_prefix(self.ref_prefix)
+            names = sorted(stored)
+            for start in range(0, len(names), FETCH_BATCH_COMMITS):
+                self.workspace.push(*(f":{name}" for name in names[start : start + FETCH_BATCH_COMMITS]))
+            self.mark_discarded(stored.values())
+        if self.workspace.local_repository is not None:
+            LocalLFSObjects(self.workspace.local_repository).reclaim(self.git_client)
+
+    def mark_discarded(self, commits: Collection[str]) -> None:
+        """Write the marker ``<commit>.discarded`` beside each cache entry of the discarded content ``commits``.
+        Another process that shares the cache directory can still read the entry, so the discard does not remove
+        it: a later sweep does (``GitLFSArtifactBackend.reclaim_discarded``)."""
+        for commit in commits:
+            if (self.backend.cache_dir / commit).is_dir():
+                (self.backend.cache_dir / f"{commit}{DISCARDED_SUFFIX}").touch()
 
 
 @dataclass(frozen=True)
@@ -991,7 +1011,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
     def reclaim_discarded(self) -> None:
         """Free what discarded content holds on this host, in two steps.
 
-        - Remove each cache entry whose marker (``GitLFSRepositoryBackend.mark_discarded``) is older than the start
+        - Remove each cache entry whose marker (``GitLFSContents.mark_discarded``) is older than the start
           of the previous call of this factory, unless a content ref names the entry's commit again. So an entry
           that a discard marked before one sweep goes in the next sweep, and a process that reads the entry has at
           least one sweep interval to finish. The first call after a start removes no entry.

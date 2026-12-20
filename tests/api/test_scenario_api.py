@@ -4,6 +4,7 @@ import asyncio
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import ANY
 
 import pytest
@@ -22,6 +23,7 @@ from reef.artifact import (
 )
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ScenarioComponents
+from reef.artifact.memory import InMemoryContents
 from reef.artifact.repository import DefaultStart
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
@@ -183,11 +185,19 @@ class FailingDiscard(InMemoryRepositoryBackend):
 
     failures = 1
 
-    def discard_all_content(self) -> None:
-        if type(self).failures:
-            type(self).failures -= 1
+    def __init__(self, scenario: str, *, directory: Path | None = None) -> None:
+        super().__init__(scenario, directory=directory)
+        self.contents = FailingDiscardContents(self.contents.root, self.contents.lock)
+
+
+class FailingDiscardContents(InMemoryContents):
+    """The content of a ``FailingDiscard``."""
+
+    def discard_all(self) -> None:
+        if FailingDiscard.failures:
+            FailingDiscard.failures -= 1
             raise ArtifactPublicationError("the artifact store did not answer")
-        super().discard_all_content()
+        super().discard_all()
 
 
 def cleanup_items(dispatcher: Dispatcher, scenario: str) -> list[tuple[str, object]]:
@@ -206,7 +216,7 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
     )
     created = value.get_or_create_scenario("delivery")
     assert created is not None
-    factory("delivery").store_content("job:records", tmp_path / "artifacts")
+    factory("delivery").contents.store("job:records", tmp_path / "artifacts")
     # A backend that cannot archive a registration, such as a remote Git repository, refuses first.
     monkeypatch.setattr(type(factory), "archives_registrations", False)
     with pytest.raises(NotImplementedError, match="cannot archive a scenario"):
@@ -231,13 +241,13 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
     assert not value.has_scenario("delivery")
     with pytest.raises(ScenarioDeletedError):
         value.create_scenario("delivery")
-    assert factory("delivery").materialize_content("job:records").is_dir()
+    assert factory("delivery").contents.materialize("job:records").is_dir()
     # The next sweep finishes the cleanup, and no content stays.
     value.sweeper.sweep()
     ((state, result),) = cleanup_items(value, "delivery")
     assert state == "finished" and result["deleted"] is True
     with pytest.raises(ArtifactNotFoundError):
-        factory("delivery").materialize_content("job:records")
+        factory("delivery").contents.materialize("job:records")
     assert not [path for path in (tmp_path / "records").iterdir() if path.is_file()]
     value.close()
 
@@ -267,7 +277,7 @@ def test_a_delete_that_stopped_after_its_mark_is_finished_by_the_next_sweep_and_
     current = first.get_or_create_scenario("delivery")
     assert current is not None
     root = current.serving_artifact_id()
-    factory("delivery").store_content("job:records", tmp_path / "artifacts")
+    factory("delivery").contents.store("job:records", tmp_path / "artifacts")
     request_cleanup(first.queue, "delivery")
     first.registry.archive_registration("delivery")
     first.close()
@@ -291,7 +301,7 @@ def test_a_delete_that_stopped_after_its_mark_is_finished_by_the_next_sweep_and_
     ((state, result),) = cleanup_items(value, "delivery")
     assert state == "finished" and result["deleted"] is True
     with pytest.raises(ArtifactNotFoundError):
-        factory("delivery").materialize_content("job:records")
+        factory("delivery").contents.materialize("job:records")
     assert not [path for path in (tmp_path / "records").iterdir() if path.suffix == ".sqlite3"]
     assert list((tmp_path / "records" / "archived").iterdir())
     value.close()
@@ -325,9 +335,17 @@ class StoringOrphanJob(InMemoryRepositoryBackend):
 
     worker: TrainingJobWorker | None = None
 
-    def discard_all_content(self) -> None:
-        super().discard_all_content()
-        worker = type(self).worker
+    def __init__(self, scenario: str, *, directory: Path | None = None) -> None:
+        super().__init__(scenario, directory=directory)
+        self.contents = StoringOrphanJobContents(self.contents.root, self.contents.lock)
+
+
+class StoringOrphanJobContents(InMemoryContents):
+    """The content of a ``StoringOrphanJob``."""
+
+    def discard_all(self) -> None:
+        super().discard_all()
+        worker = StoringOrphanJob.worker
         if worker is None or "orphan" in [item.id for item in worker.queue.items(JOBS_QUEUE)]:
             return
         worker.queue.append(NewWork(JOBS_QUEUE, "orphan", "delivery", "training_job:stub", {}))
@@ -335,7 +353,7 @@ class StoringOrphanJob(InMemoryRepositoryBackend):
         assert item is not None
         files = self.root.parent / "orphan-records"
         files.mkdir(exist_ok=True)
-        self.store_content(job_records_content(item.id), files)
+        self.store(job_records_content(item.id), files)
         worker.refuses_deleted_scenario(item)
 
 
@@ -362,7 +380,7 @@ def test_the_records_that_an_orphan_job_stores_while_its_scenario_is_deleted_do_
     finally:
         StoringOrphanJob.worker = None
     with pytest.raises(ArtifactNotFoundError):
-        backend.materialize_content(job_records_content("orphan"))
+        backend.contents.materialize(job_records_content("orphan"))
     assert value.queue.read(JOBS_QUEUE, "orphan").error == SCENARIO_DELETED_ERROR
     value.close()
 

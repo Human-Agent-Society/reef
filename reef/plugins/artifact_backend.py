@@ -6,7 +6,11 @@ Reef publishes each new version of a scenario's artifact to a ``RepositoryBacken
 (``commit_snapshot``) after the scenario's commit history holds it.
 ``ArtifactSourceReader`` opens the files of an import (``storage.artifact_sources``) as ``SourceFiles``.
 
-The base classes of this kind: ``ArtifactBackend``, ``RepositoryBackend``, ``ArtifactSourceReader``, ``SourceFiles``.
+A ``RepositoryBackend`` also keeps named file trees beside its versions (``RepositoryBackend.contents``, a
+``StoredContents``): the training service stores a checkpoint there, and control commits it as a version.
+
+The base classes of this kind: ``ArtifactBackend``, ``RepositoryBackend``, ``StoredContents``,
+``ArtifactSourceReader``, ``SourceFiles``.
 """
 
 from reef.artifact.artifact import (
@@ -26,6 +30,7 @@ from reef.artifact.artifact import (
     with_training_starts,
 )
 from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.contents import StoredContents
 from reef.artifact.files import ArtifactFiles, DirectoryFiles
 from reef.artifact.git_lfs import GitLFSArtifactBackend
 from reef.artifact.repository import (
@@ -91,6 +96,7 @@ __all__ = [
     "SnapshotComponents",
     "SnapshotRef",
     "SourceFiles",
+    "StoredContents",
     "StoredFiles",
     "add_signed_download",
     "artifact_components",
