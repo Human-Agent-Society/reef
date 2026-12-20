@@ -28,12 +28,35 @@ from reef.storage.scenario.commits import CommitRecord
 
 @dataclass
 class FakePending:
+    """One stored pending-activation marker for an evaluation.
+
+    Values: ``evaluation_id`` is a non-empty evaluation identifier, ``finished_at`` is the finish timestamp
+    in Unix seconds or ``None`` when absent, and ``request`` is the evaluation request awaiting activation.
+
+    Purpose: ``FakeEvaluations.pending_activations`` returns these records to ``EvaluationResults`` reconciliation
+    and cleanup paths.
+    """
+
     evaluation_id: str
     finished_at: float | None
     request: ArtifactEvaluationRequest
 
+    def __post_init__(self) -> None:
+        if not self.evaluation_id:
+            raise ValueError("evaluation_id must be non-empty")
+
 
 class FakeEvaluations:
+    """In-memory evaluation store double for activation-order tests.
+
+    Values: ``pending`` maps each evaluation ID to its ``FakePending`` marker; ``finished_flags`` records
+    ``(evaluation_id, activation_pending)`` pairs written by ``finish``; ``cleared`` records every
+    ``clear_activation_pending`` call.
+
+    Purpose: exercises ``EvaluationResults.end``, ``activate``, and ``reconcile_pending_activations`` without
+    a SQL database.
+    """
+
     def __init__(self) -> None:
         self.pending: dict[str, FakePending] = {}
         self.finished_flags: list[tuple[str, bool]] = []
@@ -53,13 +76,16 @@ class FakeEvaluations:
         finished_at: float,
         activation_pending: bool,
     ) -> SimpleNamespace:
+        """Record the finish flag and return a minimal finished-evaluation snapshot."""
         self.finished_flags.append((evaluation_id, activation_pending))
         return SimpleNamespace(evaluation_id=evaluation_id, finished_at=finished_at, state="finished", result=result)
 
     def pending_activations(self) -> list[FakePending]:
+        """Return a snapshot list of all currently pending activation markers."""
         return list(self.pending.values())
 
     def clear_activation_pending(self, evaluation_id: str, finished_at: float | None) -> None:
+        """Record the clear attempt and remove ``evaluation_id`` only when ``finished_at`` is ``None`` or matches."""
         self.cleared.append((evaluation_id, finished_at))
         existing = self.pending.get(evaluation_id)
         if existing is not None and (finished_at is None or existing.finished_at == finished_at):
@@ -70,6 +96,15 @@ class FakeEvaluations:
 
 
 class FakeScenario:
+    """In-memory scenario double exposing commit-number lookups and an always-activate rule.
+
+    Values: ``name`` is a non-empty scenario name, ``commit_by_artifact`` maps ``(artifact_id, component)`` to a
+    positive creation commit number, ``active_by_component`` maps each component name (or ``None``) to its active
+    artifact's positive creation commit number, and ``store.evaluations`` references ``evaluations``.
+
+    Purpose: supplies commit-number metadata to ``EvaluationResults`` under ``FakeDispatcher.locked_scenario``.
+    """
+
     def __init__(
         self,
         name: str,
@@ -77,6 +112,12 @@ class FakeScenario:
         active_by_component: dict[str | None, int],
         evaluations: FakeEvaluations,
     ) -> None:
+        if not name:
+            raise ValueError("name must be non-empty")
+        if any(commit < 1 for commit in commit_by_artifact.values()):
+            raise ValueError("artifact commit numbers must be positive")
+        if any(commit < 1 for commit in active_by_component.values()):
+            raise ValueError("active commit numbers must be positive")
         self.name = name
         self.commit_by_artifact = commit_by_artifact
         self.active_by_component = active_by_component
@@ -94,6 +135,15 @@ class FakeScenario:
 
 
 class FakeDispatcher:
+    """In-memory dispatcher double recording activation calls and simulating ``CommitPendingError``.
+
+    Values: ``scenario`` is the single scenario managed by this dispatcher, ``activated`` lists every
+    ``(scenario, artifact_id, component)`` call in invocation order, and ``pending_on`` holds artifact IDs whose
+    next activation raises ``CommitPendingError`` once (removing the ID from ``pending_on``).
+
+    Purpose: verifies ``EvaluationResults`` ordering, retries, and supersession behavior in isolation.
+    """
+
     def __init__(self, scenario: FakeScenario) -> None:
         self.scenario = scenario
         self.queue = SimpleNamespace(items=lambda *_a, **_kw: (), read_items=lambda *_a, **_kw: {})
@@ -102,6 +152,7 @@ class FakeDispatcher:
         self.serving = SimpleNamespace(activate=self._activate)
 
     def _activate(self, scenario: str, artifact_id: str, component: str | None) -> None:
+        """Append the call to ``activated``; raise ``CommitPendingError`` once if ``artifact_id`` is in ``pending_on``."""
         self.activated.append((scenario, artifact_id, component))
         if artifact_id in self.pending_on:
             self.pending_on.remove(artifact_id)
@@ -325,3 +376,92 @@ def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
         session.close()
     finally:
         storage.close()
+
+
+@pytest.mark.unit
+def test_rollback_allows_intermediate_commit_activation() -> None:
+    evaluations = FakeEvaluations()
+    scenario = FakeScenario(
+        "s",
+        {("a1", "weights"): 1, ("a2", "weights"): 2, ("a3", "weights"): 3},
+        {},
+        evaluations,
+    )
+    dispatcher = FakeDispatcher(scenario)
+    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+
+    # Commit 3 activates first.
+    req3 = _request("a3")
+    assert results.end(scenario, "ev3", req3, result=_passing_result(), error=None) is True  # type: ignore[arg-type]
+    results.activate("s", req3)
+    # Operator rolls active selection back to commit 1.
+    scenario.active_by_component["weights"] = 1
+
+    # Commit 2 passes after rollback and must activate against active commit 1 (not historical max 3).
+    req2 = _request("a2")
+    evaluations.pending["ev2"] = FakePending("ev2", 200.0, req2)
+    assert results.end(scenario, "ev2", req2, result=_passing_result(), error=None) is True  # type: ignore[arg-type]
+    results.activate("s", req2)
+
+    assert dispatcher.activated == [("s", "a3", "weights"), ("s", "a2", "weights")]
+    assert "ev2" not in evaluations.pending
+
+
+@pytest.mark.unit
+def test_known_commit_activation_suppresses_older_unknown_commit_retry() -> None:
+    evaluations = FakeEvaluations()
+    scenario = FakeScenario(
+        "s",
+        {("a2", "weights"): 2},
+        {},
+        evaluations,
+    )
+    dispatcher = FakeDispatcher(scenario)
+    dispatcher.pending_on.add("a0")
+    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+
+    req0 = _request("a0")
+    req2 = _request("a2")
+    evaluations.pending["ev0"] = FakePending("ev0", 100.0, req0)
+    results.remember_pending_activation("s", req0, "ev0", 100.0)
+    results.activate("s", req0)
+    assert ("s", "weights", "a0") in results.due_activations
+    retry0 = results.due_activations.pop(("s", "weights", "a0"))
+
+    # Known-commit B (order 2) activates in the same batch before A's retry runs.
+    evaluations.pending["ev2"] = FakePending("ev2", 200.0, req2)
+    results.remember_pending_activation("s", req2, "ev2", 200.0)
+    results.remember_activation_commit("s", req2, 2)
+    results.activate("s", req2)
+    scenario.active_by_component["weights"] = 2
+
+    # Retrying older unknown-commit A (order 1) must be suppressed by activated_orders.
+    results.activate_due(("s", "weights", "a0"), retry0)
+
+    assert dispatcher.activated == [("s", "a0", "weights"), ("s", "a2", "weights")]
+    assert evaluations.pending == {}
+
+
+@pytest.mark.unit
+def test_reconcile_preserves_finish_time_order_for_mixed_known_and_unknown_commits() -> None:
+    evaluations = FakeEvaluations()
+    scenario = FakeScenario(
+        "s",
+        {("a2", "weights"): 2},
+        {},
+        evaluations,
+    )
+    dispatcher = FakeDispatcher(scenario)
+    dispatcher.pending_on.add("a2")
+    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+
+    # Unknown-commit root A finished earlier (100); known-commit candidate B finished later (200).
+    evaluations.pending["ev0"] = FakePending("ev0", 100.0, _request("a0"))
+    evaluations.pending["ev2"] = FakePending("ev2", 200.0, _request("a2"))
+
+    results.reconcile_pending_activations()
+
+    assert dispatcher.activated == [("s", "a0", "weights"), ("s", "a2", "weights")]
+    assert ("s", "weights", "a2") in results.due_activations
+    assert "ev2" in evaluations.pending
+    assert "ev0" not in evaluations.pending

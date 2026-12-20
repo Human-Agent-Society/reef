@@ -345,12 +345,11 @@ class EvaluationResults:
         #: Evaluation IDs and finish times with durable pending-activation markers, keyed like ``due_activations``
         #: so ``activate`` keeps its existing signature. ``due_settles_lock`` guards this dict.
         self.pending_activation_evaluations: dict[tuple[str, str, str], list[tuple[str, float | None]]] = {}
-        #: The count of activation requests made, the order of the last fallback activation without a commit number,
-        #: and the highest commit number activated for each scenario and component.
+        #: The count of activation requests made, and the order of the last activation of each scenario and component
+        #: (used as the fallback check when an activation has no commit number).
         #: ``due_settles_lock`` guards these values.
         self.activation_count = 0
         self.activated_orders: dict[tuple[str, str], int] = {}
-        self.activated_commit_numbers: dict[tuple[str, str], int] = {}
         #: Commit numbers for activations keyed like ``pending_activation_evaluations`` so ``activate`` keeps its
         #: existing signature. ``due_settles_lock`` guards this dict.
         self.activation_commit_numbers: dict[tuple[str, str, str], int] = {}
@@ -827,10 +826,6 @@ class EvaluationResults:
             activates = self.end(
                 current, evaluation_id, request, result=result, error=end_error, stop_reason=end_reason
             )
-            if activates:
-                self.remember_activation_commit(
-                    scenario, request, current.artifact_commit_number(request.artifact_id, request.component)
-                )
         if activates:
             self.activate(scenario, request)
 
@@ -853,6 +848,7 @@ class EvaluationResults:
         the end belongs to those rollouts. It activates after it released the lock: an activation can wait for a
         commit, which needs the lock."""
         activates = False
+        commit_number: int | None = None
         try:
             evaluations = current.store.evaluations
             current_state = evaluations.read(evaluation_id)
@@ -889,6 +885,8 @@ class EvaluationResults:
                     finished_at=time.time(),
                     activation_pending=activates,
                 )
+                if activates:
+                    self.remember_activation_commit(current.name, request, commit_number)
                 if activates and finished.finished_at is not None:
                     self.remember_pending_activation(current.name, request, evaluation_id, finished.finished_at)
                 try:
@@ -923,9 +921,16 @@ class EvaluationResults:
             if commit_number is None:
                 self.activation_commit_numbers.pop(activation_key, None)
             else:
-                self.activation_commit_numbers[activation_key] = max(
-                    commit_number, self.activation_commit_numbers.get(activation_key, 0)
-                )
+                self.activation_commit_numbers[activation_key] = commit_number
+
+    def current_active_commit(self, scenario: str, component: str | None) -> int | None:
+        """Return the active artifact's creation commit number for ``component``, or ``None`` if unavailable."""
+        try:
+            with self.dispatcher.locked_scenario(scenario) as current:
+                return current.active_commit_number(component)
+        except (ReefError, ScenarioNotFoundError, ValueError) as exc:
+            logger.warning("could not read active commit for %s/%s: %s", scenario, component, exc)
+            return None
 
     def remember_pending_activation(
         self,
@@ -1003,12 +1008,9 @@ class EvaluationResults:
                 logger.exception("could not validate pending activation %s of %s", retry[0].artifact_id, scenario)
                 component_key = (scenario, retry[0].component)
                 with self.due_settles_lock:
-                    not_superseded = (
-                        commit_number >= self.activated_commit_numbers.get(component_key, 0)
-                        if commit_number is not None
-                        else retry[3] >= self.activated_orders.get(component_key, 0)
-                    )
-                    if activation_key not in self.due_activations and not_superseded:
+                    if activation_key not in self.due_activations and retry[3] >= self.activated_orders.get(
+                        component_key, 0
+                    ):
                         self.due_activations[activation_key] = (
                             retry[0],
                             retry[1],
@@ -1047,8 +1049,11 @@ class EvaluationResults:
             if not order:
                 self.activation_count += 1
                 order = self.activation_count
+        active_commit = self.current_active_commit(scenario, request.component) if commit_number is not None else None
+        with self.due_settles_lock:
             if commit_number is not None:
-                superseded_now = commit_number < self.activated_commit_numbers.get(component_key, 0)
+                # Compare against the current active commit so a rollback lets an intermediate commit activate.
+                superseded_now = active_commit is not None and commit_number < active_commit
             else:
                 superseded_now = order < self.activated_orders.get(component_key, 0)
             if superseded_now:
@@ -1065,9 +1070,12 @@ class EvaluationResults:
             tries += 1
             if tries < ACTIVATION_ATTEMPTS:
                 due_at = time.time() + ACTIVATION_RETRY_SECONDS * tries
+                active_commit = (
+                    self.current_active_commit(scenario, request.component) if commit_number is not None else None
+                )
                 with self.due_settles_lock:
                     not_superseded = (
-                        commit_number >= self.activated_commit_numbers.get(component_key, 0)
+                        (active_commit is None or commit_number >= active_commit)
                         if commit_number is not None
                         else order >= self.activated_orders.get(component_key, 0)
                     )
@@ -1100,10 +1108,9 @@ class EvaluationResults:
         else:
             cleared_entries: list[tuple[str, float | None]] = []
             with self.due_settles_lock:
+                # Always advance the fallback order so an older unknown-commit retry cannot replace this activation.
+                self.activated_orders[component_key] = max(order, self.activated_orders.get(component_key, 0))
                 if commit_number is not None:
-                    self.activated_commit_numbers[component_key] = max(
-                        commit_number, self.activated_commit_numbers.get(component_key, 0)
-                    )
                     superseded = [
                         key
                         for key, waiting in self.due_activations.items()
@@ -1115,7 +1122,6 @@ class EvaluationResults:
                         )
                     ]
                 else:
-                    self.activated_orders[component_key] = max(order, self.activated_orders.get(component_key, 0))
                     # This activation is the later one for every waiting request of the component that it
                     # supersedes, and it ends the waiting of its own artifact.
                     superseded = [
@@ -1202,11 +1208,18 @@ class EvaluationResults:
             except Exception:
                 logger.exception("could not read pending activations of %s", scenario)
                 continue
-            to_activate.sort(
-                key=lambda entry: (entry[0] is not None, entry[0] or 0, entry[1] or 0.0),
-                reverse=True,
-            )
-            for commit_number, finished_at, evaluation_id, request in to_activate:
+            by_component: dict[str, list[tuple[int | None, float | None, str, ArtifactEvaluationRequest]]] = {}
+            for entry in to_activate:
+                by_component.setdefault(entry[3].component, []).append(entry)
+            ordered: list[tuple[int | None, float | None, str, ArtifactEvaluationRequest]] = []
+            for entries in by_component.values():
+                if all(entry[0] is not None for entry in entries):
+                    entries.sort(key=lambda entry: (entry[0] or 0, entry[1] or 0.0), reverse=True)
+                else:
+                    # Mixed known and unknown commit numbers cannot be compared: preserve oldest-finished-first order.
+                    entries.sort(key=lambda entry: entry[1] or 0.0)
+                ordered.extend(entries)
+            for commit_number, finished_at, evaluation_id, request in ordered:
                 try:
                     with self.dispatcher.locked_scenario(scenario) as current:
                         still_pending = any(
