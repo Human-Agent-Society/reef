@@ -248,3 +248,43 @@ def test_repair_preserves_load_error_when_close_fails(dispatcher, monkeypatch):
     finally:
         for _, real_close in published:
             real_close()
+
+
+def test_set_samples_config_unloads_published_instance_when_scenario_reloaded_fails(dispatcher, monkeypatch):
+    # reload publishes the replacement before lifecycle.scenario_reloaded runs; rolling back storage
+    # must unload the newly published instance while keeping the scenario's training binding.
+    slot = dispatcher.registry.training_slot
+    slot.backend = "weights-stub"
+    weights = StubTrainingComponent(name="weights-stub")
+    slot.bind("s", weights, slot.life("s"))
+
+    def fail_on_reloaded(instance):
+        raise RuntimeError("reload hook failed")
+
+    monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_reloaded", fail_on_reloaded)
+    with pytest.raises(RuntimeError, match="reload hook failed"):
+        dispatcher.set_samples_config("s", {"records": {"window": 2}})
+    assert dispatcher.stored_settings("s").samples_config == {}
+    assert dispatcher.registry.get_optional("s") is None
+    with pytest.raises(ReefError, match="already bound to scenario 's'"):
+        slot.check("other", weights)
+
+    monkeypatch.undo()
+    assert dispatcher.set_samples_config("s", {"records": {"window": 2}}) == {
+        "samples_config": {"records": {"window": 2}}
+    }
+    assert dispatcher.stored_settings("s").samples_config == {"records": {"window": 2}}
+    assert window(dispatcher) == 2
+
+
+def test_set_samples_config_keeps_previous_instance_when_reload_fails_before_publish(dispatcher, monkeypatch):
+    before = dispatcher.registry.require("s")
+
+    def fail_before_publish(instance):
+        raise RuntimeError("binding failed")
+
+    monkeypatch.setattr(dispatcher.registry, "bind_loaded_training", fail_before_publish)
+    with pytest.raises(RuntimeError, match="binding failed"):
+        dispatcher.set_samples_config("s", {"records": {"window": 2}})
+    assert dispatcher.stored_settings("s").samples_config == {}
+    assert dispatcher.registry.get_optional("s") is before

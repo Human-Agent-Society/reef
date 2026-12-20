@@ -135,6 +135,26 @@ class ScenarioRegistrySettings:
             current.set_serving_config(config)
             return current
 
+    def rollback_settings(
+        self,
+        scenario: str,
+        settings: ScenarioSettings,
+        previous: Scenario | None,
+    ) -> None:
+        """Restore ``settings`` and unload any newly published scenario instance that replaced ``previous``.
+        Unloading keeps the scenario's training reservation."""
+        try:
+            self._host._storage.write_settings(scenario, settings)
+        finally:
+            # _resolve and reload publish before lifecycle hooks run; unload keeps the training binding.
+            if self._host.get_optional(scenario) is not previous:
+                dropped = self._host.unload(scenario)
+                if dropped is not None:
+                    try:
+                        dropped.close()
+                    except Exception:
+                        logger.exception("failed to close rolled-back scenario %r", scenario)
+
     def set_samples_config(self, scenario: str, config: Mapping[str, Mapping[str, Any]]) -> Scenario:
         """Store ``config`` as the ``ScenarioSettings.samples_config`` of an existing scenario, and load the
         scenario again, so that its trainers build their samples classes with it.
@@ -166,9 +186,9 @@ class ScenarioRegistrySettings:
             try:
                 return self._host.reload(scenario)
             except BaseException as exc:
-                # The new instance failed before it replaced ``current``, which keeps serving with its own config.
-                # A stored config that no instance builds with would fail every later load.
-                self._host._storage.write_settings(scenario, settings)
+                # Keep the previous instance if reload failed before publishing; otherwise unload the new one so
+                # storage and the registry stay consistent.
+                self.rollback_settings(scenario, settings, previous=current)
                 if isinstance(exc, RecipeConfigError):
                     raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
                 raise
@@ -186,16 +206,7 @@ class ScenarioRegistrySettings:
         try:
             current = self._host.require(scenario)
         except BaseException as exc:
-            try:
-                self._host._storage.write_settings(scenario, settings)
-            finally:
-                # _resolve publishes before lifecycle.scenario_loaded runs; unload keeps the training binding.
-                dropped = self._host.unload(scenario)
-                if dropped is not None:
-                    try:
-                        dropped.close()
-                    except Exception:
-                        logger.exception("failed to close rolled-back scenario %r", scenario)
+            self.rollback_settings(scenario, settings, previous=None)
             if isinstance(exc, PluginConfigError | RecipeConfigError):
                 raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
             raise
@@ -257,9 +268,9 @@ class ScenarioRegistrySettings:
                     return self._host._resolve(scenario, None, True)
                 return self._host.reload(scenario)
             except BaseException as exc:
-                # The new instance failed before it replaced ``current``. A setting that no instance loads with would
-                # fail every later load.
-                self._host._storage.write_settings(scenario, settings)
+                # Keep the previous instance if reload failed before publishing; otherwise unload the new one so
+                # storage and the registry stay consistent.
+                self.rollback_settings(scenario, settings, previous=current)
                 if isinstance(exc, PluginConfigError | RecipeConfigError | NotImplementedError):
                     # NotImplementedError: the recipe's stages do not implement its training_mode.
                     raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
