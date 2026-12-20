@@ -12,6 +12,7 @@ import pytest
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.evaluation_results import (
+    CANCELLED_ERROR,
     DECIDED_ERROR,
     DECIDED_STOP_PREFIX,
     EvaluationResults,
@@ -28,6 +29,7 @@ from reef.core.evaluation import (
 )
 from reef.core.work.evaluation import (
     DECIDED_STOP_BYPASS_METADATA,
+    EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
     RETRY_STOP_METADATA,
     RETRY_STOP_REASON_METADATA,
@@ -35,8 +37,9 @@ from reef.core.work.evaluation import (
     RolloutResult,
     rollout_item_id,
 )
+from reef.data.assignments import checked_metadata
 from reef.evaluation.activation import EvaluatedActivation
-from reef.storage.scenario.evaluations import EVALUATION_STOP_REASONS, StoredEvaluation
+from reef.storage.scenario.evaluations import EVALUATION_STOP_REASONS, EvaluationStateConflictError, StoredEvaluation
 from reef.storage.sql.coordination.store import memory_coordination
 
 
@@ -64,6 +67,9 @@ def test_decided_outcome_math_and_edge_cases() -> None:
     assert share_rule.decided_outcome(10, [None] * 7 + [0.0, 0.0]) == "fail"
     assert share_rule.decided_outcome(10, [None] * 7 + [1.0, 1.0]) is None
 
+    # Floating-point boundary: math.fsum([0.1, 0.8, 1.0]) / 3 == 0.6333333333333334.
+    exact_rule = EvaluatedActivation(min_mean_score=0.6333333333333334, min_scored_share=1.0)
+    assert exact_rule.decided_outcome(3, [0.1, 0.8]) is None
     # With score_bounds=None, only min_scored_share is checked; low or >1 scores do not decide the outcome.
     assert rule.decided_outcome(10, [None, None, None], score_bounds=None) == "fail"
     assert rule.decided_outcome(10, [0.0, 0.0, 0.0, 0.0, 0.0], score_bounds=None) is None
@@ -438,6 +444,69 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
     assert item0_after.metadata.get(RETRY_STOP_REASON_METADATA) is False
     assert item0_after.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
     assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 1, 0)) is not None
+
+
+@pytest.mark.unit
+def test_worker_metadata_rejects_control_decided_stop_keys() -> None:
+    _, queue, _, evaluation_id = make_harness_eval(stop_when_decided=True, min_mean_score=0.7, min_scored_share=0.75)
+    item = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 0, 0))
+    assert item is not None
+    for key, val in ((DECIDED_STOP_BYPASS_METADATA, True), (RETRY_STOP_REASON_METADATA, "decided_stop")):
+        with pytest.raises(ValueError, match="not a worker annotation"):
+            checked_metadata(EVALUATIONS_CONTRACT, item, {"metadata": {key: val}})
+
+
+@pytest.mark.unit
+def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row() -> None:
+    results, queue, eval_store, evaluation_id = make_harness_eval(
+        stop_when_decided=True, min_mean_score=0.7, min_scored_share=1.0
+    )
+    queue.cancel_items(
+        EVALUATIONS_QUEUE,
+        [rollout_item_id(evaluation_id, i, 0) for i in range(4)],
+        CANCELLED_ERROR,
+    )
+    eval_store.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=1.0, stop_reason="cancelled")
+
+    scenario = SimpleNamespace(
+        name="s1",
+        activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=1.0),
+        store=SimpleNamespace(evaluations=eval_store),
+    )
+    dispatcher = SimpleNamespace(
+        queue=queue,
+        locked_scenario=lambda name: FakeLockedContext(scenario),
+        has_scenario=lambda name: True,
+    )
+    evaluations = ArtifactEvaluations.__new__(ArtifactEvaluations)
+    evaluations.dispatcher = cast(Dispatcher, dispatcher)
+    evaluations.queue = queue
+    evaluations.results = results
+    evaluations._release_automatic_ownership = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
+
+    resumed = evaluations.resume("s1", evaluation_id)
+    assert resumed is not None and resumed.state == "running"
+    for index in range(4):
+        row = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, index, 0))
+        assert row is not None
+        assert row.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
+
+    # If retention removes a row before write_metadata persists the bypass, resume raises conflict before reopening.
+    eval_store.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=2.0, stop_reason="cancelled")
+    queue.cancel_items(
+        EVALUATIONS_QUEUE,
+        [rollout_item_id(evaluation_id, i, 0) for i in range(4)],
+        CANCELLED_ERROR,
+    )
+    original_write = queue.write_metadata
+    queue.write_metadata = lambda *args, **kwargs: None
+    try:
+        with pytest.raises(EvaluationStateConflictError, match="no longer keeps its rollouts"):
+            evaluations.resume("s1", evaluation_id)
+        assert eval_store.stored.state == "failed"
+    finally:
+        queue.write_metadata = original_write
 
 
 @pytest.mark.unit

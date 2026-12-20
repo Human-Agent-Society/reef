@@ -846,13 +846,20 @@ class ArtifactEvaluations:
                     if item.metadata.get(RETRY_STOP_REASON_METADATA):
                         self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_STOP_REASON_METADATA, False)
                 if (
-                    evaluation_stop_reason(stored) == "decided_stop"
+                    request.stop_when_decided
+                    or evaluation_stop_reason(stored) == "decided_stop"
                     or any(item.error == DECIDED_ERROR for item in items)
                     or any(item.metadata.get(RETRY_STOP_REASON_METADATA) == "decided_stop" for item in items)
                 ):
                     # Persist the override on retained and resumed items so settlement skips early stop after restart.
                     for item_id in dict.fromkeys(item.id for item in (*items[:1], *again)):
-                        self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, DECIDED_STOP_BYPASS_METADATA, True)
+                        if (
+                            self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, DECIDED_STOP_BYPASS_METADATA, True)
+                            is None
+                        ):
+                            raise EvaluationStateConflictError(
+                                f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts"
+                            )
             elif (
                 (stop_reason := evaluation_stop_reason(stored)) in ("failure_stop", "decided_stop")
                 and len(items) < total

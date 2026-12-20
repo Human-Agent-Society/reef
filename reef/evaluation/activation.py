@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from typing import Any, Literal, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
@@ -198,12 +199,17 @@ class EvaluatedActivation(ActivationRule):
         low, high = score_bounds
         remaining = total - len(ended_scores)
         s_sum = math.fsum(scored)
-        if (
-            n_scored > 0
-            and n_scored / total >= self.min_scored_share
-            and min(s_sum / n_scored, (s_sum + remaining * low) / (n_scored + remaining)) >= self.min_mean_score
-        ):
-            return "pass"
+        s_sum_exact = sum((Fraction(score) for score in scored), Fraction(0))
+        low_exact = Fraction(float(low))
+        high_exact = Fraction(float(high))
+        if n_scored > 0 and n_scored / total >= self.min_scored_share:
+            worst_remaining = (
+                s_sum / n_scored
+                if remaining == 0
+                else math.nextafter(float((s_sum_exact + remaining * low_exact) / (n_scored + remaining)), -math.inf)
+            )
+            if min(s_sum / n_scored, worst_remaining) >= self.min_mean_score:
+                return "pass"
 
         # Find the smallest number k of remaining rollouts that must succeed to meet min_scored_share.
         k = max(0, int(self.min_scored_share * total) - n_scored - 1)
@@ -211,7 +217,17 @@ class EvaluatedActivation(ActivationRule):
             k += 1
         if k > remaining:
             return "fail"
-        best_possible = max((s_sum + k * high) / (n_scored + k), (s_sum + remaining * high) / (n_scored + remaining))
+        best_k = (
+            s_sum / n_scored
+            if k == 0
+            else math.nextafter(float((s_sum_exact + k * high_exact) / (n_scored + k)), math.inf)
+        )
+        best_remaining = (
+            s_sum / n_scored
+            if remaining == 0
+            else math.nextafter(float((s_sum_exact + remaining * high_exact) / (n_scored + remaining)), math.inf)
+        )
+        best_possible = max(best_k, best_remaining)
         if best_possible < self.min_mean_score:
             return "fail"
         return None
