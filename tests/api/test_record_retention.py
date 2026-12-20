@@ -65,7 +65,7 @@ def test_service_runs_retention_retries_failure_and_stops_on_cleanup(tmp_path, m
     data = SQLiteDataStore(tmp_path / "data", task_files)
     dispatcher = retention_dispatcher(tmp_path, data, task_files)
     monkeypatch.setattr(assembly, "build_dispatcher", lambda *args, **kwargs: dispatcher)
-    monkeypatch.setattr("reef.control.api.app._RECORD_RETENTION_INTERVAL_SECONDS", 0.005)
+    monkeypatch.setattr("reef.control.api.app.RECORD_RETENTION_SECONDS", 0.005)
     original = dispatcher.prune_record_archives
     attempts = []
 
