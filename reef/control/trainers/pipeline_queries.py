@@ -19,17 +19,18 @@ from reef.train.types import Sample, TrajectorySample
 
 
 class PipelineReadsBase(ABC):
-    """The pipeline that ``PipelineReadsMixin`` and ``PipelineQueries`` read.
+    """The pipeline that ``PipelineReads`` and ``PipelineQueries`` read.
 
     Values: a pipeline with these attributes and with the abstract members below. ``held`` and ``store_sequence``
-    are the untrained samples and the store cursor that ``PipelineReadsMixin`` reads and changes, and ``job_data`` is
+    are the untrained samples and the store cursor that ``PipelineReads`` reads and changes, and ``job_data`` is
     the handed out job data, whose reserved samples no automatic job takes.
 
-    Purpose: ``TrainingPipeline`` implements it, through ``PipelineReadsMixin``.
+    Purpose: ``TrainingPipeline`` implements it for its ``PipelineReads`` and ``PipelineQueries`` collaborators.
     """
 
     facts: RecipeFacts
     held: dict[str, ListedSample]
+    sample_reads: PipelineReads
     queries: PipelineQueries
     recipe: RecipeAlgorithm
     store_sequence: int
@@ -62,18 +63,28 @@ class PipelineReadsBase(ABC):
         """The recipe state stored under ``key``, or None."""
 
 
-class PipelineReadsMixin(PipelineReadsBase):
-    """Store cursor reading, trainability checks, and request entry validation."""
+class PipelineReads:
+    """Store cursor reading, trainability checks, and request entry validation for ``TrainingPipeline``.
+
+    Values: ``pipeline`` is the owning pipeline (``PipelineReadsBase``).
+
+    Purpose: ``TrainingPipeline`` owns one as ``sample_reads`` to read untrained sample listings and validate requests.
+    """
+
+    def __init__(self, pipeline: PipelineReadsBase) -> None:
+        self.pipeline = pipeline
 
     def reconcile_held(self) -> None:
         """Remove held sample IDs that left the store, left ``train``, or became stale."""
-        if not self.held:
+        if not self.pipeline.held:
             return
-        ids = tuple(self.held)
-        live = {entry.sample_id for entry in self.store.listed(ids) if entry.split == "train" and not entry.stale}
+        ids = tuple(self.pipeline.held)
+        live = {
+            entry.sample_id for entry in self.pipeline.store.listed(ids) if entry.split == "train" and not entry.stale
+        }
         for sample_id in ids:
             if sample_id not in live:
-                self.held.pop(sample_id, None)
+                self.pipeline.held.pop(sample_id, None)
 
     def read_store(self) -> None:
         """Read sample listings after the store cursor that this trainer reads: hold metadata for each untrained
@@ -82,54 +93,58 @@ class PipelineReadsMixin(PipelineReadsBase):
 
         Manual mode reads nothing: a request names its samples (``request_entries``), and a scenario can hold more
         trajectories than this process can keep in memory."""
-        if self.training_mode == "manual":
+        if self.pipeline.training_mode == "manual":
             return
-        while listed_samples := self.store.listing(after_sequence=self.store_sequence):
+        while listed_samples := self.pipeline.store.listing(after_sequence=self.pipeline.store_sequence):
             # Read the content of the untrained uploads of the page together: the recipe decides on the content.
             upload_ids = [
                 listed.sample_id
                 for listed in listed_samples
                 if listed.component is None
                 and listed.kind == "trajectory"
-                and self.accepts_trajectories
+                and self.pipeline.accepts_trajectories
                 and not self.trained_or_stale(listed)
             ]
-            uploads = {stored.sample_id: stored for stored in self.store.read(upload_ids)} if upload_ids else {}
+            uploads = (
+                {stored.sample_id: stored for stored in self.pipeline.store.read(upload_ids)} if upload_ids else {}
+            )
             untrainable: list[str] = []
             for listed in listed_samples:
-                self.store_sequence = listed.sequence
+                self.pipeline.store_sequence = listed.sequence
                 if self.trained_or_stale(listed):
-                    self.held.pop(listed.sample_id, None)
+                    self.pipeline.held.pop(listed.sample_id, None)
                     continue
                 if listed.component is None and listed.kind == "trajectory":
                     upload = uploads.get(listed.sample_id)
                     keeps = (
-                        self.accepts_trajectories
+                        self.pipeline.accepts_trajectories
                         and upload is not None
                         and isinstance(upload.sample, TrajectorySample)
-                        and self.recipe.trains_upload(upload.sample_id, upload.sample)
+                        and self.pipeline.recipe.trains_upload(upload.sample_id, upload.sample)
                     )
                 else:
                     keeps = self.listed_trains(listed)
                 if keeps:
-                    self.held[listed.sample_id] = listed
-                elif listed.sample_id in self.held:
+                    self.pipeline.held[listed.sample_id] = listed
+                elif listed.sample_id in self.pipeline.held:
                     untrainable.append(listed.sample_id)
             if untrainable:
                 # A scenario can use one item more than once (RFC #1420). A use that does not train ends the held
                 # sample only when no use of the item trains now.
-                trains = {entry.sample_id for entry in self.store.listed(untrainable) if entry.split == "train"}
+                trains = {
+                    entry.sample_id for entry in self.pipeline.store.listed(untrainable) if entry.split == "train"
+                }
                 for sample_id in untrainable:
                     if sample_id not in trains:
-                        self.held.pop(sample_id, None)
+                        self.pipeline.held.pop(sample_id, None)
 
     def trained_or_stale(self, listed: ListedSample) -> bool:
         """Whether no automatic job of this trainer takes the sample of ``listed`` again: a commit counted it trained
         by this trainer, job data of this process consumed it (``trained_sample_ids``), or it carries the stale
         mark."""
         return (
-            listed.train_counts.get(self.store.trainer, 0) > 0
-            or listed.sample_id in self.trained_sample_ids
+            listed.train_counts.get(self.pipeline.store.trainer, 0) > 0
+            or listed.sample_id in self.pipeline.trained_sample_ids
             or listed.stale
         )
 
@@ -144,10 +159,12 @@ class PipelineReadsMixin(PipelineReadsBase):
         """
         if stored.component is not None:
             # Another trainer's sample is that trainer's to train.
-            return stored.sample if stored.component == self.store.trainer else None
+            return stored.sample if stored.component == self.pipeline.store.trainer else None
         if not isinstance(stored.sample, TrajectorySample):
-            return stored.sample if stored.split == "train" and self.accepts_imported_tasks else None
-        if not self.accepts_trajectories or not self.recipe.trains_upload(stored.sample_id, stored.sample):
+            return stored.sample if stored.split == "train" and self.pipeline.accepts_imported_tasks else None
+        if not self.pipeline.accepts_trajectories or not self.pipeline.recipe.trains_upload(
+            stored.sample_id, stored.sample
+        ):
             return None
         return stored.sample
 
@@ -157,21 +174,23 @@ class PipelineReadsMixin(PipelineReadsBase):
         imported tasks, and an upload when the jobs class accepts uploads. It does not render an upload, so an upload
         that ``trainable`` skips can pass."""
         if listed.component is not None:
-            return listed.component == self.store.trainer
+            return listed.component == self.pipeline.store.trainer
         if listed.kind == "task":
-            return listed.split == "train" and self.accepts_imported_tasks
-        return self.accepts_trajectories
+            return listed.split == "train" and self.pipeline.accepts_imported_tasks
+        return self.pipeline.accepts_trajectories
 
     def has_unread_samples(self) -> bool:
         """Whether the store holds samples after the store cursor that this trainer reads."""
-        return self.training_mode == "auto" and bool(self.store.listing(after_sequence=self.store_sequence, limit=1))
+        return self.pipeline.training_mode == "auto" and bool(
+            self.pipeline.store.listing(after_sequence=self.pipeline.store_sequence, limit=1)
+        )
 
     def auto_sample_ids(self) -> tuple[str, ...]:
         """The sample IDs that the next automatic job takes, as the recipe chooses them, without reading content."""
-        if self.training_mode != "auto":
+        if self.pipeline.training_mode != "auto":
             return ()
-        self.queries.forget()
-        return tuple(self.recipe.automatic_job_samples(self.queries))
+        self.pipeline.queries.forget()
+        return tuple(self.pipeline.recipe.automatic_job_samples(self.pipeline.queries))
 
     def auto_entries(self) -> tuple[tuple[StoredSample, Sample], ...]:
         """The samples that the next automatic job takes, as the recipe chooses them
@@ -180,7 +199,7 @@ class PipelineReadsMixin(PipelineReadsBase):
         selected = self.auto_sample_ids()
         if not selected:
             return ()
-        by_id = {stored.sample_id: stored for stored in self.store.read(selected)}
+        by_id = {stored.sample_id: stored for stored in self.pipeline.store.read(selected)}
         return tuple((by_id[sample_id], by_id[sample_id].sample) for sample_id in selected if sample_id in by_id)
 
     def request_entries(self, request: TrainingRequest) -> tuple[tuple[StoredSample, Sample], ...]:
@@ -191,7 +210,7 @@ class PipelineReadsMixin(PipelineReadsBase):
         imported task that it does not take, an upload that its stage cannot render), for samples of more than one
         kind, and for more than the stage's ``max_job_samples``.
         """
-        return self.sample_entries(self.store.read(request.samples))
+        return self.sample_entries(self.pipeline.store.read(request.samples))
 
     def sample_entries(self, samples: Sequence[StoredSample]) -> tuple[tuple[StoredSample, Sample], ...]:
         """``samples`` of a request, each with the sample that it trains; raise ``ValueError`` as
@@ -214,7 +233,7 @@ class PipelineReadsMixin(PipelineReadsBase):
             raise ValueError(f"this trainer cannot train the samples {sorted(untrainable)}")
         if len(kinds) > 1:
             raise ValueError("a request names samples of one kind: trajectories or tasks")
-        limit = self.facts.max_job_samples
+        limit = self.pipeline.facts.max_job_samples
         if limit is not None and entry_count > limit:
             raise ValueError(f"one job's data holds at most {limit} samples")
 
@@ -231,7 +250,7 @@ class PipelineReadsMixin(PipelineReadsBase):
         stored_ids: set[str] = set()
         untrainable: list[str] = []
         kinds: set[SampleKind] = set()
-        for listed in self.store.listed(request.samples):
+        for listed in self.pipeline.store.listed(request.samples):
             stored_ids.add(listed.sample_id)
             if self.listed_trains(listed):
                 kinds.add(listed.kind)
@@ -249,7 +268,7 @@ class PipelineReadsMixin(PipelineReadsBase):
         and ``request_entries`` takes them; a request that names none needs a stage that
         ``reads_requests``."""
         if not request.samples:
-            if not self.facts.reads_requests:
+            if not self.pipeline.facts.reads_requests:
                 raise ValueError("the request names no samples to train")
             return
         self.count_request_entries(request, all_stored=True)
@@ -263,10 +282,10 @@ class PipelineReadsMixin(PipelineReadsBase):
                 "kind": listed.kind,
                 "group": listed.group,
                 "component": listed.component,
-                "train_count": listed.train_counts.get(self.store.trainer, 0),
+                "train_count": listed.train_counts.get(self.pipeline.store.trainer, 0),
             }
             for sample_id in self.auto_sample_ids()
-            if (listed := self.held.get(sample_id)) is not None
+            if (listed := self.pipeline.held.get(sample_id)) is not None
         )
 
 
@@ -284,7 +303,7 @@ class PipelineQueries(ControlQueries):
     (``forget``).
     """
 
-    def __init__(self, pipeline: PipelineReadsMixin) -> None:
+    def __init__(self, pipeline: PipelineReadsBase) -> None:
         self.pipeline = pipeline
         #: The untrained samples, listed once for each event; None before the first read.
         self.listed_untrained: list[SampleSummary] | None = None
@@ -336,8 +355,8 @@ class PipelineQueries(ControlQueries):
         reserved = set(pipeline.job_data.reserved_sample_ids)
         untrained: list[SampleSummary] = []
         if pipeline.training_mode == "auto":
-            pipeline.read_store()
-            pipeline.reconcile_held()
+            pipeline.sample_reads.read_store()
+            pipeline.sample_reads.reconcile_held()
             untrained = [
                 self.summary(listed) for sample_id, listed in pipeline.held.items() if sample_id not in reserved
             ]

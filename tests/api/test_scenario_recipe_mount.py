@@ -1100,14 +1100,14 @@ def test_memory_trainer_recovers_a_lost_selection_during_journal_restore(
                 return
 
             def check_lease(self) -> None:
-                if pipeline.needs_reload:
+                if pipeline.decisions.needs_reload:
                     raise WorkLeaseLostError("selection expired")
 
         producer = LocalSampleProducers(control.registry, control.local_workers)
         with pytest.raises(WorkLeaseLostError, match="selection expired"):
             producer.produce("math", current.trainers[0].component, LostSelection("selection"))
         recovered = control.registry.require("math")
-        assert recovered is not current and not recovered.trainer.pipeline.needs_reload
+        assert recovered is not current and not recovered.trainer.pipeline.decisions.needs_reload
         recovered.produce_samples()
         assert read_snapshot(control, "math") == original
 

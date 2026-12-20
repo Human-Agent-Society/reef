@@ -514,7 +514,7 @@ class Trainer(TrainerJobsMixin, TrainerDataMixin):
                 or self._pipeline.holds_job_data(self.job_samples)
             ):
                 return True
-            if self._pipeline.has_unread_samples():
+            if self._pipeline.sample_reads.has_unread_samples():
                 return True
             if self._records.has_records(self.scenario, after_sequence=self._data_sequence):
                 return True
@@ -527,13 +527,16 @@ class Trainer(TrainerJobsMixin, TrainerDataMixin):
     def next_job_listing(self) -> Mapping[str, Any]:
         """The trainer's training mode and the samples of its next automatic job (``TrainingPipeline.next_job_listing``)."""
         with self._lock:
-            self._pipeline.read_store()
-            return {"training_mode": self._pipeline.training_mode, "samples": list(self._pipeline.next_job_listing())}
+            self._pipeline.sample_reads.read_store()
+            return {
+                "training_mode": self._pipeline.training_mode,
+                "samples": list(self._pipeline.sample_reads.next_job_listing()),
+            }
 
     def check_request(self, request: TrainingRequest) -> None:
         """Raise ``ValueError`` unless this trainer can run ``request`` (``TrainingPipeline.check_request``)."""
         with self._lock:
-            self._pipeline.check_request(request)
+            self._pipeline.sample_reads.check_request(request)
 
     def pipeline_status(self) -> Mapping[str, Any]:
         """Return caller-visible pipeline state under the pipeline's lock."""

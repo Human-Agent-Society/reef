@@ -532,11 +532,11 @@ def test_manual_status_and_listing_name_no_automatic_job_while_samples_wait():
     pipeline.push(inference("b"))
     pipeline.advance()
     assert pipeline.status() == {"ready_samples": 0, "buffer_size": 2}
-    assert pipeline.next_job_listing() == ()
+    assert pipeline.sample_reads.next_job_listing() == ()
     # A switch to auto reads the store again, and the same samples wait for the next automatic job.
     pipeline.set_training_mode("auto")
     assert pipeline.status() == {"ready_samples": 2, "buffer_size": 2}
-    assert len(pipeline.next_job_listing()) == 2
+    assert len(pipeline.sample_reads.next_job_listing()) == 2
     pipeline.close()
 
 

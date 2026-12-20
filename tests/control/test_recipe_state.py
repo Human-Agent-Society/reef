@@ -23,10 +23,10 @@ def pipeline_on(task_storage: TaskStorage) -> TrainingPipeline:
 def test_a_pipeline_without_a_scenario_session_keeps_the_recipes_state_in_memory() -> None:
     pipeline = threshold_pipeline(PipelineContext("s"))
     assert pipeline.queries.state("rounds/1") is None
-    pipeline.carry_out((PutState("rounds/1", {"step": "train", "scores": [0.5, None]}), PutState("best", 1)))
+    pipeline.decisions.carry_out((PutState("rounds/1", {"step": "train", "scores": [0.5, None]}), PutState("best", 1)))
     assert pipeline.queries.state("rounds/1") == {"step": "train", "scores": [0.5, None]}
     assert pipeline.queries.state("best") == 1
-    pipeline.carry_out((PutState("best", None), PutState("never-stored", None)))
+    pipeline.decisions.carry_out((PutState("best", None), PutState("never-stored", None)))
     assert pipeline.queries.state("best") is None
 
 
@@ -35,8 +35,8 @@ def test_the_recipes_state_is_there_after_a_restart_and_each_component_has_its_o
     storage = data_storage(tmp_path / "records")
     session = storage.open("s")
     weights = pipeline_on(ComponentTaskStorage(session.tasks, "weights"))
-    weights.carry_out((PutState("rounds/1", {"step": "score"}), PutState("best", 0), PutState("gone", "x")))
-    weights.carry_out((PutState("best", 1), PutState("gone", None)))
+    weights.decisions.carry_out((PutState("rounds/1", {"step": "score"}), PutState("best", 0), PutState("gone", "x")))
+    weights.decisions.carry_out((PutState("best", 1), PutState("gone", None)))
     harness = pipeline_on(ComponentTaskStorage(session.tasks, "harness"))
     assert harness.queries.state("best") is None, "a trainer reads only its own recipe's state"
     session.close()

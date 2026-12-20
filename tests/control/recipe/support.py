@@ -279,10 +279,10 @@ def rounds(
 def handed_out_names(p: TrainingPipeline) -> list[str]:
     """The names of the tasks that the next job's data takes: in ``manual``, the oldest training request's."""
     if p.training_mode == "auto":
-        entries = p.auto_entries()
+        entries = p.sample_reads.auto_entries()
     else:
         request = next(iter(p.training_requests.values()), None)
-        entries = () if request is None else p.request_entries(request)
+        entries = () if request is None else p.sample_reads.request_entries(request)
     return [sample.metadata["task"]["name"] for _, sample in entries]
 
 
