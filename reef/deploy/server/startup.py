@@ -261,6 +261,13 @@ def build_dispatcher(
     the one-process layout.
     """
     env = os.environ if environ is None else environ
+    # Where each trainer's recipe runs (``reef.recipe_host``), and the uploaded recipe directories that a run names
+    # (``reef.recipe_sources``, else the host's sources). Both are resolved before anything opens, so a bad setting
+    # leaves nothing to close.
+    host = recipe_host(settings.recipe_host)
+    sources = recipe_sources(settings.recipe_sources, "reef.recipe_sources")
+    if sources is None and isinstance(host, ProcessHost):
+        sources = host.sources
     coordination = open_service_coordination(settings)
     try:
         configure_queue_transport(coordination, env, components=components)
@@ -275,12 +282,6 @@ def build_dispatcher(
         # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
         served_url = settings.served_url or default_served_url(settings.host, settings.port)
         live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
-    # Where each trainer's recipe runs (``reef.recipe_host``), and the uploaded recipe directories that a run names
-    # (``reef.recipe_sources``, else the host's sources).
-    host = recipe_host(settings.recipe_host)
-    sources = recipe_sources(settings.recipe_sources, "reef.recipe_sources")
-    if sources is None and isinstance(host, ProcessHost):
-        sources = host.sources
     live = replace(live, recipe_host=host, recipe_calls=recipe_calls, recipe_sources=sources)
     if settings.data_url is not None:
         # Recipe code reads the scenarios' stores through the data service, not in this process.

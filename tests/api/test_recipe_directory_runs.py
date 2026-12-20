@@ -14,6 +14,7 @@ from tests.support.recipe_sources import tar_gz
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.recipe.sources import source_digest
+from reef.core.plugins import PluginConfigError
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server import startup as assembly
 
@@ -150,3 +151,18 @@ def test_a_recipe_that_trains_an_undeclared_component_does_not_run(tmp_path: Pat
             assert other.status == 401
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_recipe_sources_take_either_form_of_a_reference_and_a_bad_one_stops_startup_first(tmp_path: Path) -> None:
+    # A class reference as a string parses like the module-and-config form.
+    named = service_config_from_mapping({"reef": {"recipe_sources": "reef.control.recipe.sources:DirectorySources"}})
+    assert named.recipe_sources == "reef.control.recipe.sources:DirectorySources"
+    # A directory without a path is refused before startup opens the coordination store or the live objects.
+    opened: list[str] = []
+    bad = replace(deployment(tmp_path), recipe_sources={"module": "directory", "config": {}})
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(assembly, "open_service_coordination", lambda settings: opened.append("coordination"))
+        with pytest.raises(PluginConfigError, match="take path"):
+            assembly.build_dispatcher(bad, environ={})
+    assert opened == []

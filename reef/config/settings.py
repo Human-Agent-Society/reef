@@ -616,8 +616,8 @@ class ServiceSettings:
             "path), which a recipe's pipeline.source names."
         ),
     )
-    #: Unset, or a ``RecipeSources`` plugin reference: a key of ``RECIPE_SOURCES`` with its config, or a class.
-    recipe_sources: Mapping[str, Any] | None = config_option(
+    #: Unset, or a ``RecipeSources`` plugin reference: ``package.module:ClassName``, or module and config.
+    recipe_sources: str | Mapping[str, Any] | None = config_option(
         None,
         public_path=("reef", "recipe_sources"),
         help=(
