@@ -168,7 +168,7 @@ def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher
     slot = dispatcher.registry.training_slot
     slot.backend = "weights-stub"
     weights = StubTrainingComponent(name="weights-stub")
-    slot.bind("s", weights)
+    slot.bind("s", weights, slot.life("s"))
 
     def fail_on_loaded(instance):
         raise RuntimeError("lifecycle hook failed")

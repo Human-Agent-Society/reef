@@ -116,16 +116,12 @@ class DispatcherRecordsMixin(_DispatcherRecordsBase):
         """Queue a training request of ``scenario`` (``ingest.file_request``) and wake its workers.
 
         The scenario must exist. ``request_id`` makes the request retry-safe; without it the request gets a new
-        ID. Return the request's queue item. Raise ``ReefError`` when another scenario holds the process's training
-        (``ScenarioRegistry.check_training``).
+        ID. Return the request's queue item.
         """
         with self.registry.lock_for(scenario):
             current = self.get_or_create_scenario(scenario, allow_implicit_creation=False)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            # A request that another scenario's training would refuse fails before it queues; its job binds the
-            # training (``TrainingSlot``).
-            self.registry.check_training(current)
             samples = self.storage.sample_store(scenario, current.store)
             item = ingest.file_request(current, request_id or uuid.uuid4().hex, payload, samples)
             self.local_workers.wake(current)

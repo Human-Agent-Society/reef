@@ -15,15 +15,20 @@ class TrainingSlot:
     Values: ``runtime`` is the process's serving runtime, or None. ``backend`` is the name of the deployment's
     weights training backend (``TrainingBackendFacts.name``), or None for a deployment that trains no weights. Only a
     job on a component of that name binds the slot: a harness job leaves the runtime's weights alone. The slot holds
-    the names of the scenarios that bound the training (``bind``), each once. A component and a runtime that both
-    share their scenarios (``TrainingBackendFacts.shares_scenarios``, ``InferenceRuntime.shared_by_training_scenarios``)
-    let any number of scenarios bind. Otherwise the first scenario that binds holds the training until it is deleted (``release``):
-    the component can keep a job's weights in memory, and the runtime serves the weights of one scenario.
+    the names of the scenarios that bound the training (``bind``), each once, and the life of each name: the number
+    of times that a scenario of the name was deleted (``release``), 0 for a name that never was.
 
-    Purpose: the scenario factory makes one for each process. Each trainer binds its scenario when a job reaches the
-    training component (``JobLoop.submit``), and the scenario registry binds a scenario that loads with a job in its
-    committed state or that trains on its own. Control checks a training request against it before the request queues
-    (``check``), so that a refused request fails at once. A scenario binds only when it trains: a process can hold
+    A component and a runtime that both share their scenarios (``TrainingBackendFacts.shares_scenarios``,
+    ``InferenceRuntime.shared_by_training_scenarios``) let any number of scenarios bind. Otherwise the first scenario
+    that starts to train holds the training for the rest of its life: the component can keep a job's weights in
+    memory, and the runtime serves the weights of one scenario. A binding belongs to one life of the scenario. A delete
+    ends the life and its binding at once, and a bind that comes from an earlier life, such as from a job that was
+    prepared before the delete, binds nothing. A reload keeps the life, so the reloaded scenario keeps its binding.
+
+    Purpose: the scenario factory makes one for each process. Each trainer's job loop binds its scenario when it
+    submits a job (``JobLoop.submit``), and the scenario registry binds a scenario that loads with a job in its
+    committed state or that trains on its own. A new training request is checked against it (``check``), so that a
+    request that the binding refuses fails before it queues. A scenario binds only when it trains: a process can hold
     any number of scenarios that train nothing.
     """
 
@@ -32,14 +37,25 @@ class TrainingSlot:
         self.backend = backend
         self._lock = Lock()
         self._scenarios: list[str] = []
+        self._lives: dict[str, int] = {}
 
-    def bind(self, scenario: str, component: TrainingComponent) -> None:
-        """Bind the training to ``scenario``, whose jobs run on ``component``. Binding a bound scenario again does
-        nothing, and a component of another backend binds nothing. Raise ``ReefError`` when another scenario holds
-        the training that ``component`` and the runtime do not share. The call is safe from any thread."""
+    def life(self, scenario: str) -> int:
+        """The current life of ``scenario``: the number of its deletes so far."""
+        with self._lock:
+            return self._lives.get(scenario, 0)
+
+    def bind(self, scenario: str, component: TrainingComponent, life: int) -> None:
+        """Bind the training to ``scenario``, whose jobs run on ``component``, for its life ``life``.
+
+        Binding a bound scenario again does nothing. A component of another backend binds nothing, and nor does a
+        life that a delete ended. Raise ``ReefError`` when another scenario holds the training that ``component`` and
+        the runtime do not share. The call is safe from any thread.
+        """
         if component.facts.name != self.backend:
             return
         with self._lock:
+            if life != self._lives.get(scenario, 0):
+                return
             self.refuse_other(scenario, component)
             if scenario not in self._scenarios:
                 self._scenarios.append(scenario)
@@ -52,9 +68,10 @@ class TrainingSlot:
             self.refuse_other(scenario, component)
 
     def release(self, scenario: str) -> None:
-        """Unbind ``scenario``, such as when it is deleted. The call is safe from any thread."""
+        """End the life of ``scenario``, which is deleted, and its binding. The call is safe from any thread."""
         with self._lock:
             self._scenarios = [name for name in self._scenarios if name != scenario]
+            self._lives[scenario] = self._lives.get(scenario, 0) + 1
 
     def refuse_other(self, scenario: str, component: TrainingComponent) -> None:
         """The check of ``bind``; the caller holds the lock."""

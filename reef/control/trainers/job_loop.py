@@ -188,7 +188,10 @@ class JobLoop:
     ``poll`` return the ``JobCommit`` that the trainer commits next. ``waiting_job`` is the job whose data
     directory ``submit`` wrote and that the component has not taken yet (``JobCheckPendingError``), or None.
     ``training_slot`` is the process's training, which each submission binds to ``scenario`` (``TrainingSlot.bind``),
-    or None for a loop that binds nothing.
+    or None for a loop that binds nothing; ``training_life`` is the scenario's life when the loop was built, for which
+    it binds. The binding comes before the job's data directory is written: a scenario whose job got this far has
+    started to train, and it keeps the training for its life even when the write or the submission then fails, as a
+    scenario that trains on its own keeps it from its load.
     """
 
     def __init__(
@@ -218,6 +221,20 @@ class JobLoop:
         self.waiting_job: TrainingJob | None = None
         #: The process's training, which each submission binds to the scenario; None binds nothing.
         self.training_slot = training_slot
+        #: The life of the scenario that the loop serves (``TrainingSlot.life``): a delete ends it, and a later bind
+        #: of the loop binds nothing.
+        self.training_life = 0 if training_slot is None else training_slot.life(scenario)
+
+    def bind_training(self) -> None:
+        """Bind the process's training to the loop's scenario for the loop's life (``TrainingSlot.bind``); raise its
+        ``ReefError`` when another scenario holds the training. A loop with no slot binds nothing."""
+        if self.training_slot is not None:
+            self.training_slot.bind(self.scenario, self.component, self.training_life)
+
+    def check_training(self) -> None:
+        """Raise the ``ReefError`` that ``bind_training`` would raise now, and bind nothing."""
+        if self.training_slot is not None:
+            self.training_slot.check(self.scenario, self.component)
 
     def close(self) -> None:
         """Close the data store that the loop made. A store that the caller gave stays open."""
@@ -290,7 +307,7 @@ class JobLoop:
         holds no request: the job keeps only its ID (``TrainingJob.request_id``). ``train_from_artifact_id`` is the
         artifact of the training start, for the job listing of a job that continues it, or None. Raise ``ValueError``
         when ``accepts_job`` is false, and when the component refuses the job. Raise ``ReefError`` when another
-        scenario holds the process's training (``TrainingSlot.bind``): the job is not written or submitted. Raise
+        scenario holds the process's training (``bind_training``): the job is not written or submitted. Raise
         ``JobCheckPendingError`` while the component waits for the check of the job: a later call with the same rows, start and parameters names
         the same job and submits it, and its data directory is written once.
         """
@@ -301,9 +318,8 @@ class JobLoop:
             raise ValueError("an isolated job must start from the artifact its request named")
         if not self.accepts_job(state, continues=train_from is None):
             raise ValueError("the trainer runs one such job at a time")
-        if self.training_slot is not None:
-            # A scenario binds the training when its first job reaches the component.
-            self.training_slot.bind(self.scenario, self.component)
+        # A scenario starts to train, and binds the training, with its first job.
+        self.bind_training()
         backend = self.component.facts.name
         start = state.start if start is None else start
         job_id = self.job_id(state, start, data, parameters, directory)

@@ -233,16 +233,7 @@ class ScenarioRegistry(ScenarioRegistrySettingsMixin):
         for component_trainer in current.trainers:
             trainer = component_trainer.trainer
             if trainer.trains and (trainer.has_trained or trainer.pipeline.training_mode == "auto"):
-                self.training_slot.bind(current.name, trainer.job_loop_required().component)
-
-    def check_training(self, current: Scenario) -> None:
-        """Raise the ``ReefError`` that the first job of ``current`` would meet (``TrainingSlot.check``): another
-        scenario holds the process's training. Bind nothing; a trainer binds it when its job reaches the
-        component."""
-        for component_trainer in current.trainers:
-            trainer = component_trainer.trainer
-            if trainer.trains:
-                self.training_slot.check(current.name, trainer.job_loop_required().component)
+                trainer.job_loop_required().bind_training()
 
     def get_or_create(
         self,
