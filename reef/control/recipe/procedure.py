@@ -2,7 +2,8 @@
 
 from reef.control.recipe.base import Recipe as Procedure
 from reef.control.recipe.context import Finish, StepRejectedError
-from reef.control.recipe.runs import RESTART, RETRY, STOP, RunState, StepRunner, training_end
+from reef.control.recipe.run_state import RESTART, RETRY, STOP, RunState, training_end
+from reef.control.recipe.runs import StepRunner
 from reef.protocol.recipe import Await, Step, StepKind
 
 __all__ = [

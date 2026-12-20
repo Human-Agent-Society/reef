@@ -12,7 +12,7 @@ from reef.control.recipe.interface import (
     StartEvaluation,
 )
 from reef.control.recipe.interface.decisions import decision_from_json
-from reef.control.recipe.runs import RUNS_KEY, RunState, call_id_for
+from reef.control.recipe.run_state import RUNS_KEY, RunState, call_id_for
 from reef.core.recipe_commands import RecipeCommandResult, RecipeRevision
 from reef.core.values import JsonValue
 from reef.core.work.commands import RECIPE_COMMAND

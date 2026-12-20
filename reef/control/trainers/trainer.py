@@ -20,7 +20,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.control.recipe.interface import CallFinished, TimePassed
-from reef.control.recipe.runs import RunState, call_id_for, read_run_summary, training_end
+from reef.control.recipe.run_state import RunState, call_id_for, read_run_summary, training_end
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
