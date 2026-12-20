@@ -20,9 +20,9 @@ from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
 from reef.artifact import Artifact, ArtifactBackend, ArtifactError, GitLFSRepositoryBackend, InMemoryRepositoryBackend
+from reef.artifact.backend import StoredFiles
 from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.git_lfs import GitLFSContents
-from reef.artifact.repository import StoredFiles
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.workers.work_retention import EndedWorkSweeper

@@ -27,6 +27,7 @@ from reef.artifact.artifact import (
     artifact_components,
     content_metadata,
 )
+from reef.artifact.backend import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles
 from reef.artifact.composite import link_or_copy
 from reef.artifact.contents import StoredContents
 from reef.artifact.git_client import GitClient
@@ -42,7 +43,6 @@ from reef.artifact.git_lfs_workspace import (
     local_directory,
     write_fresh,
 )
-from reef.artifact.repository import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 

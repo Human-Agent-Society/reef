@@ -13,8 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
+from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import BASE_FILE, MODEL_INPUT, BaseRoot
-from reef.artifact.repository import DefaultStart
 from reef.core.weight_layout import ArtifactFormat
 from reef.storage.data.job_data import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts

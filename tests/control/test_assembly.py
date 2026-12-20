@@ -9,8 +9,8 @@ from threading import Lock
 import pytest
 from tests.support.runtime_stubs import StubTrainingComponent
 
+from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.artifact.repository import ArtifactBackend
 from reef.control.assembly import (
     GENERATION_SLOTS,
     AssembledWorkers,

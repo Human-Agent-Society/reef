@@ -30,10 +30,10 @@ from pathlib import Path
 from typing import Any, cast
 
 from reef.artifact.artifact import Artifact
+from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import base_root_of
 from reef.artifact.components import ArtifactLayout, ComponentSpec
 from reef.artifact.files import ArtifactFiles
-from reef.artifact.repository import DefaultStart
 from reef.core import training_jobs
 from reef.core.config import ConfiguredFactory
 from reef.core.errors import InternalError, ReefError, RuntimeConfigError

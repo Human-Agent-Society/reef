@@ -6,7 +6,7 @@ import pytest
 from tests.support.artifact_backend_plugin import FixedArtifactBackend
 
 from reef.artifact import Artifact, InMemoryRepositoryBackend, RepositoryBackend, SnapshotRef
-from reef.artifact.repository import StoredFiles
+from reef.artifact.backend import StoredFiles
 from reef.control.dispatcher import build_default_dispatcher
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

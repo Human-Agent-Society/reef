@@ -44,7 +44,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
-from reef.artifact.repository import DefaultStart
+from reef.artifact.backend import DefaultStart
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.config_fields import ConfigReader, reader_field, section_field
 from reef.control.recipe.errors import RecipeConfigError

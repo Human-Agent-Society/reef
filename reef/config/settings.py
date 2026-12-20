@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
-from reef.artifact.repository import ArtifactBackend
+from reef.artifact.backend import ArtifactBackend
 from reef.artifact.sources import ArtifactSourceReader
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.recipe.host import RECIPE_HOSTS, RecipeHost
@@ -165,10 +165,7 @@ class ServiceSettings:
     inference_remote: Mapping[str, Any] = field(
         default_factory=dict,
         metadata=config_metadata(
-            (
-                "Run the engines that inference.backend names on a remote inference component, in "
-                "place of a local one."
-            ),
+            ("Run the engines that inference.backend names on a remote inference component, in place of a local one."),
             public_path=("inference", "remote"),
         ),
     )
@@ -330,8 +327,7 @@ class ServiceSettings:
         0.05,
         public_path=("inference", "retry_initial_s"),
         help=(
-            "Initial retry delay for a routed request, in seconds. Greater than 0 and at most "
-            "inference.retry-max-s."
+            "Initial retry delay for a routed request, in seconds. Greater than 0 and at most inference.retry-max-s."
         ),
     )
     inference_retry_max_s: float = config_option(

@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from reef.artifact.artifact import Artifact, SnapshotRef
-from reef.artifact.repository import Repository, StoredTree
+from reef.artifact.backend import StoredTree
+from reef.artifact.repository import Repository
 from reef.core.errors import ReefError
 
 

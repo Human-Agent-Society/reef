@@ -27,7 +27,7 @@ from reef.artifact.artifact import (
     training_starts_of,
     with_training_starts,
 )
-from reef.artifact.repository import StoredFiles
+from reef.artifact.backend import StoredFiles
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
 from reef.artifact.sources import SourceFiles
 from reef.control.recipe.activation import ScenarioActivation

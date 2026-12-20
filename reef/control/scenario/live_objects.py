@@ -16,9 +16,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ComponentChecks, ComponentSpec, ScenarioComponents
-from reef.artifact.repository import DefaultStart
 from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import component_recipes
 from reef.control.recipe.errors import RecipeConfigError

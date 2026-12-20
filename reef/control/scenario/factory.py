@@ -17,9 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError, SnapshotRef, artifact_components
+from reef.artifact.backend import ArtifactBackend, RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.composite import compose_snapshot
-from reef.artifact.repository import ArtifactBackend, Repository, RepositoryBackend, selection_digest
+from reef.artifact.repository import Repository, selection_digest
 from reef.artifact.sources import SourceFiles
 from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe, component_recipes

@@ -29,18 +29,18 @@ from reef.artifact.artifact import (
     training_starts_of,
     with_training_starts,
 )
-from reef.artifact.base_root import BASE_FILE, BaseRoot
-from reef.artifact.contents import StoredContents
-from reef.artifact.files import ArtifactFiles, DirectoryFiles
-from reef.artifact.git_lfs import GitLFSArtifactBackend
-from reef.artifact.repository import (
+from reef.artifact.backend import (
     ArtifactBackend,
     FileDownload,
-    Repository,
     RepositoryBackend,
     RepositoryBackendContext,
     StoredFiles,
 )
+from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.contents import StoredContents
+from reef.artifact.files import ArtifactFiles, DirectoryFiles
+from reef.artifact.git_lfs import GitLFSArtifactBackend
+from reef.artifact.repository import Repository
 from reef.artifact.sources import (
     REFERENCE_FILE,
     ArtifactSourceReader,

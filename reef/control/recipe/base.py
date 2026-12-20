@@ -12,8 +12,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Self, cast
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import AcceptAnyArtifact
-from reef.artifact.repository import DefaultStart
 from reef.control.recipe.config_fields import ConfigReader, config_field, reader_field
 from reef.control.recipe.context import Checkpoint, Finish, Invocation
 from reef.control.recipe.errors import RecipeConfigError

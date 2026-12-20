@@ -84,8 +84,9 @@ from pathlib import Path
 from typing import Any, cast
 
 from reef.artifact.artifact import Artifact, ArtifactError
+from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
-from reef.artifact.repository import ArtifactBackend, Repository
+from reef.artifact.repository import Repository
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError, ReefError
 from reef.core.training_jobs import JobStatus, SavedCheckpoint

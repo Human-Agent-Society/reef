@@ -19,10 +19,10 @@ from reef.artifact.artifact import (
     artifact_components,
     content_metadata,
 )
+from reef.artifact.backend import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles
 from reef.artifact.composite import link_or_copy
 from reef.artifact.contents import StoredContents
 from reef.artifact.files import directory_checksum
-from reef.artifact.repository import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles
 
 
 class _InMemoryStorage:

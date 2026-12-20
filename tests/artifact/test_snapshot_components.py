@@ -23,9 +23,9 @@ from reef.artifact import (
     Repository,
 )
 from reef.artifact.artifact import ArtifactValidator, SnapshotRef
+from reef.artifact.backend import StoredFiles
 from reef.artifact.components import AcceptAnyArtifact, ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.composite import compose_snapshot
-from reef.artifact.repository import StoredFiles
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.recipe.base import Recipe
