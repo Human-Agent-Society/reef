@@ -1,0 +1,260 @@
+"""Tests for opt-in early stopping of mathematically decided evaluations (Part of #2161)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+
+from reef.control.dispatcher import Dispatcher
+from reef.control.operations.evaluation_results import (
+    DECIDED_ERROR,
+    DECIDED_STOP_PREFIX,
+    EvaluationResults,
+    evaluation_stop_reason,
+    rollout_cancelled,
+    rollout_work,
+)
+from reef.core.evaluation import ArtifactEvaluationRequest, ArtifactEvaluationSettings, PolicyModel, RolloutScore
+from reef.core.work.evaluation import EVALUATIONS_QUEUE, EvaluationRollout, RolloutResult, rollout_item_id
+from reef.evaluation.activation import EvaluatedActivation
+from reef.storage.scenario.evaluations import EVALUATION_STOP_REASONS, StoredEvaluation
+from reef.storage.sql.coordination.store import memory_coordination
+
+
+@pytest.mark.unit
+def test_decided_outcome_math_and_edge_cases() -> None:
+    rule = EvaluatedActivation(min_mean_score=0.6, min_scored_share=0.8)
+    # 3 failures out of 10 => max scored share is 0.7 < 0.8 => fail regardless of score range.
+    assert rule.decided_outcome(10, [None, None, None]) == "fail"
+    # Even with an out-of-bounds score, unreachable min_scored_share still fails.
+    assert rule.decided_outcome(10, [5.0, None, None, None]) == "fail"
+    # Out-of-bounds score with reachable min_scored_share falls back to None.
+    assert rule.decided_outcome(10, [1.5, 0.0]) is None
+    # 5 zeros out of 10 => even if remaining 5 score 1.0, mean is 0.5 < 0.6 => fail.
+    assert rule.decided_outcome(10, [0.0, 0.0, 0.0, 0.0, 0.0]) == "fail"
+    # 4 zeros out of 10 => remaining 6 scoring 1.0 gives mean 0.6 >= 0.6 => still undecided (exact tie).
+    assert rule.decided_outcome(10, [0.0, 0.0, 0.0, 0.0]) is None
+    # 8 ones out of 10 => scored_share 0.8 >= 0.8, worst remaining 2 zeros => mean 0.8 >= 0.6 => pass.
+    assert rule.decided_outcome(10, [1.0] * 8) == "pass"
+    # Floating-point boundary: 0.14 * 100 in IEEE 754 is 14.000000000000002.
+    fp_rule = EvaluatedActivation(min_mean_score=0.5, min_scored_share=0.14)
+    assert fp_rule.decided_outcome(100, [0.0] * 86) == "fail"
+    assert fp_rule.decided_outcome(100, [1.0] * 14 + [None] * 86) == "pass"
+    # Floating-point boundary: 0.3 * 10 = 3.0.
+    share_rule = EvaluatedActivation(min_mean_score=0.8, min_scored_share=0.3)
+    assert share_rule.decided_outcome(10, [None] * 7 + [0.0, 0.0]) == "fail"
+    assert share_rule.decided_outcome(10, [None] * 7 + [1.0, 1.0]) is None
+
+    with pytest.raises(ValueError, match="total"):
+        rule.decided_outcome(0, [])
+    with pytest.raises(ValueError, match="exceeds total"):
+        rule.decided_outcome(2, [1.0, 1.0, 1.0])
+    with pytest.raises(ValueError, match="score_bounds"):
+        rule.decided_outcome(2, [], score_bounds=(1.0, 0.0))
+    with pytest.raises(ValueError, match="finite"):
+        rule.decided_outcome(2, [math.nan])
+
+
+@pytest.mark.unit
+def test_stop_when_decided_request_and_settings_json_round_trip() -> None:
+    assert "decided_stop" in EVALUATION_STOP_REASONS
+    default_settings = ArtifactEvaluationSettings(model="m", task_names=("t1",))
+    assert default_settings.stop_when_decided is False
+    assert "stop_when_decided" not in default_settings.to_json()
+    assert ArtifactEvaluationSettings.from_json(default_settings.to_json()).stop_when_decided is False
+
+    enabled_settings = ArtifactEvaluationSettings(model="m", task_names=("t1",), stop_when_decided=True)
+    encoded = enabled_settings.to_json()
+    assert encoded["stop_when_decided"] is True
+    assert ArtifactEvaluationSettings.from_json(encoded).stop_when_decided is True
+
+    request = enabled_settings.request("art-1", "weights", task_sandbox_provider="docker")
+    assert request.stop_when_decided is True
+    assert request.to_json()["stop_when_decided"] is True
+    assert ArtifactEvaluationRequest.from_json(request.to_json()).stop_when_decided is True
+
+    default_request = default_settings.request("art-1", "weights", task_sandbox_provider="docker")
+    assert "stop_when_decided" not in default_request.to_json()
+    assert ArtifactEvaluationRequest.from_json(default_request.to_json()).stop_when_decided is False
+
+    with pytest.raises(ValueError, match="stop_when_decided"):
+        ArtifactEvaluationSettings(model="m", task_names=("t1",), stop_when_decided="yes")  # type: ignore[arg-type]
+
+
+@dataclass
+class FakeEvalStore:
+    stored: StoredEvaluation
+    failed_calls: list[tuple[str, str, str | None]] = field(default_factory=list)
+    begun: list[str] = field(default_factory=list)
+    progress: list[dict[str, Any]] = field(default_factory=list)
+
+    def read(self, evaluation_id: str) -> StoredEvaluation | None:
+        return self.stored if evaluation_id == self.stored.evaluation_id else None
+
+    def begin(self, evaluation_id: str) -> StoredEvaluation:
+        self.begun.append(evaluation_id)
+        self.stored = StoredEvaluation(
+            evaluation_id=self.stored.evaluation_id,
+            owner=self.stored.owner,
+            request=self.stored.request,
+            state="running",
+            created_at=self.stored.created_at,
+        )
+        return self.stored
+
+    def fail(
+        self, evaluation_id: str, *, error: str, finished_at: float, stop_reason: str | None = None
+    ) -> StoredEvaluation:
+        self.failed_calls.append((evaluation_id, error, stop_reason))
+        self.stored = StoredEvaluation(
+            evaluation_id=self.stored.evaluation_id,
+            owner=self.stored.owner,
+            request=self.stored.request,
+            state="failed",
+            created_at=self.stored.created_at,
+            finished_at=finished_at,
+            error=error,
+            stop_reason=stop_reason,
+        )
+        return self.stored
+
+    def record_progress(self, evaluation_id: str, progress: Any) -> None:
+        self.progress.append({"evaluation_id": evaluation_id, "progress": progress})
+
+    def keep_ended_progress(self, evaluation_id: str, finished_at: float, progress: Any) -> None:
+        self.progress.append({"evaluation_id": evaluation_id, "finished_at": finished_at, "progress": progress})
+
+
+class FakeLockedContext:
+    def __init__(self, scenario: Any) -> None:
+        self.scenario = scenario
+
+    def __enter__(self) -> Any:
+        return self.scenario
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def make_harness_eval(
+    *,
+    stop_when_decided: bool,
+    min_mean_score: float = 0.7,
+    min_scored_share: float = 0.0,
+) -> tuple[EvaluationResults, Any, FakeEvalStore, str]:
+    evaluation_id = "eval-decided-1"
+    request = ArtifactEvaluationRequest(
+        artifact_id="art-1",
+        component="weights",
+        model="m",
+        task_names=("t1", "t2", "t3", "t4"),
+        rollouts_per_task=1,
+        sandbox="docker",
+        stop_when_decided=stop_when_decided,
+    )
+    stored = StoredEvaluation(
+        evaluation_id=evaluation_id,
+        owner="owner-1",
+        request=request,
+        state="running",
+        created_at=0.0,
+    )
+    eval_store = FakeEvalStore(stored=stored)
+    coordination = memory_coordination()
+    scenario = SimpleNamespace(
+        activation_rule=EvaluatedActivation(min_mean_score=min_mean_score, min_scored_share=min_scored_share),
+        store=SimpleNamespace(evaluations=eval_store),
+    )
+    dispatcher = SimpleNamespace(
+        queue=coordination.work_queue,
+        locked_scenario=lambda name: FakeLockedContext(scenario),
+        has_scenario=lambda name: True,
+    )
+    results = EvaluationResults(cast(Dispatcher, dispatcher))
+    for index, task in enumerate(request.task_names):
+        rollout = EvaluationRollout(
+            scenario="s1",
+            evaluation_id=evaluation_id,
+            artifact_id="art-1",
+            component="weights",
+            task_index=index,
+            task_name=task,
+            repeat=0,
+            model=PolicyModel("m"),
+            agent={"name": "nop"},
+            sandbox="docker",
+            selection={"weights": "art-1"},
+        )
+        coordination.work_queue.append(rollout_work(rollout))
+    return results, coordination.work_queue, eval_store, evaluation_id
+
+
+@pytest.mark.unit
+def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
+    results, queue, eval_store, evaluation_id = make_harness_eval(stop_when_decided=True, min_mean_score=0.7)
+    # Finish first 2 of 4 rollouts with score 0.0 => best possible mean is 2/4 = 0.5 < 0.7.
+    for index in (0, 1):
+        item_id = rollout_item_id(evaluation_id, index, 0)
+        claimed = queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"])
+        assert claimed is not None and claimed.id == item_id
+        queue.finish(
+            EVALUATIONS_QUEUE,
+            claimed.id,
+            "worker-1",
+            RolloutResult(RolloutScore.scored(0.0)).to_json(),
+        )
+    assert results.settle_rollout_prefix("s1", eval_store.stored) is None
+    results.settle("s1", evaluation_id)
+    assert eval_store.stored.state == "failed"
+    assert eval_store.stored.stop_reason == "decided_stop"
+    assert (eval_store.stored.error or "").startswith(DECIDED_STOP_PREFIX)
+    assert evaluation_stop_reason(eval_store.stored) == "decided_stop"
+    for index in (2, 3):
+        remaining = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, index, 0))
+        assert remaining is not None
+        assert remaining.state == "failed"
+        assert remaining.error == DECIDED_ERROR
+        assert rollout_cancelled(remaining) is True
+
+    # With stop_when_decided=False, the same partial scores do NOT stop early.
+    results_off, queue_off, store_off, eval_off = make_harness_eval(stop_when_decided=False, min_mean_score=0.7)
+    for _index in (0, 1):
+        claimed = queue_off.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"])
+        assert claimed is not None
+        queue_off.finish(
+            EVALUATIONS_QUEUE,
+            claimed.id,
+            "worker-1",
+            RolloutResult(RolloutScore.scored(0.0)).to_json(),
+        )
+    results_off.settle("s1", eval_off)
+    assert store_off.stored.state == "running"
+    assert store_off.failed_calls == []
+
+
+@pytest.mark.unit
+def test_settle_does_not_cancel_rollouts_on_decided_pass() -> None:
+    results, queue, eval_store, evaluation_id = make_harness_eval(stop_when_decided=True, min_mean_score=0.7)
+    # Finish first 3 of 4 rollouts with score 1.0 => worst possible mean is 3/4 = 0.75 >= 0.7.
+    # Decided pass keeps running so remaining rollouts still contribute to the final reported score.
+    for index in (0, 1, 2):
+        item_id = rollout_item_id(evaluation_id, index, 0)
+        claimed = queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"])
+        assert claimed is not None and claimed.id == item_id
+        queue.finish(
+            EVALUATIONS_QUEUE,
+            claimed.id,
+            "worker-1",
+            RolloutResult(RolloutScore.scored(1.0)).to_json(),
+        )
+    assert results.settle_rollout_prefix("s1", eval_store.stored) is None
+    results.settle("s1", evaluation_id)
+    assert eval_store.stored.state == "running"
+    assert eval_store.failed_calls == []
+    remaining = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 3, 0))
+    assert remaining is not None
+    assert remaining.state == "queued"

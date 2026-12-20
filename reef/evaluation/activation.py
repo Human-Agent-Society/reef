@@ -25,8 +25,8 @@ that the service imports.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from typing import Any, Self
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation import Evaluation, PolicyEvaluation, RolloutScores, VersionScores
@@ -142,6 +142,75 @@ class EvaluatedActivation(ActivationRule):
     def has_scored_share(self, scores: RolloutScores) -> bool:
         """Whether enough of the rollouts of ``scores`` have a score."""
         return scores.scored_share() >= self.min_scored_share
+
+    def decided_outcome(
+        self,
+        total: int,
+        ended_scores: Sequence[float | None],
+        *,
+        score_bounds: tuple[float, float] = (0.0, 1.0),
+    ) -> Literal["pass", "fail"] | None:
+        """Return ``"pass"`` or ``"fail"`` when remaining rollouts cannot change this rule's decision, else None.
+
+        ``None`` entries in ``ended_scores`` represent failed (unscored) rollouts. When ``min_scored_share`` is
+        already unreachable, returns ``"fail"`` for any score range. Otherwise uses ``score_bounds`` (default
+        ``(0.0, 1.0)``) and falls back to ``None`` if any observed score lies outside those bounds.
+        """
+        if isinstance(total, bool) or not isinstance(total, int) or total < 1:
+            raise ValueError(f"total must be a positive integer, got {total!r}")
+        if len(ended_scores) > total:
+            raise ValueError(f"ended_scores length {len(ended_scores)} exceeds total {total}")
+        low, high = score_bounds
+        if (
+            isinstance(low, bool)
+            or isinstance(high, bool)
+            or not isinstance(low, int | float)
+            or not isinstance(high, int | float)
+            or not math.isfinite(low)
+            or not math.isfinite(high)
+            or low > high
+        ):
+            raise ValueError(f"score_bounds must be finite (low, high) with low <= high, got {score_bounds!r}")
+
+        scored: list[float] = []
+        n_failed = 0
+        out_of_bounds = False
+        for value in ended_scores:
+            if value is None:
+                n_failed += 1
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+                raise ValueError(f"observed score must be a finite number or None, got {value!r}")
+            score = float(value)
+            scored.append(score)
+            if score < low or score > high:
+                out_of_bounds = True
+
+        n_scored = len(scored)
+        if (total - n_failed) / total < self.min_scored_share:
+            return "fail"
+        if out_of_bounds:
+            return None
+
+        remaining = total - len(ended_scores)
+        s_sum = math.fsum(scored)
+        if (
+            n_scored > 0
+            and n_scored / total >= self.min_scored_share
+            and min(s_sum / n_scored, (s_sum + remaining * low) / (n_scored + remaining)) >= self.min_mean_score
+        ):
+            return "pass"
+
+        # Find the smallest number k of remaining rollouts that must succeed to meet min_scored_share.
+        k = max(0, int(self.min_scored_share * total) - n_scored - 1)
+        while k <= remaining and (n_scored + k == 0 or (n_scored + k) / total < self.min_scored_share):
+            k += 1
+        if k > remaining:
+            return "fail"
+        best_possible = max((s_sum + k * high) / (n_scored + k), (s_sum + remaining * high) / (n_scored + remaining))
+        if best_possible < self.min_mean_score:
+            return "fail"
+        return None
 
 
 class EvaluationActivation(ActivationRule):

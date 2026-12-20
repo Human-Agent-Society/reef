@@ -29,7 +29,7 @@ EVALUATION_STATES: tuple[EvaluationState, ...] = ("queued", "running", "finished
 #: Why Reef stopped an evaluation: a client cancelled it, too many of its rollouts failed, the service that held it
 #: stopped, or the queue no longer keeps its rollouts. The reason decides what a retry or a resume does; the error
 #: text is for people.
-EVALUATION_STOP_REASONS = ("cancelled", "failure_stop", "service_stopped", "rollouts_lost")
+EVALUATION_STOP_REASONS = ("cancelled", "failure_stop", "decided_stop", "service_stopped", "rollouts_lost")
 
 
 class EvaluationStateConflictError(ResourceConflictError):

@@ -91,6 +91,7 @@ class ArtifactEvaluationRequest:
     collection: EvaluationCollection | None = None
     log_probs: bool = False
     task_digests: tuple[str, ...] | None = None
+    stop_when_decided: bool = False
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -170,6 +171,8 @@ class ArtifactEvaluationRequest:
             raise ValueError("an artifact evaluation's max_failed_fraction is a number between 0 and 1, or null")
         if not isinstance(self.log_probs, bool):
             raise ValueError("an artifact evaluation's log_probs is true or false")
+        if not isinstance(self.stop_when_decided, bool):
+            raise ValueError("an artifact evaluation's stop_when_decided is true or false")
 
     def task_digest(self, index: int) -> str | None:
         """The files digest of the task at ``index``, or None if this request has no task digests."""
@@ -193,6 +196,7 @@ class ArtifactEvaluationRequest:
                 if include_task_digests and self.task_digests is not None
                 else {}
             ),
+            **({"stop_when_decided": True} if self.stop_when_decided else {}),
         }
 
     @classmethod
@@ -207,7 +211,14 @@ class ArtifactEvaluationRequest:
         if (
             not isinstance(value, Mapping)
             or set(value)
-            - {"max_concurrent_rollouts", "max_failed_fraction", "collection", "log_probs", "task_digests"}
+            - {
+                "max_concurrent_rollouts",
+                "max_failed_fraction",
+                "collection",
+                "log_probs",
+                "task_digests",
+                "stop_when_decided",
+            }
             != keys
             or not isinstance(value["task_names"], list)
             or ("task_digests" in value and not isinstance(value["task_digests"], list))
@@ -226,6 +237,7 @@ class ArtifactEvaluationRequest:
             None if value.get("collection") is None else EvaluationCollection.from_json(value["collection"]),
             value.get("log_probs", False),
             tuple(value["task_digests"]) if "task_digests" in value else None,
+            value.get("stop_when_decided", False),
         )
 
 
@@ -263,6 +275,7 @@ class ArtifactEvaluationSettings:
     sample_seed: int | None = None
     log_probs: bool = False
     supersede_older: bool = False
+    stop_when_decided: bool = False
 
     def __post_init__(self) -> None:
         if self.component is not None and (not isinstance(self.component, str) or not self.component):
@@ -279,6 +292,8 @@ class ArtifactEvaluationSettings:
             raise ValueError("an artifact evaluation gives collection or task_names, not both")
         if not isinstance(self.supersede_older, bool):
             raise ValueError("an artifact evaluation's supersede_older is a boolean")
+        if not isinstance(self.stop_when_decided, bool):
+            raise ValueError("an artifact evaluation's stop_when_decided is a boolean")
         # The request of any snapshot checks every other field.
         checked = self.request("any", self.component or "any", task_sandbox_provider="docker")
         object.__setattr__(self, "harness", checked.harness)
@@ -299,6 +314,7 @@ class ArtifactEvaluationSettings:
             self.max_concurrent_rollouts,
             self.max_failed_fraction,
             log_probs=self.log_probs,
+            stop_when_decided=self.stop_when_decided,
         )
 
     def sampled_task_names(
@@ -340,6 +356,8 @@ class ArtifactEvaluationSettings:
         }
         if self.supersede_older:
             encoded["supersede_older"] = True
+        if self.stop_when_decided:
+            encoded["stop_when_decided"] = True
         return encoded
 
     @classmethod
@@ -369,6 +387,7 @@ class ArtifactEvaluationSettings:
             "sample_seed",
             "log_probs",
             "supersede_older",
+            "stop_when_decided",
         }
         unknown = sorted(set(value) - known)
         if unknown:
@@ -390,6 +409,7 @@ class ArtifactEvaluationSettings:
             value.get("sample_seed"),
             value.get("log_probs", False),
             value.get("supersede_older", False),
+            value.get("stop_when_decided", False),
         )
 
 
