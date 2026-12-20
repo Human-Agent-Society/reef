@@ -59,7 +59,8 @@ def file_request(
     A retry of a request that the scenario queued before returns its item. Otherwise the text and ``requires``
     must pass the screens (``training_request_refusal``), a trainer that trains must take the request's samples
     (``Trainer.check_request``), and ``train_from`` must name an artifact of the scenario. The training mode does
-    not matter: a request trains in ``auto`` too. Raise ``ValueError`` for a refused request, and
+    not matter: a request trains in ``auto`` too. Raise ``ValueError`` for a refused request, ``ReefError`` for a new
+    request whose job another scenario's training would refuse (``JobLoop.check_training``), and
     ``RecordConflictError`` for an ID that the scenario queued with another payload.
     """
     if current.training_requests is None:
@@ -91,6 +92,9 @@ def file_request(
             if refusal is not None:
                 raise ValueError(refusal)
             check_request(trainers, request)
+            for request_trainer in trainers:
+                # Its job would meet another scenario's training (``TrainingSlot``): fail before it queues.
+                request_trainer.job_loop_required().check_training()
             if request.train_from is not None:
                 start = next(
                     (row for row in current.artifact_rows() if row["artifact_id"] == request.train_from), None

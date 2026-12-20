@@ -164,7 +164,8 @@ class Trainer(TrainerJobsMixin, TrainerDataMixin):
             try:
                 if pipeline.training_mode != training_mode:
                     raise ValueError("pipeline_factory must preserve the requested training_mode")
-                if trains and pipeline.facts.job_samples is None:
+                # Only an automatic job needs a size: in manual, each job holds what its request names.
+                if trains and training_mode == "auto" and pipeline.facts.job_samples is None:
                     raise PluginConfigError(
                         "the recipe's jobs class has no job_samples: set recipe.jobs.job-samples, "
                         "the fewest samples one training job trains"
@@ -459,6 +460,15 @@ class Trainer(TrainerJobsMixin, TrainerDataMixin):
         if self._job_loop is None:
             raise RuntimeError("only a trainer that trains has a job loop")
         return self._job_loop
+
+    @property
+    def has_trained(self) -> bool:
+        """Whether the trainer's committed state names a job: one that runs, or one that ended."""
+        with self._lock:
+            if self._job_loop is None:
+                return False
+            state = JobLoopState.from_dict(self._state)
+            return bool(state.jobs) or state.finished_jobs > 0
 
     @property
     def has_pending_commit(self) -> bool:

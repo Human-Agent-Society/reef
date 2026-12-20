@@ -14,6 +14,9 @@
 - ``recipe_calls`` holds ``RecipeCalls``: the calls that control makes for a trainer's recipe outside the trainer's
   lock, such as an evaluation start (``StartEvaluation``), which the pipeline keeps for the object that makes them,
   and their ends.
+- ``training_slot`` holds ``TrainingSlot``: the scenarios that train in one process. A job loop binds its scenario
+  when a job reaches the training component; unless the component and the runtime share their scenarios, the first
+  scenario that binds holds the training.
 - ``builder`` builds the trainers of one scenario from the recipe's values and the live objects of their holders.
 
 The scenario (``reef.control.scenario``) owns its trainers and runs them one step at a time.
