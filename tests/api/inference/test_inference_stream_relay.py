@@ -26,7 +26,8 @@ from reef.artifact.artifact import Artifact
 from reef.core import RequestType
 from reef.core.http.wire import parse_request_headers
 from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
-from reef.inference.api.service import InferenceReplica, ServedModelsCache, add_inference_routes
+from reef.inference.api.served_models import ServedModelsCache
+from reef.inference.api.service import InferenceReplica, add_inference_routes
 from reef.inference.api.streaming import frame_for_codex
 from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
 from reef.storage.sql.coordination.store import memory_coordination

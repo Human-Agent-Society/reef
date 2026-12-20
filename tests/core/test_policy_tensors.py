@@ -4,7 +4,7 @@ import pytest
 
 from reef.core import AgentRecord, RequestType
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
-from reef.inference.api.service import provider_response
+from reef.inference.api.served_models import provider_response
 from reef.samples.samples import make_multi_turn_policy_trajectory, make_policy_trajectory
 
 
