@@ -515,3 +515,11 @@ def test_a_non_integer_answer_matches_only_its_own_token(aime, gold, response, s
     aime.register([{"input": "problem", "answer": gold}])
 
     assert aime.evaluate("problem", pi_run(response)) == score
+
+
+def test_an_empty_answer_marker_does_not_hide_the_next_answer(aime):
+    """An empty ``###`` line must not consume the next line's marker."""
+    aime.register([{"input": "problem", "answer": "### 42"}])
+
+    assert aime.evaluate("problem", pi_run("###\n### 42")) == 1.0
+    assert aime.evaluate("problem", pi_run("### \n### 42")) == 1.0

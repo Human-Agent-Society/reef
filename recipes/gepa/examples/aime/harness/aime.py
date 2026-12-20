@@ -199,8 +199,10 @@ def _evaluate(answers: Mapping[str, str], task: str, result: TaskResult) -> floa
     return 1.0 if _matches_answer(gold, response) else 0.0
 
 
-#: The answer line the skill seed asks for: the final value after ``###``.
-_ANSWER_LINE = re.compile(r"###\s*(\S[^\n]*)")
+#: The answer line the skill seed asks for: the final value after ``###``. Only
+#: horizontal whitespace may follow the marker, so an empty ``###`` line cannot
+#: consume the next line's marker and hide a valid answer.
+_ANSWER_LINE = re.compile(r"###[^\S\r\n]*(\S[^\n]*)")
 
 
 def _matches_answer(gold: str, response: str) -> bool:
