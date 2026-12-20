@@ -24,16 +24,12 @@ from reef.control.recipe.interface import (
     SkipRecords,
     StartEvaluation,
     StorePublishedTasks,
-    TimePassed,
     WithdrawSamples,
     WriteTaskDocuments,
 )
-from reef.control.recipe.run_state import STATE_KEY
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads
-from reef.control.trainers.procedure import CALLS, ProcedureTransitions
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
-from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue
 from reef.protocol.samples import Sample
 from reef.samples.context import PipelineContext
@@ -63,8 +59,6 @@ class PipelineDecisionsHost(ABC):
     recipe: RecipeAlgorithm
     sample_reads: PipelineReads
     queries: PipelineQueries
-    run_key: str
-    transitions: ProcedureTransitions | None
     memory_state: dict[str, JsonValue]
     sample_sets: QueuedSampleSets | None
     refused_jobs: list[str]
@@ -120,37 +114,12 @@ class PipelineDecisions:
     def __init__(self, pipeline: PipelineDecisionsHost) -> None:
         self.pipeline = pipeline
 
-    @property
-    def needs_reload(self) -> bool:
-        """A failed or uncertain commit left this instance ahead of the durable state."""
-        return self.pipeline.transitions is not None and self.pipeline.transitions.invalid
-
-    def give(self, event: RecipeEvent, *, item: WorkItem | None = None) -> tuple[RecipeDecision, ...]:
+    def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
         """Give ``event`` to the recipe, carry out its decisions about samples and records (``carry_out``), and return
         every decision, so that the caller carries out the ``StartJob`` among them."""
-        transitions = self.pipeline.transitions
-        if transitions is not None and transitions.invalid:
-            raise RuntimeError("reload the trainer after an interrupted recipe commit")
         self.pipeline.queries.forget()
         decisions = self.pipeline.recipe.handle(event, self.pipeline.queries)
-        # A procedure's step is durable when a queued command caused it, when it restores the procedure, or when the
-        # procedure's state changed.
-        persists = transitions is not None and (
-            item is not None
-            or (transitions.restoring and isinstance(event, TimePassed))
-            or any(isinstance(decision, PutState) and decision.key == self.pipeline.run_key for decision in decisions)
-        )
-        if transitions is None or not persists:
-            self.carry_out(decisions)
-            return decisions
-        # The recipe already changed in memory. A failed write must reload its durable state.
-        transitions.invalid = True
-        self.pipeline.check_lease()
-        if self.pipeline.recipe_calls is None and any(isinstance(decision, CALLS) for decision in decisions):
-            raise ValueError("no worker takes the procedure's calls")
-        remaining = transitions.persist(self.pipeline.recipe.status().get(STATE_KEY), decisions, item)
-        self.carry_out(remaining)
-        transitions.invalid = False
+        self.carry_out(decisions)
         return decisions
 
     def carry_out(self, decisions: Sequence[RecipeDecision]) -> None:

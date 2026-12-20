@@ -83,9 +83,8 @@
 <rect x="205" y="882" width="157" height="164" rx="6" fill="#151b23" stroke="#3d444d"/>
 <text x="219" y="904" font-size="14" font-weight="600" fill="#f0f6fc">protocol</text>
 <text x="219" y="926" font-size="13" fill="#9198a1">evaluation/</text>
-<text x="219" y="944" font-size="13" fill="#9198a1">recipe/</text>
-<text x="219" y="962" font-size="13" fill="#9198a1">samples/</text>
-<text x="219" y="980" font-size="13" fill="#9198a1">training/</text>
+<text x="219" y="944" font-size="13" fill="#9198a1">samples/</text>
+<text x="219" y="962" font-size="13" fill="#9198a1">training/</text>
 <rect x="374" y="882" width="157" height="164" rx="6" fill="#151b23" stroke="#3d444d"/>
 <text x="388" y="904" font-size="14" font-weight="600" fill="#f0f6fc">storage</text>
 <text x="388" y="926" font-size="13" fill="#9198a1">scenario/</text>

@@ -22,9 +22,6 @@ whether to accept the result. You can test each decision on your laptop.
    ``reef.protocol.evaluation``
        `Decide whether to accept a version <#evaluation>`__
 
-   ``reef.protocol.recipe``
-       `Schedule training and evaluation <#recipe-programs>`__
-
 Use Python 3.12 or newer in a `Reef checkout <../getting-started/installation.rst#install-reef-on-a-laptop>`__.
 Run each example independently from the repository root. The modules use only the Python standard library.
 The examples need no server, model or GPU.
@@ -184,44 +181,11 @@ The two sides must run the same tasks in the same order with the same repeat cou
 A mismatch raises ``ValueError``.
 See `when Reef calls the rule <../user-guide/recipes/recipe-classes.rst#evaluation>`__.
 
-Recipe programs
----------------
-
-Use ``call`` when one job depends on the result of another. You can inspect a call locally.
-This example selects a trajectory set for a named trainer. Building the call submits no work.
-
-.. code:: python
-
-   from reef.protocol.recipe import call
-   from reef.protocol.training import TrainingSource
-
-   source = TrainingSource("set", "examples")
-   job = call(
-       "recipe.run",
-       name="fit",
-       inputs={"start": "M0", "sets": [source.selector()]},
-   )
-   print(job.name, job.inputs["start"], job.inputs["sets"])
-
-.. code:: text
-
-   fit M0 [{'name': 'examples'}]
-
-Inside ``async def run(inputs)``, use ``result = await job`` to request the operation.
-The child receives only the inputs you supply. Its return value becomes ``result``.
-For the weight trainer, use ``result["artifact_id"]`` as the next job's starting point.
-
-See the `two-job program <../user-guide/recipes/recipe-programs.rst#run-a-recipe>`__
-for the full function and its configuration. Reef can `replay the function
-<../user-guide/recipes/recipe-programs.rst#how-replay-works>`__, so keep decisions deterministic.
-
 Which interface do I need?
 --------------------------
 
 - To connect an agent and submit feedback, use `reef-client <../user-guide/connect-an-agent.rst>`__
   or the `HTTP API <http-api.rst>`__.
-- To select a recipe or register a program, edit `the recipe file <../user-guide/recipes/recipe-file.rst>`__.
-  ``protocol: reef.recipe/v1`` identifies the format of a named entry. Use ``Entry.from_json``
-  from ``reef.protocol.recipe`` to check its structure without loading the program.
+- To select a recipe, edit `the recipe file <../user-guide/recipes/recipe-file.rst>`__.
 - To replace a serving runtime, training backend or storage provider, see
   `Production interfaces <../developer-guide/production-interfaces.rst>`__.

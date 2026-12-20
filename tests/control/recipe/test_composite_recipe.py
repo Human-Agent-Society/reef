@@ -381,23 +381,6 @@ def test_composite_recipe_builds_from_config() -> None:
 
 
 @pytest.mark.unit
-def test_a_composite_procedure_belongs_to_one_component() -> None:
-    pipeline = {
-        "procedure": {
-            "protocol": "reef.recipe/v1",
-            "entrypoint": "reef.control.recipe.directed:Directed.run",
-            "config": {"max_steps": 1},
-        }
-    }
-    with pytest.raises(RecipeConfigError, match=r"components\.<name>\.config\.pipeline\.procedure"):
-        build_recipe(COMPOSITE, {}, config=composite_config({"implementation": TREE}, pipeline=pipeline))
-    harness = {"implementation": TREE, "config": {"pipeline": pipeline}}
-    recipe = build_recipe(COMPOSITE, {}, config=composite_config(harness, data={"training_mode": "manual"}))
-    assert recipe.components["harness"].stages().procedure is not None
-    assert recipe.components["weights"].stages().procedure is None
-
-
-@pytest.mark.unit
 def test_each_component_of_a_composite_sets_its_own_report_type() -> None:
     environ = {"REEF_UPSTREAM_URL": "http://upstream.test"}
     report = "reef.core.reports:TeacherContextReport"

@@ -71,7 +71,6 @@ from reef.control.recipe.interface import (
     SampleSummary,
     event_from_json,
 )
-from reef.control.recipe.runs import with_runs
 from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, import_plugin_class
@@ -125,7 +124,7 @@ class InProcessHost(RecipeHost):
             raise PluginConfigError(
                 "a recipe with pipeline.source runs in a process of its own: the deployment sets reef.recipe_host"
             )
-        return with_runs(ClassicRecipe.from_stages(stages, context), stages)
+        return ClassicRecipe.from_stages(stages, context)
 
 
 class ProcessHost(RecipeHost):
@@ -530,7 +529,7 @@ class RecipeServer:
             reads = DataServiceReads(start["data_url"], ChannelCredentials(self.control))
             context = with_service_reads(context, reads)
         stages = stages_from_json(start["stages"])
-        self.recipe = with_runs(ClassicRecipe.from_stages(stages, context), stages)
+        self.recipe = ClassicRecipe.from_stages(stages, context)
 
     def respond(self, request: Mapping[str, Any]) -> None:
         """Answer ``request`` with its result, or with the failure that the recipe raised."""

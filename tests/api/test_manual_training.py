@@ -23,7 +23,6 @@ from tests.support.harness_jobs import (
 )
 from tests.support.harness_service import (
     catalog,
-    drive_job,
     drive_trainer_job,
     harness_dispatcher,
     job_backend,
@@ -42,7 +41,6 @@ from tests.support.runtime_stubs import (
     live_objects,
 )
 from tests.support.samples_service import make_samples as produce_samples
-from tests.support.samples_service import without_samples_worker
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples, threshold_pipeline
 from tests.support.trainers import give_requests
@@ -57,7 +55,7 @@ from reef.control.recipe import Recipe
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.interface import CallFinished, RequestTraining
-from reef.control.recipe.stages import PipelineSettings, PipelineSpec
+from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
@@ -1819,130 +1817,3 @@ def test_replaying_a_training_call_reuses_an_old_request_only_in_its_scenario(tm
             runner.make(expired)
             assert scenario.training_requests.failures() == {request_id: "cancelled by request"}
             assert not calls.take(scenario.name, "")
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("case", ["late_ack", "reload", "reject", "cancel"])
-@pytest.mark.parametrize("named", [False, True], ids=["directed", "named"])
-def test_a_procedure_observes_the_end_of_a_training_request_once(tmp_path, case, named):
-    def method(workspace, services):
-        # The harness scorer gives one point for the marker. Without it both trees score zero.
-        rules = "other rules\n" if case == "reject" else "marker rules\n"
-        workspace.write_tree(workspace.tree().apply(TreePatch(changed_rules(rules))))
-        workspace.write_output("changed rules", {})
-
-    recipe, live = recipe_in("manual", tmp_path, method, evaluation={"policy": "compare", "statistic": "mean"})
-    step = {"kind": "train", "request": train_body("train")}
-    if named:
-        program = {
-            "protocol": "reef.recipe/v1",
-            "entrypoint": "reef.control.recipe.program:Sequence.run",
-            "config": {"steps": [step]},
-        }
-        settings = {"recipes": {"fit": program}, "run_policy": {"kinds": ["train"], "live_training": True}}
-        command, arguments, key = "run", {"name": "fit", "request_id": "one"}, "recipe_runs"
-    else:
-        procedure = {
-            "protocol": "reef.recipe/v1",
-            "entrypoint": "reef.control.recipe.directed:Directed.run",
-            "config": {"max_steps": 2},
-        }
-        settings = {"procedure": procedure}
-        command, arguments, key = "step", step, "procedure"
-    stages = PipelineSettings.from_setting(settings, spec=recipe.pipeline_spec(), environ={})
-    recipe, live = rebuilt_recipe(recipe, live, pipeline_stages=stages)
-    calls = RecipeCalls()
-    dispatcher = harness_dispatcher(tmp_path, recipe, replace(live, recipe_calls=calls), hold_local_cycles=True)
-    with closing(without_samples_worker(dispatcher)):
-        scenario = dispatcher.get_or_create_scenario("s")
-        pipeline = scenario.trainer.pipeline
-        produce_samples(scenario)
-        dispatcher.commands.give_recipe_command("s", command, arguments)
-        call = calls.submitted.get_nowait()
-        RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher)).make(call)
-        # For late_ack the pipeline reads the request ID only after the job ends.
-        if case != "late_ack":
-            produce_samples(scenario)
-        assert pipeline.read_state(key)["request_id"] == (None if case == "late_ack" else call.key)
-        if case == "cancel":
-            cancelled = dispatcher.cancel_request("s", call.key)
-            assert cancelled.queued and cancelled.job is None
-            scenario.commit(scenario.next_commit())
-        else:
-            drive_job(scenario)
-
-        if case == "reload":
-            # The new pipeline starts with the acknowledged step and sees no new commits.
-            scenario = dispatcher.registry.reload("s")
-            assert scenario.trainer.pipeline is not pipeline
-            pipeline = scenario.trainer.pipeline
-        produce_samples(scenario)
-        state = pipeline.read_state(key)
-        produce_samples(scenario)
-        assert pipeline.read_state(key) == state and calls.submitted.empty()
-        [entry] = state["procedure"]["runs" if named else "steps"]
-        if case == "cancel":
-            assert state["status"] == "paused" and "cancelled by request" in state["reason"]
-            assert job_events(dispatcher) == []
-            return
-        if named and case == "reject":
-            assert state["status"] == "paused" and "made no artifact" in state["reason"]
-            return
-        assert state["status"] == "waiting"
-        result = entry["result"]
-        assert result["request_id"] == call.key and result["job_id"]
-        assert job_events(dispatcher).count(("train", "submitted")) == 1
-        if case == "reject":
-            assert result["artifact_id"] is None and result["outcome"] == "rejected"
-            assert "0.0000 against 0.0000" in result["reason"]
-        else:
-            assert result["artifact_id"] == dispatcher.list_artifacts("s")[0]["artifact_id"]
-
-
-@pytest.mark.integration
-def test_early_stop_of_an_accepted_request_waits_for_the_cancel_commit(tmp_path):
-    recipe, live = recipe_in("manual", tmp_path, lambda workspace, services: None)
-    settings = {
-        "recipes": {
-            "fit": {
-                "protocol": "reef.recipe/v1",
-                "entrypoint": "tests.support.run_programs:Experiment.run",
-                "config": {"max_steps": 3},
-            }
-        },
-        "run_policy": {"kinds": ["train"], "live_training": True},
-    }
-    stages = PipelineSettings.from_setting(settings, spec=recipe.pipeline_spec(), environ={})
-    recipe, live = rebuilt_recipe(recipe, live, pipeline_stages=stages)
-    calls = RecipeCalls()
-    dispatcher = harness_dispatcher(tmp_path, recipe, replace(live, recipe_calls=calls), hold_local_cycles=True)
-    with closing(without_samples_worker(dispatcher)):
-        scenario = dispatcher.get_or_create_scenario("s")
-        runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
-        produce_samples(scenario)
-        dispatcher.commands.give_recipe_command("s", "run", {"name": "fit", "request_id": "one"})
-        dispatcher.commands.give_recipe_command("s", "step", {"kind": "train", "request": train_body("train")})
-        call = calls.submitted.get_nowait()
-        runner.make(call)
-        produce_samples(scenario)
-        state = scenario.trainer.pipeline.recipe.status()["procedure"]
-        args = {
-            "expected_run_id": state["procedure"]["active_run_id"],
-            "expected_step": state["number"],
-            "expected_attempt": 0,
-            "reason": "Insufficient data.",
-        }
-        dispatcher.commands.give_recipe_command("s", "early_stop", args)
-        cancel = calls.submitted.get_nowait()
-        runner.make(cancel)
-        runner.make(cancel)
-        assert scenario.trainer.pipeline.recipe.status()["procedure"]["status"] == "running"
-        scenario.commit(scenario.next_commit())
-        produce_samples(scenario)
-        state = scenario.trainer.pipeline.recipe.status()["procedure"]
-        assert state["status"] == "waiting" and not job_events(dispatcher)
-        assert state["procedure"]["steps"][0]["result"] == {
-            "outcome": "early_stopped",
-            "request_id": call.key,
-            "reason": args["reason"],
-        }

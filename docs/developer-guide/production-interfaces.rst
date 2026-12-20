@@ -88,8 +88,7 @@ A setting that takes a class of your own takes one of these forms:
 - A reference ``package.module:ClassName``. The module must import in every Reef process: install its package, or
   put its directory on ``PYTHONPATH``. Name a class of Reef through the module of its kind, such as
   ``reef.plugins.samples:SFTSamples``, and not through the module that defines it. Reef can move the class to
-  another module, and the path of its kind stays. A recipe entry point has the same form:
-  ``reef.plugins.recipe_host:Rounds.run``.
+  another module, and the path of its kind stays.
 - A mapping with ``module``, the reference, and ``config``. Reef gives ``config`` to the class method
   ``from_config``. The ``activation`` section of the recipe file and the ``storage`` settings take this form.
 - The name of an installed entry point, for the two settings that have an entry point group:

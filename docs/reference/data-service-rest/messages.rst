@@ -204,11 +204,6 @@ empty progress entries.
      - `DataSyncRequest`_
      - `EmptyMessage`_
      - `EmptyMessage`_
-   * - ``recipe_commands``
-     - ``recipe_command``
-     - `RecipeCommand`_
-     - `RecipeCommandResult`_
-     - `EmptyMessage`_
    * - ``harness_sync``
      - ``harness_sync``
      - `HarnessSyncRequest`_
@@ -770,8 +765,6 @@ examples above are copied from those validated fragments.
 .. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/training_requests.py#L33
 .. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L387
 .. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L112
-.. _RecipeCommand: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/recipe_commands.py#L102
-.. _RecipeCommandResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/recipe_commands.py#L162
 .. _ScenarioCleanupResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/scenario.py#L25
 .. _ScheduledStop: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L93
 .. _ServeArtifactRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L424

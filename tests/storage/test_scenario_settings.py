@@ -60,14 +60,6 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
             "config": {"job_parameters": {"marker": "mounted"}},
             "jobs": {"job_samples": 2},
             "activation": {"module": "never"},
-            "recipes": {
-                "agent": {
-                    "protocol": "reef.recipe/v1",
-                    "entrypoint": "reef.control.recipe.directed:Directed.run",
-                    "config": {"max_steps": 4},
-                },
-            },
-            "run_policy": {"entrypoints": ["agent"], "kinds": ["evaluate"]},
         },
     )
     storage.write_settings("math", settings)

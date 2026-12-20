@@ -16,7 +16,6 @@ from reef.core.http.auth import QUEUE_ROUTES
 from reef.core.http.resources import RESOURCES
 from reef.core.http.web import service_application
 from reef.core.messages import EmptyMessage, Message
-from reef.core.recipe_commands import RecipeCommand, RecipeCommandResult
 from reef.core.training_request import TrainingRequest
 from reef.core.work import catalog
 from reef.core.work.catalog import QUEUES
@@ -85,7 +84,7 @@ def test_data_operations_cover_exactly_the_registered_kinds() -> None:
         for kind in queue.kinds:
             for message in (kind.payload, kind.result, kind.progress):
                 assert issubclass(message, Message)
-                if message not in (EmptyMessage, RecipeCommand, RecipeCommandResult, TrainingRequest):
+                if message not in (EmptyMessage, TrainingRequest):
                     assert message.__module__.startswith("reef.core.work."), (queue.name, kind.kind, message)
         resource = RESOURCES[queue.name]
         if resource.prefix:

@@ -134,8 +134,6 @@ def composed_recipe_config(
         config = {**config, "model": {**dict(config.get("model", {})), "path": settings.model_path}}
     weight_sections: dict[str, Any] = {}
     if recipe.pipeline_settings is not None:
-        if "recipes" in recipe.pipeline_settings:
-            raise ValueError("set recipes on the trainer that runs them in components.<name>.config.recipes")
         weight_sections["pipeline"] = dict(recipe.pipeline_settings)
     if recipe.algorithm_options:
         weight_sections[ALGORITHM_SECTION] = dict(recipe.algorithm_options)

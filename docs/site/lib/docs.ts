@@ -85,7 +85,6 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "developer-guide/write-a-recipe.rst",
       "developer-guide/write-an-algorithm.rst",
       "user-guide/recipes/recipe-classes.rst",
-      "user-guide/recipes/recipe-programs.rst",
     ],
   },
   {
@@ -642,15 +641,13 @@ const docDescriptions: Partial<Record<string, string>> = {
   "user-guide/use-reef":
     "One workload through the whole loop: call, report, train, serve.",
   "reference/python-protocols":
-    "Find the reef.protocol types for feedback, samples, jobs, evaluation and recipe calls.",
+    "Find the reef.protocol types for feedback, samples, jobs and evaluation.",
   "developer-guide/write-a-recipe":
     "Turn passing runs into training samples and test the recipe offline.",
   "developer-guide/write-an-algorithm":
     "Use JobData to assign an advantage to each trajectory and test the loss without a GPU.",
   "user-guide/recipes/recipe-classes":
     "Look up the inputs and return values of each recipe method.",
-  "user-guide/recipes/recipe-programs":
-    "Use await call to run named recipes, pass results between steps and resume a run.",
   "user-guide/recipes":
     "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":

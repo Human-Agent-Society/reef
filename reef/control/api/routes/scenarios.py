@@ -27,7 +27,6 @@ from reef.core.http.scenarios import (
     update_component,
 )
 from reef.core.http.web import add_public_route
-from reef.core.recipe_commands import DirectCommand
 from reef.protocol.records import RequestType
 from reef.train.service.job_queue import cancel_scenario_job
 
@@ -118,7 +117,7 @@ def register_scenario_writes(
     through ``imports``), update, delete, activate, serve, train from an artifact, the recipe routes, and cancel a
     training job or request."""
     register_scenario_changes(app, request_handling=request_handling, evaluations=evaluations, imports=imports)
-    register_recipe_routes(app, request_handling=request_handling)
+    register_recipe_source_routes(app, request_handling=request_handling)
     register_training_cancels(app, request_handling=request_handling)
 
 
@@ -263,36 +262,8 @@ def register_scenario_changes(
     add_public_route(app, "scenarios.post_redeploy_scenario", redeploy_scenario)
 
 
-def register_recipe_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
-    """The routes of a scenario's recipe: give it a command and read its runs. Also the routes of the recipe sources,
-    which only a request with the service token uses."""
-
-    async def give_recipe_command(request: web.Request) -> web.Response:
-        command = DirectCommand.from_json(await read_object(request))
-        answer = await asyncio.to_thread(
-            request_handling.dispatcher.commands.give_recipe_command,
-            request.match_info["scenario"],
-            command.command,
-            command.arguments,
-            command.component,
-        )
-        return web.json_response(answer)
-
-    async def read_recipe_run(request: web.Request) -> web.Response:
-        # A trainer can keep its state in memory, so only control answers this read.
-        if len(request.query.getall("request_id", [])) > 1:
-            raise ValueError("request_id must appear only once")
-        summary = await asyncio.to_thread(
-            request_handling.dispatcher.commands.read_recipe_run,
-            request.match_info["scenario"],
-            request.match_info.get("run_id"),
-            request.query.get("component"),
-            request_id=request.query.get("request_id"),
-        )
-        headers = {"Cache-Control": "no-store"}
-        if summary is None:
-            return web.json_response({"error": "Unknown recipe run."}, status=404, headers=headers)
-        return web.json_response(summary, headers=headers)
+def register_recipe_source_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
+    """The routes of the recipe sources, which only a request with the service token uses."""
 
     def kept_sources(digest: str) -> tuple[str, RecipeSources]:
         try:
@@ -323,9 +294,6 @@ def register_recipe_routes(app: web.Application, *, request_handling: RequestHan
             raise web.HTTPNotFound(text=f"no recipe source {digest}")
         return web.json_response({"sha256": digest})
 
-    add_public_route(app, "scenarios.post_give_recipe_command", give_recipe_command)
-    add_public_route(app, "scenarios.get_recipe_runs", read_recipe_run)
-    add_public_route(app, "scenarios.get_recipe_run", read_recipe_run)
     add_public_route(app, "scenarios.put_recipe_source", put_recipe_source)
     add_public_route(app, "scenarios.get_recipe_source", read_recipe_source)
 

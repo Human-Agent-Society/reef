@@ -218,14 +218,13 @@ def mutation_receipt(
     item_id: str,
     action: str,
     body: dict[str, JsonValue],
-    dispatcher: Dispatcher | None,
     recovery_limit: int,
     excluded_item_ids: set[str],
 ) -> dict[str, JsonValue]:
     """Apply one changing ``action`` in the transaction of ``bound`` and give its token-free receipt.
 
     Input: the transaction-bound queue, the caller's ``role`` and ``secret``, the queue ``name``, the ``item_id`` of
-    the path, the ``action``, the authorized request body, the Dispatcher for worker actions, the most expired items
+    the path, the ``action``, the authorized request body, the most expired items
     to requeue, and the IDs that a claim skips. Output: ``{"status": <HTTP status>, "body": <reply>}``. The reply has
     no lease tokens, but the function checks its size with the leases that the caller attaches later.
 
@@ -254,7 +253,6 @@ def mutation_receipt(
             action,
             body,
             secret,
-            dispatcher=dispatcher,
             exclude_item_ids=excluded_item_ids,
         )
         if action == "claims" and not reply["assignments"]:
@@ -286,12 +284,11 @@ def queue_request(
     key: str,
     body: dict[str, JsonValue],
     query: Mapping[str, str],
-    dispatcher: Dispatcher | None,
 ) -> tuple[int, bytes]:
     """Authorize and run one queue request on a worker thread, and give its HTTP status and JSON body.
 
     Input: the SQL queue, the caller's ``role``, ``principal`` and ``secret``, the queue ``name``, the ``item_id`` of
-    the path, the ``action``, the Idempotency-Key ``key``, the request body and query, and the Dispatcher. A read
+    the path, the ``action``, the Idempotency-Key ``key``, and the request body and query. A read
     runs at once. A change runs once for each ``key`` in ``request_transaction``, which keeps its receipt, so a
     repeat with the same key gives the same reply. Each lease of the reply is attached after the commit.
 
@@ -334,7 +331,6 @@ def queue_request(
             item_id=item_id,
             action=action,
             body=body,
-            dispatcher=dispatcher,
             recovery_limit=recovery_limit,
             excluded_item_ids=excluded_item_ids,
         )
@@ -458,7 +454,6 @@ def register_internal_routes(
                         key,
                         body,
                         dict(request.query),
-                        dispatcher,
                     )
                     break
                 except EmptyPollError:

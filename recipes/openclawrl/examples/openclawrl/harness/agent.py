@@ -130,15 +130,14 @@ security:
 
 
 def mounted_recipe() -> dict[str, Any]:
-    """The recipe object of ``RECIPE_FILE``, including any named calls and their shared policy."""
+    """The recipe object of ``RECIPE_FILE``, with the sections beside its ``recipe``."""
     sections = yaml.safe_load(RECIPE_FILE.read_text())
     mounted = dict(sections["recipe"])
-    for name in ("activation", "pipeline", "recipes", "run_policy", "run-policy"):
+    for name in ("activation", "pipeline"):
         if name in sections:
-            key = name.replace("-", "_")
-            if key in mounted:
-                raise ValueError(f"duplicate recipe section: {key}")
-            mounted[key] = sections[name]
+            if name in mounted:
+                raise ValueError(f"duplicate recipe section: {name}")
+            mounted[name] = sections[name]
     return mounted
 
 

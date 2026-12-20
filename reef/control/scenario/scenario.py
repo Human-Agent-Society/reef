@@ -18,7 +18,6 @@ from reef.control.scenario.committer import ScenarioCommitter
 from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.live_objects import root_model
 from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
-from reef.control.trainers.procedure import StaleProcedureError
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.trainers.trainer_types import committed_jobs
 from reef.control.training_requests import ScenarioTrainingRequests
@@ -299,24 +298,6 @@ class Scenario:
         stepping = tuple(component_trainer for component_trainer in self.trainers if component_trainer.trainer.trains)
         return stepping or self.trainers[:1]
 
-    def give_recipe_command(
-        self, command: str, arguments: Mapping[str, JsonValue], component: str | None = None
-    ) -> Mapping[str, JsonValue]:
-        """Give the recipe of ``component``'s trainer a client's ``command`` with its ``arguments``, and return the
-        recipe's status after it (``RecipeAlgorithm.status``). ``component`` may be None for a scenario with one
-        trainer. Raise ``ValueError`` for a command that the recipe does not name, or for no ``component`` in a
-        scenario with several trainers, and ``ReefError`` for a component without a trainer."""
-        if component is None and len(self.trainers) > 1:
-            raise ValueError(f"scenario {self.name!r} has several trainers: name the component of the command")
-        if command == "run" and "expected_recipe_sha256" in arguments:
-            # The dispatcher holds the same lock as a remount until the trainer accepts the command.
-            checked = dict(arguments)
-            expected = checked.pop("expected_recipe_sha256")
-            if self.recipe_sha256 is None or expected != self.recipe_sha256:
-                raise ValueError("expected_recipe_sha256 must match the mounted recipe")
-            arguments = checked
-        return self.trainer_for(component).give_command(command, arguments)
-
     def produce_samples(self, component: str | None = None, selection: Selection | None = None) -> ProducedSamples:
         """Do the record selection's step for ``component``'s trainer: read its newer commits, then make the samples of
         the new records and judge the stored samples against the artifacts that the scenario served
@@ -328,34 +309,18 @@ class Scenario:
         component_trainer = self._committer.artifact_ops.component_trainer(component)
         name = self._committer.artifact_ops.component_on_record(component_trainer.component)
         trainer = component_trainer.trainer
-        records = self._store.history() if self._store.durable or trainer.pipeline.has_procedure else ()
+        records = self._store.history() if self._store.durable else ()
         read_commit_number = self.job_ends_read_commit_number.get(
             component_trainer.component, self.loaded_commit_number
         )
         own = [record for record in records if self._committer.artifact_ops.own_record(record, name)]
         new = [record for record in own if record.commit_number > read_commit_number]
         before_replay_samples = trainer.pipeline.stored_sample_count
-        try:
-            trainer.data.read_commits(new, committed_jobs(own))
-        except StaleProcedureError as exc:
-            raise StaleProcedureError(
-                str(exc),
-                samples_created=trainer.pipeline.stored_sample_count - before_replay_samples,
-                judged=False,
-            ) from exc
+        trainer.data.read_commits(new, committed_jobs(own))
         replay_samples = trainer.pipeline.stored_sample_count - before_replay_samples
         if new:
             self.job_ends_read_commit_number[component_trainer.component] = new[-1].commit_number
-        try:
-            produced = trainer.data.produce_samples(selection, self.served_artifacts(), history=own)
-        except StaleProcedureError as exc:
-            if replay_samples > 0:
-                raise StaleProcedureError(
-                    str(exc),
-                    samples_created=(exc.samples_created or 0) + replay_samples,
-                    judged=exc.judged,
-                ) from exc
-            raise
+        produced = trainer.data.produce_samples(selection, self.served_artifacts())
         if replay_samples > 0:
             return replace(produced, changed=True, samples_created=(produced.samples_created or 0) + replay_samples)
         return produced

@@ -7,7 +7,6 @@ objects by name for dispatch and the ordered tuple for documentation.
 from collections.abc import Mapping
 from types import MappingProxyType
 
-from reef.core.work.commands import RECIPE_COMMAND_CONTRACT
 from reef.core.work.data import DATA_CONTRACT, DATA_SYNC_CONTRACT
 from reef.core.work.evaluation import EVALUATIONS_CONTRACT
 from reef.core.work.harness import HARNESS_SYNC_CONTRACT
@@ -28,7 +27,6 @@ QUEUES: tuple[QueueContract, ...] = (
     EVALUATIONS_CONTRACT,
     DATA_CONTRACT,
     DATA_SYNC_CONTRACT,
-    RECIPE_COMMAND_CONTRACT,
     HARNESS_SYNC_CONTRACT,
     SCENARIO_DELETES_CONTRACT,
 )

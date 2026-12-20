@@ -59,7 +59,6 @@ from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.host import InProcessHost, RecipeHost
 from reef.control.recipe.interface import (
     CallFinished,
-    CommandGiven,
     JobEnded,
     RecipeAlgorithm,
     RecipeDecision,
@@ -72,19 +71,15 @@ from reef.control.recipe.interface import (
     TimePassed,
     TrainingModeChanged,
 )
-from reef.control.recipe.run_state import RUNS_KEY, STATE_KEY
-from reef.control.recipe.runs import StepRunner, with_runs
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline_decisions import RECIPE_STATE_STORE_NAME, PipelineDecisions, PipelineDecisionsHost
 from reef.control.trainers.pipeline_job_data import JobDataPipeline, PipelineJobData, PipelineStores
 from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads, PipelineReadsBase
-from reef.control.trainers.procedure import ProcedureTransitions
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
-from reef.core.work.queue import WorkItem
 from reef.execution.jobs import Failed
 from reef.observability import ExperimentLogger
 from reef.protocol.base import JsonValue
@@ -156,40 +151,28 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         ``InProcessHost``, the recipe runs where the host starts it (``RecipeHost.start``), and reads the scenario
         through ``data_service``, the data service of control's recipe reads, when one is given."""
         stages = stages.with_max_artifact_lag(stages.max_artifact_lag)
-        recipe: RecipeAlgorithm
         if host is not None and not isinstance(host, InProcessHost):
-            recipe = host.start(stages, context, data_service)
-        else:
-            if (
-                stages.source is not None
-                or isinstance(stages.samples, NamedStage)
-                or isinstance(stages.jobs, NamedStage)
-            ):
-                raise PluginConfigError(
-                    "a recipe with pipeline.source runs in a process of its own: the deployment sets reef.recipe_host"
-                )
-            samples = Samples.referenced_class(stages.samples).from_config(
-                stages.samples.config, context=context, environ=stages.environ
+            return cls(
+                context,
+                recipe=host.start(stages, context, data_service),
+                staleness_rule=staleness_rule(stages),
+                max_artifact_lag=stages.max_artifact_lag,
+                stores=stores,
             )
-            jobs = Jobs.referenced_class(stages.jobs).from_config(
-                stages.jobs.config, context=context, samples=samples, environ=stages.environ
+        if stages.source is not None or isinstance(stages.samples, NamedStage) or isinstance(stages.jobs, NamedStage):
+            raise PluginConfigError(
+                "a recipe with pipeline.source runs in a process of its own: the deployment sets reef.recipe_host"
             )
-            if not stages.has_runs:
-                # Without a procedure, the pipeline makes the classic recipe of the two classes itself.
-                return cls(
-                    context,
-                    samples=samples,
-                    jobs=jobs,
-                    staleness_rule=staleness_rule(stages),
-                    max_artifact_lag=stages.max_artifact_lag,
-                    stores=stores,
-                )
-            recipe = with_runs(ClassicRecipe(samples, jobs, context, max_artifact_lag=stages.max_artifact_lag), stages)
+        samples = Samples.referenced_class(stages.samples).from_config(
+            stages.samples.config, context=context, environ=stages.environ
+        )
+        jobs = Jobs.referenced_class(stages.jobs).from_config(
+            stages.jobs.config, context=context, samples=samples, environ=stages.environ
+        )
         return cls(
             context,
-            recipe=recipe,
-            has_procedure=stages.has_runs,
-            run_key=RUNS_KEY if stages.runs is not None else STATE_KEY,
+            samples=samples,
+            jobs=jobs,
             staleness_rule=staleness_rule(stages),
             max_artifact_lag=stages.max_artifact_lag,
             stores=stores,
@@ -205,15 +188,13 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         max_artifact_lag: int | None = 0,
         stores: PipelineStores | None = None,
         recipe: RecipeAlgorithm | None = None,
-        has_procedure: bool = False,
-        run_key: str = STATE_KEY,
     ) -> None:
         self.context = context
         self.scenario = context.scenario
         if recipe is not None and (samples is not None or jobs is not None):
             raise ValueError("a pipeline takes a recipe, or its samples and jobs classes, not both")
 
-        # The recipe and its procedure.
+        # The recipe.
         #: The trainer's recipe, which control reaches only through ``RecipeAlgorithm``: the ``recipe`` given, such as
         #: one in another process, else the classic recipe of the samples class and the jobs class, which judges the
         #: samples against ``max_artifact_lag``.
@@ -237,12 +218,6 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         self.decisions = PipelineDecisions(self)
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)
-        #: Whether this recipe runs a procedure, including when a recipe host runs it in another process.
-        self.has_procedure = has_procedure
-        #: The key of the recipe state that holds the procedure's runs (``RUNS_KEY``) or its state (``STATE_KEY``).
-        self.run_key = run_key
-        #: The durable transitions of the procedure, which the dispatcher opens; None for a recipe without one.
-        self.transitions: ProcedureTransitions | None = None
         #: The recipe's own state by key (``PutState``), for a pipeline without the task storage of a scenario session:
         #: such a pipeline keeps the state in memory, as it keeps its samples.
         self.memory_state: dict[str, JsonValue] = {}
@@ -334,13 +309,11 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
 
     @property
     def classic_recipe(self) -> ClassicRecipe:
-        """The recipe of the stage classes as an object of this process: the recipe itself, or the one that its
-        procedure's runner holds (``StepRunner.inner``). ``TypeError``: the recipe runs in another process
-        (``RecipeHost``), and control reaches it only through ``RecipeAlgorithm``."""
-        recipe = self.recipe.inner if isinstance(self.recipe, StepRunner) else self.recipe
-        if not isinstance(recipe, ClassicRecipe):
+        """The recipe of the stage classes as an object of this process. ``TypeError``: the recipe runs in another
+        process (``RecipeHost``), and control reaches it only through ``RecipeAlgorithm``."""
+        if not isinstance(self.recipe, ClassicRecipe):
             raise TypeError(f"the recipe of scenario {self.scenario!r} runs in another process")
-        return recipe
+        return self.recipe
 
     @property
     def samples(self) -> Samples:
@@ -402,16 +375,6 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
             self.held.clear()
             self.store_sequence = 0
         self.give(TrainingModeChanged(training_mode))
-
-    def give_command(self, command: str, arguments: Mapping[str, JsonValue], *, item: WorkItem | None = None) -> None:
-        """Give the recipe a client's ``command`` with its ``arguments`` (``CommandGiven``), and carry out what the
-        recipe decides. Raise ``ValueError`` for a command that the recipe does not name (``RecipeFacts.commands``)."""
-        if command not in self.facts.commands:
-            names = ", ".join(sorted(self.facts.commands)) or "none"
-            raise ValueError(
-                f"scenario {self.scenario!r}: the recipe takes no command {command!r}; its commands are: {names}"
-            )
-        self.give(CommandGiven(command, arguments), item=item)
 
     # ------------------------------------------------------------ requests
 
@@ -592,9 +555,9 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         artifact judged before is a new judgment, and so is a new rule."""
         return not served.artifact_ids or self.store.judged_commit(self.staleness_rule) >= served.commit_number
 
-    def give(self, event: RecipeEvent, *, item: WorkItem | None = None) -> tuple[RecipeDecision, ...]:
+    def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
         """Give ``event`` to the recipe through ``decisions`` and return every decision."""
-        return self.decisions.give(event, item=item)
+        return self.decisions.give(event)
 
     def check_lease(self) -> None:
         """Raise ``WorkLeaseLostError`` when the worker of the selection that runs now no longer holds it, before a

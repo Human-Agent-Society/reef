@@ -17,7 +17,6 @@ from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects, deployment_checks
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.data_sync import DataSyncWorker, ItemSync
-from reef.control.workers.recipe_commands import CommandTarget, RecipeCommandWorker
 from reef.control.workers.samples import LocalSampleProducers
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup, DeletedScenarioFollower
 from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher, take_control_lease
@@ -48,37 +47,30 @@ class AssembledWorkers:
 
     Values:
     - ``publisher``: ``ServedModelsPublisher | None``. Non-``None`` iff ``services.runs_control`` is true.
-    - ``command_worker``: ``RecipeCommandWorker | None``. Non-``None`` iff ``services.runs_control`` is true.
     - ``sweeper``: ``EndedWorkSweeper | None``. Non-``None`` iff ``services.runs_control`` is true.
     - ``sample_workers``: ``HostedSampleWorkers | None``. Non-``None`` iff ``services.runs_samples`` is true and
       ``live.recipe_host`` is a ``ProcessHost``.
 
-    Invariant: ``publisher``, ``command_worker``, and ``sweeper`` are either all ``None`` (non-control process) or
-    all non-``None`` (control process).
+    Invariant: ``publisher`` and ``sweeper`` are both ``None`` (non-control process) or both non-``None`` (control
+    process).
 
     Purpose: ``assemble_service_workers`` constructs this value and ``Dispatcher.__init__`` stores its fields for
-    serving publication, recipe command shutdown, retention sweeping, and hosted sample-worker cleanup.
+    serving publication, retention sweeping, and hosted sample-worker cleanup.
     """
 
     publisher: ServedModelsPublisher | None = None
-    command_worker: RecipeCommandWorker | None = None
     sweeper: EndedWorkSweeper | None = None
     sample_workers: HostedSampleWorkers | None = None
 
     def __post_init__(self) -> None:
         if self.publisher is not None and not isinstance(self.publisher, ServedModelsPublisher):
             raise TypeError("publisher must be a ServedModelsPublisher or None")
-        if self.command_worker is not None and not isinstance(self.command_worker, RecipeCommandWorker):
-            raise TypeError("command_worker must be a RecipeCommandWorker or None")
         if self.sweeper is not None and not isinstance(self.sweeper, EndedWorkSweeper):
             raise TypeError("sweeper must be an EndedWorkSweeper or None")
         if self.sample_workers is not None and not isinstance(self.sample_workers, HostedSampleWorkers):
             raise TypeError("sample_workers must be a HostedSampleWorkers or None")
-        control_handles = (self.publisher, self.command_worker, self.sweeper)
-        if any(handle is not None for handle in control_handles) and not all(
-            handle is not None for handle in control_handles
-        ):
-            raise ValueError("publisher, command_worker, and sweeper must all be set or all be None")
+        if (self.publisher is None) != (self.sweeper is None):
+            raise ValueError("publisher and sweeper must both be set or both be None")
 
 
 def assemble_training_workers(
@@ -134,7 +126,7 @@ def assemble_control_publisher(
 ) -> ServedModelsPublisher | None:
     """Take the control lease and register ``ServedModelsPublisher`` when ``services.runs_control`` is true.
 
-    Return the publisher so the caller can store it before adding workers (such as ``RecipeCommandWorker``) that
+    Return the publisher so the caller can store it before adding workers that
     check the publisher handle immediately when ``workers`` is already running. When ``start`` is true, call
     ``publisher.start()`` immediately so a slow startup does not let the lease expire. When ``start`` is false,
     the lease is still taken (or reused from ``control_lease``), while the publisher thread starts only when
@@ -183,7 +175,6 @@ def assemble_service_workers(
     training_manager: TrainingManager | None,
     data_store: DataStore | None,
     recipes: RecipeLoader | None,
-    command_target: CommandTarget,
     store_changes: StoreChanges,
     item_sync: ItemSync,
     managed_training: ManagedTraining,
@@ -191,17 +182,14 @@ def assemble_service_workers(
     """Register control, inference, and samples workers for ``services`` and return the handles kept by control.
 
     When ``services.runs_control`` is true, ``publisher`` must already be created and started by
-    :func:`assemble_control_publisher` so callers can store it before adding ``RecipeCommandWorker``.
+    :func:`assemble_control_publisher` so callers can store it before adding the other workers.
     """
-    command_worker: RecipeCommandWorker | None = None
     sweeper: EndedWorkSweeper | None = None
     sample_workers: HostedSampleWorkers | None = None
 
     if services.runs_control:
         if publisher is None:
             raise ValueError("publisher is required when services.runs_control is true")
-        command_worker = RecipeCommandWorker(queue, command_target, worker_id=instance_id("recipe-command"))
-        workers.add(command_worker)
         workers.add(StoreChangesWatcher(registry, coordination.work_queue, store_changes))
         deletions = DeletedScenarioCleanup(
             coordination.work_queue,
@@ -274,7 +262,6 @@ def assemble_service_workers(
 
     return AssembledWorkers(
         publisher=publisher,
-        command_worker=command_worker,
         sweeper=sweeper,
         sample_workers=sample_workers,
     )

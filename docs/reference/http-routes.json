@@ -250,21 +250,6 @@
     "path": "/reef/harness/adapters"
   },
   {
-    "operation": "recipe_commands.get_snapshot",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/recipe/snapshot"
-  },
-  {
-    "operation": "recipe_commands.post_submit",
-    "method": "POST",
-    "path": "/reef/scenarios/{scenario}/recipe/commands/queue"
-  },
-  {
-    "operation": "recipe_commands.get_status",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/recipe/commands/queue/{command_id}"
-  },
-  {
     "operation": "recipe_runs.post_start",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/recipe-runs"
@@ -453,21 +438,6 @@
     "operation": "scenarios.post_redeploy_scenario",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/redeploy"
-  },
-  {
-    "operation": "scenarios.post_give_recipe_command",
-    "method": "POST",
-    "path": "/reef/scenarios/{scenario}/recipe/commands"
-  },
-  {
-    "operation": "scenarios.get_recipe_runs",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/recipe/runs"
-  },
-  {
-    "operation": "scenarios.get_recipe_run",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/recipe/runs/{run_id}"
   },
   {
     "operation": "scenarios.post_cancel_job",

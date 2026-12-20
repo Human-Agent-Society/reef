@@ -13,7 +13,6 @@ from reef.control.api.routes.artifact_imports import register_artifact_import_ro
 from reef.control.api.routes.data import register_data_routes
 from reef.control.api.routes.evaluations import register_evaluation_reads, register_evaluation_writes
 from reef.control.api.routes.harness import register_harness_routes
-from reef.control.api.routes.recipe_commands import register_recipe_command_routes
 from reef.control.api.routes.recipe_rounds import register_recipe_round_routes
 from reef.control.api.routes.records import register_record_routes
 from reef.control.api.routes.samples import register_next_job_route, register_sample_reads
@@ -58,7 +57,6 @@ def register_routes(
     register_recipe_round_routes(app, request_handling=request_handling)
     if request_handling.dispatcher.services.runs_data:
         register_data_routes(app, request_handling=request_handling, max_task_archive_bytes=max_task_archive_bytes)
-        register_recipe_command_routes(app, request_handling=request_handling)
         register_scenario_file_routes(app, request_handling=request_handling)
     register_task_routes(app, request_handling=request_handling)
     register_sample_reads(app, request_handling=request_handling)

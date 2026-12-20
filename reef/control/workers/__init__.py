@@ -1,6 +1,5 @@
 """The background workers that the dispatcher runs.
 
-- ``recipe_commands`` executes the recipe commands that Data queues for Control.
 - ``training`` runs one worker thread per trainer: it trains harness
   backends and submits and polls the jobs of weight trainers, and closes
   replaced instances. ``training_manager`` runs the training manager.
