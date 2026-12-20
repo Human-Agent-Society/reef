@@ -170,7 +170,7 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
             try:
                 self._storage.write_settings(scenario, settings)
             finally:
-                # _resolve publishes before lifecycle.scenario_loaded runs; unload keeps _training_scenarios.
+                # _resolve publishes before lifecycle.scenario_loaded runs; unload keeps the training binding.
                 dropped = self.unload(scenario)
                 if dropped is not None:
                     try:

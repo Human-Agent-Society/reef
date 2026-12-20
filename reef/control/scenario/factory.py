@@ -51,6 +51,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers, trainer_component
 from reef.control.trainers.trainer import ComponentTrainer
+from reef.control.trainers.training_slot import TrainingSlot
 from reef.control.training_requests import TrainingRequestQueue
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT, SnapshotComponents, snapshot_components
@@ -343,6 +344,8 @@ class ScenarioFactory:
         #: The checked recipe that each scenario mounts, with the stored setting it was loaded from, as JSON.
         self._mounted: dict[str, tuple[str, Recipe]] = {}
         self.live = LiveObjects() if live is None else live
+        #: The scenarios that train in this process; every trainer that the factory builds binds it.
+        self.training_slot = TrainingSlot(self.live.runtime)
         #: The training requests of every scenario; None builds scenarios that take no request.
         self._training_requests = training_requests
         self.served_models = served_models
@@ -771,6 +774,7 @@ class ScenarioFactory:
                 samples=self._storage.sample_store(name, store),
                 root=ScenarioRoot(repository.snapshot(start_artifact), root_source),
                 model=root_model(root_source.inputs),
+                training_slot=self.training_slot,
             )
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc

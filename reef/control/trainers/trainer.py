@@ -470,10 +470,8 @@ class Trainer(TrainerJobsMixin):
 
     @property
     def has_trained(self) -> bool:
-        """Whether the trainer trains or has trained: a job runs or has ended, or a commit is in preparation."""
+        """Whether the trainer's committed state names a job: one that runs, or one that ended."""
         with self._lock:
-            if self.pending_commit is not None:
-                return True
             if self._job_loop is None:
                 return False
             state = JobLoopState.from_dict(self._state)

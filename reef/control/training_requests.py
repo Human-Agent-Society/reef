@@ -88,15 +88,6 @@ class ScenarioTrainingRequests:
         item = self.queue.read(TRAINING_REQUESTS_QUEUE, request_id)
         return item if item is not None and item.scenario == self.scenario else None
 
-    def any_filed(self) -> bool:
-        """Whether the queue holds a request of this scenario in any state: queued, consumed or failed, until the
-        queue's retention removes it."""
-        return bool(
-            self.queue.items(
-                TRAINING_REQUESTS_QUEUE, scenario=self.scenario, kind=training_request_kind(self.scenario)
-            )
-        )
-
     def queued(self) -> tuple[TrainingRequest, ...]:
         """The requests that no commit consumed yet, oldest first."""
         return tuple(
