@@ -1,9 +1,10 @@
-"""Assemble the Reef server's app from settings: dispatcher, registry, app.
+"""Assemble the Reef server's app from settings: the stores, the dispatcher, the app.
 
 This is the service's composition logic — a :class:`ServiceSettings` in, a
 running aiohttp application out. It knows nothing about the deployment config
 format; ``reef.deploy`` translates YAML into these settings and
-orchestrates processes around the result.
+orchestrates processes around the result. ``reef.deploy.server.startup_recipes`` builds the recipes and the live
+objects. ``build_dispatcher`` lists the order in which a process builds its parts.
 """
 
 from __future__ import annotations
@@ -32,10 +33,10 @@ from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
-from reef.control.recipe.host import ProcessHost, recipe_host
-from reef.control.recipe.sources import recipe_sources
+from reef.control.recipe.host import ProcessHost, RecipeHost, recipe_host
+from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
-from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, harness_adapter
+from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, close_runtimes, harness_adapter
 from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.control.workers.served_models import wait_for_control_lease
 from reef.core.http.auth import evaluation_token_for
@@ -83,7 +84,8 @@ GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSArtifactBackend"
 TEMPLATE_BUILD_SLOTS = 16
 
 
-def _require_non_empty(value: str | None, setting: str) -> str:
+def require_non_empty(value: str | None, setting: str) -> str:
+    """``value`` without surrounding white space; raise ``ValueError`` naming ``setting`` when nothing is left."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{setting} is required")
     return value.strip()
@@ -141,7 +143,7 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
     try:
         if choice == "postgres":
             return PostgresDataStore(
-                _require_non_empty(
+                require_non_empty(
                     settings.data_database_url or settings.record_database_url, "storage.data_database_url"
                 ),
                 task_files,
@@ -200,7 +202,7 @@ def open_scenario_storage(settings: ServiceSettings) -> tuple[ScenarioStorage, D
         data = build_data_store(settings, task_files)
         if settings.record_backend == "postgres":
             storage: ScenarioStorage = PostgresScenarioStorage(
-                _require_non_empty(settings.record_database_url, "reef.record_database_url"),
+                require_non_empty(settings.record_database_url, "reef.record_database_url"),
                 record_directory,
                 schema=settings.record_database_schema,
                 task_files=task_files,
@@ -237,6 +239,36 @@ def build_artifact_backend(settings: ServiceSettings) -> ArtifactBackend:
     return backend_factory
 
 
+def with_service_connections(
+    live: LiveObjects,
+    settings: ServiceSettings,
+    env: Mapping[str, str],
+    *,
+    evaluation_token: str | None,
+    recipe_host: RecipeHost,
+    recipe_calls: RecipeCalls | None,
+    recipe_sources: RecipeSources | None,
+) -> LiveObjects:
+    """``live`` with the connections of this process to other services, as ``build_dispatcher`` describes them.
+
+    The result holds the served endpoint of a deployment of several components (``composes_components``): this
+    service's ``served_url``, else ``default_served_url``, with ``evaluation_token``. It holds ``recipe_host``,
+    ``recipe_calls`` and ``recipe_sources``. With ``data.url``, it holds the reads of the data service, with the
+    tokens of ``data_credentials``. Raise what ``data_credentials`` raises for a bad setting.
+    """
+    if composes_components(settings):
+        # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
+        served_url = settings.served_url or default_served_url(settings.host, settings.port)
+        live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
+    live = replace(live, recipe_host=recipe_host, recipe_calls=recipe_calls, recipe_sources=recipe_sources)
+    if settings.data_url is not None:
+        # Recipe code reads the scenarios' stores through the data service, not in this process.
+        live = replace(
+            live, data_service=DataServiceReads(url=settings.data_url, credentials=data_credentials(settings, env))
+        )
+    return live
+
+
 def build_dispatcher(
     settings: ServiceSettings,
     *,
@@ -247,7 +279,7 @@ def build_dispatcher(
     recipe_calls: RecipeCalls | None = None,
     components: frozenset[str] = frozenset(SERVICE_NAMES),
 ) -> Dispatcher:
-    """Build the dispatcher of a service.
+    """Build the dispatcher of a service, and start it.
 
     ``new_artifacts`` observes the scenario storage's commits, so the service
     evaluates each new artifact with its scenario's settings. ``recipe_calls`` is where the trainers keep the
@@ -261,6 +293,20 @@ def build_dispatcher(
 
     ``components`` names the services that this process runs (``SERVICE_NAMES``); the default is all of them,
     the one-process layout.
+
+    The steps run in this order:
+
+    1. Open the coordination store, and build the deployment's runtime and training objects
+       (``deployment_objects``).
+    2. Add the connections to other services (``with_service_connections``) and the harness objects
+       (``harness_components``).
+    3. Open the scenario storage and the data store (``open_scenario_storage``), and wrap the storage in its
+       observers and in the data store's sample reads.
+    4. Build the artifact backend and the experiment tracker.
+    5. Build the ``Dispatcher``, unstarted. A control process waits here for the control lease, as a standby.
+    6. Add the server's own workers (``add_server_workers``), and start the dispatcher.
+
+    When a step fails, everything that the earlier steps opened is closed, and the error is raised.
     """
     env = os.environ if environ is None else environ
     # Where each trainer's recipe runs (``reef.recipe_host``), and the uploaded recipe directories that a run names
@@ -270,33 +316,31 @@ def build_dispatcher(
     sources = recipe_sources(settings.recipe_sources, "reef.recipe_sources")
     if sources is None and isinstance(host, ProcessHost):
         sources = host.sources
+    services = ServiceSet.of(components)
     coordination = open_service_coordination(settings)
     try:
         configure_queue_transport(coordination, env, components=components)
         # Only a process that runs the training service builds a training component.
-        runs_training = ServiceSet.of(components).runs_training
-        live = deployment_objects(settings, env, runs_training=runs_training)
+        live = deployment_objects(settings, env, runs_training=services.runs_training)
     except BaseException:
         coordination.close()
         raise
-    calls_service = composes_components(settings)
-    if calls_service:
-        # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
-        served_url = settings.served_url or default_served_url(settings.host, settings.port)
-        live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
-    live = replace(live, recipe_host=host, recipe_calls=recipe_calls, recipe_sources=sources)
-    if settings.data_url is not None:
-        # Recipe code reads the scenarios' stores through the data service, not in this process.
-        live = replace(
-            live, data_service=DataServiceReads(url=settings.data_url, credentials=data_credentials(settings, env))
-        )
+    live = with_service_connections(
+        live,
+        settings,
+        env,
+        evaluation_token=evaluation_token,
+        recipe_host=host,
+        recipe_calls=recipe_calls,
+        recipe_sources=sources,
+    )
     experiment_tracker = None
     scenario_storage: ScenarioStorage | None = None
     data_store: DataStore | None = None
     dispatcher: Dispatcher | None = None
     try:
         # The harness training component reads the served endpoint, so it is built after ``live`` has it.
-        live = harness_components(live, settings, env, runs_training=runs_training)
+        live = harness_components(live, settings, env, runs_training=services.runs_training)
         scenario_storage, data_store = open_scenario_storage(settings)
         live = replace(live, data_store=data_store)
         task_import = (
@@ -322,99 +366,49 @@ def build_dispatcher(
             model=settings.model_path,
             training_config=settings.training_settings,
         )
+        record_access = (
+            RemoteRecords(coordination.work_queue)
+            if services.runs_control and isinstance(coordination.work_queue, RemoteWorkQueue)
+            else None
+        )
+        scenario_admission = (
+            ScenarioLimits(max_loaded_scenarios=settings.max_loaded_scenarios, max_scenarios=settings.max_scenarios)
+            if settings.scenario_admission is None
+            else ScenarioAdmission.from_setting(settings.scenario_admission, setting="reef.scenario_admission")
+        )
+        # A standby waits here, before it loads or serves anything, until the active instance stops.
+        control_lease = (
+            wait_for_control_lease(coordination.control_lease, instance_id("control"))
+            if services.runs_control
+            else None
+        )
+        training_manager = (
+            None
+            if settings.training_manager is None
+            else TrainingManager.from_setting(settings.training_manager, setting="training.manager")
+        )
         dispatcher = Dispatcher(
             backend_factory,
             live=live,
             local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
             scenario_storage=scenario_storage,
             record_storage=record_storage,
-            record_access=(
-                RemoteRecords(coordination.work_queue)
-                if ServiceSet.of(components).runs_control and isinstance(coordination.work_queue, RemoteWorkQueue)
-                else None
-            ),
+            record_access=record_access,
             allow_implicit_creation=settings.allow_implicit_scenario_creation,
             experiment_tracker=experiment_tracker,
-            hold_local_cycles=hold_local_cycles and calls_service,
+            hold_local_cycles=hold_local_cycles and composes_components(settings),
             scenario_idle_unload_seconds=settings.scenario_idle_unload_s,
-            scenario_admission=(
-                ScenarioLimits(
-                    max_loaded_scenarios=settings.max_loaded_scenarios, max_scenarios=settings.max_scenarios
-                )
-                if settings.scenario_admission is None
-                else ScenarioAdmission.from_setting(settings.scenario_admission, setting="reef.scenario_admission")
-            ),
+            scenario_admission=scenario_admission,
             coordination=coordination,
-            # A standby waits here, before it loads or serves anything, until the active instance stops.
-            control_lease=(
-                wait_for_control_lease(coordination.control_lease, instance_id("control"))
-                if ServiceSet.of(components).runs_control
-                else None
-            ),
+            control_lease=control_lease,
             components=components,
             work_retention_seconds=settings.work_retention_s,
             training_max_jobs=settings.training_max_jobs,
-            training_manager=(
-                None
-                if settings.training_manager is None
-                else TrainingManager.from_setting(settings.training_manager, setting="training.manager")
-            ),
+            training_manager=training_manager,
             recipes=DeploymentRecipes(settings, env),
             start=False,
         )
-        if dispatcher.services.runs_evaluation:
-            # The worker serves each rollout's candidate itself, from the scenario's repository.
-            dispatcher.workers.add(
-                EvaluationRolloutWorker(
-                    dispatcher.queue,
-                    LocalCandidateEndpoints(dispatcher.candidates),
-                    worker_id=instance_id("evaluation"),
-                    trial_observer=(
-                        None
-                        if settings.evaluation_trial_observer is None
-                        else TrialObserver.from_setting(
-                            settings.evaluation_trial_observer, setting="evaluation.trial_observer"
-                        )
-                    ),
-                    agent_host=settings.evaluation_agent_host,
-                    slots=settings.evaluation_max_sandboxes,
-                    on_stop=settings.evaluation_on_stop,
-                    finish_timeout_s=settings.evaluation_finish_timeout_s,
-                )
-            )
-            # Template preparation has its own slots so waiting for a builder leaves rollout workers available.
-            dispatcher.workers.add(
-                TaskTemplateWorker(
-                    dispatcher.queue,
-                    LocalCandidateEndpoints(dispatcher.candidates),
-                    (
-                        DockerfileTemplateBuilder()
-                        if settings.evaluation_task_template_builder is None
-                        else TaskTemplateBuilder.from_setting(
-                            settings.evaluation_task_template_builder, setting="evaluation.task_template_builder"
-                        )
-                    ),
-                    worker_id=instance_id("evaluation-templates"),
-                    slots=TEMPLATE_BUILD_SLOTS,
-                )
-            )
-        if (
-            dispatcher.services.runs_control
-            and not dispatcher.services.runs_harness
-            and harness_adapter(live) is not None
-        ):
-            # The harness service runs in another process: it sends each import here to commit.
-            dispatcher.workers.add(
-                HarnessSyncWorker(dispatcher.queue, dispatcher, worker_id=instance_id("harness-sync"))
-            )
-        if dispatcher.services.runs_data and data_store is not None:
-            dispatcher.workers.add(
-                DataWorker(
-                    dispatcher.queue,
-                    data_jobs(dispatcher, ArtifactSources.from_setting(settings.artifact_sources), ArchiveWriters()),
-                    worker_id=instance_id("data"),
-                )
-            )
+        add_server_workers(dispatcher, settings, live)
         return dispatcher.start()
     except BaseException:
         if dispatcher is not None:
@@ -435,6 +429,68 @@ def build_dispatcher(
                     experiment_tracker.close()
             coordination.close()
         raise
+
+
+def add_server_workers(dispatcher: Dispatcher, settings: ServiceSettings, live: LiveObjects) -> None:
+    """Add to ``dispatcher.workers`` the workers that the server builds itself, for the services that it runs.
+
+    ``live`` is the live objects that the dispatcher was built with. The workers are these:
+
+    - With ``evaluation``: an ``EvaluationRolloutWorker``, which serves each rollout's candidate itself from the
+      scenario's repository, and a ``TaskTemplateWorker`` with ``TEMPLATE_BUILD_SLOTS`` slots of its own.
+    - With ``control`` but not ``harness``, in a deployment that evolves a harness: a ``HarnessSyncWorker``, which
+      commits the imports that the harness service sends.
+    - With ``data`` and a data store: a ``DataWorker``.
+
+    Raise what ``from_setting`` raises for a bad ``evaluation.trial_observer`` or
+    ``evaluation.task_template_builder``.
+    """
+    if dispatcher.services.runs_evaluation:
+        dispatcher.workers.add(
+            EvaluationRolloutWorker(
+                dispatcher.queue,
+                LocalCandidateEndpoints(dispatcher.candidates),
+                worker_id=instance_id("evaluation"),
+                trial_observer=(
+                    None
+                    if settings.evaluation_trial_observer is None
+                    else TrialObserver.from_setting(
+                        settings.evaluation_trial_observer, setting="evaluation.trial_observer"
+                    )
+                ),
+                agent_host=settings.evaluation_agent_host,
+                slots=settings.evaluation_max_sandboxes,
+                on_stop=settings.evaluation_on_stop,
+                finish_timeout_s=settings.evaluation_finish_timeout_s,
+            )
+        )
+        # Template preparation has its own slots so waiting for a builder leaves rollout workers available.
+        dispatcher.workers.add(
+            TaskTemplateWorker(
+                dispatcher.queue,
+                LocalCandidateEndpoints(dispatcher.candidates),
+                (
+                    DockerfileTemplateBuilder()
+                    if settings.evaluation_task_template_builder is None
+                    else TaskTemplateBuilder.from_setting(
+                        settings.evaluation_task_template_builder, setting="evaluation.task_template_builder"
+                    )
+                ),
+                worker_id=instance_id("evaluation-templates"),
+                slots=TEMPLATE_BUILD_SLOTS,
+            )
+        )
+    if dispatcher.services.runs_control and not dispatcher.services.runs_harness and harness_adapter(live) is not None:
+        # The harness service runs in another process: it sends each import here to commit.
+        dispatcher.workers.add(HarnessSyncWorker(dispatcher.queue, dispatcher, worker_id=instance_id("harness-sync")))
+    if dispatcher.services.runs_data and dispatcher.data_store is not None:
+        dispatcher.workers.add(
+            DataWorker(
+                dispatcher.queue,
+                data_jobs(dispatcher, ArtifactSources.from_setting(settings.artifact_sources), ArchiveWriters()),
+                worker_id=instance_id("data"),
+            )
+        )
 
 
 def build_app(
