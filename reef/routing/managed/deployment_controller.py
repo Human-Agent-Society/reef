@@ -34,11 +34,15 @@ from reef.routing.managed.containers import (
 )
 from reef.routing.managed.deployment_controller_policy import (
     ACTIVATION_ACTIVE,
-    DeploymentPolicyMixin,
+    DeploymentPolicy,
+    DeploymentPolicyHost,
     RoutingDeploymentError,
     RoutingReadinessTimeoutError,
 )
-from reef.routing.managed.deployment_controller_shutdown import RoutingDeploymentShutdownMixin
+from reef.routing.managed.deployment_controller_shutdown import (
+    RoutingDeploymentShutdown,
+    RoutingDeploymentShutdownHost,
+)
 from reef.routing.managed.policy import (
     CommittedPolicy,
     PolicyStateStore,
@@ -78,7 +82,7 @@ OPEN_REPLY_ALLOWANCE_SECONDS = 5.0
 IMAGE_BUILD_LOG = "semantic-router-build.log"
 
 
-class RoutingDeploymentController(RoutingDeploymentShutdownMixin, DeploymentPolicyMixin):
+class RoutingDeploymentController(RoutingDeploymentShutdownHost, DeploymentPolicyHost):
     """Serialize startup, observation, bounded recovery, policy updates and shutdown mutations.
 
     One owner process holds the registry lock and is the only caller of the mutating methods. Signal handlers
@@ -148,6 +152,14 @@ class RoutingDeploymentController(RoutingDeploymentShutdownMixin, DeploymentPoli
         self.policy_store = PolicyStateStore(self.registry.directory / "policy-state.json")
         self.management: RouterManagementClient | None = None
         self.policy_count = 0
+        self.lifecycle = RoutingDeploymentShutdown(self)
+        self.policy_updates = DeploymentPolicy(self, self.lifecycle)
+
+    def shutdown(self) -> None:
+        self.lifecycle.shutdown()
+
+    def release_control_directory(self) -> None:
+        self.lifecycle.release_control_directory()
 
     def request_stop(self, *, force: bool = False) -> None:
         self.stop_requested = True
@@ -211,7 +223,7 @@ class RoutingDeploymentController(RoutingDeploymentShutdownMixin, DeploymentPoli
         try:
             self.runtime.ensure_available()
             # Decided under the lock: an interrupted update restarts from its committed pair.
-            source = self.startup_source()
+            source = self.lifecycle.startup_source()
             try:
                 startup = yaml.safe_load(source.read_text(encoding="utf-8"))
             except yaml.YAMLError as exc:
@@ -316,7 +328,7 @@ class RoutingDeploymentController(RoutingDeploymentShutdownMixin, DeploymentPoli
             raise ValueError("managed routing requires routing_manifest, tokens and reef.host=127.0.0.1")
         if service.port == self.policy.sr_management_port:
             raise ValueError("reef.port must differ from routing sr_management_port")
-        source = self.startup_source()
+        source = self.lifecycle.startup_source()
         snapshot = RoutingSnapshot.load(source)
         if snapshot.semantic_router_image is None:
             check_domain_classifier(snapshot)
@@ -399,7 +411,7 @@ class RoutingDeploymentController(RoutingDeploymentShutdownMixin, DeploymentPoli
             if not initial:
                 # The existing REEF child must survive every routing replacement.
                 try:
-                    status = self.status_before(control, deadline)
+                    status = self.lifecycle.status_before(control, deadline)
                 except RoutingControlError as exc:
                     raise RoutingDeploymentError("REEF lifecycle unavailable during recovery") from exc
                 if status is None:
@@ -417,7 +429,7 @@ class RoutingDeploymentController(RoutingDeploymentShutdownMixin, DeploymentPoli
                 if policy_close_revision is None and status.drain_pending_writes != 0:
                     raise RoutingControlError("request records are still finalizing")
                 # Every open, including startup, rollback and container recovery, checks the router runtime.
-                runtime_hash = self.check_router_policy(deadline)
+                runtime_hash = self.policy_updates.check_router_policy(deadline)
                 if status.router_config_hash != runtime_hash:
                     if opened or abort_policy:
                         raise RoutingDeploymentError("the child does not have the verified routing runtime")
@@ -556,7 +568,7 @@ class RoutingDeploymentController(RoutingDeploymentShutdownMixin, DeploymentPoli
         if self.stop_requested or self.state != "ready":
             return
         if self.reload_requested:
-            self.update_policy()
+            self.policy_updates.update_policy()
             return
         ownership, control = self.require_clients()
         event = self.observe_events()
@@ -571,7 +583,7 @@ class RoutingDeploymentController(RoutingDeploymentShutdownMixin, DeploymentPoli
                 raise RoutingDeploymentError("routing observation could not be restored") from exc
             if failure is not None:
                 # Observation is restored; the same bounded recovery as a periodic inspection applies.
-                self.recover(failure)
+                self.lifecycle.recover(failure)
             return
         failure = event
         now = time.monotonic()
@@ -594,4 +606,4 @@ class RoutingDeploymentController(RoutingDeploymentShutdownMixin, DeploymentPoli
             except RoutingControlError:
                 failure = "container_health"
         if failure is not None:
-            self.recover(failure)
+            self.lifecycle.recover(failure)
