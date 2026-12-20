@@ -210,13 +210,13 @@ def drive_trainer_job(trainer: Trainer, *, seconds: float = 30.0) -> TrainingCom
     step: TrainingCommit | None = None
     submitted = False
     while time.monotonic() < deadline:
-        result = trainer.advance_job()
+        result = trainer.jobs.advance_job()
         if result is None:
             if not submitted:
                 return None
             time.sleep(0.02)
             continue
-        trainer.settle_commit(trainer.prepare_commit(result))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(result))
         event = result.metrics["training_job"]["event"]
         if event == "submitted":
             submitted = True

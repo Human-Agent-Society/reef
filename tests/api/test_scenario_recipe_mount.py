@@ -1168,10 +1168,10 @@ def test_control_restores_each_concurrent_call_from_the_journal(
             return
         assert [resumed.submitted.get(timeout=5) for _ in range(2)] == [first, second]
         resumed.deliver(second, CallFinished(second.decision.call_id, result={"evaluation_id": "e2"}))
-        trainer.produce_samples()
+        trainer.data.produce_samples()
         assert list(read_journal(pipeline.transitions.journal.store, "outbox")["calls"]) == [first.decision.call_id]
         resumed.deliver(first, CallFinished(first.decision.call_id, result={"evaluation_id": "e1"}))
-        trainer.produce_samples()
+        trainer.data.produce_samples()
         assert pipeline.status()["procedure"]["status"] == "waiting"
         assert read_journal(pipeline.transitions.journal.store, "outbox") is None
 
@@ -1564,10 +1564,10 @@ def test_a_stale_selection_counts_samples_stored_in_read_job_end_and_mark_stale(
             pipeline.stored_sample_count += 1
             raise StaleProcedureError("the scenario instance was replaced before commit")
 
-        monkeypatch.setattr(current.trainer, "read_job_end", store_in_job_end)
+        monkeypatch.setattr(current.trainer.data, "read_job_end", store_in_job_end)
         monkeypatch.setattr(pipeline, "mark_stale", store_then_stale)
         with pytest.raises(StaleProcedureError) as caught:
-            current.trainer.produce_samples()
+            current.trainer.data.produce_samples()
         assert caught.value.samples_created == 2
         assert caught.value.judged is False
 
@@ -1602,8 +1602,8 @@ def test_read_job_end_and_commit_replay_samples_are_counted_on_normal_and_stale_
         def store_in_job_end(_state: Any) -> None:
             pipeline.stored_sample_count += 1
 
-        monkeypatch.setattr(current.trainer, "read_commits", store_in_replay)
-        monkeypatch.setattr(current.trainer, "read_job_end", store_in_job_end)
+        monkeypatch.setattr(current.trainer.data, "read_commits", store_in_replay)
+        monkeypatch.setattr(current.trainer.data, "read_job_end", store_in_job_end)
         produced = current.produce_samples()
         assert produced.changed is True
         assert produced.samples_created == 2
@@ -1613,7 +1613,7 @@ def test_read_job_end_and_commit_replay_samples_are_counted_on_normal_and_stale_
             pipeline.stored_sample_count += 1
             raise StaleProcedureError("stale during replay")
 
-        monkeypatch.setattr(current.trainer, "read_commits", store_in_replay_then_stale)
+        monkeypatch.setattr(current.trainer.data, "read_commits", store_in_replay_then_stale)
         with pytest.raises(StaleProcedureError) as replay_caught:
             current.produce_samples()
         assert replay_caught.value.samples_created == 1
@@ -1624,7 +1624,7 @@ def test_read_job_end_and_commit_replay_samples_are_counted_on_normal_and_stale_
             pipeline.stored_sample_count += 1
             raise StaleProcedureError("stale after replay")
 
-        monkeypatch.setattr(current.trainer, "read_commits", store_in_replay)
+        monkeypatch.setattr(current.trainer.data, "read_commits", store_in_replay)
         monkeypatch.setattr(pipeline, "mark_stale", store_then_stale)
         with pytest.raises(StaleProcedureError) as after_caught:
             current.produce_samples()

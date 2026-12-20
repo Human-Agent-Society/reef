@@ -299,11 +299,11 @@ def test_a_record_the_stage_ends_is_consumed_by_the_next_commit_and_then_release
         root=STUB_ROOT,
     )
     make_samples(trainer)
-    result = trainer.advance_job()
+    result = trainer.jobs.advance_job()
     assert result is not None
-    prepared = trainer.prepare_commit(result)
+    prepared = trainer.jobs.prepare_commit(result)
     assert prepared.consumed_ids == {"i1", "r1", "drop-1", consumed_sample_id(stage_item_id("s", "r1:0"))}
-    trainer.settle_commit(prepared)
+    trainer.jobs.settle_commit(prepared)
     assert "drop-1" in trainer.consumed_record_ids
     assert "drop-1" in trainer.pipeline.stage.releasable_record_ids(), "the commit does not reach the stage"
     make_samples(trainer)
@@ -496,13 +496,13 @@ def test_the_trainer_reserves_a_batch_when_a_waiting_set_finishes() -> None:
         root=STUB_ROOT,
     )
     make_samples(trainer)
-    assert trainer.advance_job() is None
+    assert trainer.jobs.advance_job() is None
     assert trainer.holds_untrained_records(), "the trainer keeps polling while the set waits"
     processor = trainer.pipeline
     assert isinstance(processor, WaitingPipeline)
     processor.later_tasks.finish("i1", SampleResult.ready((named_task("t1"),)))
     make_samples(trainer)
-    assert trainer.advance_job() is not None
+    assert trainer.jobs.advance_job() is not None
     batch = trainer.pending_job_data
     assert batch is not None and task_names(batch) == ["t1"]
 
@@ -597,7 +597,7 @@ def test_each_trainer_skips_only_the_samples_that_its_own_component_trained() ->
             samples=samples.for_trainer(component),
             root=STUB_ROOT,
         )
-        consumed[component] = trainer.prepare_commit(trainer.advance_job()).consumed_ids
+        consumed[component] = trainer.jobs.prepare_commit(trainer.jobs.advance_job()).consumed_ids
     # Component a trained t1, so its next job takes t2; component b has not trained t1 yet.
     assert consumed == {"a": {consumed_sample_id("t2")}, "b": {consumed_sample_id("t1")}}
     session.close()
@@ -880,15 +880,15 @@ def test_aborted_report_references_are_released_and_stay_excluded_after_replay(
         root=STUB_ROOT,
     )
     if replay_before_commit:
-        trainer.restore_consumed_records(frozenset())
+        trainer.data.restore_consumed_records(frozenset())
     make_samples(trainer)
-    result = trainer.advance_job()
+    result = trainer.jobs.advance_job()
     assert result is not None
     batch = trainer.pending_job_data
     assert batch is not None
     assert len(batch.samples) == 1
     assert batch.samples[0].source_agent_record_ids == ("valid", "valid-report")
-    prepared = trainer.prepare_commit(result)
+    prepared = trainer.jobs.prepare_commit(result)
     assert prepared.consumed_ids == {
         "valid",
         "valid-report",
@@ -896,7 +896,7 @@ def test_aborted_report_references_are_released_and_stay_excluded_after_replay(
         *references,
         consumed_sample_id(stage_item_id("s", "valid-report:0")),
     }
-    trainer.settle_commit(prepared)
+    trainer.jobs.settle_commit(prepared)
     make_samples(trainer)
     assert not trainer.pipeline.stage.releasable_record_ids()
 
@@ -907,10 +907,10 @@ def test_aborted_report_references_are_released_and_stay_excluded_after_replay(
         job_loop=counting_jobs(),
         root=STUB_ROOT,
     )
-    restored.restore_consumed_records(prepared.consumed_ids)
+    restored.data.restore_consumed_records(prepared.consumed_ids)
     records.append(report("later-report", "aborted"))
     make_samples(restored)
-    assert restored.advance_job() is None
+    assert restored.jobs.advance_job() is None
     assert "later-report" in restored.skipped_record_ids
     # Consumption changes training eligibility, not the stored diagnostic payload.
     assert records.read("s", "aborted") == aborted
@@ -1077,7 +1077,7 @@ def test_the_data_of_a_failed_request_holds_no_sample_and_reads_none(monkeypatch
     assert processor.holds_job_data(None)
     data = processor.build_job_data(None)
     assert (data.data_id, data.samples, data.request) == (f"s:request:{request.id}", (), request)
-    # The trainer releases the data and consumes the request alone (``Trainer.skip_failed_request``).
+    # The trainer releases the data and consumes the request alone (``TrainerJobs.skip_failed_request``).
     processor.release_job_data(data.data_id)
     assert processor.discard_request(request.id) == frozenset({request.id})
     assert not processor.holds_job_data(None)
