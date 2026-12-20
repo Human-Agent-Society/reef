@@ -38,7 +38,8 @@ from reef.storage.sql.coordination.database import (
     CoordinationDatabase,
     SequenceCounter,
 )
-from reef.storage.sql.coordination.work_queue import SQLWorkQueue, item_from_row
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from reef.storage.sql.coordination.work_queue_parts import item_from_row
 
 
 def served_from_row(row: RowMapping) -> ServedArtifact:
