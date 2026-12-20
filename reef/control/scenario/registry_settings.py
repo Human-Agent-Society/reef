@@ -1,4 +1,4 @@
-"""Scenario settings mutation and lookup mixin for ``ScenarioRegistry``.
+"""Scenario settings mutation and lookup collaborator for ``ScenarioRegistry``.
 
 Split out from ``reef.control.scenario.registry`` with zero back-references.
 """
@@ -6,8 +6,9 @@ Split out from ``reef.control.scenario.registry`` with zero back-references.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from typing import Any
 
@@ -24,34 +25,45 @@ from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, check
 logger = logging.getLogger(__name__)
 
 
-class _ScenarioRegistrySettingsBase:
-    """Typed attributes and hooks that ``ScenarioRegistry`` provides to ``ScenarioRegistrySettingsMixin``."""
+class ScenarioRegistrySettingsHost(ABC):
+    """Host attributes and hooks that ``ScenarioRegistrySettings`` reads and calls.
+
+    Purpose: decouples stored-settings mutations and activation or recipe lookups from
+    ``ScenarioRegistry`` without a mixin or ``TYPE_CHECKING`` import cycle.
+    """
 
     _storage: ScenarioStorage
     _scenario_factory: ScenarioFactory
 
-    @contextmanager
-    def lock_for(self, scenario: str, *, blocking: bool = True) -> Iterator[bool]:
-        raise NotImplementedError
+    @abstractmethod
+    def lock_for(self, scenario: str, *, blocking: bool = True) -> AbstractContextManager[bool]:
+        """Return the per-scenario lock context manager."""
 
+    @abstractmethod
     def has(self, scenario: str) -> bool:
-        raise NotImplementedError
+        """Return whether ``scenario`` exists."""
 
+    @abstractmethod
     def require(self, scenario: str) -> Scenario:
-        raise NotImplementedError
+        """Return the loaded instance of ``scenario``, loading it if needed."""
 
+    @abstractmethod
     def get_optional(self, scenario: str | None) -> Scenario | None:
-        raise NotImplementedError
+        """Return the loaded instance of ``scenario``, or None when absent."""
 
+    @abstractmethod
     def reload(self, scenario: str) -> Scenario:
-        raise NotImplementedError
+        """Reload ``scenario`` from stored settings."""
 
+    @abstractmethod
     def remove(self, scenario: str) -> Scenario | None:
-        raise NotImplementedError
+        """Remove ``scenario`` and return its instance if loaded."""
 
+    @abstractmethod
     def unload(self, scenario: str) -> Scenario | None:
-        raise NotImplementedError
+        """Unload ``scenario`` while keeping its training reservation."""
 
+    @abstractmethod
     def _resolve(
         self,
         scenario: str,
@@ -59,11 +71,18 @@ class _ScenarioRegistrySettingsBase:
         serves: bool,
         recipe: Mapping[str, Any] | None = None,
     ) -> Scenario:
-        raise NotImplementedError
+        """Resolve and publish ``scenario``."""
 
 
-class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
-    """Stored-settings updates and activation/recipe lookups for ``ScenarioRegistry``."""
+class ScenarioRegistrySettings:
+    """Stored-settings updates and activation/recipe lookups for ``ScenarioRegistry``.
+
+    Purpose: validates and persists scenario settings updates, rolls back failed
+    reloads, and computes effective activation rules on behalf of its host registry.
+    """
+
+    def __init__(self, host: ScenarioRegistrySettingsHost) -> None:
+        self._host = host
 
     def set_evaluation_and_activation(
         self,
@@ -84,10 +103,10 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
         stored_activation = (
             None if activation is None else activation_setting(scenario_activation_reference(activation))
         )
-        with self.lock_for(scenario):
-            current = self.require(scenario)
+        with self._host.lock_for(scenario):
+            current = self._host.require(scenario)
             settings = replace(
-                self._storage.read_settings(scenario),
+                self._host._storage.read_settings(scenario),
                 artifact_evaluation=artifact_evaluation,
                 activation=stored_activation,
             )
@@ -97,7 +116,7 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
                     "the evaluated activation activates an artifact only after its evaluation: "
                     "set artifact_evaluation, or select another activation"
                 )
-            self._storage.write_settings(scenario, settings)
+            self._host._storage.write_settings(scenario, settings)
             current.set_activation_rule(rule)
         return stored_activation
 
@@ -107,12 +126,12 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
 
         ``ValueError`` for an update that the config or the runtime refuses; then nothing is stored.
         """
-        with self.lock_for(scenario):
-            current = self.require(scenario)
-            settings = self._storage.read_settings(scenario)
+        with self._host.lock_for(scenario):
+            current = self._host.require(scenario)
+            settings = self._host._storage.read_settings(scenario)
             config = settings.serving_config.updated(update)
             current.effective_serving_config(config)
-            self._storage.write_settings(scenario, replace(settings, serving_config=config))
+            self._host._storage.write_settings(scenario, replace(settings, serving_config=config))
             current.set_serving_config(config)
             return current
 
@@ -128,11 +147,11 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
         A scenario whose stored config no longer loads, such as one that sets a removed key, loads with ``config``
         in its place, so this call repairs it.
         """
-        with self.lock_for(scenario):
-            settings = self._storage.read_settings(scenario)
+        with self._host.lock_for(scenario):
+            settings = self._host._storage.read_settings(scenario)
             changed = replace(settings, samples_config=config)
             try:
-                current = self.require(scenario)
+                current = self._host.require(scenario)
             except (PluginConfigError, RecipeConfigError):
                 return self.replace_refused_samples_config(scenario, settings, changed)
             trainers = {component_trainer.component for component_trainer in current.trainers}
@@ -143,13 +162,13 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
                 )
             if changed.samples_config == current.samples_config:
                 return current
-            self._storage.write_settings(scenario, changed)
+            self._host._storage.write_settings(scenario, changed)
             try:
-                return self.reload(scenario)
+                return self._host.reload(scenario)
             except BaseException as exc:
                 # The new instance failed before it replaced ``current``, which keeps serving with its own config.
                 # A stored config that no instance builds with would fail every later load.
-                self._storage.write_settings(scenario, settings)
+                self._host._storage.write_settings(scenario, settings)
                 if isinstance(exc, RecipeConfigError):
                     raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
                 raise
@@ -163,15 +182,15 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
         instance when ``changed`` names a component that has no trainer. Raise ``ValueError`` when the
         scenario refuses ``changed`` or names an unknown component. The caller holds the scenario's
         lock."""
-        self._storage.write_settings(scenario, changed)
+        self._host._storage.write_settings(scenario, changed)
         try:
-            current = self.require(scenario)
+            current = self._host.require(scenario)
         except BaseException as exc:
             try:
-                self._storage.write_settings(scenario, settings)
+                self._host._storage.write_settings(scenario, settings)
             finally:
                 # _resolve publishes before lifecycle.scenario_loaded runs; unload keeps the training binding.
-                dropped = self.unload(scenario)
+                dropped = self._host.unload(scenario)
                 if dropped is not None:
                     try:
                         dropped.close()
@@ -183,8 +202,8 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
         trainers = {component_trainer.component for component_trainer in current.trainers}
         unknown = sorted(set(changed.samples_config) - trainers)
         if unknown:
-            self._storage.write_settings(scenario, settings)
-            dropped = self.remove(scenario)
+            self._host._storage.write_settings(scenario, settings)
+            dropped = self._host.remove(scenario)
             if dropped is not None:
                 dropped.close()
             raise ValueError(
@@ -198,8 +217,8 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
         (``check_source_recipes``); the scenario need not exist. Raise ``ValueError`` for a recipe of another shape,
         or one that the checks refuse."""
         try:
-            mounted = self._scenario_factory.mounted_recipe(scenario, checked_recipe(recipe))
-            check_source_recipes(mounted, self._scenario_factory.live, scenario)
+            mounted = self._host._scenario_factory.mounted_recipe(scenario, checked_recipe(recipe))
+            check_source_recipes(mounted, self._host._scenario_factory.live, scenario)
         except RecipeConfigError as exc:
             raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
 
@@ -222,25 +241,25 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
         to change a scenario's mode. The job data that a job holds stays valid. A switch to ``manual`` starts no job
         from the samples that wait.
         """
-        with self.lock_for(scenario):
-            if not self.has(scenario):
+        with self._host.lock_for(scenario):
+            if not self._host.has(scenario):
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             if recipe is not None:
                 self.check_recipe(scenario, recipe)
-            settings = self._storage.read_settings(scenario)
+            settings = self._host._storage.read_settings(scenario)
             changed = replace(settings, recipe=recipe)
-            current = self.get_optional(scenario)
+            current = self._host.get_optional(scenario)
             if current is not None and recipe_sha256(changed.recipe) == current.recipe_sha256:
                 return current
-            self._storage.write_settings(scenario, changed)
+            self._host._storage.write_settings(scenario, changed)
             try:
                 if current is None:
-                    return self._resolve(scenario, None, True)
-                return self.reload(scenario)
+                    return self._host._resolve(scenario, None, True)
+                return self._host.reload(scenario)
             except BaseException as exc:
                 # The new instance failed before it replaced ``current``. A setting that no instance loads with would
                 # fail every later load.
-                self._storage.write_settings(scenario, settings)
+                self._host._storage.write_settings(scenario, settings)
                 if isinstance(exc, PluginConfigError | RecipeConfigError | NotImplementedError):
                     # NotImplementedError: the recipe's stages do not implement its training_mode.
                     raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
@@ -249,22 +268,22 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
     def set_serves(self, scenario: str, serves: bool) -> Scenario:
         """Store ``serves`` for an existing scenario (``ScenarioSettings.serves``) and apply it to the loaded
         instance, so reloads and restarts apply it again."""
-        with self.lock_for(scenario):
-            current = self.require(scenario)
-            settings = self._storage.read_settings(scenario)
+        with self._host.lock_for(scenario):
+            current = self._host.require(scenario)
+            settings = self._host._storage.read_settings(scenario)
             if settings.serves != serves:
-                self._storage.write_settings(scenario, replace(settings, serves=serves))
+                self._host._storage.write_settings(scenario, replace(settings, serves=serves))
             current.set_serves(serves)
             return current
 
     def stored_settings(self, scenario: str) -> ScenarioSettings:
         """The settings stored for ``scenario``; defaults when none are stored."""
-        return self._storage.read_settings(scenario)
+        return self._host._storage.read_settings(scenario)
 
     def activation_rule(self, scenario: str, settings: ScenarioSettings) -> ActivationRule:
         """The rule that applies to ``scenario`` with ``settings``: its own rule, else the rule of the recipe that
         it runs (``ScenarioFactory.scenario_recipe``, ``Recipe.activation_rule``)."""
-        recipe = self._scenario_factory.scenario_recipe(scenario, settings)
+        recipe = self._host._scenario_factory.scenario_recipe(scenario, settings)
         if settings.activation is None:
             return recipe.activation_rule()
         return recipe.activation_rule(scenario_activation_reference(settings.activation))
@@ -274,4 +293,4 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
         ``activation`` section of the recipe that it runs (``ScenarioFactory.scenario_recipe``)."""
         if settings.activation is not None:
             return settings.activation
-        return activation_setting(self._scenario_factory.scenario_recipe(scenario, settings).activation)
+        return activation_setting(self._host._scenario_factory.scenario_recipe(scenario, settings).activation)

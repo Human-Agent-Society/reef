@@ -1234,7 +1234,7 @@ def test_a_stale_selection_after_recipe_reload_cannot_commit_over_the_new_mount(
 
         def run_reload() -> None:
             try:
-                reloaded_holder.append(control.registry.set_recipe("math", changed))
+                reloaded_holder.append(control.registry.settings.set_recipe("math", changed))
             except BaseException as exc:
                 reloaded_holder.append(exc)
 
@@ -1331,7 +1331,7 @@ def test_a_reload_waits_for_an_in_flight_procedure_commit_and_reads_its_version(
 
         def run_reload() -> None:
             try:
-                reload_result.append(control.registry.set_recipe("math", changed))
+                reload_result.append(control.registry.settings.set_recipe("math", changed))
             except BaseException as exc:
                 reload_result.append(exc)
             finally:
@@ -1508,7 +1508,7 @@ def test_a_stale_selection_that_stored_samples_wakes_the_replacement_and_reports
 
         def run_reload() -> None:
             try:
-                reloaded_holder.append(control.registry.set_recipe("math", changed))
+                reloaded_holder.append(control.registry.settings.set_recipe("math", changed))
             except BaseException as exc:
                 reloaded_holder.append(exc)
 

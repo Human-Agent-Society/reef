@@ -90,7 +90,7 @@ class ScenarioServing:
                 current = self.registry.require(scenario)
                 for artifact_id in sorted(current.served_beside()):
                     current.stop_serving(artifact_id)
-                self.registry.set_serves(scenario, False)
+                self.registry.settings.set_serves(scenario, False)
                 self.publisher.publish(current)
                 self.publisher.write_traffic_weights(scenario, {})
                 self.lifecycle.scenario_committed(current)
@@ -111,7 +111,7 @@ class ScenarioServing:
             for artifact_id in sorted(beside - others):
                 current.stop_serving(artifact_id)
             split = dict(served) if sum(weight > 0 for weight in served.values()) > 1 else {}
-            self.registry.set_serves(scenario, True)
+            self.registry.settings.set_serves(scenario, True)
             self.publisher.publish(current, retry_failed=True)
             self.publisher.write_traffic_weights(scenario, split)
             self.lifecycle.scenario_committed(current)
@@ -155,7 +155,7 @@ class ScenarioServing:
         requests. A scenario that serves nothing (``ScenarioSettings.serves`` is false) has an empty mapping for
         each component.
         """
-        if not self.registry.stored_settings(current.name).serves:
+        if not self.registry.settings.stored_settings(current.name).serves:
             return {name: {} for name, status in current.artifact_status().items() if status["active"] is not None}
         weights = dict(self.coordination.served_models.read_traffic_weights(current.name))
         beside = current.served_beside()
