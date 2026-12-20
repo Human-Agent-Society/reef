@@ -264,17 +264,9 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         clean_state = dict(state)
         clean_state["metadata"] = metadata
         should_refresh = has_cursor_key and parsed_cursor is not None
-        prior_token = self.token
-        prior_job_id = self.job_id
-        prior_dataset = self.dataset
-        prior_buffer = self.buffer
-        prior_cursor = self.cursor_state
-        prior_epoch = self.epoch_id
-        prior_offset = self.sample_offset
-        prior_base = {
-            name: copy.copy(getattr(self, name))
-            for name in ("sample_group_index", "sample_index", "metadata")
-            if hasattr(self, name)
+        prior_dict = {
+            key: copy.copy(value) if isinstance(value, (dict, list, set)) else value
+            for key, value in self.__dict__.items()
         }
         try:
             if should_refresh:
@@ -284,15 +276,8 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
             refreshed_epoch = self.epoch_id
             super().load_state_dict(clean_state)
         except Exception:
-            self.token = prior_token
-            self.job_id = prior_job_id
-            self.dataset = prior_dataset
-            self.buffer = prior_buffer
-            self.cursor_state = prior_cursor
-            self.epoch_id = prior_epoch
-            self.sample_offset = prior_offset
-            for name, value in prior_base.items():
-                setattr(self, name, value)
+            self.__dict__.clear()
+            self.__dict__.update(prior_dict)
             raise
         if has_cursor_key:
             self.cursor_state = parsed_cursor

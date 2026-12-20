@@ -457,13 +457,14 @@ def test_dataset_source_load_state_dict_rejects_invalid_state_without_mutation(
             reader.load_state_dict(bad_job_id)
         assert reader.cursor_state.to_record() == prior_cursor
 
-        # A failing base load rolls back every base field on both cold and warm paths.
+        # A failing base load rolls back every attribute on both cold and warm paths.
         def failing_base_load(self: Any, state: dict[str, Any]) -> None:
             self.sample_group_index = state["sample_group_index"]
             self.sample_index = state["sample_index"]
             self.metadata = dict(state["metadata"])
             self.epoch_id = state["epoch_id"]
             self.sample_offset = state["sample_offset"]
+            self._restored_consumers = {"poisoned"}
             raise TypeError("bad epoch_id")
 
         partial_state: dict[str, Any] = {
@@ -490,8 +491,10 @@ def test_dataset_source_load_state_dict_rejects_invalid_state_without_mutation(
         assert cold_fail.sample_group_index == 0
         assert cold_fail.sample_index == 0
         assert cold_fail.metadata == {"initial": "cold"}
+        assert not hasattr(cold_fail, "_restored_consumers")
 
         reader.metadata = {"initial": "warm"}
+        reader._restored_consumers = {"initial"}
         prior_group_index = reader.sample_group_index
         prior_sample_index = reader.sample_index
         with pytest.raises(TypeError, match="bad epoch_id"):
@@ -502,6 +505,7 @@ def test_dataset_source_load_state_dict_rejects_invalid_state_without_mutation(
         assert reader.sample_group_index == prior_group_index
         assert reader.sample_index == prior_sample_index
         assert reader.metadata == {"initial": "warm"}
+        assert reader._restored_consumers == {"initial"}
 
 
 @pytest.mark.unit
