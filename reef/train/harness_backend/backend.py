@@ -64,9 +64,9 @@ from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_text, clip_record_value, directive_shaped, secret_shaped
 from reef.protocol.training.requirements import MAX_REQUIRES
-from reef.train.backend import ArtifactTextFiles, PreparedHarnessJob
 from reef.train.harness_backend.calls import JobCalls, call_tokens
 from reef.train.harness_backend.contract import AgentExecution, HarnessAlgorithm, HarnessJob
+from reef.train.harness_backend.job_values import ArtifactTextFiles, PreparedHarnessJob
 from reef.train.harness_backend.records import CALLS_FILE, JobRecord
 from reef.train.harness_backend.services import JobServices
 from reef.train.harness_backend.settings import JobLimits

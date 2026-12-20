@@ -108,10 +108,10 @@ from reef.storage.data.items import NewItem
 from reef.storage.scenario.samples import StoredSample
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
+from reef.train.harness_backend.job_values import ComponentArtifacts
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings, HarnessJobSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData

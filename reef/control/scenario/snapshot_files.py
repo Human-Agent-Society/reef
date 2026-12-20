@@ -1,7 +1,7 @@
 """The scenario's committed snapshots as files: the head that a harness step builds on.
 
 ``ScenarioArtifactFiles`` reads the commit history and the artifact
-repository of one scenario. It is what ``reef.train.backend.CommittedArtifacts``
+repository of one scenario. It is what ``reef.train.harness_backend.job_values.CommittedArtifacts``
 names: the harness backend reads its head tree through it, and the scenario
 factory hands it to the recipe when it builds the trainers.
 """
@@ -13,7 +13,7 @@ from reef.artifact.components import ScenarioComponents, TextFileTree
 from reef.artifact.repository import Repository
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.backend import ArtifactTextFiles, CommittedArtifacts
+from reef.train.harness_backend.job_values import ArtifactTextFiles, CommittedArtifacts
 
 
 class ScenarioArtifactFiles(CommittedArtifacts):

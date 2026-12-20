@@ -44,12 +44,12 @@ from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
-from reef.train.backend import ArtifactTextFiles, CommittedArtifacts
 from reef.train.harness_backend import AgentExecution, HarnessAlgorithm, HarnessJob, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.calls import JobCalls
 from reef.train.harness_backend.component import HarnessTrainingComponent, JobObjects
+from reef.train.harness_backend.job_values import ArtifactTextFiles, CommittedArtifacts
 from reef.train.harness_backend.services import JobServices
 from reef.train.harness_backend.settings import DEPLOYMENT_KEYS, EvolutionSettings, HarnessDeploymentSettings
 

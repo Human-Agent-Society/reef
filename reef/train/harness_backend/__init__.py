@@ -29,7 +29,9 @@ their names (``BUILTIN_METHODS``): ``ace``, ``gepa``, ``meta_harness``,
 
 The rest supports a job: ``services`` implements the services of a job, ``calls``
 its model budget, ``state`` the committed algorithm state, and ``records`` the
-job records. ``facts`` is what the backend states from its settings without a
+job records. ``job_values`` holds the values of a job: the prepared job
+(``PreparedHarnessJob``) and the committed artifacts that a job reads its head
+from (``CommittedArtifacts``, ``ComponentArtifacts``). ``facts`` is what the backend states from its settings without a
 component (``reef.train.component.TrainingBackendFacts``).
 The tree itself is ``reef.harness.tree``; the evaluation, the history and the
 publication policies are ``reef.evaluation.harness``.

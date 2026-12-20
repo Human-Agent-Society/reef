@@ -80,12 +80,12 @@ from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.vendor_install import AdapterProgram
 from reef.harness.tree import HarnessTree
 from reef.storage.durable_files import read_json, write_json
-from reef.train.backend import ArtifactTextFiles
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob
 from reef.train.harness_backend.agent.settings import DEFAULT_ADAPTER, AgentSettings, agent_settings
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
+from reef.train.harness_backend.job_values import ArtifactTextFiles
 from reef.train.harness_backend.methods import build_method
 from reef.train.harness_backend.records import JobRecord
 from reef.train.harness_backend.settings import (

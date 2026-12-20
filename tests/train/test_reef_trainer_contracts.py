@@ -12,8 +12,9 @@ from reef.control.trainers.trainer import Trainer
 from reef.core import AgentRecord, RequestType
 from reef.core.trajectory.index import RecordLink
 from reef.evaluation import UpdateCandidate
-from reef.train import JobData, PipelineContext, PreparedHarnessJob, TrainingCommit
+from reef.train import JobData, PipelineContext, TrainingCommit
 from reef.train.component import SavedCheckpoint, TrainingComponent, TrainingJob
+from reef.train.harness_backend.job_values import PreparedHarnessJob
 
 
 class ExamplePipeline(TrainingPipeline):

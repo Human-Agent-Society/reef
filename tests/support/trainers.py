@@ -16,8 +16,8 @@ from reef.control.training_requests import ScenarioTrainingRequests
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainerSamples
-from reef.train.backend import ComponentArtifacts
 from reef.train.component import ScenarioRoot
+from reef.train.harness_backend.job_values import ComponentArtifacts
 
 
 def recipe_trainer(

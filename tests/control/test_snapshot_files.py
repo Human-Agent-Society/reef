@@ -23,7 +23,7 @@ from reef.evaluation.activation import NeverActivate
 from reef.harness.tree import TreePatch
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.backend import ArtifactTextFiles
+from reef.train.harness_backend.job_values import ArtifactTextFiles
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 MARKED = PI_SEED.apply(MARKER)

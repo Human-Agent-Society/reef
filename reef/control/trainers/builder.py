@@ -32,8 +32,8 @@ from reef.storage.data.tasks import ComponentTaskReads, ComponentTaskStorage, Ta
 from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleListing, SampleStore, TrainerSamples
-from reef.train.backend import CommittedArtifacts, ComponentArtifacts
 from reef.train.component import ScenarioRoot, TrainingComponent, component_root
+from reef.train.harness_backend.job_values import CommittedArtifacts, ComponentArtifacts
 
 
 @dataclass(frozen=True, kw_only=True)
