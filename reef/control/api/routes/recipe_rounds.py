@@ -16,13 +16,13 @@ from reef.artifact.artifact import ArtifactNotFoundError
 from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.recipe_rounds import (
     RoundPermissionError,
-    StateNamespace,
     open_round,
     require_phase,
     scenario_runs,
     start_recipe_run,
     stop_recipe_run,
 )
+from reef.control.recipe.round_store import StateNamespace
 from reef.core.http.auth import RoundCredential, holds_service_token, round_credential
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route

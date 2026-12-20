@@ -12,6 +12,7 @@ from threading import Lock
 
 from reef.artifact.backend import ArtifactBackend
 from reef.control.recipe.host import HostedSampleWorkers, ProcessHost
+from reef.control.recipe.round_loop import RoundActivation, RoundLoop
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects, deployment_checks
@@ -178,8 +179,12 @@ def assemble_service_workers(
     store_changes: StoreChanges,
     item_sync: ItemSync,
     managed_training: ManagedTraining,
+    round_activation: RoundActivation,
 ) -> AssembledWorkers:
     """Register control, inference, and samples workers for ``services`` and return the handles kept by control.
+
+    A control process also runs the round loop of the recipe runs (``RoundLoop``), which serves each round's choice
+    through ``round_activation``.
 
     When ``services.runs_control`` is true, ``publisher`` must already be created and started by
     :func:`assemble_control_publisher` so callers can store it before adding the other workers.
@@ -210,6 +215,7 @@ def assemble_service_workers(
         workers.add(sweeper)
         if training_manager is not None:
             workers.add(TrainingManagerWorker(training_manager, managed_training))
+        workers.add(RoundLoop(registry, coordination.work_queue, live.recipe_sources, round_activation))
         if data_store is not None:
             workers.add(DataSyncWorker(coordination.work_queue, item_sync, worker_id=instance_id("data-sync")))
     else:

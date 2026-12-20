@@ -20,6 +20,7 @@ from reef.control.dispatcher_records import DispatcherRecordsMixin
 from reef.control.dispatcher_settings import DispatcherSettingsMixin
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
+from reef.control.recipe.round_loop import RoundActivation
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
@@ -77,6 +78,7 @@ class Dispatcher(
     ControlInstance,
     ItemSync,
     ScenarioUses,
+    RoundActivation,
 ):
     """Coordinate scenario creation, inference state, training, and model commits.
 
@@ -321,6 +323,7 @@ class Dispatcher(
             store_changes=self,
             item_sync=self,
             managed_training=self.manager,
+            round_activation=self,
         )
         self.sweeper = assembled.sweeper
         self.sample_workers = assembled.sample_workers
@@ -513,6 +516,10 @@ class Dispatcher(
     def requests_added(self, scenario: str) -> None:
         """Another process queued a training request of ``scenario``: its local workers run it."""
         self.samples_added(scenario)
+
+    def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+        """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``)."""
+        self.serving.activate(scenario, artifact_id, component)
 
     def request_samples(self, current: Scenario, trigger: str) -> None:
         """Queue a record selection of the new records of each trainer of ``current`` that trains,

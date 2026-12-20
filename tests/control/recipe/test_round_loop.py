@@ -1,0 +1,196 @@
+"""Control's round loop runs a scenario's recipe run round by round (RFC #2370): it opens each round, queues its
+trial, decides it from what the trial left, and tries a failed round again before the run fails."""
+
+from __future__ import annotations
+
+from pathlib import Path, PurePosixPath
+
+import pytest
+from tests.support.recipe_sources import tar_gz
+from tests.support.trajectory_uploads import dispatcher_for
+
+from reef.control.recipe import Recipe
+from reef.control.recipe.round_loop import MAX_ATTEMPTS, RoundActivation, RoundLoop
+from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.round_worker import pack_carry, unpack_carry
+from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.core.recipe_rounds.round_values import RoundCheckResult
+from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+
+SRC_ONLY = b"""\
+schema: reef.recipe/1
+name: demo
+version: "1"
+src: {entry: src/run.sh, timeout_sec: 600}
+carry: [/work/notes]
+"""
+WITH_TESTS = SRC_ONLY + b"tests: {entry: tests/test.sh, timeout_sec: 300}\n"
+
+
+class RecordedActivation(RoundActivation):
+    """Keeps each artifact that the loop served."""
+
+    def __init__(self) -> None:
+        self.served: list[tuple[str, str, str | None]] = []
+
+    def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+        self.served.append((scenario, artifact_id, component))
+
+
+def recipe_source(tmp_path: Path, manifest: bytes) -> tuple[DirectorySources, str]:
+    """A directory of recipe sources that holds one recipe with ``manifest``, and the source's digest."""
+    files = {
+        "recipe.yml": manifest,
+        "environment/Dockerfile": b"FROM python:3.12-slim\n",
+        "src/run.sh": b"#!/bin/bash\n",
+    }
+    if b"tests:" in manifest:
+        files["tests/test.sh"] = b"#!/bin/bash\n"
+    data = tar_gz(files)
+    sources = DirectorySources(tmp_path / "sources")
+    sources.put(source_digest(data), data)
+    return sources, source_digest(data)
+
+
+def open_loop(tmp_path: Path, manifest: bytes):
+    """A dispatcher with the scenario ``s``, a loop over it, and the started run of the recipe of ``manifest``."""
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.get_or_create_scenario("s")
+    sources, digest = recipe_source(tmp_path, manifest)
+    activation = RecordedActivation()
+    loop = RoundLoop(dispatcher.registry, dispatcher.queue, sources, activation)
+    with dispatcher.registry.lock_for("s"):
+        run = scenario_recipe_runs(dispatcher.registry.require("s")).start(digest, {"lr": 1e-5})
+    return dispatcher, loop, activation, run
+
+
+def finish_trial(dispatcher, result: RoundTrialResult):
+    """Take the queued round item as the evaluation service would, and finish it with ``result``; return its
+    payload."""
+    item = dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+    assert item is not None
+    dispatcher.queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result.to_json(), claim=item)
+    return RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
+
+
+def rounds_of(dispatcher, run):
+    return scenario_recipe_rounds(dispatcher.registry.require("s"), run.run_id)
+
+
+@pytest.mark.integration
+def test_a_round_with_tests_serves_their_choice_and_the_next_round_reads_its_summary(tmp_path: Path) -> None:
+    dispatcher, loop, activation, run = open_loop(tmp_path, WITH_TESTS)
+    try:
+        loop.step_scenario("s")
+        rounds = rounds_of(dispatcher, run)
+        record = rounds.current()
+        assert record is not None and (record.round, record.attempt, record.stage) == (0, 1, "src")
+        candidate = dispatcher.get_or_create_scenario("s").serving_artifact_id()
+        with dispatcher.registry.lock_for("s"):
+            rounds.propose(record, candidate)
+        # The trial still runs: the loop waits.
+        loop.step_scenario("s")
+        assert rounds.current() == rounds.current() and activation.served == []
+
+        notes = tmp_path / "notes"
+        notes.write_text("round 0\n")
+        check = RoundCheckResult(candidate, "better on the held-out tasks", None, 0.8, {"score": 0.8}, {"try": "x"})
+        first = finish_trial(
+            dispatcher, RoundTrialResult(None, check, pack_carry({PurePosixPath("/work/notes"): notes}))
+        )
+        assert first.round == 0 and first.config == {"lr": 1e-5} and first.history == ()
+        loop.step_scenario("s")
+        assert activation.served == [("s", candidate, None)]
+        assert rounds.current().stage == "decided"
+
+        # The next round opens with the decided round's summary and its carried files.
+        loop.step_scenario("s")
+        second = finish_trial(dispatcher, RoundTrialResult("src failed: exit 1"))
+        assert second.round == 1
+        (summary,) = second.history
+        assert (summary.outcome, summary.served_artifact, summary.feedback) == ("served", candidate, {"try": "x"})
+        assert summary.metrics == {"score": 0.8}
+        carried = unpack_carry(second.carry, (PurePosixPath("/work/notes"),), tmp_path / "carried")
+        assert carried[PurePosixPath("/work/notes")].read_text() == "round 0\n"
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_failed_round_runs_again_and_its_run_fails_after_the_last_attempt(tmp_path: Path) -> None:
+    dispatcher, loop, activation, run = open_loop(tmp_path, WITH_TESTS)
+    try:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            loop.step_scenario("s")
+            assert rounds_of(dispatcher, run).current().attempt == attempt
+            assert finish_trial(dispatcher, RoundTrialResult(f"src failed: try {attempt}")).attempt == attempt
+        loop.step_scenario("s")
+        ended = scenario_recipe_runs(dispatcher.registry.require("s")).read(run.run_id)
+        assert ended.state == "failed" and f"try {MAX_ATTEMPTS}" in ended.reason
+        (summary,) = rounds_of(dispatcher, run).summaries()
+        assert summary.outcome == "failed" and activation.served == []
+        # An ended run takes no more steps.
+        loop.step_scenario("s")
+        assert dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_recipe_without_tests_serves_its_last_candidate(tmp_path: Path) -> None:
+    dispatcher, loop, activation, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        loop.step_scenario("s")
+        rounds = rounds_of(dispatcher, run)
+        record = rounds.current()
+        candidate = dispatcher.get_or_create_scenario("s").serving_artifact_id()
+        with dispatcher.registry.lock_for("s"):
+            rounds.propose(record, candidate)
+        finish_trial(dispatcher, RoundTrialResult(None))
+        loop.step_scenario("s")
+        assert activation.served == [("s", candidate, None)]
+        (summary,) = rounds.summaries()
+        assert summary.outcome == "served" and "no tests" in summary.reason
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_the_tests_serve_only_a_candidate_that_src_proposed(tmp_path: Path) -> None:
+    dispatcher, loop, activation, run = open_loop(tmp_path, WITH_TESTS)
+    try:
+        loop.step_scenario("s")
+        finish_trial(dispatcher, RoundTrialResult(None, RoundCheckResult("not-proposed", "looks good")))
+        loop.step_scenario("s")
+        (summary,) = rounds_of(dispatcher, run).summaries()
+        assert activation.served == [] and summary.outcome == "kept"
+        assert "src did not propose" in summary.reason
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_carried_files_outside_the_carry_paths_are_refused(tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    other.write_text("x")
+    with pytest.raises(ValueError, match="outside the recipe's carry paths"):
+        unpack_carry(pack_carry({PurePosixPath("/work/other"): other}), (PurePosixPath("/work/notes"),), tmp_path)
+    assert pack_carry({}) is None and unpack_carry(None, (), tmp_path) == {}
+
+
+@pytest.mark.integration
+def test_stopping_a_run_cancels_the_trial_of_its_current_round(tmp_path: Path) -> None:
+    from reef.control.operations.recipe_rounds import stop_recipe_run
+
+    dispatcher, loop, _, run = open_loop(tmp_path, WITH_TESTS)
+    try:
+        loop.step_scenario("s")
+        stop_recipe_run(dispatcher, "s", run.run_id)
+        item = dispatcher.queue.read(RECIPE_ROUNDS_QUEUE, f"{run.run_id}:0:1")
+        assert item is not None and item.final and item.error is not None
+        # The stopped run takes no more steps.
+        loop.step_scenario("s")
+        assert dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+    finally:
+        dispatcher.close()

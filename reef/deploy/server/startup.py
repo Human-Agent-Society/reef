@@ -34,6 +34,7 @@ from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
 from reef.control.recipe.host import ProcessHost, RecipeHost, recipe_host
+from reef.control.recipe.round_worker import RoundTrialWorker
 from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, close_runtimes, harness_adapter
@@ -437,7 +438,9 @@ def add_server_workers(dispatcher: Dispatcher, settings: ServiceSettings, live: 
     ``live`` is the live objects that the dispatcher was built with. The workers are these:
 
     - With ``evaluation``: an ``EvaluationRolloutWorker``, which serves each rollout's candidate itself from the
-      scenario's repository, and a ``TaskTemplateWorker`` with ``TEMPLATE_BUILD_SLOTS`` slots of its own.
+      scenario's repository, a ``TaskTemplateWorker`` with ``TEMPLATE_BUILD_SLOTS`` slots of its own, and a
+      ``RoundTrialWorker``, which runs the rounds of the recipe runs with ``reef.recipe_harbor`` in the sandbox
+      provider of the task sandboxes.
     - With ``control`` but not ``harness``, in a deployment that evolves a harness: a ``HarnessSyncWorker``, which
       commits the imports that the harness service sends.
     - With ``data`` and a data store: a ``DataWorker``.
@@ -478,6 +481,18 @@ def add_server_workers(dispatcher: Dispatcher, settings: ServiceSettings, live: 
                 ),
                 worker_id=instance_id("evaluation-templates"),
                 slots=TEMPLATE_BUILD_SLOTS,
+            )
+        )
+        dispatcher.workers.add(
+            RoundTrialWorker(
+                dispatcher.queue,
+                sources=live.recipe_sources,
+                tokens=settings.tokens,
+                recipe_api_url=settings.recipe_api_url,
+                harbor=settings.recipe_harbor,
+                environment=settings.task_sandbox_provider,
+                work_directory=Path(settings.artifact_work_dir) / "recipe-rounds",
+                worker_id=instance_id("recipe-rounds"),
             )
         )
     if dispatcher.services.runs_control and not dispatcher.services.runs_harness and harness_adapter(live) is not None:

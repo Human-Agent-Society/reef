@@ -20,6 +20,7 @@ from reef.control.assembly import (
 )
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
+from reef.control.recipe.round_loop import RoundActivation
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
@@ -83,6 +84,7 @@ class RecordingControlTarget(
     ControlInstance,
     ItemSync,
     ManagedTraining,
+    RoundActivation,
 ):
     """No-op implementation of every control ABC required by ``assemble_service_workers``.
 
@@ -111,6 +113,9 @@ class RecordingControlTarget(
         return False
 
     def records_added(self, current: Scenario) -> None:
+        return
+
+    def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
         return
 
     def samples_added(self, scenario: str) -> None:
@@ -248,6 +253,7 @@ def call_assemble_service_workers(context: AssemblyContext) -> AssembledWorkers:
         store_changes=context.target,
         item_sync=context.target,
         managed_training=context.target,
+        round_activation=context.target,
     )
 
 

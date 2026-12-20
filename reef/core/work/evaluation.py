@@ -40,6 +40,7 @@ from reef.core.work.inference import (
     ServeArtifactRequest,
 )
 from reef.core.work.queue import NewWork, QueueContract, WorkItem, WorkKind
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult, RoundWork
 from reef.protocol.base import JsonValue, MessageError, require_text
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples import FILES_DIGEST_PATTERN
@@ -661,3 +662,21 @@ def rollout_of(item: WorkItem) -> EvaluationRollout:
     """
     rollout: EvaluationRollout = EVALUATIONS_CONTRACT.work_kind(item.kind).payload_of(item)
     return rollout
+
+
+#: A ``recipe_round`` item. Its ID is ``round_item_id`` of its run, round and attempt.
+RECIPE_ROUND_KIND_CONTRACT = WorkKind(
+    RECIPE_ROUND_KIND,
+    "Run one attempt of one round of a recipe run as a Harbor trial: src, then the tests, and answer what they left.",
+    RoundWork,
+    RoundTrialResult,
+    EmptyMessage,
+)
+#: The queue of the round trials.
+RECIPE_ROUNDS_CONTRACT = QueueContract(
+    RECIPE_ROUNDS_QUEUE,
+    "The rounds of the scenarios' recipe runs, which control's round loop queues and the evaluation service runs.",
+    ("control",),
+    ("evaluation",),
+    (RECIPE_ROUND_KIND_CONTRACT,),
+)

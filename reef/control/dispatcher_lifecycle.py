@@ -10,6 +10,7 @@ from threading import Lock
 from typing import Any
 
 from reef.control.candidates import ScenarioCandidates
+from reef.control.recipe.round_store import scenario_recipe_runs
 from reef.control.scenario.factory import ModelStart
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -199,6 +200,7 @@ class DispatcherLifecycleMixin(_DispatcherLifecycleBase):
         - No trainer has records that it would still train on.
         - No trainer has a training job that runs.
         - No reload or close of an instance waits.
+        - No recipe run runs on it: the round loop steps loaded scenarios alone.
 
         A weight-training scenario is never idle, because only a delete
         releases its training component binding. The caller holds the lock and the
@@ -209,6 +211,8 @@ class DispatcherLifecycleMixin(_DispatcherLifecycleBase):
         if current.operations.active_count() > 0:
             return False
         if self.local_workers.instance_change_pending(current.name):
+            return False
+        if scenario_recipe_runs(current).running() is not None:
             return False
         return not any(
             component_trainer.trainer.job_running or component_trainer.trainer.holds_untrained_records()

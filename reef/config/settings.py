@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
+from urllib.parse import urlsplit
 
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.sources import ArtifactSourceReader
@@ -626,6 +627,25 @@ class ServiceSettings:
             "uses the sources of reef.recipe_host, if it sets them, else the deployment keeps none."
         ),
     )
+    #: Unset, or the URL at which a recipe's round scripts reach control's recipe API.
+    recipe_api_url: str | None = config_option(
+        None,
+        public_path=("reef", "recipe_api_url"),
+        help=(
+            "The http or https URL at which the scripts of a recipe run reach control's recipe API from their "
+            "sandboxes (RFC #2370), such as https://reef.example.com. The evaluation service gives it to each round. "
+            "Unset fails every round of a recipe run with an error that names this setting."
+        ),
+    )
+    #: The Harbor program that the evaluation service runs a recipe round with.
+    recipe_harbor: str = config_option(
+        "harbor",
+        public_path=("reef", "recipe_harbor"),
+        help=(
+            "The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or "
+            "a path. Each round runs in the sandbox provider of sandbox.tasks.provider."
+        ),
+    )
     task_import_manifest: str | None = config_option(
         None,
         public_path=("task_import", "manifest"),
@@ -885,6 +905,12 @@ class ServiceSettings:
             RecipeHost.reference(self.recipe_host, setting="reef.recipe_host", builtins=RECIPE_HOSTS)
         if self.recipe_sources is not None:
             RecipeSources.reference(self.recipe_sources, setting="reef.recipe_sources", builtins=RECIPE_SOURCES)
+        if self.recipe_api_url is not None and (
+            urlsplit(self.recipe_api_url).scheme not in ("http", "https") or not urlsplit(self.recipe_api_url).hostname
+        ):
+            raise ValueError("reef.recipe_api_url must be an absolute http or https URL")
+        if not isinstance(self.recipe_harbor, str) or not self.recipe_harbor.strip():
+            raise ValueError("reef.recipe_harbor must name the Harbor program")
         if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
             raise ValueError("data.url must be a non-empty URL")
         archive_bytes = self.max_task_archive_bytes
