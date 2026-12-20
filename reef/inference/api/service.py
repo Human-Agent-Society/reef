@@ -59,13 +59,13 @@ import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 import aiohttp
 from aiohttp import web
-from reef_client.provider_protocol import MODEL_CALL_ROUTES, SSE_DONE, SSEFrameDecoder, frame_data
+from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from sqlalchemy.exc import SQLAlchemyError
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, ReefError, UpstreamStatusError, inference_aborted
@@ -88,14 +88,7 @@ from reef.core.messages import MessageError
 from reef.core.serving import ServedArtifact
 from reef.core.values import JsonValue
 from reef.core.work.inference import ACTIVE, CACHE_SECONDS, SERVE_KIND_CONTRACT, is_recovery
-from reef.inference.api.streaming import (
-    chat_completion_chunk_identity,
-    frame_for_codex,
-    is_terminal_sse_event,
-    receipt_sse_events,
-    sse_failure,
-    stream_record,
-)
+from reef.inference.api.streaming import SSERelay, receipt_sse_events, stream_record
 from reef.inference.contracts import (
     EngineClients,
     EngineReplicas,
@@ -302,64 +295,6 @@ def provider_response(response: Mapping[str, Any]) -> dict[str, Any]:
     handler may return. Serving returns no training tensors; a training component computes the ones it needs. The
     record names the artifact that answered by its ``artifact_id``."""
     return {key: value for key, value in response.items() if key != "training"}
-
-
-class SSERelay:
-    """Relays an engine's SSE frames to the client, holding back the terminal event.
-
-    Values: ``path`` is the route; ``response`` the client's stream; ``for_codex`` whether frames are rewritten for
-    a Codex client; ``chat_identity`` the chat-completion identity of the first frame that carries one; ``terminal``
-    the held-back terminal frame, once it arrived. ``captured_stream`` requires consuming and checking bytes
-    after that frame; an opaque proxy instead ends at the first terminal frame, regardless of chunk boundaries.
-    ``error`` is None until a decoded frame reports failure, then retains the first failure description.
-
-    Purpose: the replica writes the record's receipt frames before the terminal event.
-    """
-
-    def __init__(self, path: str, response: web.StreamResponse, *, for_codex: bool, captured_stream: bool) -> None:
-        self.path = path
-        self.response = response
-        self.for_codex = for_codex
-        self.captured_stream = captured_stream
-        self.decoder = SSEFrameDecoder()
-        self.chat_identity: dict[str, Any] = {}
-        self.terminal: bytes | None = None
-        self.error: str | None = None
-
-    async def feed(self, chunk: bytes) -> bool:
-        """Write the frames that ``chunk`` completes; return whether the terminal event arrived."""
-        return await self.write(self.decoder.feed(chunk))
-
-    async def finish(self) -> bool:
-        """Write what the decoder still holds; return whether the terminal event arrived."""
-        frames, remainder = self.decoder.finalize()
-        await self.write(frames)
-        if remainder:
-            if self.terminal is not None and remainder.strip():
-                raise ValueError("the engine sent data after its terminal event")
-            await self.response.write(remainder)
-        return self.terminal is not None
-
-    async def write(self, frames: Iterable[bytes]) -> bool:
-        for frame in frames:
-            if self.terminal is not None:
-                if not self.captured_stream:
-                    return True
-                if frame_data(frame) == SSE_DONE or all(
-                    not line or line.startswith(b":") for line in frame.splitlines()
-                ):
-                    continue
-                raise ValueError("the engine sent data after its terminal event")
-            self.error = self.error or sse_failure(frame)
-            if self.for_codex:
-                frame = frame_for_codex(frame)
-            if is_terminal_sse_event(self.path, frame):
-                self.terminal = frame
-                continue
-            if not self.chat_identity:
-                self.chat_identity = chat_completion_chunk_identity(frame)
-            await self.response.write(frame)
-        return self.terminal is not None
 
 
 @dataclass
