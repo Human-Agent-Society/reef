@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, Self, get_args
 
-from reef.core.messages import DeclarativeMessage, Message, MessageError, message_field, read_int, read_text
+from reef.core.messages import DeclarativeMessage, Message, MessageError, message_field, read_text
 from reef.core.work.queue import EmptyMessage, QueueContract, WorkKind
 from reef.protocol.base import JsonValue
 
@@ -262,31 +262,25 @@ class DataExportRequest(Message):
 
 
 @dataclass(frozen=True)
-class ExportResult(Message):
+class ExportResult(DeclarativeMessage):
     """The result of a ``data_export`` item: what the export wrote.
-
-    JSON keys:
-
-    - ``items`` (integer): the number of items in the archive, from 0.
-    - ``bytes`` (integer): the size of the archive in bytes, from 0.
 
     Purpose: the data service's ``DataExport`` stores it (``run_export``); the transfer status route
     (``transfer_json``) shows it.
     """
 
-    items: int
-    size_bytes: int
-
-    def __post_init__(self) -> None:
-        read_int({"items": self.items}, "items")
-        read_int({"bytes": self.size_bytes}, "bytes")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"items": self.items, "bytes": self.size_bytes}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(read_int(value, "items"), read_int(value, "bytes"))
+    items: int = message_field(
+        "items",
+        kind="int",
+        doc_type="integer",
+        description="the number of items in the archive, from 0.",
+    )
+    size_bytes: int = message_field(
+        "bytes",
+        kind="int",
+        doc_type="integer",
+        description="the size of the archive in bytes, from 0.",
+    )
 
 
 @dataclass(frozen=True)
