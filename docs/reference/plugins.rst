@@ -269,7 +269,8 @@ Import from ``reef.plugins.recipe_host``.
 **Base classes to implement**
 
 - ``RecipeAlgorithm``: A recipe: control's algorithm for one scenario.
-  Abstract: ``automatic_job_samples``, ``close``, ``describe``, ``handle``, ``progress``, ``status``, ``trains_upload``.
+  Abstract: ``automatic_job_samples``, ``close``, ``handle``, ``progress``, ``status``, ``trains_upload``.
+  Data to set: ``facts``.
 - ``RecipeHost``: Where the recipe of each trainer runs.
   Abstract: ``start``.
 - ``ProcessHost``: A host that runs each recipe in a process of its own, which it reaches through a ``RecipeConnection``.

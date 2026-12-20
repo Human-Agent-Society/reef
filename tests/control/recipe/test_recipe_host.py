@@ -136,7 +136,7 @@ def test_a_recipe_in_its_own_process_answers_and_gets_no_credential(monkeypatch)
     channel = SubprocessHost().start(stages(PrintingSamples), PipelineContext("s"))
     try:
         # A line that the recipe's code printed went to stderr, so the frames still read.
-        assert channel.describe().samples_class.endswith("PrintingSamples")
+        assert channel.facts.samples_class.endswith("PrintingSamples")
         record = AgentRecord.create(scenario="s", request_type=RequestType.INFERENCE, payload={})
         assert channel.handle(RecordArrived(record), MemoryControl(channel)) == ()
         assert channel.progress().due_in_seconds is None
@@ -162,14 +162,14 @@ def stand_in(code: str, timeout_seconds: float = 5.0) -> RecipeChannel:
 def test_a_recipe_that_sends_no_frame_in_time_is_stopped() -> None:
     channel = stand_in("import time; time.sleep(60)", timeout_seconds=0.5)
     with pytest.raises(RecipeHostError, match=r"no frame in 0\.5 s"):
-        channel.describe()
+        channel.progress()
     assert not channel.alive()
 
 
 def test_a_recipe_that_exits_fails_its_request() -> None:
     channel = stand_in("import sys; sys.stdin.buffer.read(4)")
     with pytest.raises(RecipeHostError, match="stream ended"):
-        channel.describe()
+        channel.progress()
     assert not channel.alive()
 
 
@@ -184,7 +184,7 @@ def test_a_failure_of_a_known_type_crosses_as_itself_and_a_query_outside_a_read_
     )
     channel = stand_in(code)
     with pytest.raises(ValueError, match="reads nothing of the scenario"):
-        channel.describe()
+        channel.progress()
     channel.kill()
 
 
@@ -280,7 +280,7 @@ def test_a_recipe_that_listens_on_a_port_answers_over_a_socket() -> None:
     try:
         connection = SocketConnection.connect("127.0.0.1", port, timeout_seconds=30)
         channel = RecipeChannel.started(connection, stages(), PipelineContext("s"), None, timeout_seconds=10)
-        assert channel.describe().samples_class.endswith("NoSamples")
+        assert channel.facts.samples_class.endswith("NoSamples")
         channel.close()
         assert not channel.alive()
         # The recipe's process ends with its connection.

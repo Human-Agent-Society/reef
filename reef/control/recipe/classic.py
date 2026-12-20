@@ -97,9 +97,10 @@ class ClassicRecipe(RecipeAlgorithm):
 
     Values: ``samples`` and ``jobs`` are the recipe's stage classes, built for ``context``, and ``rule`` its
     activation rule, or None for a recipe that control asks about no artifact. ``max_artifact_lag`` is how many
-    artifacts a sample may lag behind the served one, or None to judge no sample stale (``PipelineSettings``). The
-    recipe holds the samples class's stage and the served artifacts that it last read; both are rebuilt from the
-    events that control gives again after a restart.
+    artifacts a sample may lag behind the served one, or None to judge no sample stale (``PipelineSettings``).
+    ``facts`` are the facts of the jobs class and the samples class. The recipe holds the samples class's stage and
+    the served artifacts that it last read; both are rebuilt from the events that control gives again after a
+    restart.
 
     Operations (``handle``):
 
@@ -142,6 +143,22 @@ class ClassicRecipe(RecipeAlgorithm):
         self.jobs = jobs
         self.rule = rule
         self.context = context
+        self.facts = RecipeFacts(
+            training_modes=frozenset(jobs.supported_training_modes),
+            request_types=frozenset(jobs.required_request_types),
+            accepts_trajectories=jobs.accepts_trajectories,
+            accepts_imported_tasks=jobs.accepts_imported_tasks,
+            reads_requests=jobs.reads_requests,
+            buffer_size=jobs.buffer_size,
+            job_samples=jobs.job_samples,
+            max_job_samples=jobs.max_job_samples,
+            builds_job_data_in_batches=jobs.builds_job_data_in_batches,
+            model_call_concurrency=samples.model_call_concurrency,
+            samples_class=f"{type(samples).__module__}:{type(samples).__qualname__}",
+            generation=samples.generation_settings() if isinstance(samples, GeneratedTaskSamples) else None,
+            jobs_class=f"{type(jobs).__module__}:{type(jobs).__qualname__}",
+            task_jobs_only=jobs.task_jobs_only,
+        )
         self.stage = samples.make_stage(context)
         self.served = ServedArtifacts()
         #: The records that the stage ended and the recipe skipped (``SkipRecords``), until a commit consumes them.
@@ -171,28 +188,6 @@ class ClassicRecipe(RecipeAlgorithm):
         )
         lag = None if jobs.task_jobs_only else stages.max_artifact_lag
         return cls(samples, jobs, context, rule, max_artifact_lag=lag)
-
-    def describe(self) -> RecipeFacts:
-        """The facts of the jobs class and the samples class."""
-        jobs = self.jobs
-        return RecipeFacts(
-            training_modes=frozenset(jobs.supported_training_modes),
-            request_types=frozenset(jobs.required_request_types),
-            accepts_trajectories=jobs.accepts_trajectories,
-            accepts_imported_tasks=jobs.accepts_imported_tasks,
-            reads_requests=jobs.reads_requests,
-            buffer_size=jobs.buffer_size,
-            job_samples=jobs.job_samples,
-            max_job_samples=jobs.max_job_samples,
-            builds_job_data_in_batches=jobs.builds_job_data_in_batches,
-            model_call_concurrency=self.samples.model_call_concurrency,
-            samples_class=f"{type(self.samples).__module__}:{type(self.samples).__qualname__}",
-            generation=(
-                self.samples.generation_settings() if isinstance(self.samples, GeneratedTaskSamples) else None
-            ),
-            jobs_class=f"{type(jobs).__module__}:{type(jobs).__qualname__}",
-            task_jobs_only=jobs.task_jobs_only,
-        )
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         if isinstance(event, (ArtifactMade, ArtifactEvaluated)):

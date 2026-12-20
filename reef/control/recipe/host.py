@@ -6,7 +6,7 @@ the first frame, ``{"start": {"stages": ..., "context": ..., "data_url": ..., "s
 ``{"result": {}}`` once it built its classes. ``source`` is null, or the base64 of the recipe source whose classes the
 stages name (``reef.control.recipe.sources``): the recipe unpacks it into a directory of its own and imports from
 there, after the installed packages, so a source cannot shadow one. Then control sends one request at a time, ``{"request": <kind>, ...}``, one for each method of
-``RecipeAlgorithm``:
+``RecipeAlgorithm`` and ``describe`` for its ``facts``:
 
 - ``describe`` → ``{"facts": RecipeFacts}``; ``progress`` → ``{"progress": RecipeProgress}``; ``status`` →
   ``{"status": object}``;
@@ -348,14 +348,15 @@ class SocketConnection(RecipeConnection):
 class RecipeChannel(RecipeAlgorithm):
     """Control's side of a recipe in another process: a ``RecipeAlgorithm`` whose every method is one request.
 
-    Values: ``connection`` carries the frames to the recipe (``RecipeConnection``). ``timeout_seconds`` bounds
-    the wait for each frame. Operations: each method sends its request and returns the result. While the recipe
-    handles a request that reads the scenario (``handle``, ``automatic_job_samples``), the channel answers its queries
-    from ``control``; a query in another request gets an error. ``records`` is the trainer's ``RecordReader``, or
-    None: in any request, the channel reads records again through it for the recipe (``RemoteRecords``), and a
-    ``RecordArrived`` that it gives goes to the recipe marked as given. A broken protocol raises ``RecipeHostError``
-    and closes the connection. Purpose: a ``RecipeHost`` gives one to the training pipeline, which uses it as it uses an
-    in-process recipe.
+    Values: ``connection`` carries the frames to the recipe (``RecipeConnection``). ``timeout_seconds`` bounds the
+    wait for each frame. ``facts`` are the facts that the recipe gave once, after its start (``started``); a channel
+    that a ``SampleWorker`` holds reaches no recipe and has none. Operations: each method sends its request and
+    returns the result. While the recipe handles a request that reads the scenario (``handle``,
+    ``automatic_job_samples``), the channel answers its queries from ``control``; a query in another request gets an
+    error. ``records`` is the trainer's ``RecordReader``, or None: in any request, the channel reads records again
+    through it for the recipe (``RemoteRecords``), and a ``RecordArrived`` that it gives goes to the recipe marked
+    as given. A broken protocol raises ``RecipeHostError`` and closes the connection. Purpose: a ``RecipeHost``
+    gives one to the training pipeline, which uses it as it uses an in-process recipe.
     """
 
     def __init__(
@@ -437,8 +438,8 @@ class RecipeChannel(RecipeAlgorithm):
     ) -> RecipeChannel:
         """The channel to the recipe at the end of ``connection``, after it built the recipe of ``stages`` for
         ``context`` (the ``start`` frame), reading through ``reads`` when one is given, with the classes of the recipe
-        source ``source`` when the stages have one. The recipe's refusal of its config raises as the recipe raised
-        it, and closes the connection."""
+        source ``source`` when the stages have one, and with the recipe's ``facts`` (the ``describe`` request). The
+        recipe's refusal of its config raises as the recipe raised it, and closes the connection."""
         channel = cls(
             connection,
             timeout_seconds=timeout_seconds,
@@ -454,6 +455,7 @@ class RecipeChannel(RecipeAlgorithm):
                 "source": source_json(source),
             }
             channel.call({"start": start})
+            channel.facts = RecipeFacts.from_json(channel.call({"request": "describe"})["facts"])
         except Exception:
             channel.kill()
             raise
@@ -465,9 +467,6 @@ class RecipeChannel(RecipeAlgorithm):
     def kill(self) -> None:
         """End the recipe's side at once, without a ``close`` request (``RecipeConnection.close``)."""
         self.connection.close()
-
-    def describe(self) -> RecipeFacts:
-        return RecipeFacts.from_json(self.call({"request": "describe"})["facts"])
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         request: dict[str, Any] = {"request": "handle", "event": event.to_json()}
@@ -976,7 +975,7 @@ def answer_request(
     """The result of the request ``kind`` of ``recipe``. A ``handle`` of a record that control marked as given runs
     while ``records`` gives that record. ``ValueError`` for an unknown kind."""
     if kind == "describe":
-        return {"facts": recipe.describe().to_json()}
+        return {"facts": recipe.facts.to_json()}
     if kind == "handle":
         event = event_from_json(request["event"])
         if request.get("given") and isinstance(event, RecordArrived) and records is not None:

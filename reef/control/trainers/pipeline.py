@@ -346,7 +346,7 @@ class TrainingPipeline:
         self.local_generation_runner: GenerationRunner | None = None
         #: The name of the stage's staleness rule (``staleness_rule``); without one, the recipe's
         #: samples class (``RecipeFacts.samples_class``). A judgment holds for one served commit under one rule.
-        self.staleness_rule = self.recipe.describe().samples_class if staleness_rule is None else staleness_rule
+        self.staleness_rule = self.recipe.facts.samples_class if staleness_rule is None else staleness_rule
         #: The selection whose step runs now, which checks that its worker still holds the work before each write;
         #: None outside a step.
         self.selection: Selection | None = None
@@ -354,9 +354,9 @@ class TrainingPipeline:
         #: once whatever the stored judgments say, so a stage whose code changed under the same class and config
         #: judges the stored samples again.
         self.judged_once = False
-        #: What the recipe told control when it was mounted (``RecipeAlgorithm.describe``). Control reads no object
+        #: What the recipe told control when it was mounted (``RecipeAlgorithm.facts``). Control reads no object
         #: of the recipe.
-        self.facts = self.recipe.describe()
+        self.facts = self.recipe.facts
         self.supported_training_modes = self.facts.training_modes
         self.training_requests: dict[str, TrainingRequest] = {}
         #: Whether this trainer takes each queued request, by ID. ``count_request_entries`` decides it once: it reads

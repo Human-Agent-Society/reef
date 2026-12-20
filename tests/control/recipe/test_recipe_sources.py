@@ -163,7 +163,7 @@ def test_a_recipe_process_imports_the_classes_of_its_source_and_reports_their_fa
 ) -> None:
     channel = SubprocessHost(sources=sources).start(source_stages(), PipelineContext("s"))
     try:
-        facts = channel.describe()
+        facts = channel.facts
     finally:
         channel.close()
 
