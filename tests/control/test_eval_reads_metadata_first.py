@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 from reef.control.operations import evaluation_reads_calls as reads_module
 from reef.control.operations.evaluation_reads import EvaluationReads
+from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
 
 
 def _make_item(
@@ -69,11 +70,14 @@ def test_trajectories_json_verifier_loads_content_only_for_matching_rollout(monk
     monkeypatch.setattr(reads_module, "rollout_of", lambda item: SimpleNamespace())
 
     reads = object.__new__(EvaluationReads)
-    reads.queue = MagicMock()
-    reads.queue.read.return_value = SimpleNamespace(id="eval:1:2")
+    calls = object.__new__(EvaluationCallReads)
+    calls.queue = MagicMock()
+    calls.queue.read.return_value = SimpleNamespace(id="eval:1:2")
     reads.get = lambda scenario, evaluation_id: SimpleNamespace()  # type: ignore[method-assign]
-    reads.call_store = lambda scenario: (FakeData(), "owner")  # type: ignore[method-assign]
-    reads.rollout_calls = lambda *args: []  # type: ignore[method-assign]
+    calls.evaluations = reads
+    calls.call_store = lambda scenario: (FakeData(), "owner")  # type: ignore[method-assign]
+    calls.rollout_calls = lambda *args: []  # type: ignore[method-assign]
+    reads.calls = calls
 
     result = reads.trajectories_json("s", "eval", 1, 2, caller="verifier")
     assert queried_content_flags == [False]
@@ -99,11 +103,14 @@ def test_trajectories_json_verifier_skips_read_many_when_no_rollout_matches(monk
     monkeypatch.setattr(reads_module, "rollout_of", lambda item: SimpleNamespace())
 
     reads = object.__new__(EvaluationReads)
-    reads.queue = MagicMock()
-    reads.queue.read.return_value = SimpleNamespace(id="eval:9:9")
+    calls = object.__new__(EvaluationCallReads)
+    calls.queue = MagicMock()
+    calls.queue.read.return_value = SimpleNamespace(id="eval:9:9")
     reads.get = lambda scenario, evaluation_id: SimpleNamespace()  # type: ignore[method-assign]
-    reads.call_store = lambda scenario: (FakeData(), "owner")  # type: ignore[method-assign]
-    reads.rollout_calls = lambda *args: []  # type: ignore[method-assign]
+    calls.evaluations = reads
+    calls.call_store = lambda scenario: (FakeData(), "owner")  # type: ignore[method-assign]
+    calls.rollout_calls = lambda *args: []  # type: ignore[method-assign]
+    reads.calls = calls
 
     result = reads.trajectories_json("s", "eval", 9, 9, caller="verifier")
     assert result == []
@@ -142,11 +149,14 @@ def test_trajectories_json_verifier_drops_items_whose_metadata_changed_during_re
     monkeypatch.setattr(reads_module, "rollout_of", lambda item: SimpleNamespace())
 
     reads = object.__new__(EvaluationReads)
-    reads.queue = MagicMock()
-    reads.queue.read.return_value = SimpleNamespace(id="eval:1:2")
+    calls = object.__new__(EvaluationCallReads)
+    calls.queue = MagicMock()
+    calls.queue.read.return_value = SimpleNamespace(id="eval:1:2")
     reads.get = lambda scenario, evaluation_id: SimpleNamespace()  # type: ignore[method-assign]
-    reads.call_store = lambda scenario: (FakeData(), "owner")  # type: ignore[method-assign]
-    reads.rollout_calls = lambda *args: []  # type: ignore[method-assign]
+    calls.evaluations = reads
+    calls.call_store = lambda scenario: (FakeData(), "owner")  # type: ignore[method-assign]
+    calls.rollout_calls = lambda *args: []  # type: ignore[method-assign]
+    reads.calls = calls
 
     result = reads.trajectories_json("s", "eval", 1, 2, caller="verifier")
     assert [entry["id"] for entry in result or []] == ["s/reordered-b", "s/reordered-a"]

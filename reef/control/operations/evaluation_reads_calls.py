@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from typing import Any
@@ -16,7 +17,7 @@ from reef.control.operations.evaluation_trajectories import (
 )
 from reef.core.evaluation import Caller, EvaluationCall
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, agent_calls_kept, item_position, rollout_item_id, rollout_of
-from reef.storage.coordination.work_queue import JsonValue, WorkItem, WorkQueue
+from reef.storage.coordination.work_queue import JsonValue, WorkItem
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import check_evaluation_trajectory, record_source
@@ -30,24 +31,42 @@ from reef.storage.scenario.record_items import (
 )
 
 #: The seconds after the end of a rollout item after which a reader takes its kept calls as complete, though the store
-#: misses some (``EvaluationReadsCallsMixin.rollout_calls_kept``): a worker keeps its calls within seconds, so a call
+#: misses some (``EvaluationCallReads.rollout_calls_kept``): a worker keeps its calls within seconds, so a call
 #: that is still missing then was lost.
 CALLS_SETTLE_SECONDS = 1800.0
 
 
-class _EvaluationReadsCallsBase:
-    """Host attributes and hook required by ``EvaluationReadsCallsMixin``."""
+class EvaluationLookup(ABC):
+    """Lookup contract that ``EvaluationCallReads`` uses to read one stored evaluation.
 
-    dispatcher: Dispatcher
-    queue: WorkQueue
-    results: EvaluationResults
+    Purpose: ``EvaluationReads`` implements this contract so ``EvaluationCallReads`` reads stored
+    evaluations without mixin inheritance or import cycles.
+    """
 
-    def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
-        raise NotImplementedError
+    @abstractmethod
+    def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None: ...
 
 
-class EvaluationReadsCallsMixin(_EvaluationReadsCallsBase):
-    """Reads the kept calls and trajectories of an evaluation's rollouts."""
+class EvaluationCallReads:
+    """Reads the kept calls and trajectories of an evaluation's rollouts.
+
+    Values: ``dispatcher`` supplies the data store and scenario owner. ``queue`` is
+    ``dispatcher.queue`` and holds rollout items. ``results`` lists the rollouts of an
+    evaluation. ``evaluations`` resolves stored evaluations through ``EvaluationLookup``.
+    Purpose: ``EvaluationReads`` constructs one instance in ``__init__`` and delegates call
+    and trajectory reads to it without mixin inheritance.
+    """
+
+    def __init__(
+        self,
+        dispatcher: Dispatcher,
+        results: EvaluationResults,
+        evaluations: EvaluationLookup,
+    ) -> None:
+        self.dispatcher = dispatcher
+        self.queue = dispatcher.queue
+        self.results = results
+        self.evaluations = evaluations
 
     def call_store(self, scenario: str) -> tuple[DataStore, str] | None:
         """The data store that keeps the evaluation calls of ``scenario``, and the scenario's owner; None for a
@@ -116,7 +135,7 @@ class EvaluationReadsCallsMixin(_EvaluationReadsCallsBase):
         """The summaries of the kept calls of ``caller`` of rollout ``(task_index, repeat)`` of one evaluation as JSON,
         in attempt and then index order; None when ``scenario`` has no evaluation ``evaluation_id``. It reads no
         content."""
-        if self.get(scenario, evaluation_id) is None:
+        if self.evaluations.get(scenario, evaluation_id) is None:
             return None
         items = self.rollout_items(scenario, evaluation_id, task_index, repeat, caller)
         return [evaluation_call_summary(item).to_json() for item in items]
@@ -134,7 +153,7 @@ class EvaluationReadsCallsMixin(_EvaluationReadsCallsBase):
         """The kept call with the key ``(task_index, repeat, attempt, caller, index)`` of one evaluation as JSON, with
         its bodies; None when ``scenario`` has no such evaluation or call. It reads the call's item by its ID."""
         place = self.call_store(scenario)
-        if place is None or self.get(scenario, evaluation_id) is None:
+        if place is None or self.evaluations.get(scenario, evaluation_id) is None:
             return None
         data, owner = place
         record_id = evaluation_call_id(evaluation_id, task_index, repeat, attempt, index, caller)
@@ -151,7 +170,7 @@ class EvaluationReadsCallsMixin(_EvaluationReadsCallsBase):
         hold has none. The agent's trajectories are stitched from its calls (``attempt_trajectories``). In each
         attempt, the verifier's trajectories are the files that it wrote (``verifier_trajectory``), in name order, and
         then the trajectories stitched from its calls."""
-        if self.get(scenario, evaluation_id) is None:
+        if self.evaluations.get(scenario, evaluation_id) is None:
             return None
         item = self.queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, task_index, repeat))
         if item is None:
@@ -200,7 +219,7 @@ class EvaluationReadsCallsMixin(_EvaluationReadsCallsBase):
     def exported_rollouts(self, scenario: str, evaluation_id: str) -> tuple[WorkItem, ...] | None:
         """The rollout items of one evaluation, in task and repeat order, for an export of its trajectories; None when
         ``scenario`` has no evaluation ``evaluation_id``."""
-        if self.get(scenario, evaluation_id) is None:
+        if self.evaluations.get(scenario, evaluation_id) is None:
             return None
         return self.results.rollouts(evaluation_id, scenario)
 
@@ -242,5 +261,6 @@ class EvaluationReadsCallsMixin(_EvaluationReadsCallsBase):
 
 __all__ = [
     "CALLS_SETTLE_SECONDS",
-    "EvaluationReadsCallsMixin",
+    "EvaluationCallReads",
+    "EvaluationLookup",
 ]

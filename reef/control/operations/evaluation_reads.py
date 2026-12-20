@@ -26,9 +26,16 @@ from reef.control.operations.evaluation_progress import (
     rollout_result,
     rollout_waits,
 )
-from reef.control.operations.evaluation_reads_calls import EvaluationReadsCallsMixin
+from reef.control.operations.evaluation_reads_calls import EvaluationCallReads, EvaluationLookup
 from reef.control.operations.evaluation_results import EvaluationResults
-from reef.core.evaluation import Caller, EvaluationCallTotals, RolloutScore, mean_benchmark_score, mean_score
+from reef.core.evaluation import (
+    Caller,
+    EvaluationCall,
+    EvaluationCallTotals,
+    RolloutScore,
+    mean_benchmark_score,
+    mean_score,
+)
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
@@ -39,6 +46,7 @@ from reef.core.work.evaluation import (
 from reef.storage.coordination.work_queue import FINAL_STATES, JsonValue, WorkItem
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
 from reef.storage.scenario.record_items import evaluation_call_items
 
@@ -135,12 +143,13 @@ def evaluation_summary(view: Mapping[str, object]) -> dict[str, object]:
     }
 
 
-class EvaluationReads(EvaluationReadsCallsMixin):
+class EvaluationReads(EvaluationLookup):
     """Reads the artifact evaluations of a service's scenarios, their rollouts, and the calls of their rollouts.
 
     Values: ``dispatcher`` holds the scenarios. ``queue`` is the dispatcher's work queue, which holds the rollouts.
     ``results`` lists the rollouts of an evaluation (``EvaluationResults.rollouts``): in control's app, the
-    ``results`` of its ``ArtifactEvaluations``. ``ended_progress`` keeps the
+    ``results`` of its ``ArtifactEvaluations``. ``calls`` is the ``EvaluationCallReads`` collaborator that reads
+    kept calls and trajectories. ``ended_progress`` keeps the
     progress of ended evaluations for ``status_json``, and ``ended_summaries`` keeps their summaries for
     ``summaries_json``, at most ``ENDED_PROGRESS_ENTRIES``, in the order of their last use; ``ended_summaries_lock``
     guards ``ended_summaries``.
@@ -156,9 +165,84 @@ class EvaluationReads(EvaluationReadsCallsMixin):
         self.dispatcher = dispatcher
         self.queue = dispatcher.queue
         self.results = results
+        self.calls = EvaluationCallReads(dispatcher, results, self)
         self.ended_progress = EndedProgress()
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()
+
+    def call_store(self, scenario: str) -> tuple[DataStore, str] | None:
+        return self.calls.call_store(scenario)
+
+    def rollout_calls_kept(self, scenario: str, evaluation_id: str, item: WorkItem, now: float) -> bool:
+        return self.calls.rollout_calls_kept(scenario, evaluation_id, item, now)
+
+    def rollout_items(
+        self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller
+    ) -> list[StoredItem]:
+        return self.calls.rollout_items(scenario, evaluation_id, task_index, repeat, caller)
+
+    def rollout_calls(
+        self,
+        scenario: str,
+        evaluation_id: str,
+        task_index: int,
+        repeat: int,
+        caller: Caller = "agent",
+        *,
+        attempt: int | None = None,
+    ) -> Sequence[EvaluationCall]:
+        return self.calls.rollout_calls(scenario, evaluation_id, task_index, repeat, caller, attempt=attempt)
+
+    def calls_json(
+        self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller = "agent"
+    ) -> list[dict[str, JsonValue]] | None:
+        return self.calls.calls_json(scenario, evaluation_id, task_index, repeat, caller)
+
+    def call_json(
+        self,
+        scenario: str,
+        evaluation_id: str,
+        task_index: int,
+        repeat: int,
+        attempt: int,
+        index: int,
+        caller: Caller = "agent",
+    ) -> dict[str, JsonValue] | None:
+        return self.calls.call_json(scenario, evaluation_id, task_index, repeat, attempt, index, caller)
+
+    def trajectories_json(
+        self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller = "agent"
+    ) -> list[dict[str, Any]] | None:
+        return self.calls.trajectories_json(scenario, evaluation_id, task_index, repeat, caller)
+
+    def exported_rollouts(self, scenario: str, evaluation_id: str) -> tuple[WorkItem, ...] | None:
+        return self.calls.exported_rollouts(scenario, evaluation_id)
+
+    def rollout_trajectories(
+        self,
+        scenario: str,
+        evaluation_id: str,
+        item: WorkItem,
+        *,
+        every_attempt: bool,
+        include_records: bool = True,
+    ) -> list[dict[str, Any]]:
+        return self.calls.rollout_trajectories(
+            scenario, evaluation_id, item, every_attempt=every_attempt, include_records=include_records
+        )
+
+    def iter_rollout_trajectories(
+        self,
+        scenario: str,
+        evaluation_id: str,
+        item: WorkItem,
+        *,
+        every_attempt: bool,
+        include_records: bool = True,
+    ) -> Iterator[dict[str, Any]]:
+        return self.calls.iter_rollout_trajectories(
+            scenario, evaluation_id, item, every_attempt=every_attempt, include_records=include_records
+        )
 
     def rollout_page_json(
         self,
