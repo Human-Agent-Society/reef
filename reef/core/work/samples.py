@@ -12,11 +12,11 @@ from dataclasses import dataclass
 from typing import Self
 
 from reef.core.messages import (
+    DeclarativeMessage,
     Message,
     MessageError,
+    message_field,
     read_bool,
-    read_int,
-    read_number,
     read_object,
     read_optional_int,
     read_optional_number,
@@ -430,82 +430,64 @@ BACKGROUND_POLL_METADATA_KEY = "background_poll_seconds"
 
 
 @dataclass(frozen=True)
-class RecordSelection(Message):
+class RecordSelection(DeclarativeMessage):
     """The payload of a ``record_selection`` item: the trainer whose new records to make samples of.
-
-    JSON keys:
-
-    - ``scenario`` (string): the non-empty name of the item's scenario. It is written but not read: readers use the
-      item's scenario, and the key stays so that the stored JSON does not change.
-    - ``component`` (string): the non-empty name of the trainer's component.
 
     Purpose: control and the samples service store it in ``request_selection``; the samples service's
     ``SamplesWorker`` and control's sample processing pages (``reef.control.operations.sample_processing``) read it.
     """
 
-    scenario: str
-    component: str
-
-    def __post_init__(self) -> None:
-        if (
-            not isinstance(self.scenario, str)
-            or not self.scenario
-            or not isinstance(self.component, str)
-            or not self.component
-        ):
-            raise MessageError("a record selection names its scenario and its component")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"scenario": self.scenario, "component": self.component}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(read_text(value, "scenario"), read_text(value, "component"))
+    scenario: str = message_field(
+        "scenario",
+        kind="text",
+        doc_type="string",
+        description=(
+            "the non-empty name of the item's scenario. It is written but not read: readers use the item's scenario, "
+            "and the key stays so that the stored JSON does not change."
+        ),
+    )
+    component: str = message_field(
+        "component",
+        kind="text",
+        doc_type="string",
+        description="the non-empty name of the trainer's component.",
+    )
 
 
 @dataclass(frozen=True)
-class SelectionProgress(Message):
+class SelectionProgress(DeclarativeMessage):
     """The counts so far of one attempt of a selection: the object in a ``record_selection`` item's
     ``metadata["progress"]``.
-
-    JSON keys:
-
-    - ``attempt`` (integer): the attempt that wrote the counts, from 1.
-    - ``records_read`` (integer): the records that the attempt read so far, from 0.
-    - ``samples_created`` (integer): the samples that the attempt stored so far, from 0.
-    - ``at`` (number): when the attempt wrote the counts, in seconds since the epoch.
 
     Purpose: the samples service writes it in ``ItemSelection.progress``; control's ``running_progress`` reads it for
     the sample processing pages.
     """
 
-    attempt: int
-    records_read: int
-    samples_created: int
-    at: float
-
-    def __post_init__(self) -> None:
-        read_int({"attempt": self.attempt}, "attempt", minimum=1)
-        read_int({"records_read": self.records_read}, "records_read")
-        read_int({"samples_created": self.samples_created}, "samples_created")
-        read_number({"at": self.at}, "at")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "attempt": self.attempt,
-            "records_read": self.records_read,
-            "samples_created": self.samples_created,
-            "at": self.at,
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(
-            read_int(value, "attempt", minimum=1),
-            read_int(value, "records_read"),
-            read_int(value, "samples_created"),
-            read_number(value, "at"),
-        )
+    attempt: int = message_field(
+        "attempt",
+        kind="int",
+        minimum=1,
+        doc_type="integer",
+        description="the attempt that wrote the counts, from 1.",
+    )
+    records_read: int = message_field(
+        "records_read",
+        kind="int",
+        doc_type="integer",
+        description="the records that the attempt read so far, from 0.",
+    )
+    samples_created: int = message_field(
+        "samples_created",
+        kind="int",
+        doc_type="integer",
+        description="the samples that the attempt stored so far, from 0.",
+    )
+    at: float = message_field(
+        "at",
+        kind="number",
+        doc_type="number",
+        description="when the attempt wrote the counts, in seconds since the epoch.",
+    )
 
 
 def selection_key(scenario: str, component: str) -> str:

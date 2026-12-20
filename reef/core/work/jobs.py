@@ -18,8 +18,10 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Generic, Self, TypeVar, get_args
 
 from reef.core.messages import (
+    DeclarativeMessage,
     Message,
     MessageError,
+    message_field,
     read_int,
     read_object,
     read_optional_object,
@@ -472,27 +474,20 @@ class CheckPayload(Message):
 
 
 @dataclass(frozen=True)
-class CheckResult(Message):
+class CheckResult(DeclarativeMessage):
     """The result of a ``training_checks`` item: the component's answer.
-
-    JSON keys:
-
-    - ``refusal`` (string or null): the message of the ``ValueError`` with which the component refused; null when it
-      accepted. An archive always answers null. Missing reads as null.
 
     Purpose: the training service's ``TrainingCheckWorker`` stores it; control's ``JobQueueComponent`` reads it and
     raises ``ValueError`` with the refusal.
     """
 
-    refusal: str | None
-
-    def __post_init__(self) -> None:
-        if self.refusal is not None and not isinstance(self.refusal, str):
-            raise MessageError("refusal must be a string or null")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"refusal": self.refusal}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(None if value.get("refusal") is None else read_string(value, "refusal"))
+    refusal: str | None = message_field(
+        "refusal",
+        kind="optional_string",
+        default=None,
+        doc_type="string or null",
+        description=(
+            "the message of the ``ValueError`` with which the component refused; null when it accepted. An archive "
+            "always answers null. Missing reads as null."
+        ),
+    )
