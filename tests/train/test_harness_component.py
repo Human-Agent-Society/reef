@@ -6,7 +6,6 @@ binary scores rules that hold the marker higher.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +14,7 @@ from typing import Any
 import pytest
 from tests.support.harness_jobs import COMPONENT, PI_SEED, UNCHANGED, changed_rules, harness_recipe
 from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_for_value
 from tests.support.trajectories import recorded_trajectory
 
 from reef.artifact.files import DirectoryFiles
@@ -64,13 +64,16 @@ def job(component: HarnessTrainingComponent, name: str, *, start: str, previous:
 
 
 def ended(component: HarnessTrainingComponent, job_id: str, seconds: float = 30.0) -> JobStatus:
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
+    def read_status() -> JobStatus | None:
         status = component.status(job_id)
-        if status.state != "running":
-            return status
-        time.sleep(0.02)
-    raise AssertionError(f"job {job_id} did not end in {seconds}s")
+        return status if status.state != "running" else None
+
+    return wait_for_value(
+        read_status,
+        timeout_seconds=seconds,
+        interval_seconds=0.02,
+        message=f"job {job_id} did not end",
+    )
 
 
 @pytest.mark.unit

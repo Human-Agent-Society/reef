@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 import pytest
-from tests.support.polling import written_pid
+from tests.support.polling import became_true, written_pid
 
 from reef.execution import owner_guard
 
@@ -41,14 +41,15 @@ def start_guard(*options: str) -> tuple[subprocess.Popen[bytes], int]:
 
 def gone(pid: int) -> bool:
     """Whether ``pid`` names no process within 5 s; a process that init has not reaped yet still counts."""
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
+
+    def exited() -> bool:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return True
-        time.sleep(0.02)
-    return False
+        return False
+
+    return became_true(exited, timeout_seconds=5.0, interval_seconds=0.02)
 
 
 def test_a_closed_owner_pipe_kills_a_command_that_ignores_sigterm_after_the_grace(tmp_path: Path) -> None:

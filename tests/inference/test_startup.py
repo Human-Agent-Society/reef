@@ -13,6 +13,7 @@ from dataclasses import replace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.polling import wait_until
 from tests.support.runtime_stubs import (
     DeclaredFacts,
     RunningEngines,
@@ -953,15 +954,22 @@ def test_the_runtime_s_slots_start_that_many_scenarios_at_once(stoppable):
     control.create_scenario("code")
     worker.start()
     deadline = time.monotonic() + 5
-    while runtime.most_running < runtime.slots and time.monotonic() < deadline:
-        time.sleep(0.02)
+    wait_until(
+        lambda: runtime.most_running >= runtime.slots,
+        timeout_seconds=max(deadline - time.monotonic(), 0.0),
+        interval_seconds=0.02,
+        message="runtime did not reach full concurrency",
+    )
     time.sleep(0.2)
     assert runtime.most_running == runtime.slots
     runtime.release.set()
     routes = control.coordination.served_models
-    while time.monotonic() < deadline and not all(routes.read_scenario(name) for name in ("math", "code")):
-        time.sleep(0.02)
-    assert all(routes.read_scenario(name) for name in ("math", "code"))
+    wait_until(
+        lambda: all(routes.read_scenario(name) for name in ("math", "code")),
+        timeout_seconds=max(deadline - time.monotonic(), 0.0),
+        interval_seconds=0.02,
+        message="scenarios did not publish served routes",
+    )
 
 
 @pytest.mark.unit

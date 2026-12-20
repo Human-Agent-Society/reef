@@ -12,7 +12,6 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from threading import Event
 from typing import Any
 from unittest.mock import patch
 
@@ -20,6 +19,7 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 from tests.support.config_helpers import example_sections, load_deployment, recipe_file_of
 from tests.support.conversations import conversation
+from tests.support.polling import became_true
 from tests.support.runtime_stubs import STUB_ROOT, StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.samples import data_storage, sample_store
 from tests.support.samples_service import make_samples
@@ -291,12 +291,12 @@ def _rollout(dispatcher: Dispatcher, index: int, score: float) -> None:
 
 
 def _wait_for_finished_jobs(dispatcher: Dispatcher, count: int) -> None:
-    for _ in range(500):
-        state = JobLoopState.from_dict(dispatcher.get_or_create_scenario("math").trainer.state)
-        if state.finished_jobs == count:
-            return
-        Event().wait(0.01)
-    pytest.fail(f"scenario did not finish {count} jobs: {dispatcher.build_training_status()}")
+    if not became_true(
+        lambda: JobLoopState.from_dict(dispatcher.get_or_create_scenario("math").trainer.state).finished_jobs == count,
+        timeout_seconds=5.0,
+        interval_seconds=0.01,
+    ):
+        pytest.fail(f"scenario did not finish {count} jobs: {dispatcher.build_training_status()}")
 
 
 def _checkpoint_commits(dispatcher: Dispatcher) -> list[CommitRecord]:

@@ -35,6 +35,24 @@ def wait_until(
         raise AssertionError(f"{message} within {timeout_seconds} s")
 
 
+def wait_for_value[
+    T
+](
+    read: Callable[[], T | None],
+    *,
+    timeout_seconds: float = 10.0,
+    interval_seconds: float = 0.01,
+    message: str = "the value did not appear",
+) -> T:
+    """Return the first non-None value from ``read``; raise ``AssertionError`` after ``timeout_seconds``."""
+    deadline = time.monotonic() + timeout_seconds
+    while (value := read()) is None:
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{message} within {timeout_seconds} s")
+        time.sleep(interval_seconds)
+    return value
+
+
 def written_pid(path: Path, *, timeout_seconds: float = 10.0) -> int:
     """The process ID that another process writes to ``path``.
 
