@@ -202,6 +202,13 @@ Changes one or more settings.
        run policy stops an unfinished tree on restore. Stop active calls before switching to a different
        trainer or removing the recipe.
 
+       A recipe directory (``reef.recipe/1``, RFC #2370) mounts as ``{"schema": "reef.recipe/1", "source":
+       "<sha256>", "config": {...}}``. ``source`` names a recipe source that holds the directory, with ``recipe.yml``
+       at its top: upload it first with ``PUT /reef/recipe-sources/{sha256}``. ``config``, optional, replaces keys of
+       the manifest's ``config``, key by key. Control reads and checks ``recipe.yml`` and imports nothing from the
+       directory: the target must be a component of the deployment, and each objective that ``permissions`` allows
+       must be a built-in of the training backend. The scenario then records traffic and trains nothing by itself.
+
    ``artifact_evaluation`` : object or null
        Evaluate each published checkpoint with the fields of `POST .../evaluations
        <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ but ``artifact_id``. Reef checks them

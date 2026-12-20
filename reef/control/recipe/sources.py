@@ -2,8 +2,9 @@
 
 A **recipe source** is a ``tar.gz`` of a Python package, at most ``MAX_SOURCE_BYTES``, named by the SHA-256 of its
 bytes. A recipe's ``pipeline`` section names one (``pipeline.source.sha256``, ``reef.control.recipe.stages``), and
-the stage classes that name a module come from it. Control never unpacks or imports a source: it keeps the bytes,
-and the recipe process unpacks them into a directory of its own and imports from there (``unpack_source``).
+the stage classes that name a module come from it. Control never imports a source: it keeps the bytes, and the
+recipe process unpacks them into a directory of its own and imports from there (``unpack_source``). A source can
+also hold a recipe directory (RFC #2370, ``reef.control.recipe.directory``); control unpacks it to read its manifest.
 
 ``RecipeSources`` keeps the sources of a deployment by digest; the recipe host holds it
 (``reef.control.recipe.host.ProcessHost.sources``), so control's trainers and the samples service's workers read
@@ -71,7 +72,7 @@ def unpack_source(data: bytes, directory: Path) -> None:
     Only regular files and directories unpack, each inside ``directory`` (``tarfile``'s ``data`` filter), at most
     ``MAX_SOURCE_ENTRIES`` entries and ``MAX_UNPACKED_BYTES`` of files. ``RecipeSourceError`` for anything else, such
     as a link, a device, a path out of the directory, or bytes that are no ``tar.gz``. The recipe process calls it;
-    control never does.
+    control calls it only for a recipe directory, to read its manifest, and imports nothing from it.
     """
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:

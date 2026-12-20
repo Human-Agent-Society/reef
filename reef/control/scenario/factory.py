@@ -24,7 +24,9 @@ from reef.artifact.repository import Repository, selection_digest
 from reef.artifact.sources import SourceFiles
 from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe, component_recipes
+from reef.control.recipe.directory import is_directory_recipe, load_directory_recipe
 from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.host import ProcessHost
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.binding import ScenarioBinding
@@ -472,6 +474,8 @@ class ScenarioFactory:
     def mounted_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> Recipe:
         """The recipe that ``scenario`` mounts as ``recipe`` (``ScenarioSettings.recipe``), checked.
 
+        A recipe directory (``reef.control.recipe.directory``) is read from its recipe source and checked there.
+
         The checks: ``recipes`` loads the recipe; the deployment declares each component that the recipe trains
         (``check_recipe_components``); and ``live`` has the objects that the recipe needs (``check_recipe_objects``, ``check_harness_objects``), such as an algorithm
         with a class for the training backend, or the facts of the deployment's harness for a harness recipe. ``live`` holds no component here, as
@@ -479,6 +483,16 @@ class ScenarioFactory:
         parameters of a task job or the method of a harness job. Raise ``RecipeConfigError`` for a recipe that fails
         a check.
         """
+        if is_directory_recipe(recipe):
+            # A recipe directory: control reads its manifest and imports nothing from it (RFC #2370).
+            host = self.live.recipe_host
+            facts = self.live.training_facts
+            return load_directory_recipe(
+                recipe,
+                host.sources if isinstance(host, ProcessHost) else None,
+                frozenset(scenario_components(self.live).names),
+                None if facts is None else facts.builtin_algorithms,
+            )
         if recipe_class_for(recipe["implementation"]) is None:
             raise RecipeConfigError("recipe.implementation is recipe or a package.module:ClassName")
         if self.recipes is None:

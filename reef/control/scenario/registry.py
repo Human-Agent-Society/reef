@@ -26,6 +26,7 @@ from threading import Lock, RLock, Thread, current_thread
 from typing import Any
 
 from reef.artifact.backend import ArtifactBackend
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory
@@ -440,6 +441,12 @@ class ScenarioRegistry:
                 f"samples_config names {unknown}; scenario {scenario!r} has trainers for {sorted(trainers)}"
             )
         return current
+
+    def scenario_recipe(self, scenario: str) -> Recipe:
+        """The recipe that ``scenario`` runs with its stored settings (``ScenarioFactory.scenario_recipe``), such as
+        the ``DirectoryRecipe`` of a recipe directory that it mounts. The factory keeps the loaded recipe of each
+        stored setting, so the call loads nothing again."""
+        return self._scenario_factory.scenario_recipe(scenario, self._storage.read_settings(scenario))
 
     def check_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> None:
         """Check that ``scenario`` can mount ``recipe`` as its ``ScenarioSettings.recipe``

@@ -33,6 +33,8 @@ RECIPE_FILE_SECTIONS = ("pipeline", "activation", "recipes", "run_policy")
 #: All keys in a mount except ``implementation`` and ``report`` hold an object.
 RECIPE_OBJECT_KEYS = ("config", "samples", "jobs", "algorithm", *RECIPE_FILE_SECTIONS)
 RECIPE_KEYS = ("implementation", "report", *RECIPE_OBJECT_KEYS)
+#: The keys of a recipe that mounts a recipe directory (RFC #2370, ``reef.control.recipe.directory``).
+DIRECTORY_RECIPE_KEYS = ("schema", "source", "config")
 
 
 #: The recipe class that a mount of a removed built-in recipe names instead (``OLDER_BUILTIN_RECIPES``).
@@ -104,7 +106,8 @@ class ScenarioSettings:
     ``recipe.samples`` for the trainer of that component. An empty mapping changes no trainer. ``recipe`` is the
     recipe that the scenario mounts, as a JSON object with keys of ``RECIPE_KEYS``: ``implementation``, a non-empty
     string, is required. ``report`` is a string. The other keys hold the objects of the ``recipe`` section and
-    the sections beside it (``RECIPE_FILE_SECTIONS``). ``None`` mounts no recipe: the scenario runs the deployment's
+    the sections beside it (``RECIPE_FILE_SECTIONS``). A recipe directory (RFC #2370) is instead an object with
+    the keys of ``DIRECTORY_RECIPE_KEYS``: ``schema``, ``source`` and an optional ``config`` object. ``None`` mounts no recipe: the scenario runs the deployment's
     recipe. The scenario registry loads and checks the recipe before it stores it.
     Construction checks these types, and keeps its own copies of ``samples_config`` and ``recipe``.
 
@@ -165,6 +168,14 @@ def checked_recipe(recipe: object) -> dict[str, Any]:
     """A copy of ``recipe`` when it has the shape of ``ScenarioSettings.recipe``. Raise ``ValueError`` otherwise."""
     if not isinstance(recipe, Mapping):
         raise ValueError("scenario settings recipe must be an object or null")
+    if "schema" in recipe:
+        # A recipe directory (RFC #2370): control checks the rest at the mount.
+        unknown = sorted(set(recipe) - set(DIRECTORY_RECIPE_KEYS))
+        if unknown:
+            raise ValueError(f"a recipe directory mount takes the keys {', '.join(DIRECTORY_RECIPE_KEYS)}, not {unknown}")
+        if "config" in recipe and not isinstance(recipe["config"], Mapping):
+            raise ValueError("scenario settings recipe.config must be an object")
+        return json_object_copy(recipe)
     unknown = sorted(set(recipe) - set(RECIPE_KEYS))
     if unknown:
         raise ValueError(f"scenario settings recipe takes the keys {', '.join(RECIPE_KEYS)}, not {unknown}")
@@ -176,6 +187,11 @@ def checked_recipe(recipe: object) -> dict[str, Any]:
     for key in RECIPE_OBJECT_KEYS:
         if key in recipe and not isinstance(recipe[key], Mapping):
             raise ValueError(f"scenario settings recipe.{key} must be an object")
+    return json_object_copy(recipe)
+
+
+def json_object_copy(recipe: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of ``recipe`` through JSON. Raise ``ValueError`` when it does not encode as JSON."""
     try:
         copied: dict[str, Any] = json.loads(json.dumps(dict(recipe), allow_nan=False))
     except (TypeError, ValueError) as exc:
