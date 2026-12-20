@@ -539,3 +539,26 @@ def test_the_finish_reason_of_each_protocol_is_read_into_the_atif_metrics(respon
     assert response_finish_reason(response) == reason
     metrics = response_metrics(response)
     assert (metrics or {}).get("extra") == (None if reason is None else {"finish_reason": reason})
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        ({"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}}, 0),
+        (
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "cache_read_input_tokens": 5,
+            },
+            0,
+        ),
+        ({"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 0}, 0),
+    ],
+    ids=["details-zero", "details-zero-no-fallback", "anthropic-zero"],
+)
+def test_response_metrics_preserves_explicit_zero_cached_tokens(usage: dict, expected: int) -> None:
+    metrics = response_metrics({"usage": usage})
+    assert metrics is not None
+    assert metrics["cached_tokens"] == expected
