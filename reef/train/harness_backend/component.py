@@ -254,7 +254,15 @@ class HarnessTrainingComponent(LocalJobComponent):
             reference = method_reference(settings.method, setting="evolution.method")
             # The method's own check of the evaluation and the adapter, which a recipe runs when it loads: a job that
             # names its method by objective has no recipe that ran it.
-            HarnessAlgorithm.referenced_class(reference).check_recipe(reference.config, self.descriptor, evaluation)
+            method_class = HarnessAlgorithm.referenced_class(reference)
+            try:
+                method_class.check_recipe(reference.config, self.descriptor, evaluation)
+            except PluginConfigError as exc:
+                if evaluation.policy != "none":
+                    raise
+                raise PluginConfigError(
+                    f"{exc}. This job runs no evaluation (policy none), as every job without a harness recipe does"
+                ) from exc
             method = build_method(settings.method, setting="evolution.method")
             scorer = (
                 None

@@ -57,9 +57,6 @@ def test_a_harness_job_takes_its_method_from_its_objective() -> None:
     # A recipe's settings keep their evaluation and limits; an objective gives the method over the recipe's.
     assert HarnessJobSettings.of_parameters({"harness": recipe.to_json()}) == recipe
     assert HarnessJobSettings.of_parameters({"harness": recipe.to_json(), "objective": "gepa"}).method == "gepa"
-    # A job without a recipe can give its own evaluation, which a method such as GEPA needs.
-    compared = HarnessJobSettings.of_parameters({"objective": "gepa", "evaluation": {"tasks": ["task"]}})
-    assert compared.evaluation == evaluation
 
 
 NO_EVALUATION = HarnessJobSettings(method="ace", evaluation=EvaluationSettings(policy="none"))
@@ -72,12 +69,12 @@ NO_EVALUATION = HarnessJobSettings(method="ace", evaluation=EvaluationSettings(p
         ({}, "names its method"),
         ({"objective": ""}, "must name its method"),
         ({"algorithm_options": {"x": 1}}, "config of its objective"),
-        ({"evaluation": {"policy": "none"}}, "goes with its objective"),
-        ({"objective": "ace", "evaluation": {}, "harness": NO_EVALUATION.to_json()}, "goes with its objective"),
-        ({"objective": "ace", "evaluation": {"policy": "every"}}, "policy must be one of"),
+        # The parameters choose the method; the evaluation and its tasks come from a recipe.
+        ({"objective": "gepa", "evaluation": {"tasks": ["task"]}}, "not its evaluation"),
+        ({"objective": "ace", "evaluation": {}, "harness": NO_EVALUATION.to_json()}, "not its evaluation"),
     ],
 )
-def test_a_harness_job_without_a_method_is_refused(parameters, message) -> None:
+def test_harness_job_parameters_without_a_method_or_with_an_evaluation_are_refused(parameters, message) -> None:
     with pytest.raises(ValueError, match=message):
         HarnessJobSettings.of_parameters(parameters)
 
