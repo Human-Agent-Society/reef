@@ -28,7 +28,7 @@ from reef.core.trajectory.index import RecordLink
 from reef.protocol.training.job_data import TaskFiles
 from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.deleted_items import DeletedItems
-from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition
+from reef.storage.data.item_kinds import ITEM_KIND_RULES, LEGACY_HARNESS_KIND, TaskFilesReference, task_partition
 from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import ItemGroup, ItemKind, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.job_directories import JobDirectories
@@ -59,7 +59,8 @@ class DataStore(ABC):
     Operations:
 
     * ``create(owner, items)`` stores each item, all or none. An item whose ID the owner stores with the same
-      digest is unchanged; with another digest it is an ``ItemConflictError``, and nothing is stored. Bad metadata or
+      digest is unchanged. A retry that differs only in the stored spelling of the harness kind also keeps the
+      first row and its digest. Any other difference in digest is an ``ItemConflictError``. Bad metadata or
       content is a ``ValueError``, and nothing is stored.
       The store copies the directory of a task into the owner's task file partition (``task_partition``). A
       ``TaskFilesReference`` that the partition does not hold is a ``TaskFilesNotFoundError``.
@@ -499,6 +500,14 @@ def prepared_items(
             raise ValueError(f"item {item.item_id!r} is given twice")
         seen.add(item.item_id)
         metadata = created_metadata(owner, item.metadata)
+        # Keep the on-disk kind and digest readable by old evaluators until all writers and readers upgrade.
+        if (
+            metadata["kind"] == "artifact"
+            and isinstance(metadata.get("adapter"), str)
+            and isinstance(item.content, Mapping)
+            and item.content.get("kind") == "harness"
+        ):
+            item = replace(item, content={**item.content, "kind": LEGACY_HARNESS_KIND})
         rules = ITEM_KIND_RULES[metadata["kind"]]
         prepared.append((item, metadata, rules.stored_digest(owner, item.item_id, item.content, metadata, task_files)))
     return prepared

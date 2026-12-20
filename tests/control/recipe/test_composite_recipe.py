@@ -101,7 +101,7 @@ CONFIG_FILE = "config.json"
 #: The default start of the weights component: the settings file with request defaults.
 CONFIG_START = DefaultStart(files={CONFIG_FILE: json.dumps({"request_defaults": {"temperature": 0.2}})})
 #: The harness component of the deployment: the pi adapter's file tree.
-TREE_SPEC = ComponentSpec(files=HarnessFiles(get_adapter("pi")), kind="harness_plugin")
+TREE_SPEC = ComponentSpec(files=HarnessFiles(get_adapter("pi")), kind="harness")
 
 COMPOSITE = "reef.control.recipe.composite:CompositeRecipe"
 TREE = "tests.control.recipe.test_composite_recipe:_TreeRecipe"

@@ -161,8 +161,8 @@ class EvaluationAdmission:
             raise ValueError(str(exc)) from exc
         if item is None:
             raise ValueError(f"{owner!r} stores no item {item_id!r}")
-        if item.kind != "artifact" or item.content is None or item.content["kind"] != "harness_plugin":
-            raise ValueError(f"item {item_id!r} is not an artifact of the kind harness_plugin")
+        if item.kind != "artifact" or item.content is None or item.content["kind"] != "harness":
+            raise ValueError(f"item {item_id!r} is not an artifact of the kind harness")
         uri, adapter = item.content["source_uri"], item.metadata.get("adapter")
         if uri is None:
             raise ValueError(

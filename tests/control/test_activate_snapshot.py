@@ -31,6 +31,6 @@ def test_a_snapshot_loads_for_its_scenario_only_on_a_runtime_of_per_scenario_ada
 def test_nothing_loads_without_a_loaded_component_or_a_runtime(tmp_path: Path) -> None:
     saved = checkpoint(tmp_path)
     runtime = StubInferenceRuntime()
-    activate_snapshot(ScenarioComponents({"harness": ComponentSpec(kind="harness_plugin")}), saved, runtime, "s")
+    activate_snapshot(ScenarioComponents({"harness": ComponentSpec(kind="harness")}), saved, runtime, "s")
     activate_snapshot(WEIGHTS, saved, None, "s")
     assert runtime.activated_scenarios == []

@@ -355,6 +355,30 @@ def test_metadata_says_what_an_item_is_and_which_scenarios_use_it(store):
         store.create("a/b", [trajectory("y")])
 
 
+@pytest.mark.parametrize("kind", ["harness", "harness_plugin"])
+@pytest.mark.parametrize("adapter", [None, "pi"])
+def test_harness_items_keep_their_storage_format_and_digest_across_versions(open_durable_store, kind, adapter):
+    content = {"source_uri": "s3://bucket/tree/", "kind": "harness", "component": None}
+    legacy = {**content, "kind": "harness_plugin"}
+    metadata = {"kind": "artifact", **({"adapter": adapter} if adapter else {})}
+    expected = legacy if adapter or kind == "harness_plugin" else content
+    with closing(open_durable_store()) as store:
+        (made,) = store.create("acme", [NewItem("tree", {**content, "kind": kind}, metadata)])
+        assert made.digest == json_digest(expected)
+        with store.transaction(read_only=True) as connection:
+            assert connection.scalar(select(store.items_table.c.content_json)) == canonical_json(expected)
+        assert store.delete("acme", "tree")
+    with closing(open_durable_store()) as store:
+        store.deleted_items.restore("acme", ["tree"])
+        assert store.read("acme", "tree").content == content
+        assert store.query("acme", kind="artifact", content=True)[0].content == content
+        for retry in (legacy, content):
+            (again,) = store.create("acme", [NewItem("tree", retry, metadata)])
+            assert not again.inserted and again.digest == made.digest
+        with pytest.raises(ItemConflictError):
+            store.create("acme", [NewItem("tree", {**legacy, "source_uri": "s3://bucket/other/"}, metadata)])
+
+
 def test_changes_to_returned_content_and_metadata_do_not_edit_the_stored_item(store):
     item = trajectory("t", scenarios={"coding": "train"})
     (created,) = store.create("owner", [item])

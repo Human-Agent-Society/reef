@@ -268,9 +268,9 @@ class Scenario(ScenarioArtifactsMixin):
         call from the artifact that the call names (``InferenceRuntime.serves_any_artifact``).
         """
         kinds = {name: declared.kind for name, declared in self._components.components.items()}
-        if kinds[component] == "harness_plugin":
+        if kinds[component] == "harness":
             return "Reef does not evaluate a harness artifact yet (RFC #959, step 2)"
-        if "harness_plugin" in kinds.values():
+        if "harness" in kinds.values():
             return "Reef evaluates a model artifact only in a scenario whose artifacts hold no harness"
         runtime = self.runtime
         if runtime is None or not runtime.serves_any_artifact:

@@ -36,8 +36,9 @@ Starts an evaluation.
    ``harness`` : object : required
        The agent: ``{"name": "terminus-2"}``; a Harbor agent configuration with ``{model}``, ``{base_url}`` and
        ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>", "env", "config"}``, a
-       ``harness_plugin`` item of the owner that installs with npm, uv or git and fits the runtime's dialect. For an
-       item, ``env`` holds shell variables without ``${`` (``REEF_CONTEXT_WINDOW``, ``REEF_MAX_OUTPUT_TOKENS`` and
+       ``harness`` item of the owner with a source and an adapter that installs with npm, uv or git and fits the
+       runtime's dialect. For an item, ``env`` holds shell variables without ``${`` (``REEF_CONTEXT_WINDOW``,
+       ``REEF_MAX_OUTPUT_TOKENS`` and
        ``REEF_AGENT_TIMEOUT_SECONDS`` set limits), and ``config`` merges into ``config/<target>.json`` but for
        model-binding keys. An item harness cannot run tasks with MCP servers or skills, automatic evaluation or
        activation.
