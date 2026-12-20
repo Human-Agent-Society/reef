@@ -239,13 +239,13 @@ def test_pairing_interlock_surface_is_replaced_by_the_engine_spec() -> None:
     stay gone.
     """
     from reef.control.trainers.pipeline import TrainingPipeline
-    from reef.samples import assembly
+    from reef.samples import recorded
 
     for name in ("DataProcessor", "ReportedFeedbackProcessor", "ComputedFeedbackProcessor"):
         assert not hasattr(jobs, name)
         assert not hasattr(reef, name)
     assert importlib.util.find_spec("reef.train.processors") is None
-    assert not hasattr(assembly, "PairedCandidate")
-    assert not hasattr(assembly, "ReportedFeedbackProcessor")
+    assert not hasattr(recorded, "PairedCandidate")
+    assert not hasattr(recorded, "ReportedFeedbackProcessor")
     for hook in ("_collect_candidates", "_terminal_report_ids", "_terminal_source_ids", "_create_batch"):
         assert not hasattr(TrainingPipeline, hook)

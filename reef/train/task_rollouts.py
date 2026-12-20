@@ -33,8 +33,7 @@ from reef.core.evaluation import LEGACY_SANDBOX_KEY, RolloutRequest, RolloutScor
 from reef.core.job_data import TaskSample, TrajectorySample
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
-from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
-from reef.samples.samples import recorded_training
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings, recorded_training
 from reef.train.component import JobFailedWithMetricsError
 
 logger = logging.getLogger(__name__)

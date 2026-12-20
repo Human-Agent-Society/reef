@@ -15,7 +15,7 @@ The stage renders no tokens. The training service renders the sample with the mo
 from __future__ import annotations
 
 from reef.core.job_data import TrajectorySample
-from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import ReportContext, ReportSamples
 
 

@@ -7,11 +7,10 @@ from typing import Any, Self
 
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.samples import ReportContext, ReportGrouping, ReportSamples, Samples
-from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
 from reef.samples.context import PipelineContext
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.train.jobs import Jobs, JobsSettings
 from reef.train.types import JobData, Sample, TrajectorySample
-
 
 #: The config of ``ThresholdSamples``: the sample assembly. A recipe file's ``recipe.samples.max-artifact-lag``, the
 #: older place of the staleness bound, reaches the pipeline as its bound, not this class.
