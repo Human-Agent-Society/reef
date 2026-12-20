@@ -39,6 +39,7 @@ from reef.core.evaluation import (
 from reef.core.messages import MessageError
 from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
+    DECIDED_STOP_BYPASS_METADATA,
     EVALUATION_ROLLOUT_KIND,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
@@ -719,13 +720,14 @@ class EvaluationResults:
                 )
                 self.keep_progress(scenario, current.store.evaluations, stopped)
                 return
-            if request.stop_when_decided and 0 < len(ended) < total:
+            decided_stop_bypassed = any(item.metadata.get(DECIDED_STOP_BYPASS_METADATA) for item in items)
+            if not decided_stop_bypassed and request.stop_when_decided and 0 < len(ended) < total:
                 rule = current.activation_rule
                 if type(rule) is EvaluatedActivation:
                     ended_scores = [
                         None if rollout_failed(item) else rollout_result(item).score.value for item in ended
                     ]
-                    if rule.decided_outcome(total, ended_scores) == "fail":
+                    if rule.decided_outcome(total, ended_scores, score_bounds=None) == "fail":
                         error = (
                             f"{DECIDED_STOP_PREFIX} cannot reach activation threshold "
                             f"after {len(ended)} of {total} rollouts"

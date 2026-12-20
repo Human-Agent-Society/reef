@@ -74,6 +74,14 @@ class ArtifactEvaluationRequest:
     than 1, above which Reef stops the evaluation; None for no limit. ``log_probs`` is a bool: True asks the
     candidate's engine for the sampled tokens' log probabilities and token IDs in every model call of the
     evaluation (``ArtifactEndpoint``), so that the kept calls hold them.
+    ``stop_when_decided`` is a bool (default ``False``): when ``True`` and the scenario's activation rule is
+    ``EvaluatedActivation``, settlement stops the evaluation early with ``stop_reason="decided_stop"`` once
+    remaining rollouts cannot satisfy the rule. Only decided failures stop execution; decided passes keep running
+    so remaining rollouts contribute to the final score. Because ``RolloutScore`` permits any finite number and
+    requests do not declare an enforced score bound, settlement checks only whether ``min_scored_share`` remains
+    reachable (valid for all score ranges and for ``collection.average="benchmark"``). It does not assume
+    ``[0, 1]`` bounds for ``min_mean_score``. An explicit ``resume()`` disables decided early stopping for that
+    evaluation.
     For a pinned evaluation, ``task_digests`` holds one lowercase hex SHA-256 per accepted task, in task order.
     An unpinned request has no digests. A list view can omit them for a pinned request.
     Purpose: the evaluation service makes the request, stores it (``to_json``), and runs it.
@@ -258,6 +266,9 @@ class ArtifactEvaluationSettings:
     ``log_probs`` is whether to capture token log probabilities.
     ``supersede_older`` is whether an automatic evaluation cancels older queued or running automatic evaluations
     of the same component when a newer artifact is committed.
+    ``stop_when_decided`` is a bool (default ``False``) passed through to ``ArtifactEvaluationRequest``; see
+    ``ArtifactEvaluationRequest`` for supported rules, decided-failure-only stopping, scored-share checks without
+    assumed score bounds, and explicit ``resume()`` override behavior.
     Purpose: a client's evaluation request is these settings and an artifact ID, and a scenario keeps settings to
     evaluate each new artifact with; ``request`` makes the request of one artifact.
     """

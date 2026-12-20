@@ -31,6 +31,7 @@ from reef.core.work.catalog import CONTRACTS
 from reef.core.work.commands import RECIPE_COMMAND
 from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
+    DECIDED_STOP_BYPASS_METADATA,
     RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_REQUEUE_COUNT_METADATA,
@@ -83,7 +84,7 @@ def checked_metadata(contract: QueueContract, item: WorkItem, value: object) -> 
             read_number({key: entry}, key)
         elif key in {AUTOMATIC_RETRIES, SANDBOX_REQUEUE_COUNT_METADATA}:
             read_int({key: entry}, key)
-        elif key in {ANSWER_READ_KEY, RETRY_WAIT_METADATA}:
+        elif key in {ANSWER_READ_KEY, DECIDED_STOP_BYPASS_METADATA, RETRY_WAIT_METADATA}:
             read_bool({key: entry}, key)
         elif key == RETRY_STOP_METADATA:
             if entry is not False:

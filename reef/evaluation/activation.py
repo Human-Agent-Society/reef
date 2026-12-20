@@ -148,29 +148,32 @@ class EvaluatedActivation(ActivationRule):
         total: int,
         ended_scores: Sequence[float | None],
         *,
-        score_bounds: tuple[float, float] = (0.0, 1.0),
+        score_bounds: tuple[float, float] | None = (0.0, 1.0),
     ) -> Literal["pass", "fail"] | None:
         """Return ``"pass"`` or ``"fail"`` when remaining rollouts cannot change this rule's decision, else None.
 
         ``None`` entries in ``ended_scores`` represent failed (unscored) rollouts. When ``min_scored_share`` is
-        already unreachable, returns ``"fail"`` for any score range. Otherwise uses ``score_bounds`` (default
-        ``(0.0, 1.0)``) and falls back to ``None`` if any observed score lies outside those bounds.
+        already unreachable, returns ``"fail"`` for any score range. When ``score_bounds`` is ``None``, only
+        ``min_scored_share`` is checked and no bound is assumed for ``min_mean_score``. Otherwise uses
+        ``score_bounds`` (default ``(0.0, 1.0)``) and falls back to ``None`` if any observed score lies outside
+        those bounds.
         """
         if isinstance(total, bool) or not isinstance(total, int) or total < 1:
             raise ValueError(f"total must be a positive integer, got {total!r}")
         if len(ended_scores) > total:
             raise ValueError(f"ended_scores length {len(ended_scores)} exceeds total {total}")
-        low, high = score_bounds
-        if (
-            isinstance(low, bool)
-            or isinstance(high, bool)
-            or not isinstance(low, int | float)
-            or not isinstance(high, int | float)
-            or not math.isfinite(low)
-            or not math.isfinite(high)
-            or low > high
-        ):
-            raise ValueError(f"score_bounds must be finite (low, high) with low <= high, got {score_bounds!r}")
+        if score_bounds is not None:
+            low, high = score_bounds
+            if (
+                isinstance(low, bool)
+                or isinstance(high, bool)
+                or not isinstance(low, int | float)
+                or not isinstance(high, int | float)
+                or not math.isfinite(low)
+                or not math.isfinite(high)
+                or low > high
+            ):
+                raise ValueError(f"score_bounds must be finite (low, high) with low <= high, got {score_bounds!r}")
 
         scored: list[float] = []
         n_failed = 0
@@ -183,15 +186,16 @@ class EvaluatedActivation(ActivationRule):
                 raise ValueError(f"observed score must be a finite number or None, got {value!r}")
             score = float(value)
             scored.append(score)
-            if score < low or score > high:
+            if score_bounds is not None and (score < score_bounds[0] or score > score_bounds[1]):
                 out_of_bounds = True
 
         n_scored = len(scored)
         if (total - n_failed) / total < self.min_scored_share:
             return "fail"
-        if out_of_bounds:
+        if score_bounds is None or out_of_bounds:
             return None
 
+        low, high = score_bounds
         remaining = total - len(ended_scores)
         s_sum = math.fsum(scored)
         if (

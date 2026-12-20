@@ -45,6 +45,7 @@ from reef.control.operations.collections import collection_tasks
 from reef.control.operations.data import DataAccess, DataStoreUnavailableError
 from reef.control.operations.evaluation_results import (
     CANCELLED_ERROR,
+    DECIDED_ERROR,
     EvaluationResults,
     evaluation_stop_reason,
     rollout_cancelled,
@@ -70,6 +71,7 @@ from reef.core.evaluation.requests import request_settings
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.core.work.evaluation import (
+    DECIDED_STOP_BYPASS_METADATA,
     EVALUATIONS_QUEUE,
     RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
@@ -840,6 +842,12 @@ class ArtifactEvaluations:
                 for item in items:
                     if item.metadata.get(RETRY_STOP_METADATA):
                         self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_STOP_METADATA, False)
+                if evaluation_stop_reason(stored) == "decided_stop" or any(
+                    item.error == DECIDED_ERROR for item in items
+                ):
+                    # Persist the override on retained and resumed items so settlement skips early stop after restart.
+                    for item_id in dict.fromkeys(item.id for item in (*items[:1], *again)):
+                        self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, DECIDED_STOP_BYPASS_METADATA, True)
             elif (
                 evaluation_stop_reason(stored) == "failure_stop"
                 and len(items) < total
