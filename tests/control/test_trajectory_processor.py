@@ -7,7 +7,8 @@ import pytest
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.recipe_calls import RecipeCallRunner, TrajectoryProcessor
+from reef.control.operations.recipe_calls import RecipeCallRunner
+from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.control.recipe import Recipe
 from reef.control.recipe.interface import CallFinished, ProcessTrajectories
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls

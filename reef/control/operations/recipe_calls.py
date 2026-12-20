@@ -21,15 +21,13 @@ import logging
 import queue
 import threading
 import time
-from abc import ABC, abstractmethod
-from collections.abc import Mapping
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.control.recipe.interface import CallFinished, RequestTraining, StartEvaluation
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.errors import ReefError, ScenarioNotFoundError
-from reef.core.values import JsonValue
 from reef.core.work.requests import request_of
 from reef.storage.scenario.evaluations import EvaluationRecipeCall
 from reef.train.training_requests import ScenarioTrainingRequests
@@ -38,31 +36,6 @@ logger = logging.getLogger(__name__)
 
 #: How long the runner waits for a call before it reads the open evaluations and processor runs again.
 POLL_SECONDS = 5.0
-
-
-class TrajectoryProcessor(ABC):
-    """Turns trajectories of a scenario's owner into a trajectory set, one run for each request of a recipe.
-
-    A run is named by the scenario, its owner and ``run_id``, a non-empty ID that control makes from the recipe's
-    call. ``request`` and the result are JSON objects that the processor defines: Reef reads neither.
-
-    Purpose: a deployment implements it and gives it to ``RecipeCallRunner`` (``use_processor``), which calls it for
-    each ``ProcessTrajectories`` of a recipe, from one thread.
-    """
-
-    @abstractmethod
-    def start(self, scenario: str, owner: str, run_id: str, request: Mapping[str, JsonValue]) -> None:
-        """Start the run ``run_id`` of ``request``, or do nothing when the processor holds a run ``run_id`` of the
-        scenario. Raise ``ValueError`` for a request that the processor refuses."""
-
-    def cancel(self, scenario: str, owner: str, run_id: str) -> None:
-        """Cancel an existing run if supported. Never create a run during cleanup."""
-        return
-
-    @abstractmethod
-    def end(self, scenario: str, owner: str, run_id: str) -> Mapping[str, JsonValue] | None:
-        """The result of the run ``run_id`` when it finished, or None while it runs. Raise ``ReefError`` with the
-        reason for a run that failed, and for a run that the processor does not hold."""
 
 
 class RecipeCallRunner:
@@ -227,4 +200,4 @@ class RecipeCallRunner:
             self.open_runs.pop((scenario, run_id))
 
 
-__all__ = ["RecipeCallRunner", "TrajectoryProcessor"]
+__all__ = ["RecipeCallRunner"]

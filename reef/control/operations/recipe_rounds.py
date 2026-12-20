@@ -21,7 +21,6 @@ from typing import Literal, get_args
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.directory import read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.host import ProcessHost
 from reef.control.scenario.live_objects import scenario_components
 from reef.core.errors import MissingResourceError, ReefError, RequestStatusError
 from reef.core.http.auth import RoundCredential
@@ -396,12 +395,11 @@ def start_recipe_run(dispatcher: Dispatcher, scenario: str, body: Mapping[str, J
     if unknown:
         raise ValueError(f"a recipe run takes source and config, not {unknown}")
     live = dispatcher.live
-    host = live.recipe_host
     try:
         manifest = read_recipe_directory(
             body.get("source"),
             body.get("config", {}),
-            host.sources if isinstance(host, ProcessHost) else None,
+            live.recipe_sources,
             frozenset(scenario_components(live).names),
             None if live.training_facts is None else live.training_facts.builtin_algorithms,
         )

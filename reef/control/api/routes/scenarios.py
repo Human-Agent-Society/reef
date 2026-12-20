@@ -7,7 +7,6 @@ from aiohttp import web
 from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.recipe.host import ProcessHost
 from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, RecipeSources, check_source_digest
 from reef.control.scenario.factory import ModelStart
 from reef.core.errors import ScenarioNotFoundError
@@ -289,12 +288,10 @@ def register_scenario_writes(
             check_source_digest(digest)
         except RecipeSourceError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
-        host = request_handling.dispatcher.live.recipe_host
-        if not isinstance(host, ProcessHost) or host.sources is None:
-            raise web.HTTPNotImplemented(
-                text="this deployment keeps no recipe sources: its recipe host (reef.recipe_host) sets sources"
-            )
-        return digest, host.sources
+        sources = request_handling.dispatcher.live.recipe_sources
+        if sources is None:
+            raise web.HTTPNotImplemented(text="this deployment keeps no recipe sources: set reef.recipe_sources")
+        return digest, sources
 
     async def put_recipe_source(request: web.Request) -> web.Response:
         if not holds_service_token(request):
