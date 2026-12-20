@@ -32,7 +32,8 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.serving import serving_runtime_config
 from reef.deploy.stack import _Stack
 from reef.execution.listener import bind_listener
-from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
+from reef.train.slime_backend.arguments import slime_arguments
+from reef.train.slime_backend.launch import SlimeDeployment
 
 CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
 FULL_WEIGHTS = ArtifactFormat("full")

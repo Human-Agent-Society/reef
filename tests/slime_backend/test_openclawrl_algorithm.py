@@ -13,7 +13,7 @@ from tests.support.trajectories import policy_trajectory
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference
 from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlAlgorithm
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, TrajectorySample
 

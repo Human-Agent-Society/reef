@@ -11,8 +11,8 @@ import pytest
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 from tests.support.job_data import job_data_ref
 from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
-
 from tests.support.tinker_client import SameSampler
+
 from reef.artifact import (
     BASE_FILE,
     REFERENCE_FILE,
@@ -31,6 +31,7 @@ from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.tinker import TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.train.component import TrainingArtifactLayout, TrainingJob, job_id_for
+from reef.train.objectives import TrainingSignal
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
 from reef.train.spindle_backend.export import checkpoint_directory, checkpoint_upload
 from reef.train.spindle_backend.launch import SpindleFullDeployment, spindle_full_settings
@@ -40,7 +41,6 @@ from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerSDKClient
 from reef.train.tinker_backend.objectives.base import TokenRow
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
-from reef.train.tinker_backend.signals import TrainingSignal
 
 FILES = {"config.json": b"{}", "model.safetensors": b"base-weights"}
 

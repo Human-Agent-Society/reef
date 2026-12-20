@@ -58,7 +58,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import PipelineContext
 from reef.train.component import ScenarioRoot
 from reef.train.jobs import DistillJobData
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types import JobData, PreparedCommit, TrainingCommit
 
@@ -823,8 +823,8 @@ def test_the_slime_sao_row_defaults_the_action_mask_to_the_loss_mask_of_a_render
 
 
 def test_reported_samples_leave_rendering_and_tensor_validation_to_the_training_component() -> None:
-    from reef.train.slime_backend.data_builder import to_slime_rollout_data
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+    from reef.train.slime_backend.preparation import to_slime_rollout_data
 
     processor = sao_pipeline(PipelineContext("math"))
     processor.push(served_call("i1", 1))

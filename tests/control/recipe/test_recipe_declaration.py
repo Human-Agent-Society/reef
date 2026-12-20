@@ -33,10 +33,9 @@ from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
 from reef.testing import OfflinePipeline
 from reef.train.jobs import DistillJobData, Jobs, JobsSettings, NoJobData
-from reef.train.objectives import declared_classes, job_objective
+from reef.train.objectives import TrainingSignal, declared_classes, job_objective
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
-from reef.train.slime_backend.signals import TrainingSignal as SlimeSignal
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
 
@@ -123,9 +122,9 @@ class MyAlgorithm(SlimeAlgorithm):
     def validate_specific_args(self, args: Any, source: str) -> None:
         return None
 
-    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> SlimeSignal:
+    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         if len(data.samples) < 2:
-            return SlimeSignal("skip", {})
+            return TrainingSignal("skip", {})
         return super().prepare_job(data, state)
 
 

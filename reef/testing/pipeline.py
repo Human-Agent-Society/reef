@@ -23,10 +23,9 @@ from reef.deploy.scenario_cli import recipe_object
 from reef.deploy.server.startup_recipes import recipe_of
 from reef.samples.context import PipelineContext
 from reef.train.component import training_backend_facts
+from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend import objectives as slime_objectives
-from reef.train.slime_backend.signals import TrainingSignal as SlimeTrainingSignal
 from reef.train.tinker_backend import objectives as tinker_objectives
-from reef.train.tinker_backend.signals import TrainingSignal as TinkerTrainingSignal
 
 
 @dataclass(frozen=True)
@@ -215,9 +214,7 @@ class OfflinePipeline:
         self.pipeline.acknowledge(data.data_id)
         return job
 
-    def prepare(
-        self, job: OfflineJob, state: Mapping[str, Any] | None = None
-    ) -> SlimeTrainingSignal | TinkerTrainingSignal:
+    def prepare(self, job: OfflineJob, state: Mapping[str, Any] | None = None) -> TrainingSignal:
         """The result of the job's algorithm for the job's data on ``backend``, as the training service computes it
         before it trains: ``prepare_job(job.data, state)`` of the algorithm that ``job.parameters["objective"]`` names.
 

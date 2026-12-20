@@ -41,7 +41,7 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout, TrainingJob, job_id_for
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE, RESULT_FILE
-from reef.train.objectives import class_reference
+from reef.train.objectives import TrainingSignal, class_reference
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import SingleModelClients
@@ -53,7 +53,6 @@ from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, Import
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.settings import TinkerSettings
-from reef.train.tinker_backend.signals import TrainingSignal
 
 
 class SampleObjective(ImportanceSamplingLoss):

@@ -12,6 +12,7 @@ from reef.config.settings import ServiceSettings
 from reef.core.errors import RuntimeConfigError
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.registry import BUILTIN_FACTORIES, RuntimeFactory
+from reef.train.slime_backend.settings import SlimeSettings
 
 # The Slime component module imports Ray; the base installation has none.
 slime_component = pytest.importorskip("reef.train.slime_backend.component", exc_type=ImportError)
@@ -32,7 +33,7 @@ class ClosingComponent(StubTrainingComponent):
 @pytest.fixture
 def created(monkeypatch):
     """The settings each Slime component was created from, and the components, without Ray or GPUs."""
-    calls: list[tuple[slime_component.SlimeSettings, ClosingComponent]] = []
+    calls: list[tuple[SlimeSettings, ClosingComponent]] = []
 
     def create(settings):
         component = ClosingComponent()

@@ -22,26 +22,28 @@ from reef.core.job_data import JobData, TaskSample
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import TrainingJob
 from reef.train.local_jobs import JOB_FILE
+from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend import driver
+from reef.train.slime_backend.arguments import (
+    NO_ROLLOUT_ENGINES,
+    STARTUP_JOB_ARGUMENTS,
+    slime_arguments,
+    with_reference_model,
+)
 from reef.train.slime_backend.component import (
     ARCHIVED_SCENARIO_ROOTS,
     DRIVER_FILE,
     DRIVER_RESULT_FILE,
-    NO_ROLLOUT_ENGINES,
     SCENARIO_FILE,
     SCENARIO_ROOTS,
     SERVING_LOG,
-    STARTUP_JOB_ARGUMENTS,
-    SlimeSettings,
     SlimeStart,
     SlimeTrainingComponent,
     scenario_save_root,
-    settings_to_json,
-    with_reference_model,
 )
-from reef.train.slime_backend.launch import slime_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
+from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 
 SETTINGS = SlimeSettings(
     arguments=("--seq-length=4096", "--hf-checkpoint=/models/test"),
@@ -100,8 +102,9 @@ def parsed(tmp_path, monkeypatch):
         return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, **roots), None
 
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
+    monkeypatch.setattr(argument_module, "prepare_slime_arguments", prepare)
     # The job's loss family keeps the parsed arguments as they are.
-    monkeypatch.setattr(slime_component, "loss_family_arguments", lambda args, family, arguments: (args, None))
+    monkeypatch.setattr(argument_module, "loss_family_arguments", lambda args, family, arguments: (args, None))
     monkeypatch.setattr(
         slime_component, "prepare_checkpoint_storage", lambda args, retention, check_capacity=True: None
     )

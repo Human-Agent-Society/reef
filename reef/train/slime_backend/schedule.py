@@ -5,7 +5,7 @@ the passes over the job data, the packing of its rollouts into steps by token
 count, and what happens to a partial last step. The component parses it from
 its job parameters. The objective's ``rollout_unit``
 says which rows one step keeps together. ``schedule_job_data`` expands both
-into a row order and a step layout, which ``reef_adapters.preparation`` turns
+into a row order and a step layout, which ``preparation`` turns
 into Slime's wire rows. ``next_steps`` is the step counter that an objective
 keeps in its state. Reef's control plane reads none of it.
 """

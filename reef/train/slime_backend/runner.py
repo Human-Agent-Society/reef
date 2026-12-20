@@ -26,25 +26,18 @@ from reef.train.learning_rate import (
     learning_rate_metrics,
     resolve_learning_rate_schedule_state,
 )
+from reef.train.slime_backend.arguments import job_slime_arguments
 from reef.train.slime_backend.checkpoints import START_STATE, SlimeRound, SlimeStart, write_rollout_start
-from reef.train.slime_backend.component import (
-    ROLLOUT_FILE,
-    SlimeJobs,
-    SlimeSettings,
-    continued_rollout_id,
-    job_slime_arguments,
-    objective_loss_family,
-)
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
+from reef.train.slime_backend.component import ROLLOUT_FILE, SlimeJobs, continued_rollout_id, objective_loss_family
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
-from reef.train.slime_backend.objectives.score_centering import ScoreCenteringSettings, settings_from_args
+from reef.train.slime_backend.objectives.score_centering import ScoreCentering, settings_from_args
 from reef.train.slime_backend.parameters import SlimeJobParameters
+from reef.train.slime_backend.preparation import prepare_slime_job, slime_payload_steps, to_slime_rollout_data
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, TrainingBatchProcessor
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job, slime_payload_steps
 from reef.train.slime_backend.reef_adapters.startup import job_runtime_env, load_start_checkpoint
 from reef.train.slime_backend.reef_adapters.train_groups import (
     DEFAULT_TRAIN_TIMEOUT_S,
@@ -74,6 +67,7 @@ from reef.train.slime_backend.rollout_state import (
     task_job_metrics,
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
+from reef.train.slime_backend.settings import SlimeSettings
 from reef.train.task_rollouts import HarborSettings, task_name
 
 logger = logging.getLogger(__name__)
@@ -131,7 +125,7 @@ class SlimeJobRunner(SlimeJobs):
         lora: bool,
         loss_family: str,
         loss_family_config: object | None = None,
-        score_centering: ScoreCenteringSettings | None = None,
+        score_centering: ScoreCentering | None = None,
         train_timeout_s: float = DEFAULT_TRAIN_TIMEOUT_S,
         resources: SlimeDeploymentResources | None = None,
         rollout_group: SlimeRolloutGroup | None = None,

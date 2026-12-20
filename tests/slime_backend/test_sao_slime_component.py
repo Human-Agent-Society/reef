@@ -20,8 +20,8 @@ from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcesso
 from tests.support.trajectories import policy_trajectory
 
 from reef.train.component import JobStatus, TrainingJob
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.preparation import to_slime_rollout_data
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.runner import SlimeJobRunner
 from reef.train.types import JobData

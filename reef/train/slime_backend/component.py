@@ -56,21 +56,27 @@ import sys
 import time
 import uuid
 from abc import abstractmethod
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.sources import model_directory
 from reef.core.job_data import TaskSample
-from reef.execution.executor.arguments import native_arguments, normalize_native_options
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import ScenarioRoot, TrainingJob
 from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
+from reef.train.slime_backend.arguments import (
+    NO_ROLLOUT_ENGINES,
+    STARTUP_JOB_ARGUMENTS,
+    job_slime_arguments,
+    startup_architecture_arguments,
+    written_flags,
+)
 from reef.train.slime_backend.checkpoints import START_STATE, SlimeStart, published_start
 from reef.train.slime_backend.dataset import save_root
-from reef.train.slime_backend.facts import SlimeFacts, option_values
+from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import (
@@ -87,15 +93,11 @@ from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import (
     explicit_flag_names,
 )
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
-from reef.train.slime_backend.reef_adapters.startup import (
-    check_start_checkpoint,
-    loss_family_arguments,
-    prepare_slime_arguments,
-)
-from reef.train.slime_backend.reef_adapters.train_groups import DEFAULT_TRAIN_TIMEOUT_S
-from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings, latest_megatron_iteration
+from reef.train.slime_backend.reef_adapters.startup import check_start_checkpoint, prepare_slime_arguments
+from reef.train.slime_backend.reef_adapters.training_job.storage import latest_megatron_iteration
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.rollouts import check_task_job_options
+from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 from reef.train.slime_backend.single_job import BASE_START, JOBS_DIRECTORY, STARTS_DIRECTORY
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import task_name
@@ -126,47 +128,6 @@ MODEL_BASE_PREFIX = "base-model-"
 MODEL_FILE = "model.json"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
-#: The Slime option that starts no rollout engine, for a job that rolls nothing out.
-NO_ROLLOUT_ENGINES = "--rollout-num-gpus=0"
-#: The values that the Reef server's one parse of the deployment's Slime arguments gives the flags that Slime
-#: requires and each job's options set (``SLIME_JOB_OPTIONS``). No job trains with them: each job's own arguments,
-#: which its check and its driver parse, hold the job's values.
-STARTUP_JOB_ARGUMENTS = ("--rollout-batch-size=1", "--num-rollout=1")
-
-
-def startup_architecture_arguments(arguments: Sequence[str]) -> tuple[str, ...]:
-    """The stand-in architecture flags of the startup parse of the Slime options ``arguments``: none when they name
-    a model (``--hf-checkpoint``), whose config gives them; else a dense or MoE layout that every parallel size of
-    the options divides, so that the parse checks every option that does not depend on the model. Each job's driver
-    parses the options again with its scenario's model. Flags that ``arguments`` write come later and win.
-    """
-    if option_values(arguments, "--hf-checkpoint") is not None:
-        return ()
-
-    def size(flag: str) -> int:
-        values = option_values(arguments, flag)
-        return int(values[0]) if values else 0
-
-    tensor = max(size("--tensor-model-parallel-size"), 1)
-    pipeline = max(size("--pipeline-model-parallel-size"), 1)
-    first, last = size("--decoder-first-pipeline-num-layers"), size("--decoder-last-pipeline-num-layers")
-    stages = max(pipeline - (first > 0) - (last > 0), 1)
-    layers_per_stage = 4 * max(size("--num-layers-per-virtual-pipeline-stage"), 1)
-    heads = 8 * tensor
-    stand_ins = [
-        f"--num-layers={first + last + stages * layers_per_stage}",
-        f"--hidden-size={128 * heads}",
-        f"--num-attention-heads={heads}",
-        f"--ffn-hidden-size={512 * heads}",
-    ]
-    experts = size("--expert-model-parallel-size")
-    if experts > 1:
-        stand_ins.append(f"--num-experts={8 * experts}")
-    return tuple(stand_ins)
-
-
-#: The teacher options that the deployment's teacher engine sets, by name without the family prefix.
-TEACHER_OPTIONS = frozenset({"teacher-url", "teacher-model-path", "teacher-timeout"})
 
 
 class SlimeJobs(LocalJobComponent):
@@ -328,50 +289,6 @@ class SlimeJobs(LocalJobComponent):
                 "so remove learning_rate_schedule and scheduling"
             )
         check_task_job_options(self.loss_family_args(family, job_parameters))
-
-
-# -- Building the component -----------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class SlimeSettings:
-    """What the Reef server's runtime factory builds the Slime component from.
-
-    ``arguments`` are the native Slime arguments, with Reef's retention
-    options, and without a loss family. ``teacher_options`` are the options
-    that the deployment's teacher engine sets, by name without the family
-    prefix: ``TEACHER_OPTIONS``, or empty without a teacher engine. A job's
-    driver gives each option to the workers as the flag
-    ``--<loss_family>-<name>`` of the job's family, with the job's own
-    ``algorithm_options`` (``job_slime_arguments``).
-    ``execution`` holds the deployment's ``execution`` and ``executors``
-    sections, which select the training workers' executor. ``ray_address``
-    and ``namespace`` name the Ray cluster the workers run on.
-    ``train_timeout_s`` bounds one worker call, in seconds. The strings are
-    non-empty and the timeout is positive. ``SlimeComponentFactory`` makes the
-    value; ``SlimeTrainingComponent`` reads it and hands it to each job's driver, whose
-    ``start_slime_runner`` reads it.
-    """
-
-    arguments: tuple[str, ...]
-    execution: Mapping[str, Any]
-    ray_address: str
-    namespace: str
-    train_timeout_s: float = DEFAULT_TRAIN_TIMEOUT_S
-    teacher_options: Mapping[str, object] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.teacher_options, Mapping) or set(self.teacher_options) - TEACHER_OPTIONS:
-            raise ValueError(f"SlimeSettings.teacher_options holds only {', '.join(sorted(TEACHER_OPTIONS))}")
-        for name, value in (("ray_address", self.ray_address), ("namespace", self.namespace)):
-            if not isinstance(value, str) or not value:
-                raise ValueError(f"SlimeSettings.{name} must be a non-empty string")
-        if not isinstance(self.execution, Mapping) or set(self.execution) - {"execution", "executors"}:
-            raise ValueError("SlimeSettings.execution holds only the execution and executors sections")
-        if isinstance(self.train_timeout_s, bool) or not isinstance(self.train_timeout_s, int | float):
-            raise ValueError("SlimeSettings.train_timeout_s must be a number")
-        if not self.train_timeout_s > 0:
-            raise ValueError("SlimeSettings.train_timeout_s must be positive")
 
 
 class SlimeTrainingComponent(SlimeJobs):
@@ -711,21 +628,6 @@ def save_root_scenario(root: Path) -> str | None:
     return None if record is None else str(record["scenario"])
 
 
-def settings_to_json(settings: SlimeSettings) -> dict[str, Any]:
-    """``settings`` as a JSON object, which ``settings_from_json`` reads back."""
-    value = asdict(settings)
-    return {
-        **value,
-        "arguments": list(settings.arguments),
-        "execution": dict(settings.execution),
-        "teacher_options": dict(settings.teacher_options),
-    }
-
-
-def settings_from_json(value: Mapping[str, Any]) -> SlimeSettings:
-    return SlimeSettings(**{**value, "arguments": tuple(value["arguments"])})
-
-
 def continued_rollout_id(job: TrainingJob, directory: Path, megatron_root: Path) -> int | None:
     """The rollout whose checkpoint the next driver of ``job`` loads, or ``None`` for the startup weights.
 
@@ -754,86 +656,4 @@ def objective_loss_family(objective: str) -> SlimeAlgorithm:
         raise ValueError(f"Slime has no loss family {family!r} for the job's objective: {exc}") from exc
 
 
-def job_arguments(settings: SlimeSettings, options: Mapping[str, object]) -> tuple[str, ...]:
-    """The deployment's Slime arguments, ``settings.arguments``, then the flags of a job's ``options``.
-
-    ``ValueError``: the deployment's arguments also set one of the options.
-    """
-    job_options = normalize_native_options(options)
-    both = sorted(job_options.keys() & written_flags(settings.arguments))
-    if both:
-        raise ValueError(
-            f"the job's options and training.options both set {', '.join(both)}; keep it in the job's options"
-        )
-    return (*settings.arguments, *native_arguments(job_options))
-
-
-def written_flags(arguments: Sequence[str]) -> set[str]:
-    """The flag names, without ``--``, that ``arguments`` set."""
-    return {argument[2:].partition("=")[0] for argument in arguments if argument.startswith("--")}
-
-
-def job_slime_arguments(
-    settings: SlimeSettings, family: SlimeAlgorithm, parameters: SlimeJobParameters
-) -> tuple[SlimeArguments, object | None, RetentionSettings]:
-    """The parsed arguments of the workers that train a job of the loss family ``family`` whose parameters are
-    ``parameters``, the family's driver config, and the checkpoint retention of the deployment's arguments.
-
-    The arguments are ``job_arguments`` of the job's ``options``, parsed by ``prepare_slime_arguments`` without the
-    family's own flags, which Slime does not read. Each option of the job's ``algorithm_options`` and of
-    ``settings.teacher_options`` becomes the flag ``--<loss_family>-<name>``, an underscore in its name a dash, and
-    ``loss_family_arguments`` applies the family to a copy of the parsed arguments with those flags. ``ValueError``:
-    an option name is no flag name, the deployment's arguments also set one of these flags or one of the job's
-    options, or, with a teacher engine, the options or the deployment's arguments set a teacher option or the
-    family's ``teacher-checkpoint``. ``ValueError`` or ``RuntimeError``: the family cannot run with the arguments.
-    """
-    name = family.loss_family
-    arguments = with_reference_model(job_arguments(settings, parameters.options))
-    options = normalize_native_options(parameters.algorithm_options)
-    flags = {f"{name}-{option}": value for option, value in options.items()}
-    teacher_flags = {f"{name}-{option}": value for option, value in settings.teacher_options.items()}
-    written = written_flags(arguments)
-    if teacher_flags and written & {*teacher_flags, f"{name}-teacher-checkpoint"}:
-        raise ValueError(
-            "the teacher section sets the teacher URL, model path and timeout and replaces the teacher "
-            "checkpoint: remove them from training.options"
-        )
-    if teacher_flags and options.keys() & {*TEACHER_OPTIONS, "teacher-checkpoint"}:
-        raise ValueError(
-            "the teacher section sets the teacher URL, model path and timeout and replaces the teacher "
-            "checkpoint: remove them from the job's algorithm_options (recipe.algorithm)"
-        )
-    both = sorted(flags.keys() & written)
-    if both:
-        raise ValueError(
-            f"the job's algorithm_options (recipe.algorithm) and training.options both set {', '.join(both)}; "
-            "keep it in recipe.algorithm"
-        )
-    family_arguments = [*arguments, *native_arguments({**flags, **teacher_flags})]
-    # The family's own flags never reach Slime's parser, which does not know them. The family reads its options
-    # from all of them, the teacher engine's included.
-    _, slime_arguments = family.parse_driver_options(family_arguments)
-    args, retention = prepare_slime_arguments(slime_arguments, execution=settings.execution)
-    family_args, family_config = loss_family_arguments(args, family, family_arguments)
-    return family_args, family_config, retention
-
-
-def with_reference_model(arguments: Sequence[str]) -> list[str]:
-    """``arguments``, followed by ``--ref-load`` of the job's model (``--hf-checkpoint``) when they train with a KL
-    term (``--kl-coef`` other than 0, or ``--use-kl-loss``) and name no ``--ref-load``: the reference policy of the KL
-    term is the model that the job starts from. Arguments without a KL term, with a ``--ref-load``, or without a
-    model stay as they are."""
-    result = list(arguments)
-    if option_values(result, "--ref-load") is not None:
-        return result
-    models = option_values(result, "--hf-checkpoint")
-    coefficients = option_values(result, "--kl-coef")
-    uses_kl = "--use-kl-loss" in explicit_flag_names(result) or (
-        coefficients is not None and float(coefficients[-1]) != 0
-    )
-    if models and uses_kl:
-        result.append(f"--ref-load={models[-1]}")
-    return result
-
-
-__all__ = ["SlimeSettings", "SlimeStart", "SlimeTrainingComponent"]
+__all__ = ["SlimeStart", "SlimeTrainingComponent"]

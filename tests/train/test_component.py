@@ -24,7 +24,7 @@ from reef.train.component import (
     job_id_for,
     training_backend_facts,
 )
-from reef.train.slime_backend.signals import PreparedJob
+from reef.train.slime_backend.preparation import PreparedJob
 from reef.train.types import JobData
 
 

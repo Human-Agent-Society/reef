@@ -212,9 +212,10 @@ WEIGHT_BACKEND_ROLES = {
     "launch",
     "objectives",
     "parameters",
+    "preparation",
     "rollouts",
     "schedule",
-    "signals",
+    "settings",
 }
 
 

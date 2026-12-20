@@ -28,11 +28,10 @@ from reef.storage.data.items import NewItem
 from reef.train import PipelineContext
 from reef.train.jobs import DistillJobData
 from reef.train.jobs.sft import SFTJobData
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 
 GENERATION_PROMPT = 900
