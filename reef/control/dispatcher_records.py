@@ -215,4 +215,4 @@ class DispatcherRecords:
         self.dispatcher.local_workers.wake(current)
         for component_trainer in current.trainers:
             if not component_trainer.trainer.trains:
-                component_trainer.trainer.read_new_records()
+                component_trainer.trainer.data.read_new_records()

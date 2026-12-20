@@ -60,15 +60,15 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
         with dispatcher.locked_scenario("t") as current:
             trainer = current.trainers[0].trainer
             assert trainer.holds_untrained_records()
-            assert trainer.produce_samples().records_read == 1
-            assert trainer.produce_samples().records_read == 0, "a process reads each record once"
+            assert trainer.data.produce_samples().records_read == 1
+            assert trainer.data.produce_samples().records_read == 0, "a process reads each record once"
             assert current.store.records.read("t", "s/r1") is None, "t stores no copy"
             assert current.used_record("s/r1").payload == {"score": 1.0}
 
         # A new process reads the item again: no commit consumed it.
         dispatcher.registry.reload("t")
         with dispatcher.locked_scenario("t") as current:
-            assert current.trainers[0].trainer.produce_samples().records_read == 1
+            assert current.trainers[0].trainer.data.produce_samples().records_read == 1
 
         # Without the use, the read stops.
         dispatcher.data_store.update("s", ["s/r1"], {"scenarios": {"t": None}})

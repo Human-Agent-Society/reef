@@ -159,7 +159,7 @@ class StreamRun:
         """Rebuild the trainer from durable state, in the order scenario recovery uses."""
         trainer.close()
         rebuilt = self.build()
-        rebuilt.restore_consumed_records(frozenset(self.consumed))
+        rebuilt.data.restore_consumed_records(frozenset(self.consumed))
         return rebuilt
 
     def drain(self, trainer: Trainer) -> None:
@@ -168,7 +168,7 @@ class StreamRun:
         while True:
             give_requests(self.training_requests, trainer)
             make_samples(trainer, self.served)
-            result = trainer.advance_job()
+            result = trainer.jobs.advance_job()
             if result is None:
                 return
             batch = trainer.pending_job_data
@@ -178,8 +178,8 @@ class StreamRun:
             batch_samples = () if batch is None else batch.samples
             if batch is not None and directory is not None:
                 batch_samples = directory.read().samples
-            prepared = trainer.prepare_commit(result)
-            trainer.settle_commit(prepared)
+            prepared = trainer.jobs.prepare_commit(result)
+            trainer.jobs.settle_commit(prepared)
             self.consumed |= prepared.consumed_ids
             if batch is None:
                 # The end of the batch's job: it consumes no batch, so the goldens list only the submissions.
