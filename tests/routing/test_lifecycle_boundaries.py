@@ -19,6 +19,7 @@ from tests.routing.routing_fakes import ControllerCase, FakeControl, FakeRuntime
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
 from reef.deploy import orchestrator
+from reef.deploy.stack import _Stack
 from reef.routing.lifecycle import REQUEST_ACCEPTANCE
 from reef.routing.managed.containers import ContainerEvent
 from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
@@ -157,7 +158,7 @@ def test_startup_stop_joins_slow_create_before_cleanup_and_second_signal_is_forc
         finally:
             released.set()
 
-    class RoutingOnlyStack(orchestrator._Stack):
+    class RoutingOnlyStack(_Stack):
         """The real stack with its routing controller but no processes."""
 
         def __init__(

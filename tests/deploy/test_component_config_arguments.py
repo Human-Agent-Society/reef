@@ -22,6 +22,7 @@ from reef.core.config import config_arguments, config_option, parse_config_value
 from reef.core.errors import RuntimeConfigError
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
+from reef.deploy.stack import _Stack
 from reef.execution.executor.config import executor_settings
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
@@ -241,7 +242,7 @@ def test_launch_rejects_invalid_extension_before_model_download(extension, tmp_p
         raise AssertionError("invalid configuration reached model download or startup")
 
     monkeypatch.setattr(orchestrator, "resolve_model_paths", forbidden)
-    monkeypatch.setattr(orchestrator._Stack, "start", forbidden)
+    monkeypatch.setattr(_Stack, "start", forbidden)
     with pytest.raises(DeployConfigError, match="count"):
         orchestrator._run_orchestrator(str(path), _parse_overrides(["--inference.runtime.count", "invalid"]))
 

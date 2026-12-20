@@ -11,10 +11,10 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from reef.deploy import orchestrator
+from reef.deploy import stack as stack_module
 from reef.deploy.execution import validate_processes
-from reef.deploy.orchestrator import _Stack
 from reef.deploy.process import ProcessWorker
+from reef.deploy.stack import _Stack
 from reef.execution.executor import Executor
 from reef.execution.executor.ray import RayExecutor
 
@@ -236,7 +236,7 @@ def test_manual_ray_head_is_ready_before_connecting_and_preparing_ray_dependents
             head_ready.append(True)
         return result
 
-    monkeypatch.setattr(orchestrator, "acquire_ray_runtime", acquire)
+    monkeypatch.setattr(stack_module, "acquire_ray_runtime", acquire)
     monkeypatch.setattr(Executor, "create", staticmethod(create_executor))
     monkeypatch.setattr(ProcessWorker, "probe", check_ready)
     marker = tmp_path / "head-ready"
@@ -275,7 +275,7 @@ def test_local_training_driver_gets_managed_runtime_address(tmp_path, monkeypatc
         events.append("start")
         return SimpleNamespace(address="127.0.0.1:12345", close=lambda: events.append("stop"))
 
-    monkeypatch.setattr(orchestrator, "acquire_ray_runtime", acquire)
+    monkeypatch.setattr(stack_module, "acquire_ray_runtime", acquire)
     marker = tmp_path / "driver"
     stack = stack_for(tmp_path, [service("driver", marker, env={"PEER_URL": "${reef.ray_address}"})])
     stack.config["execution"][role] = backend
@@ -298,7 +298,7 @@ def test_local_controllers_pass_external_address_without_starting_ray(tmp_path, 
     def acquire(address):
         pytest.fail("local controllers must not start Ray for an external address or a CPU-only stack")
 
-    monkeypatch.setattr(orchestrator, "acquire_ray_runtime", acquire)
+    monkeypatch.setattr(stack_module, "acquire_ray_runtime", acquire)
     marker = tmp_path / "driver"
     process = service("driver", marker)
     process["command"][2] = process["command"][2].replace("PEER_URL", "RAY_ADDRESS")

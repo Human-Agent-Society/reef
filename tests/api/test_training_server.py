@@ -797,7 +797,7 @@ def test_stack_shutdown_refuses_a_reused_process_group_id(tmp_path: Path, monkey
 def test_the_watchdog_fails_on_an_unexpected_child_exit_only(
     tmp_path: Path, returncode: int, signal_during_poll: bool, exit_code: int
 ) -> None:
-    from reef.deploy.orchestrator import _Stack
+    from reef.deploy.stack import _Stack
     from reef.execution.executor.uniproc import UniProcExecutor
 
     stack = _Stack({}, [{"name": "service"}], tmp_path, 60, tmp_path / "serve.yaml")
@@ -820,13 +820,13 @@ def test_the_watchdog_fails_on_an_unexpected_child_exit_only(
 
 @pytest.mark.unit
 def test_stack_installs_signal_handlers_before_starting_watchdog(tmp_path: Path, monkeypatch) -> None:
-    from reef.deploy import orchestrator
+    from reef.deploy import stack
 
-    stack = orchestrator._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
+    stack_instance = stack._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
     handlers = {}
     started = []
 
-    monkeypatch.setattr(orchestrator.signal, "signal", lambda signum, handler: handlers.setdefault(signum, handler))
+    monkeypatch.setattr(stack.signal, "signal", lambda signum, handler: handlers.setdefault(signum, handler))
 
     class Watcher:
         def join(self, timeout):
@@ -835,11 +835,11 @@ def test_stack_installs_signal_handlers_before_starting_watchdog(tmp_path: Path,
         def start(self):
             assert signal.SIGINT in handlers and signal.SIGTERM in handlers
             started.append(True)
-            stack._stopping.set()
+            stack_instance._stopping.set()
 
-    monkeypatch.setattr(orchestrator.threading, "Thread", lambda **kwargs: Watcher())
+    monkeypatch.setattr(stack.threading, "Thread", lambda **kwargs: Watcher())
 
-    stack.block()
+    stack_instance.block()
 
     assert started == [True]
 
@@ -853,7 +853,7 @@ def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> Non
         import signal
         import threading
         from pathlib import Path
-        from reef.deploy import orchestrator
+        from reef.deploy import stack as orchestrator
 
         class InterruptDuringWait(threading.Event):
             def wait(self, timeout=None):
@@ -885,13 +885,13 @@ def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> Non
 
 @pytest.mark.unit
 def test_second_stack_signal_skips_shutdown_grace(tmp_path: Path, monkeypatch) -> None:
-    from reef.deploy import orchestrator
+    from reef.deploy import stack as stack_module
     from reef.execution.executor.uniproc import UniProcExecutor
 
-    stack = orchestrator._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
+    stack = stack_module._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
     handlers = {}
     stopped = []
-    monkeypatch.setattr(orchestrator.signal, "signal", lambda signum, handler: handlers.setdefault(signum, handler))
+    monkeypatch.setattr(stack_module.signal, "signal", lambda signum, handler: handlers.setdefault(signum, handler))
 
     class Watcher:
         def start(self):
@@ -917,11 +917,11 @@ def test_second_stack_signal_skips_shutdown_grace(tmp_path: Path, monkeypatch) -
     def unexpected_wait(seconds):
         pytest.fail("the second signal should skip the remaining grace period")
 
-    monkeypatch.setattr(orchestrator.threading, "Thread", lambda **kwargs: Watcher())
+    monkeypatch.setattr(stack_module.threading, "Thread", lambda **kwargs: Watcher())
     stack.block()
     # Restore real threads before the executor creates its RPC worker.
     monkeypatch.undo()
-    monkeypatch.setattr(orchestrator.time, "sleep", unexpected_wait)
+    monkeypatch.setattr(stack_module.time, "sleep", unexpected_wait)
     stack._executors["service"] = UniProcExecutor.from_workers([Worker()])
     stack.shutdown(grace=30)
 

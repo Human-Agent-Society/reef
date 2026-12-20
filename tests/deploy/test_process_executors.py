@@ -12,8 +12,8 @@ from tests.support.polling import written_pid
 
 from reef.config.loading import DeployConfigError
 from reef.deploy.execution import process_executor_config, validate_processes
-from reef.deploy.orchestrator import _Stack
 from reef.deploy.process import ProcessWorker, RayProcessWorker
+from reef.deploy.stack import _Stack
 from reef.execution.executor import ExecutorLaunch
 from reef.execution.executor.config import executor_settings, role_executor_settings
 from reef.execution.executor.uniproc import UniProcExecutor
