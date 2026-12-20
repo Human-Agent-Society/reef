@@ -46,6 +46,7 @@ from reef.core import AgentRecord
 from reef.core.http.auth import create_authentication_middleware
 from reef.core.http.payload import read_object
 from reef.execution.listener import bind_listener
+from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.lifecycle import (
     INFERENCE_FINALIZATION,
     REQUEST_ACCEPTANCE,
@@ -67,7 +68,7 @@ from reef.routing.managed.reef_lifecycle_client import (
     RoutingControlError,
 )
 from reef.routing.managed.settings import RoutingDeploymentSettings
-from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingSnapshot
+from reef.routing.manifest import RoutingSnapshot
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 

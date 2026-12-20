@@ -14,8 +14,9 @@ from reef.inference.api.routed_inference import RoutedAttempt, RoutedInference
 from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER
 from reef.inference.api.streaming import SSERelay, receipt_sse_events, stream_record
 from reef.inference.contracts import InferenceStream
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import REQUEST_ACCEPTANCE
-from reef.routing.manifest import RoutingAdapter, RoutingRequestError
+from reef.routing.manifest import RoutingRequestError
 
 logger = logging.getLogger(__name__)
 

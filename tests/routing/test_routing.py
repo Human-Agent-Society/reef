@@ -16,11 +16,10 @@ from tests.routing.routing_fakes import preview_reply
 
 from reef.core.http.errors import REQUEST_ERRORS
 from reef.inference.http import HttpInferenceHandler
+from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.manifest import (
     ROUTING_ERROR_STATUSES,
     DomainClassifier,
-    RoutingAdapter,
-    RoutingDecision,
     RoutingRequestError,
     RoutingRule,
     RoutingScenario,

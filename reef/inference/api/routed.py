@@ -25,10 +25,11 @@ from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.connections import ProviderConnections
 from reef.observability.operations import OperationMetrics
 from reef.protocol.records import AgentRecord
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import PendingWrites
 from reef.routing.managed.policy import RouterManagementClient, RouterPolicyError
 from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
-from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, is_router_config_hash
+from reef.routing.manifest import RoutingRequestError, RoutingSnapshot, is_router_config_hash
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
 from reef.routing.selection import TargetSelector
 from reef.storage.scenario.store import ScenarioStorage

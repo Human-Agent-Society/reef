@@ -32,6 +32,7 @@ from tests.routing.routing_fakes import (
 )
 
 from reef.config.settings import ServiceSettings
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.managed.containers import ContainerCommandError, ContainerEvent, ContainerInventory, ContainerState
 from reef.routing.managed.deployment_controller import (
     IMAGE_BUILD_LOG,
@@ -43,7 +44,7 @@ from reef.routing.managed.policy import PolicyState
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError, RoutingControlTimeoutError
 from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
 from reef.routing.managed.settings import RoutingDeploymentSettings
-from reef.routing.manifest import RoutingAdapter, RoutingSnapshot
+from reef.routing.manifest import RoutingSnapshot
 from reef.routing.preview import PreviewSettings
 
 pytestmark = pytest.mark.unit

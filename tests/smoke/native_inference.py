@@ -106,9 +106,9 @@ from reef.inference.remote.config import (
 from reef.inference.remote.runtime import ComponentEngines, RemoteEngineGroupLauncher, serving_engine_config
 from reef.inference.remote.service import HEALTH_TIMEOUT_S, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.serving import HEALTH_INTERVAL_S, FullWeightServingRuntime
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.manifest import (
     DEFAULT_RULE,
-    RoutingAdapter,
     RoutingSnapshot,
     is_router_config_hash,
     parse_scenario,

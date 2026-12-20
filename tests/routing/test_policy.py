@@ -36,11 +36,11 @@ from tests.routing.routing_fakes import (
     write_domain_classifier,
 )
 
-import reef.routing.manifest as routing_module
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import CONTROL_APPLICATION, REQUEST_HANDLING_KEY, RoutingPublication, create_app
 from reef.control.api.request_handling import RequestHandling
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import REQUEST_ACCEPTANCE, LifecycleSettings
 from reef.routing.managed.deployment_controller import RoutingDeploymentController, RoutingReadinessTimeoutError
 from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
@@ -55,7 +55,7 @@ from reef.routing.managed.policy import (
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError, RoutingControlTimeoutError
 from reef.routing.managed.renderer import ManagedRoutingRender, generate
 from reef.routing.managed.settings import RoutingDeploymentSettings
-from reef.routing.manifest import RoutingAdapter, RoutingSnapshot
+from reef.routing.manifest import RoutingSnapshot
 
 pytestmark = pytest.mark.unit
 
@@ -1278,7 +1278,9 @@ def test_a_published_catalog_gets_new_handlers_with_the_startup_credentials_and_
             built.append((upstream_url, timeout_s, request_headers is not None))
             super().__init__(upstream_url, request_headers=request_headers, timeout_s=timeout_s)
 
-    monkeypatch.setattr(routing_module, "HttpInferenceHandler", RecordingHandler)
+    from reef.routing import adapter as routing_adapter
+
+    monkeypatch.setattr(routing_adapter, "HttpInferenceHandler", RecordingHandler)
     # The child's startup environment: one variable the first policy uses, one it does not.
     environment = {"STUDENT_KEY": "student-secret", "SPARE_KEY": "spare-secret"}
     first = write_source(tmp_path / "first.json", api_key_env="STUDENT_KEY")

@@ -23,6 +23,7 @@ from aiohttp.test_utils import TestServer
 
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.managed.containers import (
     ContainerCommandError,
     ContainerEvent,
@@ -36,7 +37,7 @@ from reef.routing.managed.policy import RouterManagementClient, RouterPolicyErro
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, ReefLifecycleClient, RoutingControlError
 from reef.routing.managed.registry import DeploymentOwnership
 from reef.routing.managed.settings import RoutingDeploymentSettings
-from reef.routing.manifest import DEFAULT_RULE, ENTRYPOINT_PREFIX, RoutingAdapter, RoutingRule, RoutingSnapshot
+from reef.routing.manifest import DEFAULT_RULE, ENTRYPOINT_PREFIX, RoutingRule, RoutingSnapshot
 from reef.routing.preview import EXPECTED_HASH_HEADER, RETURNED_HASH_HEADER, PreviewSettings
 from reef.routing.selection import READINESS_TEXT
 from reef.storage.sql.coordination.store import memory_coordination
