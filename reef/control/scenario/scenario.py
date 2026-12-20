@@ -350,7 +350,7 @@ class Scenario:
                 ) from exc
             raise
         if replay_samples > 0:
-            return replace(produced, changed=True, samples_created=produced.samples_created + replay_samples)
+            return replace(produced, changed=True, samples_created=(produced.samples_created or 0) + replay_samples)
         return produced
 
     def selection_serves(self) -> bool:
