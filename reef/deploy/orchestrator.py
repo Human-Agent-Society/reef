@@ -65,9 +65,9 @@ from reef.deploy.process import log_status
 from reef.deploy.stack import _Stack
 from reef.deploy.training import apply_configured_model, assemble_training_processes, local_model_required
 from reef.execution.listener import bind_listener, inherited_listener
-from reef.routing.managed.containers import DockerComposeRuntime
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
 from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
+from reef.routing.managed.docker_compose import DockerComposeRuntime
 
 
 class DeployStartupError(InternalError):

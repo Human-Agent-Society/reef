@@ -33,11 +33,11 @@ from reef.routing.managed.containers import (
     ContainerEvent,
     ContainerInventory,
     ContainerState,
-    DockerComposeRuntime,
     DockerEventStream,
     GuardedCommand,
     image_build_arguments,
 )
+from reef.routing.managed.docker_compose import DockerComposeRuntime
 from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
 from reef.routing.managed.renderer import MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV, ManagedRoutingRender, generate
 from reef.routing.managed.settings import RoutingDeploymentSettings
@@ -890,7 +890,7 @@ def test_sigkill_during_mutation_blocks_immediate_replacement(ownership: Deploym
     program = f"""
 import sys
 from pathlib import Path
-from reef.routing.managed.containers import DockerComposeRuntime
+from reef.routing.managed.docker_compose import DockerComposeRuntime
 from reef.routing.managed.registry import DeploymentOwnership
 ownership =DeploymentOwnership({ownership.deployment_id!r}, {ownership.owner_id!r}, {ownership.generation!r}, Path({str(ownership.configuration_directory)!r}))
 DockerComposeRuntime(sys.executable).mutate(["-c", "import os,time; open({str(command_pid)!r}, 'w').write(str(os.getpid())); time.sleep(30)"], ownership, 30)

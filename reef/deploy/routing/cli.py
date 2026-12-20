@@ -13,8 +13,9 @@ from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.routing.managed.containers import ContainerCommandError, DockerComposeRuntime
+from reef.routing.managed.containers import ContainerCommandError
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.docker_compose import DockerComposeRuntime
 from reef.routing.managed.registry import DeploymentRegistry, RoutingOwnershipError
 from reef.routing.managed.renderer import render_external
 
