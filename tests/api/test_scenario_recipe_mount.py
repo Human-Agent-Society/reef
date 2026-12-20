@@ -532,9 +532,7 @@ def test_a_scenario_mounts_a_recipe_of_a_source_that_control_keeps_and_never_imp
 
 
 @pytest.mark.integration
-def test_read_job_end_and_commit_replay_samples_are_counted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_read_job_end_and_commit_replay_samples_are_counted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from reef.samples.service import SamplesWorker
 
     monkeypatch.setattr(SamplesWorker, "start", lambda self: None)
