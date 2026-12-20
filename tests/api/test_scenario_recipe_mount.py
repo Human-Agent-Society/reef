@@ -1530,3 +1530,41 @@ def test_a_stale_selection_that_stored_samples_wakes_the_replacement_and_reports
         reloaded = reloaded_holder[0]
         assert outcomes == [ProducedSamples(changed=True, background=False, samples_created=1)]
         assert woken == [reloaded]
+
+
+@pytest.mark.integration
+def test_a_stale_selection_counts_samples_stored_in_read_job_end_and_mark_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.control.trainers.procedure import StaleProcedureError
+    from reef.samples.service import SamplesWorker
+
+    monkeypatch.setattr(SamplesWorker, "start", lambda self: None)
+    recipe = {
+        **MOUNTED,
+        "recipes": {
+            "研究": {
+                "protocol": "reef.recipe/v1",
+                "entrypoint": "reef.control.recipe.directed:Directed.run",
+                "config": {"max_steps": 2},
+            }
+        },
+    }
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
+    with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
+        current, _ = control.create_scenario("math", recipe=recipe)
+        pipeline = current.trainer.pipeline
+
+        def store_in_job_end(_state: Any) -> None:
+            pipeline.stored_sample_count += 1
+
+        def store_then_stale(_served: Any) -> bool:
+            pipeline.stored_sample_count += 1
+            raise StaleProcedureError("the scenario instance was replaced before commit")
+
+        monkeypatch.setattr(current.trainer, "read_job_end", store_in_job_end)
+        monkeypatch.setattr(pipeline, "mark_stale", store_then_stale)
+        with pytest.raises(StaleProcedureError) as caught:
+            current.trainer.produce_samples()
+        assert caught.value.samples_created == 2
+        assert caught.value.judged is False
