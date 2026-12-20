@@ -115,7 +115,7 @@ class RepositoryBackend(ArtifactRepository):
         holds the component manifest and the artifact IDs, as ``Artifact.storage_metadata`` gives them for
         ``publish``. For one ``StoredFiles``, the snapshot's files are those files, at its root. For a mapping,
         the snapshot holds the files of each value, byte for byte, in the directory that its key names; a value
-        with no files gives no file. The backend binds the artifact IDs of the metadata (``bind_artifact_ids``)
+        with no files gives no file. The backend binds the artifact IDs of the metadata (``artifact_snapshot``)
         and moves the head as ``publish`` does for ``advance_head``. Every named content stays stored.
 
         The head must be ``expected_parent``, also when ``advance_head`` is false: this method checks it first,
@@ -167,6 +167,14 @@ class RepositoryBackend(ArtifactRepository):
     def artifact_snapshot(self, artifact_id: str) -> SnapshotRef:
         """The stored snapshot that ``artifact_id`` is bound to in this repository.
 
+        ``register``, ``publish`` and ``publish_parts`` bind each artifact ID of the metadata of the snapshot that
+        they store to that snapshot, before a head moves to it, unless the ID is bound already. The backend stores
+        the binding with the snapshot, so the ID names the same files and metadata after a restart. A binding never
+        changes. An ID bound to another snapshot that holds the same files and metadata (``content_metadata``) for
+        the artifact keeps that binding, so a repeated publication is safe. The publication raises
+        ``ArtifactConflictError`` when the ID is bound to a snapshot that holds other files or metadata for it. IDs
+        bound before a failure stay bound.
+
         Raise ``ArtifactNotFoundError`` when this repository has no binding for the ID.
         """
 
@@ -202,32 +210,6 @@ class RepositoryBackend(ArtifactRepository):
         # Only the files of this artifact are made local, not the other components of its snapshot.
         return self.materialize_component_files(ref, component, paths)
 
-    @abstractmethod
-    def bind_artifact_id(self, artifact_id: str, ref: SnapshotRef) -> None:
-        """Bind ``artifact_id`` to the stored snapshot ``ref`` unless it is bound already.
-
-        A binding never changes. An ID bound to another snapshot that holds the same files and metadata
-        (``content_metadata``) for the artifact keeps that binding, so a repeated publication is safe. Raise
-        ``ArtifactConflictError`` when the ID is bound to a snapshot that holds other files or metadata for it. The
-        backend stores the binding with the snapshot, so the ID names the same files and metadata after a restart.
-        """
-
-    def bind_artifact_ids(self, snapshot: Artifact) -> None:
-        """Bind each artifact ID in the stored ``snapshot`` to it (``bind_artifact_id``), before a head moves to it.
-
-        ``snapshot`` needs its metadata, not its files. IDs bound before a failure stay bound, so a repeated call
-        completes the rest. A backend whose ``bind_artifact_id`` returns a value follows the contract of an older
-        Reef, which left the check of the content to this method: ``TypeError``, so that no conflict passes unseen.
-        """
-        for artifact_id in artifact_components(snapshot):
-            # The old contract returned the earlier binding; the value is checked, so mypy's no-value rule is off.
-            earlier = self.bind_artifact_id(artifact_id, snapshot.ref)  # type: ignore[func-returns-value]
-            if earlier is not None:
-                raise TypeError(
-                    f"{type(self).__name__}.bind_artifact_id returned {earlier!r}: it returns None, and raises "
-                    "ArtifactConflictError when the ID is bound to other files or metadata"
-                )
-
     def file_downloads(self, ref: SnapshotRef, expires_in_seconds: int) -> tuple[FileDownload, ...] | None:
         """Every file of the snapshot ``ref``, in path order, each with a URL that opens it for ``expires_in_seconds``
         seconds; the backend lists and signs them without materializing the snapshot.
@@ -259,8 +241,10 @@ class RepositoryBackend(ArtifactRepository):
         """Register the scenario with ``root`` as its root snapshot, and return the scenario's head.
 
         ``root`` is an unpublished artifact whose ``local_path`` is a directory. When the scenario has no head, the
-        backend stores the files of ``root`` as a snapshot with no parent, with its artifact IDs and ``metadata``, and makes that snapshot the head in one atomic step. When the scenario has a head, also one
-        that another caller registered first, the backend stores nothing and returns that head. Raise
+        backend stores the files of ``root`` as a snapshot with no parent, with its artifact IDs and ``metadata``,
+        binds the IDs (``artifact_snapshot``), and makes that snapshot the head in one atomic step. When the
+        scenario has a head, also one that another caller registered first, the backend stores nothing and returns
+        that head. Raise
         ``ArtifactPublicationError`` when the files cannot be stored.
         """
 
@@ -284,8 +268,10 @@ class RepositoryBackend(ArtifactRepository):
         """Store the files and metadata of ``artifact`` as a snapshot with the parent ``expected_parent``, and
         return it.
 
-        With ``advance_head`` false the snapshot is staged: it is stored and resolvable, and the head does not
-        move. ``commit_snapshot`` moves the head to it later.
+        The backend binds the artifact IDs of the metadata (``artifact_snapshot``). With ``advance_head`` false
+        the snapshot is staged: it is stored and resolvable, and the head does not move. ``commit_snapshot`` moves
+        the head to it later. Raise ``ArtifactConflictError`` when the head is not ``expected_parent`` or an
+        artifact ID of the metadata names other content.
         """
 
     @abstractmethod

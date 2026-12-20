@@ -61,7 +61,7 @@ Import from ``reef.plugins.artifact_backend``.
 - ``ArtifactBackend``: Where a deployment keeps the versions of each scenario's artifact: a deployment names its class in ``storage.artifact_backend``.
   Abstract: ``build_backend``, ``from_config``, ``has_archived_registration``.
 - ``RepositoryBackend``: Durable storage bound to one scenario repository.
-  Abstract: ``artifact_snapshot``, ``bind_artifact_id``, ``commit_snapshot``, ``current``, ``materialize``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``.
+  Abstract: ``artifact_snapshot``, ``commit_snapshot``, ``current``, ``materialize``, ``metadata``, ``publish``, ``publish_parts``, ``register``, ``resolve_snapshot``.
   Data to set: ``contents``.
 - ``StoredContents``: The stored content of one scenario repository (``RepositoryBackend.contents``).
   Abstract: ``discard``, ``discard_all``, ``materialize``, ``store``.

@@ -139,11 +139,15 @@ class InMemoryRepositoryBackend(RepositoryBackend):
             raise ArtifactPublicationError("stored artifacts require local files")
         return directory_checksum(files.local_path), content_metadata(snapshot, component)
 
-    def bind_artifact_id(self, artifact_id: str, ref: SnapshotRef) -> None:
-        with self._storage.lock:
-            bound = self._storage.artifacts.setdefault(artifact_id, ref)
-        if bound != ref and self.artifact_content(bound, artifact_id) != self.artifact_content(ref, artifact_id):
-            raise ArtifactConflictError(f"artifact {artifact_id!r} already names different files or metadata")
+    def bind_artifact_ids(self, snapshot: Artifact) -> None:
+        """Bind each artifact ID of the stored ``snapshot`` to it, as ``artifact_snapshot`` states."""
+        for artifact_id in artifact_components(snapshot):
+            with self._storage.lock:
+                bound = self._storage.artifacts.setdefault(artifact_id, snapshot.ref)
+            if bound != snapshot.ref and self.artifact_content(bound, artifact_id) != self.artifact_content(
+                snapshot.ref, artifact_id
+            ):
+                raise ArtifactConflictError(f"artifact {artifact_id!r} already names different files or metadata")
 
     def register(self, root: Artifact, *, metadata: Mapping[str, object]) -> SnapshotRef:
         if root.local_path is None or not root.local_path.is_dir():
