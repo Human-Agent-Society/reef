@@ -24,7 +24,7 @@ from reef_client.serve import CapturedTurn, has_tools
 from reef.core.errors import UpstreamLimit
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
 from reef.core.model_calls import reply_summary
-from reef.core.trajectory.payloads import TRUNCATED_FINISH_REASONS
+from reef.core.trajectory.atif_calls import TRUNCATED_FINISH_REASONS
 from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.evaluation.service.endpoints import CandidateEndpoints

@@ -34,7 +34,7 @@ from reef.core.messages import Message
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
-from reef.core.trajectory.payloads import payload_provider
+from reef.core.trajectory.atif_calls import payload_provider
 from reef.core.weight_layout import WeightFiles
 from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV
 from reef.core.work.inference import StartupReport
