@@ -249,3 +249,234 @@ def test_repair_preserves_load_error_when_close_fails(dispatcher, monkeypatch):
     finally:
         for _, real_close in published:
             real_close()
+
+
+def test_set_samples_config_unloads_published_instance_when_scenario_reloaded_fails(dispatcher, monkeypatch):
+    # reload publishes the replacement before lifecycle.scenario_reloaded runs; rolling back storage
+    # must unload the newly published instance while keeping the scenario's training binding.
+    slot = dispatcher.registry.training_slot
+    slot.backend = "weights-stub"
+    weights = StubTrainingComponent(name="weights-stub")
+    slot.bind("s", weights, slot.life("s"))
+
+    def fail_on_reloaded(instance):
+        raise RuntimeError("reload hook failed")
+
+    monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_reloaded", fail_on_reloaded)
+    with pytest.raises(RuntimeError, match="reload hook failed"):
+        dispatcher.set_samples_config("s", {"records": {"window": 2}})
+    assert dispatcher.stored_settings("s").samples_config == {}
+    assert dispatcher.registry.get_optional("s") is None
+    with pytest.raises(ReefError, match="already bound to scenario 's'"):
+        slot.check("other", weights)
+
+    monkeypatch.undo()
+    assert dispatcher.set_samples_config("s", {"records": {"window": 2}}) == {
+        "samples_config": {"records": {"window": 2}}
+    }
+    assert dispatcher.stored_settings("s").samples_config == {"records": {"window": 2}}
+    assert window(dispatcher) == 2
+
+
+def test_set_samples_config_keeps_previous_instance_when_reload_fails_before_publish(dispatcher, monkeypatch):
+    before = dispatcher.registry.require("s")
+
+    def fail_before_publish(instance):
+        raise RuntimeError("binding failed")
+
+    monkeypatch.setattr(dispatcher.registry, "bind_loaded_training", fail_before_publish)
+    with pytest.raises(RuntimeError, match="binding failed"):
+        dispatcher.set_samples_config("s", {"records": {"window": 2}})
+    assert dispatcher.stored_settings("s").samples_config == {}
+    assert dispatcher.registry.get_optional("s") is before
+
+
+def test_set_samples_config_rollback_defers_close_while_local_cycle_runs(dispatcher, monkeypatch):
+    closed = []
+
+    def fail_on_reloaded(instance):
+        real_close = instance.close
+
+        def record_close():
+            closed.append(instance)
+            real_close()
+
+        monkeypatch.setattr(instance, "close", record_close)
+        raise RuntimeError("reload hook failed")
+
+    monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_reloaded", fail_on_reloaded)
+    cycle_lock = dispatcher.local_workers.cycle_lock("s")
+    cycle_lock.acquire()
+    try:
+        with pytest.raises(RuntimeError, match="reload hook failed"):
+            dispatcher.set_samples_config("s", {"records": {"window": 2}})
+        assert dispatcher.registry.get_optional("s") is None
+        assert closed == []
+        assert dispatcher.local_workers.instance_change_pending("s")
+    finally:
+        cycle_lock.release()
+    dispatcher.local_workers.close_replaced_instances("s")
+    assert len(closed) == 1
+    assert not dispatcher.local_workers.instance_change_pending("s")
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_process_step_cancels_job_only_when_removed_scenario_was_deleted(dispatcher, monkeypatch, deleted):
+    current = dispatcher.registry.require("s")
+    cancelled = []
+
+    class FakeJobComponent:
+        def cancel(self, job_id):
+            cancelled.append(job_id)
+
+    class FakeJobLoop:
+        component = FakeJobComponent()
+
+    class FakeResult:
+        training_job_id = "job-1"
+
+    class FakeTrainer:
+        trains = True
+
+        def job_loop_required(self):
+            return FakeJobLoop()
+
+    def next_commit(component, *, automatic_jobs):
+        if deleted:
+            dispatcher.registry.archive_registration("s")
+        with dispatcher.registry.lock_for("s"):
+            dispatcher.registry.unload("s")
+        return FakeResult()
+
+    monkeypatch.setattr(current, "trainer_for", lambda component: FakeTrainer())
+    monkeypatch.setattr(current, "next_commit", next_commit)
+
+    assert dispatcher.local_workers.process_step("s") is False
+    current.close()
+    assert cancelled == (["job-1"] if deleted else [])
+
+
+def test_close_replaced_instances_closes_remaining_when_earlier_close_fails(dispatcher):
+    closed = []
+
+    class FakeScenario:
+        def __init__(self, label, fail=False):
+            self.name = "s"
+            self.label = label
+            self.fail = fail
+
+        def close(self):
+            closed.append(self.label)
+            if self.fail:
+                raise OSError(f"{self.label} close failed")
+
+    cycle_lock = dispatcher.local_workers.cycle_lock("s")
+    cycle_lock.acquire()
+    try:
+        dispatcher.local_workers.close_replaced(FakeScenario("first", fail=True))
+        dispatcher.local_workers.close_replaced(FakeScenario("second"))
+        assert closed == []
+    finally:
+        cycle_lock.release()
+    with pytest.raises(OSError, match="first close failed"):
+        dispatcher.local_workers.close_replaced_instances("s")
+    assert closed == ["first", "second"]
+    assert not dispatcher.local_workers.instance_change_pending("s")
+
+
+def test_close_replaced_instances_raises_saved_error_when_retry_lock_is_busy(dispatcher, monkeypatch):
+    class FakeScenario:
+        def __init__(self, label, on_close=None):
+            self.name = "s"
+            self.label = label
+            self.on_close = on_close
+
+        def close(self):
+            if self.on_close is not None:
+                self.on_close()
+
+    class ContendedLock:
+        def __init__(self):
+            self.attempts = 0
+
+        def acquire(self, blocking=True):
+            self.attempts += 1
+            return self.attempts == 1
+
+        def release(self):
+            return None
+
+    fake_lock = ContendedLock()
+    second = FakeScenario("second")
+
+    def fail_and_enqueue():
+        dispatcher.local_workers.scenarios["s"].replaced.append(second)
+        raise OSError("first close failed")
+
+    first = FakeScenario("first", on_close=fail_and_enqueue)
+    cycle_lock = dispatcher.local_workers.cycle_lock("s")
+    cycle_lock.acquire()
+    try:
+        dispatcher.local_workers.close_replaced(first)
+    finally:
+        cycle_lock.release()
+    monkeypatch.setattr(dispatcher.local_workers, "cycle_lock", lambda scenario: fake_lock)
+
+    with pytest.raises(OSError, match="first close failed"):
+        dispatcher.local_workers.close_replaced_instances("s")
+    assert fake_lock.attempts == 2
+    assert dispatcher.local_workers.instance_change_pending("s")
+    dispatcher.local_workers.take_replaced()
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_process_step_retries_pending_delete_cancel_after_transient_lookup_error(dispatcher, monkeypatch, deleted):
+    current = dispatcher.registry.require("s")
+    cancelled = []
+    checks = 0
+
+    class FakeJobComponent:
+        def cancel(self, job_id):
+            cancelled.append(job_id)
+
+    class FakeJobLoop:
+        component = FakeJobComponent()
+
+    class FakeResult:
+        training_job_id = "job-1"
+
+    class FakeTrainer:
+        trains = True
+
+        def job_loop_required(self):
+            return FakeJobLoop()
+
+    def next_commit(component, *, automatic_jobs):
+        if deleted:
+            dispatcher.registry.archive_registration("s")
+        with dispatcher.registry.lock_for("s"):
+            dispatcher.registry.unload("s")
+        return FakeResult()
+
+    real_was_deleted = dispatcher.registry.was_deleted
+
+    def flaky_was_deleted(scenario):
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            raise OSError("transient lookup failure")
+        return real_was_deleted(scenario)
+
+    monkeypatch.setattr(current, "trainer_for", lambda component: FakeTrainer())
+    monkeypatch.setattr(current, "next_commit", next_commit)
+    monkeypatch.setattr(dispatcher.registry, "was_deleted", flaky_was_deleted)
+
+    assert dispatcher.local_workers.process_step("s") is False
+    current.close()
+    assert cancelled == []
+    assert ("s", None, "job-1") in dispatcher.local_workers.pending_delete_cancels
+
+    assert dispatcher.local_workers.process_step("s") is False
+    assert checks == 2
+    assert not dispatcher.local_workers.pending_delete_cancels
+    assert cancelled == (["job-1"] if deleted else [])

@@ -413,6 +413,10 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
             self.last_used_at.pop(scenario, None)
         return dropped
 
+    def close_replaced(self, instance: Scenario) -> None:
+        """Close a replaced or rolled-back instance once no local cycle runs on it."""
+        self.lifecycle.close_replaced(instance)
+
     def require_archivable(self) -> None:
         """Raise ``NotImplementedError`` when the repository backend cannot archive a scenario's registration, so a
         delete refuses before it changes anything."""
