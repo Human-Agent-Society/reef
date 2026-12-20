@@ -15,8 +15,8 @@ from typing import Any, Self
 
 from reef.core.errors import inference_incomplete
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.index import RecordLink
+from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import Sample, SampleResult, SampleStatus, TrajectorySample
 from reef.protocol.training.job_data import JobOutcome
 from reef.samples.context import PipelineContext

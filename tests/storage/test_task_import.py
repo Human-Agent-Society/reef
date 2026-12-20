@@ -11,9 +11,9 @@ import pytest
 from tests.support.samples import sample_store
 from tests.support.task_service_stubs import task_for
 
-from reef.core.job_data import TaskSample
 from reef.core.tasks import write_harbor_task
 from reef.core.tasks.split import TaskSplit, TaskSplitError, write_split_manifest
+from reef.protocol.training.job_data import TaskSample
 from reef.storage.data.items import ItemConflictError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage, TaskImport, TaskImportError

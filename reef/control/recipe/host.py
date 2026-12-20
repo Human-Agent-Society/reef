@@ -76,12 +76,12 @@ from reef.control.recipe.interface import (
 from reef.control.recipe.runs import with_runs
 from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.recipe.stages import PipelineSettings
-from reef.core.job_data import TrajectorySample, sample_from_dict
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, import_plugin_class
-from reef.core.records_types import AgentRecord
 from reef.core.values import JsonValue
 from reef.core.work.samples import MadeSamples, MadeSet, SampleWork, SetToMake
+from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
+from reef.protocol.training.job_data import TrajectorySample, sample_from_dict
 from reef.samples import Samples
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service.making import SampleWorkers, made_set

@@ -14,8 +14,8 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, TypeVar
 
-from reef.core.job_data import JobData, trajectories
 from reef.core.plugins import import_plugin_class
+from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.step_scheduling import StepScheduling
 
 

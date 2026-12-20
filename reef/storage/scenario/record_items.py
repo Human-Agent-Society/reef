@@ -38,10 +38,11 @@ from typing import Any, cast
 
 from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
 from reef.core.model_calls import CallSummary
-from reef.core.records_types import AgentRecord, RecordLoss, RequestType
+from reef.core.records_types import RecordLoss
 from reef.core.trajectory.atif import TrajectoryBuilder
 from reef.core.trajectory.index import RecordLink, RequestValues, TrajectoryIndex, declared_parent, trajectory_calls
 from reef.core.values import JsonValue
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.item_kinds import (
     copied_record,
     evaluation_call_id,

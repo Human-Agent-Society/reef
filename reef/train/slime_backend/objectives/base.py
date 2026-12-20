@@ -114,8 +114,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
 
-from reef.core.job_data import TrajectorySample
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.protocol.training.job_data import TrajectorySample
 from reef.train.objectives import WeightAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 

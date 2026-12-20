@@ -39,7 +39,7 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_errors import TrainingErrors, local_error_source
 from reef.control.workers import training as training_workers
 from reef.control.workers.training import LocalBackendWorker, LocalTrainingWorkers
-from reef.core.job_data import JobOutcome
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples import NoSamples, NoStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import stage_item_id

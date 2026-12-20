@@ -22,11 +22,11 @@ from reef.config.training import training_recipe_config
 from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.distill import DEFAULT_CONTEXT_TEMPLATE, DemonstrationSamples, DemonstrationSettings, student_call
 from reef.train import PipelineContext
 from reef.train.jobs import DistillJobData

@@ -13,9 +13,9 @@ from tests.support.queue_transport import headers, queue_server, remote
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation import PolicyModel
-from reef.core.served_models import ScenarioModel, ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout, candidate_work
-from reef.core.work.inference import WITHDRAWAL, ServePayload, ServeRequest
+from reef.core.work.inference import WITHDRAWAL, ScenarioModel, ServePayload, ServeRequest
 from reef.data.serving_client import RemoteServedModels
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError

@@ -59,9 +59,9 @@ from recipes.beta.autoenvscaling.designer import AgentTools, TaskVariant
 from recipes.beta.autoenvscaling.designer_credentials import CredentialHeldError
 from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm
 from reef.config.parsing import recipe_settings_from_mapping
-from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import HarborTask, read_harbor_task
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generated_tasks.generation import GenerationJob, complete_generation_count

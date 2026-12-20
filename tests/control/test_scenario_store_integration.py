@@ -19,7 +19,7 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.trainer import Trainer
 from reef.control.workers.scenario_deletes import DELETES_QUEUE
 from reef.core.errors import ScenarioDeletedError
-from reef.core.records_types import AgentRecord, RequestType
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import NoSamples
 from reef.samples.context import PipelineContext
 from reef.storage.data.local_tasks import LocalTaskFileStore

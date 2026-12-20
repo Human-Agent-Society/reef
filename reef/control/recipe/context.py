@@ -6,10 +6,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from reef.core.errors import ReefError
-from reef.core.job_data import SampleKind
 from reef.core.values import JsonValue
 from reef.protocol.base import object_copy
 from reef.protocol.recipe import Await, RunRecipe, Step
+from reef.protocol.training.job_data import SampleKind
 
 
 @dataclass(frozen=True)

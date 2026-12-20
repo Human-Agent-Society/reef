@@ -11,9 +11,9 @@ from tests.support import records
 from tests.support.record_stages import EachRecordSamples
 from tests.support.trajectories import policy_trajectory
 
-from reef.core import AgentRecord, RequestType
-from reef.core.job_data import TaskSample
 from reef.core.plugins import NoSettings, PluginConfigError
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import TaskSample
 from reef.samples import (
     RecordSet,
     RecordSetUnit,

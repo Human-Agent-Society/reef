@@ -13,16 +13,16 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.serving import serve_payload
 from tests.support.tokenizers import FakeTokenizer
 
-from reef.core.records_types import RequestType
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
-from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE, WITHDRAWAL
+from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, WITHDRAWAL, ScenarioModel
 from reef.inference.api.app import build_inference_app
 from reef.inference.api.service import ARTIFACT_HEADER, ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
 from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.replicas import EngineReplica, EngineReplicaLoad, EngineReplicas, StartupStep, StartupSteps
+from reef.protocol.records import RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

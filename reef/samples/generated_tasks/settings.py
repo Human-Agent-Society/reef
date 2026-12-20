@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.core import AgentRecord, RequestType
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import ReportContext, ReportGrouping
 from reef.samples.generated_tasks.generation import GenerationRunner
 from reef.samples.generated_tasks.generator import GeneratorState, TaskGenerator

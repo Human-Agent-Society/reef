@@ -10,9 +10,9 @@ from typing import Any, Literal
 
 from reef.control.recipe.interface.decisions import RecipeDecision
 from reef.control.recipe.interface.events import RecipeEvent
-from reef.core.job_data import SAMPLE_KINDS, Sample, SampleKind, TrajectorySample
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.values import JsonValue
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import SAMPLE_KINDS, Sample, SampleKind, TrajectorySample
 from reef.samples.generated_tasks.settings import GenerationSettings
 
 #: Where an untrained sample came from: the recipe made it, a client uploaded the trajectory, or the scenario

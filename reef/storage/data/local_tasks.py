@@ -17,8 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
-from reef.core.job_data import FILES_DIGEST_PATTERN
 from reef.core.plugins import NoSettings
+from reef.protocol.training.job_data import FILES_DIGEST_PATTERN
 from reef.storage.data.tasks import (
     DIGEST_CHUNK_BYTES,
     MAX_TASK_DIRECTORY_ENTRIES,

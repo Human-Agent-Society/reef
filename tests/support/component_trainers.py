@@ -26,12 +26,12 @@ from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario import Scenario
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core import AgentRecord, RequestType
 from reef.core.work.training import CHECKS_QUEUE
 from reef.evaluation.activation import activation_reference
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
 from reef.observability import ExperimentTracker, NullExperimentLogger
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import Samples
 from reef.storage.sql.coordination.store import open_coordination
 from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob

@@ -53,7 +53,6 @@ from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
 from reef.core.evaluation import Evaluation
-from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports import ScoredRolloutReport
 from reef.core.values import deep_merge
@@ -65,6 +64,7 @@ from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.sync import HARNESS_COMPONENT
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.protocol.reports import Report
+from reef.protocol.training.job_data import SAMPLE_KINDS, SampleKind
 from reef.samples.base import Samples
 from reef.samples.reports import ReportSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm

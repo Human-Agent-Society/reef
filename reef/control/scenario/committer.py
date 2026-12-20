@@ -28,8 +28,8 @@ from reef.control.trainers.trainer import ComponentTrainer
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY
 from reef.core.errors import ReefError
-from reef.core.served_models import ServedBesideArtifact
 from reef.core.snapshot import ItemIdentity, RootSource
+from reef.core.work.inference import ServedBesideArtifact
 from reef.observability.commits import CommitExperimentObserver
 from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore

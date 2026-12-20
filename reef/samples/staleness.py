@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any
 
-from reef.core.job_data import Sample, TrajectorySample
+from reef.protocol.training.job_data import Sample, TrajectorySample
 
 
 @dataclass(frozen=True)

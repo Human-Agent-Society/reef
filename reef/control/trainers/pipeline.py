@@ -79,14 +79,14 @@ from reef.control.trainers.pipeline_job_data import PipelineJobDataMixin, Pipeli
 from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReadsMixin
 from reef.control.trainers.procedure import ProcedureTransitions
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
-from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.values import JsonValue
 from reef.execution.jobs import Failed
 from reef.observability import ExperimentLogger
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples import NoSamples, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (

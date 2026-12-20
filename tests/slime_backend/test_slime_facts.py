@@ -14,9 +14,9 @@ from tests.support.slime_stack import worker_args
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
-from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
 from reef.core.weight_layout import ArtifactFormat
+from reef.protocol.training.job_data import JobData
 from reef.train.component import ScenarioRoot, TrainingJob, training_backend_facts
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component

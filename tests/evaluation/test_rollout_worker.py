@@ -34,7 +34,7 @@ from reef.core.errors import ReefError, UpstreamLimit
 from reef.core.evaluation import FAILED, EvaluationCall, EvaluationTrajectory, PolicyModel, RolloutScore
 from reef.core.messages import MessageError
 from reef.core.model_calls import reply_summary
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.values import JsonValue
 from reef.core.work import evaluation as evaluation_queues

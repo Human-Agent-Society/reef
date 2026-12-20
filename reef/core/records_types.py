@@ -1,10 +1,7 @@
-"""Stored record compatibility, artifact identity and retention totals."""
+"""The artifact ID of a stored record, and the totals of records that retention removed."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-
-from reef.core.http.wire import ROLLOUT_HEADER, SCENARIO_HEADER
-from reef.protocol.records import AgentRecord, RequestType, parse_references
 
 
 @dataclass(frozen=True)
@@ -30,13 +27,4 @@ def stored_record_artifact_id(record: Mapping[str, object], payload: Mapping[str
     return decode_record_artifact_id(record.get("artifact_id"), payload)
 
 
-__all__ = [
-    "ROLLOUT_HEADER",
-    "SCENARIO_HEADER",
-    "AgentRecord",
-    "RecordLoss",
-    "RequestType",
-    "decode_record_artifact_id",
-    "parse_references",
-    "stored_record_artifact_id",
-]
+__all__ = ["RecordLoss", "decode_record_artifact_id", "stored_record_artifact_id"]

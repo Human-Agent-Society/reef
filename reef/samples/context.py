@@ -14,11 +14,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.core.job_data import SAMPLE_KINDS, SampleKind
-from reef.core.records_types import AgentRecord
 from reef.core.trajectory.index import RecordLink
 from reef.observability import ExperimentLogger, NullExperimentLogger
+from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
+from reef.protocol.training.job_data import SAMPLE_KINDS, SampleKind
 from reef.storage.data.tasks import TaskReads
 from reef.storage.scenario.samples import SampleListing
 

@@ -38,11 +38,11 @@ from reef.control.recipe.stages import PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.control.training_requests import ScenarioTrainingRequests
-from reef.core import AgentRecord, RequestType
 from reef.core.plugins import NoSettings
 from reef.core.reports import GridRolloutReport, TeacherContextReport
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
+from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.distill import DistillSamples

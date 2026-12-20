@@ -22,7 +22,6 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 
 from reef.core.plugins import PluginConfigError, import_plugin_class
-from reef.core.records_types import AgentRecord
 from reef.core.work.samples import (
     MAKE_SAMPLES_KIND,
     MAKE_SAMPLES_KIND_CONTRACT,
@@ -35,6 +34,7 @@ from reef.core.work.samples import (
     SampleWork,
     SetToMake,
 )
+from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
 from reef.samples.base import Samples
 from reef.samples.context import PipelineContext

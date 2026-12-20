@@ -13,10 +13,10 @@ from tests.support.chat_templates import CharTemplate
 from tests.support.job_data import job_data_ref
 
 from reef.core.evaluation import RolloutScore, RolloutScores
-from reef.core.job_data import JobData, TaskSample, TrajectorySample, trajectories
 from reef.core.trajectory.atif import trajectory_reward
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
+from reef.protocol.training.job_data import JobData, TaskSample, TrajectorySample, trajectories
 from reef.train.component import TrainingJob
 from reef.train.objectives import TrainingSignal
 from reef.train.task_rollouts import (

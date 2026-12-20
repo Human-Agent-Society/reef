@@ -46,8 +46,8 @@ from pathlib import Path
 from typing import Any, Literal, Self
 
 from reef.core.errors import MissingResourceError, ReefError
-from reef.core.job_data import FILES_DIGEST_PATTERN, TaskFiles
 from reef.core.plugins import Plugin
+from reef.protocol.training.job_data import FILES_DIGEST_PATTERN, TaskFiles
 
 SplitName = Literal["train", "eval"]
 SPLIT_NAMES: tuple[SplitName, ...] = ("train", "eval")

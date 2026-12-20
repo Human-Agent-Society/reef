@@ -33,11 +33,11 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.artifact import Artifact, DirectoryFiles
 from reef.artifact.base_root import BASE_FILE, BaseRoot
-from reef.core.job_data import TaskSample, TrajectorySample
 from reef.core.snapshot import RootSource
 from reef.core.trajectory.atif import trajectory_reward
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.execution.executor import ExecutorFuture, base
+from reef.protocol.training.job_data import TaskSample, TrajectorySample
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import ScenarioRoot, TrainingJob
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState

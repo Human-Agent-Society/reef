@@ -6,13 +6,14 @@ from typing import Self
 
 import pytest
 
-from reef.core import errors, job_data, messages, training_request, values
+from reef.core import errors, messages, training_request, values
 from reef.core.messages import Message, MessageError, read_text
 from reef.core.work import catalog, queue
 from reef.core.work import samples as sample_queues
 from reef.core.work.queue import EmptyMessage, QueueContract, WorkItem, WorkKind
 from reef.protocol import base, samples, training
 from reef.protocol.base import JsonValue
+from reef.protocol.training import job_data
 from reef.samples import service
 from reef.storage.coordination import work_queue
 

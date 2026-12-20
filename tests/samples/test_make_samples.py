@@ -27,9 +27,9 @@ from reef.control.recipe.interface import (
     SkipRecords,
     TimePassed,
 )
-from reef.core import AgentRecord, RequestType
 from reef.core.messages import MessageError
 from reef.core.trajectory.atif import make_trajectory
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import ReportSamples
 from reef.samples.base import ReadyUnit, Samples
 from reef.samples.service import (

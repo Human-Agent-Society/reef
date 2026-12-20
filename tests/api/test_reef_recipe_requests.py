@@ -12,9 +12,9 @@ from reef.artifact import GitLFSRepositoryBackend, InMemoryRepositoryBackend
 from reef.control.api.app import RequestHandling, create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core import RequestType
 from reef.inference.contracts import InferenceHandler
 from reef.inference.http import InferenceProxyRuntime
+from reef.protocol.records import RequestType
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

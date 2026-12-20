@@ -22,7 +22,6 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
 from reef.core.errors import ReefError
-from reef.core.job_data import JobData
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.data.client import RemoteWorkQueue
 from reef.data.serving_client import RemoteServedModels
@@ -31,6 +30,7 @@ from reef.deploy.server import services
 from reef.deploy.server import startup as server
 from reef.deploy.server import startup_recipes
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorkers
+from reef.protocol.training.job_data import JobData
 from reef.samples.service import SAMPLES_QUEUE, request_selection
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.sql.coordination.store import memory_coordination

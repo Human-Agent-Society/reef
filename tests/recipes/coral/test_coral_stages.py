@@ -17,7 +17,7 @@ reef_types = pytest.importorskip("reef.train.types", reason="requires a reef che
 from recipes.beta.coral.jobs import CoralJobData
 from recipes.beta.coral.samples import ROOT_GROUP, CoralSamples, CoralSettings
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.train.types import JobData
 

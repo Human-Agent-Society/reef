@@ -29,7 +29,6 @@ from reef.control.training_requests import REQUEST_CANCELLED_ERROR, ScenarioTrai
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
-from reef.core.job_data import JobData, TaskSample
 from reef.core.snapshot import RootSource, SnapshotRef
 from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
@@ -41,6 +40,7 @@ from reef.observability.base import (
     TrainingExperimentContext,
     TrainingExperimentEvent,
 )
+from reef.protocol.training.job_data import JobData, TaskSample
 from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.coordination import work_queue as sql_work_queue

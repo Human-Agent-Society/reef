@@ -22,9 +22,9 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import Scenario
 from reef.control.scenario.factory import FixedRecipe
-from reef.core import AgentRecord, RequestType
 from reef.core.errors import CommitPendingError
 from reef.core.work.training import CHECKS_QUEUE
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

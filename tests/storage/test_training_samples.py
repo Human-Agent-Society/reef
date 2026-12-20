@@ -11,8 +11,8 @@ from tests.support.samples import made_task
 from tests.support.task_service_stubs import task_for
 
 from reef.artifact import SnapshotRef
-from reef.core.job_data import TaskSample, TrajectorySample
 from reef.core.tasks import write_harbor_task
+from reef.protocol.training.job_data import TaskSample, TrajectorySample
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore

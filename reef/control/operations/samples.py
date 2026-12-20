@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
-from reef.core.job_data import SAMPLE_KINDS, SampleKind
+from reef.protocol.training.job_data import SAMPLE_KINDS, SampleKind
 
 #: The most samples that one listing returns.
 MAX_SAMPLES_PER_PAGE = 1000

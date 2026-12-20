@@ -75,10 +75,11 @@ from reef.artifact import Artifact, InMemoryRepositoryBackend
 from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.records_types import ROLLOUT_HEADER, SCENARIO_HEADER, AgentRecord
-from reef.core.served_models import ACTIVE, CACHE_SECONDS, ScenarioModel, ScheduledStop, ServedArtifact
+from reef.core.http.wire import ROLLOUT_HEADER, SCENARIO_HEADER
+from reef.core.serving import ServedArtifact
 from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
+from reef.core.work.inference import ACTIVE, CACHE_SECONDS, ScenarioModel, ScheduledStop
 from reef.inference.api.app import build_inference_app
 from reef.inference.api.served_models import conversation_bucket
 from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER, SESSION_KEY_HEADER
@@ -107,6 +108,7 @@ from reef.inference.remote.config import (
 from reef.inference.remote.runtime import ComponentEngines, RemoteEngineGroupLauncher, serving_engine_config
 from reef.inference.remote.service import HEALTH_TIMEOUT_S, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.serving import HEALTH_INTERVAL_S, FullWeightServingRuntime
+from reef.protocol.records import AgentRecord
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.manifest import (
     DEFAULT_RULE,

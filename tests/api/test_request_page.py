@@ -30,10 +30,10 @@ from reef.control.api.pages.artifact import build_artifact_page
 from reef.control.api.pages.layout import requires_table
 from reef.control.api.pages.request import MAX_ACTIVITY_SHOWN, REFRESH_SECONDS, build_request_page
 from reef.control.operations.harness import STATE_WORDS, RequestView, settled_step
-from reef.core import AgentRecord, RequestType
 from reef.core.http.auth import page_key_for_digest
 from reef.core.training_request import TrainingRequest
 from reef.harness.tree import TreePatch
+from reef.protocol.records import AgentRecord, RequestType
 from reef.train.harness_backend.backend import JobProgress
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

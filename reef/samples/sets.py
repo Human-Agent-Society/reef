@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Hashable
 from dataclasses import dataclass
 
-from reef.core.records_types import AgentRecord
+from reef.protocol.records import AgentRecord
 
 
 @dataclass(frozen=True, kw_only=True)

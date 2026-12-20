@@ -19,10 +19,10 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
 from reef.core.config import config_option
-from reef.core.job_data import JobData, Sample
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, PluginSettings
-from reef.core.records_types import RequestType
 from reef.core.values import deep_merge
+from reef.protocol.records import RequestType
+from reef.protocol.training.job_data import JobData, Sample
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
 

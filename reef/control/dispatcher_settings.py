@@ -15,9 +15,9 @@ from reef.control.serving import ScenarioServing
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.core.errors import ReefError
-from reef.core.job_data import SAMPLE_KINDS
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
+from reef.protocol.training.job_data import SAMPLE_KINDS
 from reef.storage.data.metadata import check_owner
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage

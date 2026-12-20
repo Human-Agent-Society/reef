@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 from tests.support.conversations import conversation
 
-from reef.core import AgentRecord, RequestType
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples import ReportContext, ReportSamples, TrajectorySamples
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.train import PipelineContext

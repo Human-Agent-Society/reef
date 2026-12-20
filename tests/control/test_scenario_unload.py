@@ -22,9 +22,9 @@ from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import Scenario
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import FixedRecipe
-from reef.core import AgentRecord, RequestType
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
 from reef.evaluation.harness import EvaluationSettings
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

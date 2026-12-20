@@ -6,8 +6,8 @@ import pytest
 from tests.support.conversations import conversation
 
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.train import PipelineContext

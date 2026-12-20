@@ -21,8 +21,8 @@ from reef.control.recipe.interface import (
 )
 from reef.control.recipe.run_state import MAX_STATE_BYTES, RunSettings, read_run_summary, request_root_key
 from reef.control.recipe.runs import StepRunner
-from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
+from reef.protocol.training.job_data import JobOutcome
 
 pytestmark = pytest.mark.unit
 

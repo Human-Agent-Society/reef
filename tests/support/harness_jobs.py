@@ -31,7 +31,6 @@ from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.errors import ConfigError
 from reef.core.evaluation import CandidateEvaluationPlugin
-from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginReference
 from reef.deploy.server.startup_recipes import with_harness_components
 from reef.evaluation.harness import POLICY_CLASSES, EvaluationSettings, History, TaskCollector, TaskScorer
@@ -44,6 +43,7 @@ from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
+from reef.protocol.training.job_data import TrajectorySample
 from reef.train.harness_backend import AgentExecution, HarnessAlgorithm, HarnessJob, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.backend import HarnessBackend

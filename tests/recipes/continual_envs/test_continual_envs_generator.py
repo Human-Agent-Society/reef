@@ -15,9 +15,9 @@ from tests.support.task_service_stubs import generator_state, task_for
 from recipes.beta.continual_envs import TrafficGeneratorSettings, TrafficTaskGenerator
 from recipes.beta.continual_envs import generator as generator_module
 from recipes.beta.continual_envs.sessions import record_files, traffic_sessions
-from reef.core import AgentRecord
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks import read_harbor_task, write_harbor_task
+from reef.protocol.records import AgentRecord
 from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
 from reef.samples.generator.harbor import OracleResult
 from reef.samples.generator.inputs import TaskGenerationRequest

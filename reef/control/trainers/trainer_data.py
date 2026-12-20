@@ -14,9 +14,9 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.procedure import StaleProcedureError
 from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.samples import ProducedSamples
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import RecordReader
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts

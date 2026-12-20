@@ -18,9 +18,9 @@ from reef.control.recipe.host import SubprocessHost
 from reef.control.recipe.interface import ArtifactMade, RecordArrived, ServedChanged, TimePassed, TrainingRequested
 from reef.control.trainers.pipeline_job_data import grouped
 from reef.core.activation import MadeArtifact
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.reports import GridRolloutReport
 from reef.core.training_request import TrainingRequest
+from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
 from reef.testing import OfflinePipeline

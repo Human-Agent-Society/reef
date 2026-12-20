@@ -21,10 +21,10 @@ from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.activation import ActivationRule
 from reef.core.components import RECORDS_COMPONENT
 from reef.core.errors import ReefError
-from reef.core.served_models import ScenarioModel
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import RootSource
 from reef.core.values import JsonValue
+from reef.core.work.inference import ScenarioModel
 from reef.core.work.samples import ProducedSamples
 from reef.inference.contracts import InferenceRuntime
 from reef.observability.commits import CommitExperimentObserver

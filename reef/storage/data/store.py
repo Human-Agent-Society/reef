@@ -24,8 +24,8 @@ from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from reef.core.job_data import TaskFiles
 from reef.core.trajectory.index import RecordLink
+from reef.protocol.training.job_data import TaskFiles
 from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.deleted_items import DeletedItems
 from reef.storage.data.item_kinds import ITEM_KIND_RULES, TaskFilesReference, task_partition

@@ -14,8 +14,8 @@ from reef.control.recipe.interface import (
 )
 from reef.control.recipe.run_state import RunState
 from reef.control.recipe.runs import StepRunner
-from reef.core.job_data import JobOutcome
 from reef.core.plugins import PluginConfigError
+from reef.protocol.training.job_data import JobOutcome
 
 EVALUATE = {
     "artifact_id": "a0",

@@ -1,7 +1,7 @@
 """ATIF fixtures shared by backend and recipe contract tests."""
 
-from reef.core import AgentRecord, RequestType
 from reef.core.trajectory.atif import make_trajectory
+from reef.protocol.records import AgentRecord, RequestType
 from reef.train.types import TrajectorySample
 
 

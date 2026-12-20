@@ -18,8 +18,8 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Any
 
-from reef.core.job_data import JobData, TrajectorySample, trajectories
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.protocol.training.job_data import JobData, TrajectorySample, trajectories
 from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
