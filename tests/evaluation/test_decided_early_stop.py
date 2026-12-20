@@ -11,6 +11,8 @@ import pytest
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.operations.automatic_evaluations import AutomaticEvaluations
+from reef.control.operations.evaluation_admission import EvaluationAdmission
 from reef.control.operations.evaluation_progress import (
     CANCELLED_ERROR,
     DECIDED_ERROR,
@@ -337,7 +339,7 @@ def test_resume_bypasses_decided_stop() -> None:
     evaluations.dispatcher = cast(Dispatcher, dispatcher)
     evaluations.queue = queue
     evaluations.results = results
-    evaluations.release_automatic_ownership = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    evaluations.automatic = AutomaticEvaluations(evaluations, EvaluationAdmission(evaluations))
     evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
     resumed = evaluations.resume("s1", evaluation_id)
@@ -414,7 +416,7 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
     evaluations.dispatcher = cast(Dispatcher, dispatcher)
     evaluations.queue = queue
     evaluations.results = results
-    evaluations.release_automatic_ownership = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    evaluations.automatic = AutomaticEvaluations(evaluations, EvaluationAdmission(evaluations))
     evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
     retried = evaluations.retry("s1", evaluation_id)
@@ -485,7 +487,7 @@ def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row() -> None:
     evaluations.dispatcher = cast(Dispatcher, dispatcher)
     evaluations.queue = queue
     evaluations.results = results
-    evaluations.release_automatic_ownership = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    evaluations.automatic = AutomaticEvaluations(evaluations, EvaluationAdmission(evaluations))
     evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
     resumed = evaluations.resume("s1", evaluation_id)
@@ -651,7 +653,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
     evaluations.dispatcher = cast(Dispatcher, dispatcher)
     evaluations.queue = queue
     evaluations.results = results
-    evaluations.release_automatic_ownership = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    evaluations.automatic = AutomaticEvaluations(evaluations, EvaluationAdmission(evaluations))
     evaluations.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
     evaluations.results.finisher.start_work_expired = lambda s: False  # type: ignore[method-assign]
 
@@ -681,7 +683,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
         fail_evals.dispatcher = cast(Dispatcher, fail_dispatcher)
         fail_evals.queue = fail_queue
         fail_evals.results = fail_results
-        fail_evals.release_automatic_ownership = lambda *args, **kwargs: None  # type: ignore[method-assign]
+        fail_evals.automatic = AutomaticEvaluations(fail_evals, EvaluationAdmission(fail_evals))
         fail_evals.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
         fail_evals.results.finisher.start_work_expired = lambda s: False  # type: ignore[method-assign]
 

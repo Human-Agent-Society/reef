@@ -3967,7 +3967,7 @@ def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_th
             # Without settings, a new artifact is not evaluated.
             off = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"artifact_evaluation": None})
             assert (await off.json())["artifact_evaluation"] is None
-            assert evaluations.evaluate_new(NewArtifact("s", artifact_id, None, "r")) is None
+            assert evaluations.automatic.evaluate_new(NewArtifact("s", artifact_id, None, "r")) is None
 
     asyncio.run(run())
 
