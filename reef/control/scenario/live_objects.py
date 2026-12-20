@@ -185,15 +185,19 @@ class LiveObjects:
 def close_runtimes(
     training_components: Sequence[TrainingComponent], runtime: InferenceRuntime | None
 ) -> list[BaseException]:
-    """Close training components and an inference runtime, and return their close errors in that order.
+    """Close training components and an inference runtime, and return their close errors in that order: the
+    runtime's admission close, the components, then the runtime's shutdown.
 
     Admission closes first, so that no new request starts. Then the training
     components close, and then the runtime shuts down. A failed close does not
     stop the next one. ``None`` stands for an absent runtime.
     """
-    if runtime is not None:
-        runtime.close_admission()
     errors: list[BaseException] = []
+    if runtime is not None:
+        try:
+            runtime.close_admission()
+        except BaseException as exc:
+            errors.append(exc)
     for training_component in training_components:
         try:
             training_component.close()

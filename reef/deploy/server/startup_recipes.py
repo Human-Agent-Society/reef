@@ -36,7 +36,7 @@ from reef.train.harness_backend.settings import HarnessDeploymentSettings
 COMPOSED_RECIPE_KEYS = frozenset({"components", "model", "data", "execution", "executors", "harness"})
 
 
-def _training_recipe_type(name: str) -> type[WeightTrainingRecipe] | None:
+def training_recipe_type(name: str) -> type[WeightTrainingRecipe] | None:
     """The explicit class for ``name`` when it is a weight-training recipe."""
     recipe_type = recipe_class_for(name)
     if recipe_type is not None and issubclass(recipe_type, WeightTrainingRecipe):
@@ -73,7 +73,7 @@ def connect_weight_objects(
     return LiveObjects(runtime=runtime, training=facts if component is None else component)
 
 
-def _upstream_runtime(settings: ServiceSettings) -> InferenceRuntime | None:
+def upstream_runtime(settings: ServiceSettings) -> InferenceRuntime | None:
     """The proxy runtime ``reef.upstream_url`` names, or None to leave recipes
     to their own resolution (a recipe-config ``runtime`` section, else the
     ``REEF_UPSTREAM_URL`` environment)."""
@@ -164,7 +164,7 @@ def recipe_of(recipe: RecipeSettings, settings: ServiceSettings, env: Mapping[st
     ``recipe``, the record-only recipe, with its sections (``with_recipe_sections``). Raise ``ValueError`` for a
     recipe that does not load.
     """
-    weight_type = _training_recipe_type(recipe.recipe)
+    weight_type = training_recipe_type(recipe.recipe)
     if weight_type is not None:
         config, values = weight_recipe_config(weight_type, recipe, settings, env)
         return load_recipe(weight_type, config, env, field_values=values)
@@ -203,7 +203,7 @@ def deployment_objects(settings: ServiceSettings, env: Mapping[str, str], *, run
     runtime = (
         RuntimeRegistry().build(settings.inference_runtime, model_path=settings.model_path or "", environ=env)
         if settings.inference_runtime
-        else _upstream_runtime(settings)
+        else upstream_runtime(settings)
     )
     return LiveObjects(runtime=resolve_proxy_runtime(env, runtime))
 
