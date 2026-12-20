@@ -62,7 +62,9 @@ def check_candidate_score(dispatcher: Dispatcher, artifact_id: str) -> None:
         rule = scenario.activation_rule
         scenario.set_activation_rule(EvaluatedActivation(0.5))
         try:
-            assert not EvaluationResults(dispatcher).end(scenario, "score", request, result=result, error=None)
+            assert not EvaluationResults(dispatcher).finisher.end(
+                scenario, "score", request, result=result, error=None
+            )
             stored = store.read("score")
             assert stored is not None and stored.mean_score == 1.0
         finally:

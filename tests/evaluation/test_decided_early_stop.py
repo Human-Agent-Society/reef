@@ -653,7 +653,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
     evaluations.results = results
     evaluations.release_automatic_ownership = lambda *args, **kwargs: None  # type: ignore[method-assign]
     evaluations.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
-    evaluations.results.start_work_expired = lambda s: False  # type: ignore[method-assign]
+    evaluations.results.finisher.start_work_expired = lambda s: False  # type: ignore[method-assign]
 
     resumed = evaluations.resume("s1", evaluation_id)
     assert resumed is not None and resumed.state == "running"
@@ -683,7 +683,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
         fail_evals.results = fail_results
         fail_evals.release_automatic_ownership = lambda *args, **kwargs: None  # type: ignore[method-assign]
         fail_evals.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
-        fail_evals.results.start_work_expired = lambda s: False  # type: ignore[method-assign]
+        fail_evals.results.finisher.start_work_expired = lambda s: False  # type: ignore[method-assign]
 
         if failure is None:
             fail_queue.write_metadata = lambda *args, **kwargs: None
