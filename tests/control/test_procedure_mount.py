@@ -4,8 +4,8 @@ import pytest
 from tests.support.procedures import ListedSteps
 
 from reef.control.recipe import Recipe
+from reef.control.recipe.channel import stages_from_json, stages_json
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.host import stages_from_json, stages_json
 from reef.control.recipe.interface import CallFinished, ProcessTrajectories, StartEvaluation
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.procedure import StepRunner

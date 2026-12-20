@@ -16,21 +16,18 @@ from tests.support.interface_control import MemoryControl
 from tests.support.recipe_host import EnvironSamples, PrintingSamples, ReadBackSamples
 
 from reef.config.settings import ServiceSettings
-from reef.control.recipe.host import (
-    CHILD_VARIABLES,
-    InProcessHost,
+from reef.control.recipe.channel import (
     ProcessConnection,
     RecipeChannel,
     RecipeFailedError,
     RecipeHostError,
     SocketConnection,
-    SubprocessHost,
     read_frame,
-    recipe_host,
     stages_from_json,
     stages_json,
     write_frame,
 )
+from reef.control.recipe.host import CHILD_VARIABLES, InProcessHost, SubprocessHost, recipe_host
 from reef.control.recipe.interface import RecordArrived
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -176,7 +173,7 @@ def test_a_recipe_that_exits_fails_its_request() -> None:
 def test_a_failure_of_a_known_type_crosses_as_itself_and_a_query_outside_a_read_is_refused() -> None:
     code = (
         "import sys, json, struct\n"
-        "from reef.control.recipe.host import read_frame, write_frame\n"
+        "from reef.control.recipe.channel import read_frame, write_frame\n"
         "read_frame(sys.stdin.buffer)\n"
         "write_frame(sys.stdout.buffer, {'query': 'running_job_ids', 'arguments': {}})\n"
         "answer = read_frame(sys.stdin.buffer)\n"

@@ -15,8 +15,9 @@ from tests.support.interface_control import MemoryControl
 from recipes.minimal.report import RunReport
 from recipes.minimal.samples import PassedRuns
 from reef.config.layout import class_reference
+from reef.control.recipe.channel import RecipeHostError
 from reef.control.recipe.classic import ClassicRecipe
-from reef.control.recipe.host import HostedSampleWorkers, RecipeHostError, SubprocessHost
+from reef.control.recipe.host import HostedSampleWorkers, SubprocessHost
 from reef.control.recipe.interface import (
     MakeSamples,
     RecordArrived,

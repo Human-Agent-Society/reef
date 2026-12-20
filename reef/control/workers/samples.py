@@ -8,7 +8,7 @@ from the sample store.
 
 from __future__ import annotations
 
-from reef.control.recipe.host import RecipeHostError
+from reef.control.recipe.channel import RecipeHostError
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.trainers.procedure import StaleProcedureError
 from reef.control.workers.training import LocalTrainingWorkers

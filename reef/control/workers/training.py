@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
 from typing import Literal
 
-from reef.control.recipe.host import RecipeHostError
+from reef.control.recipe.channel import RecipeHostError
 from reef.control.scenario.registry import InstanceState, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_errors import TrainingErrors, error_text, local_error_source

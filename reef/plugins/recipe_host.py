@@ -9,19 +9,18 @@ The base classes of this kind: ``RecipeAlgorithm``, ``RecipeHost``, ``ProcessHos
 ``RecipeSources``.
 """
 
-from reef.control.recipe.composite import CompositeRecipe
-from reef.control.recipe.directed import Directed
-from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.recipe.host import (
+from reef.control.recipe.channel import (
     FRAME_TIMEOUT_SECONDS,
-    ProcessHost,
     RecipeChannel,
     RecipeConnection,
     RecipeFailedError,
-    RecipeHost,
     RecipeHostError,
     SocketConnection,
 )
+from reef.control.recipe.composite import CompositeRecipe
+from reef.control.recipe.directed import Directed
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.host import ProcessHost, RecipeHost
 from reef.control.recipe.interface.algorithm import (
     ControlQueries,
     RecipeAlgorithm,
