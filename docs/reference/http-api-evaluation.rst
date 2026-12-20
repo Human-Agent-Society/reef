@@ -44,7 +44,8 @@ Starts an evaluation.
        For example, pi supports task skills and MCP tools over stdio, SSE and Streamable HTTP. It exposes
        a tool as ``mcp__<server>__<tool>``. Pi replaces characters outside ``A-Z``, ``a-z``, ``0-9``, ``_`` and ``-``
        with underscores. If it replaces a character, the separator is ambiguous or the name exceeds 64 characters,
-       pi keeps up to 51 characters and appends an underscore and a 12-digit hexadecimal hash of the name pair.
+       pi changes the prefix to ``mcp_h__``. It then keeps up to 51 characters and appends an underscore
+       and a 12-digit hexadecimal hash of the name pair.
        Reef rejects task MCP servers that require custom HTTP headers.
        An item harness cannot run automatic evaluation or activation.
        ``model`` in place of ``harness`` is reserved for harness artifacts.

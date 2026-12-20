@@ -159,11 +159,13 @@ for line in sys.stdin:
         result = {"content": [{"type": "text", "text": name + " found " + params["arguments"]["key"]}]}
     print(json.dumps({"id": message["id"], "jsonrpc": "2.0", "result": result}), flush=True)
 """
-    # These last two pairs would both register as mcp__a__b__c if pi only joined the names.
+    # a__b/c and a/b__c have the same joined name. x_y's tool matches the normalized name for x.y.
     tools = [
         ("catalog", "lookup", "mcp__catalog__lookup"),
-        ("a__b", "c", "mcp__a__b__c_528239e9b39f"),
-        ("a", "b__c", "mcp__a__b__c_d28d61bbce29"),
+        ("x.y", "z", "mcp_h__x_y__z_8bdd7c9d669e"),
+        ("x_y", "z_8bdd7c9d669e", "mcp__x_y__z_8bdd7c9d669e"),
+        ("a__b", "c", "mcp_h__a__b__c_528239e9b39f"),
+        ("a", "b__c", "mcp_h__a__b__c_d28d61bbce29"),
     ]
     servers = {
         server: {"type": "stdio", "command": sys.executable, "args": ["-c", program, tool]}
