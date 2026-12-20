@@ -790,7 +790,9 @@ def test_inference_contracts_import_only_lower_contracts_and_no_backend() -> Non
     # Include imports inside functions: delaying an import does not make a
     # contract depend on an integration or on a module above it.
     allowed = {
-        "contracts.py": (),
+        "connections.py": (),
+        "replicas.py": (),
+        "contracts.py": ("reef.inference.connections", "reef.inference.replicas"),
         "engines/recovery.py": (),
         "residency.py": ("reef.inference.contracts",),
         "deployment.py": ("reef.inference.contracts",),
