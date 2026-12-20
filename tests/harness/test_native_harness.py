@@ -49,20 +49,15 @@ from reef.harness.runners.native import (
     MAX_COMPLETION_TOKENS,
     MAX_RESULT_CHARS,
     TOOL_OUTPUT_TAIL_CHARS,
-    HookModule,
-    LoadError,
-    ToolModule,
-    ToolRunner,
     _invoke,
     _waterfall,
     enforcer_for,
-    load_hooks,
-    load_tools,
     run_loop,
 )
 from reef.harness.runners.native.enforce import BwrapEnforcer
 from reef.harness.runners.native.graph import SEED_GRAPH
 from reef.harness.runners.native.host import NativeHost
+from reef.harness.runners.native.loader import HookModule, LoadError, ToolModule, ToolRunner, load_hooks, load_tools
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import run_task
 from reef.harness.runs.trajectory import reader_for

@@ -4,11 +4,11 @@ import pytest
 
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters.descriptor import ExecutionValidator
-from reef.harness.runners.native import HookListener, Next, ToolRunner
 from reef.harness.runners.native.artifact_client import ArtifactUpdateListener, EventWriter
 from reef.harness.runners.native.enforce import Enforcer, Tool
 from reef.harness.runners.native.graph import Host
 from reef.harness.runners.native.graph_loop import TurnLoop
+from reef.harness.runners.native.loader import HookListener, Next, ToolRunner
 from reef.harness.runners.native.selftools import ServeState
 from reef.harness.runners.native.serve_types import EventSink
 
