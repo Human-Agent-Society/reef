@@ -1312,6 +1312,14 @@ before it publishes a reference to a segment. The default reads the first byte o
 your ``read`` can answer from a cache, override ``check_readable`` to read the place that keeps the segments, and
 raise ``SegmentNotFoundError`` for a segment that is not there.
 
+The task file store keeps each task directory under the digest of its files, in a partition: one for each scenario,
+and ``data/<owner>`` for the task items of each data owner. Its abstract methods are ``from_config``,
+``write(partition, source)``, ``path(partition, digest)``, ``contains(partition, digest, name)`` and
+``archive(partition)``; the scenario storage calls ``archive`` when it archives a scenario. Three methods have a
+default. ``stored_path(partition, digest)`` is ``path``: override it if your ``path`` gives a changed view of the
+files, because a template build reads the files as ``write`` saved them. ``hold(path)`` holds nothing: override it
+if your store removes the directories of a local cache, and keep each held directory. ``close()`` releases nothing.
+
 **Setting.** Each store has one key of the ``storage`` section of the deployment file, ``serve.yaml``. A class of your
 own takes the mapping form, with ``module`` and ``config``.
 
