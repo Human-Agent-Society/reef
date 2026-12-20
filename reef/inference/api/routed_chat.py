@@ -60,6 +60,9 @@ async def relay_routed_stream(
         elif upstream.record_response is not None and inference_aborted(upstream.record_response):
             error = INFERENCE_ABORT_ERROR
             await response.write(relay.terminal)
+        # An external stream's abort finish_reason keeps its terminal frame and receipt; only other stream errors fail delivery.
+        elif relay.error is not None and relay.error != INFERENCE_ABORT_ERROR:
+            error = relay.error
         else:
             record_attempted = True
             captured = stream_record(upstream, bytes(body), complete=True)
