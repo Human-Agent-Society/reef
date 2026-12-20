@@ -21,9 +21,39 @@ ACTIVATION_RETRY_SECONDS = 1.0
 class EvaluationActivations:
     """Tracks pending and retried artifact activations for one ``EvaluationResults`` instance.
 
-    Values: ``dispatcher`` activates artifacts and reads scenario stores; ``due_settles_lock`` is shared with
-    ``EvaluationResults`` and guards ``due_activations``, ``pending_activation_evaluations``, ``activation_count``,
-    ``activated_orders``, and ``activation_commit_numbers``.
+    Values:
+    - ``dispatcher``: ``Dispatcher`` used to activate artifacts, list scenarios, and open scenario locks.
+    - ``due_settles_lock``: ``threading.Lock`` shared with ``EvaluationResults``; guards all five mutable fields below.
+    - ``due_activations``: dict (may be empty) mapping ``(scenario, component, artifact_id)`` to
+      ``(request, tries, due_at, order, commit_number)`` where ``request.component == component``,
+      ``request.artifact_id == artifact_id``, ``tries`` is an ``int`` with ``1 <= tries < ACTIVATION_ATTEMPTS``
+      (attempts already made), ``due_at`` is a ``float`` Unix timestamp (seconds) for the next retry, ``order`` is an
+      ``int`` with ``1 <= order <= activation_count`` when assigned by ``activate`` (or a caller-supplied positive
+      ``int``), and ``commit_number`` is an ``int`` creation commit number or ``None`` when unavailable.
+    - ``pending_activation_evaluations``: dict (may be empty) mapping ``(scenario, component, artifact_id)`` to a
+      non-empty list of unique ``(evaluation_id, finished_at)`` pairs (``str``, ``float | None``) in insertion order
+      with durable pending-activation markers. Keys with no remaining pairs are removed.
+    - ``activation_count``: non-negative ``int`` (``>= 0``), monotonically non-decreasing; incremented by ``1`` each
+      time ``activate`` assigns an order (when called with ``order=0``).
+    - ``activated_orders``: dict (may be empty) mapping ``(scenario, component)`` to the highest ``order``
+      (``int >= 0``) of a completed activation for that scenario and component. Used as the fallback supersession
+      check when ``commit_number`` is ``None``. Bounded above by ``activation_count`` when all orders are assigned
+      by ``activate``.
+    - ``activation_commit_numbers``: dict (may be empty) mapping ``(scenario, component, artifact_id)`` to the
+      artifact's creation commit number (``int``) for the next ``activate`` call with that key. Passing ``None`` to
+      ``remember_activation_commit`` removes the key instead of storing ``None``.
+
+    Purpose:
+    ``EvaluationResults`` records activation commit numbers, durable pending markers, and activation requests;
+    ``EvaluationResults.read_results`` pops due retries and runs ``activate_due``; startup recovery calls
+    ``reconcile_pending_activations``. On construction, all dicts are empty and ``activation_count`` is ``0``.
+
+    Locking:
+    ``pop_due`` requires the caller to hold ``due_settles_lock``. All other public methods acquire
+    ``due_settles_lock`` internally around reads and updates of the five guarded fields and release it before
+    calling ``dispatcher`` or ``clear_pending_activation``. ``activate_due`` requires
+    ``activation_key == (activation_key[0], retry[0].component, retry[0].artifact_id)`` and a ``retry`` tuple that
+    satisfies the ``due_activations`` value domain.
     """
 
     def __init__(self, dispatcher: Dispatcher, lock: threading.Lock) -> None:
@@ -50,7 +80,10 @@ class EvaluationActivations:
     def pop_due(
         self, now: float
     ) -> dict[tuple[str, str, str], tuple[ArtifactEvaluationRequest, int, float, int, int | None]]:
-        """Remove and return all activations whose retry deadline is at or before ``now``."""
+        """Remove and return every entry ``(key, retry)`` in ``due_activations`` with ``retry[2] <= now``.
+
+        Precondition: the caller holds ``due_settles_lock``. Entries with ``retry[2] > now`` remain unchanged.
+        """
         activations = {
             activation_key: retry for activation_key, retry in self.due_activations.items() if retry[2] <= now
         }

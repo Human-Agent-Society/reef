@@ -1486,7 +1486,7 @@ def test_collection_average_controls_progress_and_activation(
     async def run() -> None:
         evaluations = ArtifactEvaluations(dispatcher)
         activated: list[str] = []
-        evaluations.results.activate = lambda scenario, request: activated.append(request.artifact_id)
+        evaluations.results.activations.activate = lambda scenario, request: activated.append(request.artifact_id)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add", "sort", "sum", "wait")
             for task, benchmark in (("add", "lite"), ("sort", "full"), ("sum", "full"), ("wait", "lite")):
@@ -3177,7 +3177,7 @@ def test_a_model_artifact_is_evaluated_with_a_harness_tree_from_an_artifact_item
             response = await client.post("/reef/scenarios/s/update", headers=AUTH, json=rule)
             assert response.status == 200, await response.text()
             activated: list[str] = []
-            evaluations.results.activate = lambda scenario, request: activated.append(request.artifact_id)
+            evaluations.results.activations.activate = lambda scenario, request: activated.append(request.artifact_id)
             item_id = tree_item(dispatcher, harness_tree(tmp_path / "tree"))
             harness = {
                 "item": item_id,
