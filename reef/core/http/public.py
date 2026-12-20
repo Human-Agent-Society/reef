@@ -24,6 +24,9 @@ TRANSFER = DATA + "/{transfer:" + "|".join(TRANSFER_KINDS) + "}"
 DELETED = "/reef/namespaces/{owner}/deleted-items"
 COLLECTIONS = "/reef/namespaces/{owner}/collections"
 HOLDS = "/reef/namespaces/{owner}/scenarios/{scenario}/{sets:" + "|".join(HOLD_ROUTES) + "}"
+#: The routes of the scripts of a recipe's rounds (RFC #2370); ``reef.core.http.auth.ROUND_ROUTES`` matches them.
+ROUND = "/reef/scenarios/{scenario}/rounds/v1"
+ROUND_STATE = ROUND + "/state/{owner}"
 
 ROUTES = MappingProxyType(
     {
@@ -82,6 +85,12 @@ ROUTES = MappingProxyType(
         "recipe_commands.get_snapshot": Route("GET", RECIPE_SNAPSHOT_ROUTE),
         "recipe_commands.post_submit": Route("POST", RECIPE_QUEUE_ROUTE),
         "recipe_commands.get_status": Route("GET", RECIPE_STATUS_ROUTE),
+        "recipe_rounds.get_round": Route("GET", ROUND + "/round"),
+        "recipe_rounds.get_state_keys": Route("GET", ROUND_STATE),
+        "recipe_rounds.get_state": Route("GET", ROUND_STATE + "/{key}"),
+        "recipe_rounds.put_state": Route("PUT", ROUND_STATE + "/{key}"),
+        "recipe_rounds.delete_state": Route("DELETE", ROUND_STATE + "/{key}"),
+        "recipe_rounds.post_propose": Route("POST", ROUND + "/propose"),
         "records.post_import_record": Route("POST", "/reef/records"),
         "records.post_import_records": Route("POST", "/reef/records/batch"),
         "records.post_report": Route("POST", "/reef/report"),
