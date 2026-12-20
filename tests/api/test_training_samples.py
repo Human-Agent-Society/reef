@@ -225,7 +225,7 @@ def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_detai
             assert listing["tasks"][0]["id"] == "last"
             assert listing["counts"]["failed"] == 1
             assert listing["retention_seconds"] == 604800
-            next_page = await (await client.get(path + f'?before={listing["next"]}&limit=1', headers=AUTH)).json()
+            next_page = await (await client.get(path + f"?before={listing['next']}&limit=1", headers=AUTH)).json()
             assert next_page["tasks"][0]["id"] == "first"
             assert next_page["tasks"][0]["samples_created"] is None
             assert (await client.get(path + "/foreign", headers=AUTH)).status == 404
@@ -281,7 +281,7 @@ def test_sample_processing_folds_tasks_that_changed_nothing_and_shows_triggers_a
             listing = await (await client.get(path + "?state=finished&changed=true&limit=1", headers=AUTH)).json()
             assert [task["id"] for task in listing["tasks"]] == ["d"]
             assert [(run["after"], run["count"]) for run in listing["hidden"]] == [(None, 1)]
-            query = f'?state=finished&changed=true&before={listing["next"]}&limit=1'
+            query = f"?state=finished&changed=true&before={listing['next']}&limit=1"
             rest = await (await client.get(path + query, headers=AUTH)).json()
             assert [task["id"] for task in rest["tasks"]] == ["a"]
             assert [(run["after"], run["count"]) for run in rest["hidden"]] == [(None, 2)]
@@ -313,7 +313,7 @@ def test_sample_processing_reads_the_log_of_each_attempt_of_a_task(tmp_path):
             page = await (await client.get(path + "?limit=2", headers=AUTH)).json()
             assert [line["message"] for line in page["lines"]] == ["line 0", "line 1"]
             assert (page["attempt"], page["attempt_count"], page["running"], page["next"]) == (1, 1, True, 1)
-            rest = await (await client.get(path + f'?after={page["next"]}', headers=AUTH)).json()
+            rest = await (await client.get(path + f"?after={page['next']}", headers=AUTH)).json()
             assert [line["number"] for line in rest["lines"]] == [2] and rest["next"] is None
 
             for query in ("attempt=2", "attempt=x", "limit=0", "after=-2"):
@@ -353,7 +353,8 @@ def test_a_scenario_whose_recipe_process_dies_starts_it_again_and_trains_on(tmp_
     from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
     from tests.support.trajectory_uploads import UploadComponent
 
-    from reef.control.recipe.host import RecipeChannel, SubprocessHost
+    from reef.control.recipe.channel import RecipeChannel
+    from reef.control.recipe.host import SubprocessHost
 
     recipe = UploadRecipe()
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)

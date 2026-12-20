@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 from tests.support.recipe_sources import tar_gz
 
-from reef.control.recipe.host import HostedSampleWorkers, InProcessHost, RecipeFailedError, SubprocessHost, recipe_host
+from reef.control.recipe.channel import RecipeFailedError
+from reef.control.recipe.host import HostedSampleWorkers, InProcessHost, SubprocessHost, recipe_host
 from reef.control.recipe.sources import (
     MAX_SOURCE_BYTES,
     DirectorySources,
