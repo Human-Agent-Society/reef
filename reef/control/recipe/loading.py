@@ -35,7 +35,7 @@ from reef.control.recipe.composite import (
     component_recipe_config,
     configured_training_mode,
 )
-from reef.control.recipe.config import recipe_config_from_mapping, runs_without_training, stage_config_in_pipeline
+from reef.control.recipe.config import recipe_config_from_mapping
 from reef.control.recipe.config_fields import (
     resolve_config_field_values,
     resolve_reader_field_values,
@@ -63,14 +63,11 @@ def load_recipe(
     ``config`` is the internal layout that ``reef.control.recipe.config`` produces: the class's fields under ``data``, and
     its sections at the top. ``field_values`` are the ``config_field`` values when the caller resolved them before,
     for example to connect the training component first; else the loader resolves them from ``data`` and
-    ``environ``. A recipe that starts its own jobs defaults to ``manual``.
-    Declare callable programs under ``recipes``. This loader builds the trainer.
+    ``environ``.
 
     The class's own ``__post_init__`` checks the relations between the values. Raise ``RecipeConfigError`` for an
     invalid config.
     """
-    if runs_without_training(recipe_class):
-        raise RecipeConfigError(f"declare {recipe_class.__name__}.run in recipes with protocol reef.recipe/v1")
     return load_declared_recipe(recipe_class, config, environ, field_values=field_values)
 
 
@@ -82,8 +79,6 @@ def load_declared_recipe(
     field_values: Mapping[str, Any] | None = None,
 ) -> Recipe:
     """Build a recipe from declared fields and sections. This is the default parser of ``Recipe.from_config``."""
-    if "recipes" in config or "run_policy" in config or "run-policy" in config:
-        config = stage_config_in_pipeline(config)
     if field_values is None:
         field_values = resolve_config_field_values(recipe_class, config.get("data", {}), environ)
     if issubclass(recipe_class, CompositeRecipe):
@@ -110,10 +105,6 @@ def load_declared_recipe(
                 arguments["configured_report"] = import_plugin_class(config["report"], Report, setting="report")
         except ConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
-        stages = arguments.get("pipeline_stages")
-        if stages is not None and stages.has_runs and configured_training_mode(config) is None:
-            # The trainer must not start a second job automatically while a recipe runs.
-            field_values = {**field_values, "training_mode": "manual"}
         return recipe_class(**arguments, **field_values)
     except RecipeConfigError:
         raise
@@ -130,22 +121,14 @@ def load_composite_recipe(
     """The composite of ``recipe_class`` whose ``components`` section names each component's recipe.
 
     Each component is loaded as a file's ``recipe`` section is, with the deployment's model. A component without a ``training_mode`` takes the composite's. ``field_values`` are the composite's
-    own ``config_field`` values. Raise ``RecipeConfigError`` for a config without components, a report or procedure
-    on the composite itself, a reserved component name, or components that run different training modes.
+    own ``config_field`` values. Raise ``RecipeConfigError`` for a config without components, a report on the
+    composite itself, a reserved component name, or components that run different training modes.
     """
     raw = config.get("components")
     if not isinstance(raw, Mapping) or not raw:
         raise RecipeConfigError("a composite recipe config requires a non-empty 'components' object")
     if config.get("report") is not None:
         raise RecipeConfigError("a composite recipe has no report type of its own: set components.<name>.report")
-    pipeline = config.get("pipeline")
-    if isinstance(pipeline, Mapping) and "recipes" in pipeline:
-        raise RecipeConfigError("set recipes on the trainer that runs them in components.<name>.config.recipes")
-    if isinstance(pipeline, Mapping) and pipeline.get("procedure") is not None:
-        raise RecipeConfigError(
-            "a composite recipe has no procedure of its own: "
-            "set recipe.config.components.<name>.config.pipeline.procedure"
-        )
     for component in raw:
         if component in RESERVED_COMPONENT_NAMES:
             raise RecipeConfigError(

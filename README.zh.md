@@ -222,9 +222,8 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 - recipe 和示例位于本仓库的 [`recipes/`](recipes/) cookbook 中，不随 wheel 发布。
   [完整目录](https://reefinfra.ai/docs/user-guide/recipes/)列出了全部 recipe 和算法，包括 beta 版本。
 - 从 [Python 协议](docs/reference/python-protocols.rst)开始，无需启动服务即可试用 `reef.protocol`。
-  你可以基于 [`recipes/minimal/`](recipes/minimal/) [编写 recipe](docs/developer-guide/write-a-recipe.rst)、
-  [编写算法](docs/developer-guide/write-an-algorithm.rst)，或
-  [用 recipe 程序串联多个训练任务](docs/user-guide/recipes/recipe-programs.rst)。
+  你可以基于 [`recipes/minimal/`](recipes/minimal/) [编写 recipe](docs/developer-guide/write-a-recipe.rst)或
+  [编写算法](docs/developer-guide/write-an-algorithm.rst)。
 
 **Recipes**
 

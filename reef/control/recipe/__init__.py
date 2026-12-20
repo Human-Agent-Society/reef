@@ -3,7 +3,6 @@
 A recipe is *how records and their feedback become a new version of the
 weights or the harness*. This package holds everything a method binds to:
 
-- ``history`` encodes the completed actions and replies that Control replays.
 - ``base`` — ``Recipe`` (the record-only recipe of a scenario that mounts none, and the base contract:
   its stages, its report type and ``trained_component``) and
   ``WeightTrainingRecipe``, with its default job parameters.
@@ -28,14 +27,6 @@ weights or the harness*. This package holds everything a method binds to:
 - ``activation`` — ``ScenarioActivation``: the activation of a scenario's recipe, which answers ``ArtifactMade``
   and ``ArtifactEvaluated`` with ``Activate`` or ``KeepInactive``. The committer and the evaluation results act on
   its answer.
-- ``context`` — holds the private inputs and progress of one invocation.
-- ``program`` — deterministic replay and ``Sequence``, a recipe with a fixed list of calls.
-- ``runs`` — ``StepRunner`` runs all recipes on one trainer. It checks permissions and stores run history.
-  ``triggers`` chooses when a runtime starts a configured recipe.
-- ``training`` — a weight recipe trains one job with its configured objective and parameters.
-- ``research`` — ``AutoResearcher`` compares candidates from one start on the same evaluation tasks.
-- ``rounds`` — ``Rounds`` improves an artifact in rounds of rollouts, processing, training and scoring.
-- ``directed`` — ``Directed`` waits for an agent or a person to choose each step within configured limits.
 - ``host`` — a recipe in its own process: the frames between control and the recipe, the recipe's server,
   control's ``RecipeChannel`` and the ``SubprocessHost`` that starts one.
 - ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
@@ -78,7 +69,6 @@ from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe
 from reef.control.recipe.config import load_recipe_config
 from reef.control.recipe.config_fields import config_field
-from reef.control.recipe.context import Checkpoint
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import build_recipe, load_recipe
 from reef.control.recipe.registry import recipe_class_for
@@ -92,7 +82,6 @@ from reef.train.objectives import WeightAlgorithm
 
 __all__ = [
     "ActivationRule",
-    "Checkpoint",
     "CompositeRecipe",
     "Evaluation",
     "HarnessAlgorithm",

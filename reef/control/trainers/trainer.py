@@ -18,8 +18,6 @@ from dataclasses import dataclass
 from threading import Lock
 from typing import Any
 
-from reef.control.recipe.interface import TimePassed
-from reef.control.recipe.run_state import read_run_summary
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -29,17 +27,13 @@ from reef.control.trainers.trainer_jobs import TrainerJobsMixin
 from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult
 from reef.core.errors import TrainingStartRefusedError
 from reef.core.plugins import PluginConfigError
-from reef.core.recipe_commands import RecipeCommandResult
 from reef.core.training_request import TrainingRequest
-from reef.core.values import JsonValue
-from reef.core.work.commands import RECIPE_COMMAND
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.protocol.reports import Report
 from reef.protocol.training.job_data import SAMPLE_KINDS, SampleKind
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service.records import TrainerRecords
-from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.job_data import JobDataRef, StoredJobData
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskReads, TaskStorage
@@ -318,54 +312,6 @@ class Trainer(TrainerJobsMixin, TrainerDataMixin):
         """Serialize mode selection with record push and job data reservation (``TrainingPipeline.set_training_mode``)."""
         with self._lock:
             self._pipeline.set_training_mode(training_mode)
-
-    def give_command(self, command: str, arguments: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-        """Give the recipe a client's command, in order with the record push and the job data reservation
-        (``TrainingPipeline.give_command``), and return the recipe's status after it (``RecipeAlgorithm.status``)."""
-        with self._lock:
-            self._pipeline.give_command(command, arguments)
-            return self._pipeline.recipe.status()
-
-    def apply_recipe_command(self, item: WorkItem) -> RecipeCommandResult:
-        """Apply a new command after the dispatcher checked the original journal for a receipt."""
-        command = RECIPE_COMMAND.payload_of(item)
-        with self._lock:
-            transitions = self._pipeline.transitions
-            if transitions is None:
-                return RecipeCommandResult(0, error="the trainer has no durable procedure")
-            if transitions.restoring and transitions.same_mount:
-                # A release without the journal could have advanced this mount. Restore the runner
-                # and publish its current state before a command can use the retained revision.
-                self._pipeline.give(TimePassed(time.time()))
-            version = transitions.version
-            if (
-                not transitions.same_mount
-                or transitions.journal.digest != command.expected_recipe_sha256
-                or version != command.expected_version
-            ):
-                return RecipeCommandResult(version, error="the mounted recipe or procedure version changed")
-            arguments = dict(command.arguments)
-            if command.command == "run":
-                digest = arguments.pop("expected_recipe_sha256", command.expected_recipe_sha256)
-                if digest != command.expected_recipe_sha256:
-                    return RecipeCommandResult(version, error="expected_recipe_sha256 must match the mounted recipe")
-            transitions.reply = None
-            try:
-                self._pipeline.give_command(command.command, arguments, item=item)
-            except ValueError as exc:
-                if transitions.invalid:
-                    raise
-                return RecipeCommandResult(version, error=str(exc) or "invalid recipe command")
-            if transitions.reply is None:
-                raise RuntimeError("no receipt after a queued recipe command")
-            return transitions.reply
-
-    def read_recipe_run(
-        self, run_id: str | None = None, *, request_id: str | None = None
-    ) -> dict[str, JsonValue] | None:
-        """Return the public tree matching the invocation ID or manual request ID on this trainer."""
-        with self._lock:
-            return read_run_summary(self._pipeline.queries, run_id, request_id=request_id)
 
     def consumed_among(self, ids: Iterable[str]) -> frozenset[str]:
         """The IDs among ``ids`` that a commit of this trainer consumed, or that its recovery read as consumed."""

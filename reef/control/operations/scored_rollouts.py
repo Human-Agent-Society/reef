@@ -1,8 +1,8 @@
 """``ScoredRolloutProcessor``: Reef's own trajectory processor, which keeps the scored rollouts of an evaluation.
 
-A recipe's procedure asks control for a processing of the rollouts of an evaluation (``ProcessTrajectories``). A
-deployment can give control a processor of its own (``RecipeCallRunner.use_processor``). Without one, a Reef service
-uses this processor, so that a procedure such as ``reef.control.recipe.rounds.Rounds`` runs on Reef alone.
+A recipe asks control for a processing of the rollouts of an evaluation (``ProcessTrajectories``). A deployment can
+give control a processor of its own (``RecipeCallRunner.use_processor``). Without one, a Reef service uses this
+processor, so that such a recipe runs on Reef alone.
 
 The request is ``{evaluation_id, name, min_score?}``:
 

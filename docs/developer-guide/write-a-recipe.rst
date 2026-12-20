@@ -309,8 +309,7 @@ root of the checkout, with the name of your recipe, a Python identifier such as 
    #. Change each ``recipes.minimal`` and ``recipes/minimal`` to your package. The copy still imports
       ``recipes.minimal``: until you change it, Python runs the classes of ``minimal``, not yours, and the test still
       passes. The command changes the imports of ``__init__.py`` and ``recipe.py``, the ``implementation`` of
-      ``examples/slime/recipe.yaml``, ``examples/tinker/recipe.yaml`` and ``examples/tinker/recipe-manual.yaml``,
-      and the paths in comments:
+      ``examples/slime/recipe.yaml`` and ``examples/tinker/recipe.yaml``, and the paths in comments:
 
       .. code:: bash
 
@@ -588,37 +587,6 @@ runs ``minimal`` from the first call to a served version.
 
 You can mount another recipe at any time: a running job finishes, and the next job uses the new recipe.
 
-Call the recipe by name
------------------------
-
-The example above starts a job when enough samples wait. To choose the start and samples for each job,
-register ``MinimalRecipe`` in ``recipes``. Its base class, ``WeightTrainingRecipe``, already implements
-``run(ctx)`` for one training job. You can keep the same Python class.
-
-Use a scenario with one weight trainer and durable commit history. For the Tinker example, mount
-`recipe-manual.yaml <../../recipes/minimal/examples/tinker/recipe-manual.yaml>`__ instead of ``recipe.yaml``.
-To adapt your own file, set ``recipe.config.training-mode`` to ``manual`` and add these sections beside ``recipe``.
-
-.. code:: yaml
-
-   recipes:
-     fit:
-       protocol: reef.recipe/v1
-       entrypoint: recipes.minimal.recipe:MinimalRecipe.run
-   run_policy:
-     entrypoints: [fit]
-     kinds: [train]
-     isolated_training: true
-
-Mount the file and send a ``run`` command. Give ``fit`` a fresh request ID and a starting artifact.
-Select trajectory sets by name in ``inputs.sets``. For example, to train on a set named ``examples``,
-use ``{"start": "M0", "sets": [{"name": "examples"}]}`` as the input object.
-Replace ``M0`` with your artifact ID. The trainer resolves the selected sets to samples.
-
-`Train one isolated candidate <../user-guide/recipes/recipe-file.rst#train-one-isolated-candidate>`__
-shows the full request and how to find the resulting artifact.
-To pass that artifact to another job, `write a recipe program <../user-guide/recipes/recipe-programs.rst>`__.
-
 A recipe that evolves a harness
 -------------------------------
 
@@ -644,8 +612,6 @@ Where to go next
 ----------------
 
 - `Write an algorithm <write-an-algorithm.rst>`__ to change how each example contributes to training.
-- `Combine built-in recipes <../user-guide/recipes/recipe-programs.rst#combine-built-in-recipes>`__
-  to let a client choose an evaluation before training.
 - `Compare existing recipes <../user-guide/recipes.rst>`__ by feedback, backend and compute needs.
 - `Generate tasks <../user-guide/recipes/generated-tasks.rst>`__ to train on fresh rollouts.
 - `Configure a composite recipe <../user-guide/recipes/recipe-file.rst#composite-recipes>`__

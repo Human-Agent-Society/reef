@@ -22,8 +22,6 @@ from typing import Any
 
 from reef.control.recipe.sources import RecipeSourceError, check_source_digest
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
-from reef.core.values import JsonValue
-from reef.protocol.recipe import Entry
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import Jobs, NoJobData
 
@@ -32,8 +30,6 @@ logger = logging.getLogger(__name__)
 #: The keys of the deployment's ``pipeline`` section, one for each stage: the recipe's samples class and its jobs
 #: class.
 PIPELINE_STAGES = ("samples", "jobs")
-#: The key of a ``pipeline`` section that names the recipe's procedure.
-PROCEDURE_KEY = "procedure"
 #: The key of the ``pipeline`` section that names the recipe source of its stages.
 SOURCE_KEY = "source"
 #: The older place of the staleness bound: a key of the samples class's config (``recipe.samples.max-artifact-lag``,
@@ -96,7 +92,7 @@ class PipelineSpec:
 
 @dataclass(frozen=True)
 class PipelineSettings:
-    """The two stages of a recipe's pipeline, each stage's class and its config, and the recipe's procedure.
+    """The two stages of a recipe's pipeline: each stage's class and its config.
 
     Values: ``samples`` names a ``Samples`` class and ``jobs`` a ``Jobs`` class, each
     with the config that the class parses. ``environ`` is the environment that the stages read.
@@ -122,34 +118,12 @@ class PipelineSettings:
     max_artifact_lag: int | None = 0
     #: The digest of the recipe source whose classes the named stages are; None for a pipeline of installed classes.
     source: str | None = None
-    #: The original single-recipe class with its config (``pipeline.procedure``), an installed class; None for a
-    #: recipe that takes no steps of its own.
-    procedure: PluginReference | None = None
-    runs: Mapping[str, Any] | None = None
-    algorithm_backend: str | None = None
-    #: Public resource limits supplied by the training backend for named runs.
-    recipe_resources: Mapping[str, JsonValue] = field(default_factory=dict)
-
-    @property
-    def has_runs(self) -> bool:
-        """Whether the runtime accepts named calls or starts one recipe automatically."""
-        return self.runs is not None or self.procedure is not None
 
     def __post_init__(self) -> None:
         if not isinstance(self.samples, NamedStage):
             Samples.referenced_class(self.samples)
         if not isinstance(self.jobs, NamedStage):
             Jobs.referenced_class(self.jobs)
-        if self.procedure is not None:
-            from reef.control.recipe.base import Recipe
-
-            Recipe.referenced_class(self.procedure)
-            if self.runs is not None:
-                raise PluginConfigError("choose recipes or pipeline.procedure")
-        if self.runs is not None:
-            from reef.control.recipe.run_state import RunSettings
-
-            RunSettings.from_config(self.runs)
         named = isinstance(self.samples, NamedStage) or isinstance(self.jobs, NamedStage)
         if self.source is None and named:
             raise PluginConfigError("a stage named by its module alone needs pipeline.source")
@@ -177,44 +151,18 @@ class PipelineSettings:
         section = pipeline_section(value)
         samples, jobs = section.get("samples"), section.get("jobs")
         source = pipeline_source(section.get(SOURCE_KEY))
-        from reef.control.recipe.base import Recipe
-
-        configured = section.get(PROCEDURE_KEY)
-        procedure = None
-        runs = None
-        if "recipes" in section or "run_policy" in section:
-            if configured is not None:
-                raise PluginConfigError("choose recipes or pipeline.procedure")
-            policy = section.get("run_policy", {})
-            if not isinstance(policy, Mapping) or "recipes" in policy:
-                raise PluginConfigError("run_policy must be an object without recipes")
-            runs = {"recipes": section.get("recipes"), **policy}
-        elif configured is not None:
-            try:
-                entry = Entry.from_json(configured)
-            except ValueError as exc:
-                raise PluginConfigError(f"pipeline.procedure: {exc}") from exc
-            if entry.binding is None:
-                raise PluginConfigError("use recipes for module functions")
-            procedure = Recipe.reference(
-                {"module": entry.binding, "config": entry.config}, setting="pipeline.procedure"
-            )
         if source is not None:
             return cls(
                 samples=stage_reference(spec.samples, samples, "samples") or named_stage(samples, "samples"),
                 jobs=stage_reference(spec.jobs, jobs, "jobs") or named_stage(jobs, "jobs"),
                 environ=dict(environ),
                 source=source,
-                procedure=procedure,
-                runs=runs,
             )
         return cls(
             samples=stage_reference(spec.samples, samples, "samples")
             or Samples.reference(samples, setting="pipeline.samples"),
             jobs=stage_reference(spec.jobs, jobs, "jobs") or Jobs.reference(jobs, setting="pipeline.jobs"),
             environ=dict(environ),
-            procedure=procedure,
-            runs=runs,
         )
 
     def with_samples_config(self, config: Mapping[str, Any]) -> PipelineSettings:
@@ -236,12 +184,11 @@ class PipelineSettings:
 def pipeline_section(value: object) -> dict[str, Any]:
     """A copy of the ``pipeline`` section ``value``. ``None`` is an empty section.
 
-    ``PluginConfigError``: the section is not a mapping, or it has a key that names no stage and is neither
-    ``procedure`` nor ``source``.
+    ``PluginConfigError``: the section is not a mapping, or it has a key that names no stage and is not ``source``.
     """
     if value is None:
         return {}
-    keys = (*PIPELINE_STAGES, PROCEDURE_KEY, SOURCE_KEY, "recipes", "run_policy")
+    keys = (*PIPELINE_STAGES, SOURCE_KEY)
     if not isinstance(value, Mapping):
         raise PluginConfigError(f"pipeline must be a mapping with {', '.join(keys)}")
     unknown = sorted(str(key) for key in value if key not in keys)

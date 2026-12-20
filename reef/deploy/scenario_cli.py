@@ -52,10 +52,6 @@ def read_recipe_file(path: Path) -> RecipeFile:
     ``recipe``, ``RECIPE_FILE_SECTIONS`` and ``model``, and for a ``model`` that is no non-empty string.
     """
     loaded = load_config(path)
-    if "run-policy" in loaded:
-        if "run_policy" in loaded:
-            raise DeployConfigError("duplicate config section: run_policy")
-        loaded["run_policy"] = loaded.pop("run-policy")
     sections = set(loaded) - {"recipe", "model", *RECIPE_FILE_SECTIONS}
     if sections:
         raise DeployConfigError(

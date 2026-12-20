@@ -29,7 +29,6 @@ from reef.control.trainers.memory_store import memory_data_store
 from reef.control.training_errors import TrainingErrors
 from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker, ItemSync
-from reef.control.workers.recipe_commands import CommandTarget, RecipeCommandWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
@@ -37,13 +36,12 @@ from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.control.workers.training_manager import ManagedTraining, TrainingManagerWorker
 from reef.control.workers.work_retention import EndedWorkSweeper
-from reef.core.recipe_commands import RecipeCommandResult
 from reef.execution.workers import ServiceSet, ServiceWorkers
 from reef.inference.null import NullInferenceRuntime
 from reef.observability import NullExperimentTracker
 from reef.samples.service import SamplesWorker
 from reef.storage.coordination.store import Coordination
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.store import ScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
@@ -81,7 +79,6 @@ class AssemblyRuntime(NullInferenceRuntime):
 
 class RecordingControlTarget(
     ScenarioLifecycle,
-    CommandTarget,
     StoreChanges,
     ControlInstance,
     ItemSync,
@@ -112,9 +109,6 @@ class RecordingControlTarget(
 
     def unload_if_idle(self, scenario: str) -> bool:
         return False
-
-    def apply_recipe_command(self, item: WorkItem) -> RecipeCommandResult:
-        return RecipeCommandResult(version=0, error="not handled in assembly test")
 
     def records_added(self, current: Scenario) -> None:
         return
@@ -251,7 +245,6 @@ def call_assemble_service_workers(context: AssemblyContext) -> AssembledWorkers:
         training_manager=context.training_manager,
         data_store=context.data_store,
         recipes=None,
-        command_target=context.target,
         store_changes=context.target,
         item_sync=context.target,
         managed_training=context.target,
@@ -266,10 +259,10 @@ def test_assembled_workers_rejects_partial_control_handles() -> None:
     context = build_assembly_context(frozenset({"control"}))
     assembled = call_assemble_service_workers(context)
     try:
-        with pytest.raises(ValueError, match="all be set or all be None"):
+        with pytest.raises(ValueError, match="both be set or both be None"):
             AssembledWorkers(publisher=assembled.publisher)
-        with pytest.raises(ValueError, match="all be set or all be None"):
-            AssembledWorkers(command_worker=assembled.command_worker, sweeper=assembled.sweeper)
+        with pytest.raises(ValueError, match="both be set or both be None"):
+            AssembledWorkers(sweeper=assembled.sweeper)
     finally:
         context.workers.stop()
 
@@ -317,12 +310,10 @@ def test_assemble_control_workers_starts_publisher_immediately() -> None:
         assert assembled.publisher is not None
         assert assembled.publisher.thread is not None
         assert assembled.publisher.thread.is_alive()
-        assert isinstance(assembled.command_worker, RecipeCommandWorker)
         assert isinstance(assembled.sweeper, EndedWorkSweeper)
         assert assembled.sample_workers is None
         types = worker_types(context.workers)
         assert ServedModelsPublisher in types
-        assert RecipeCommandWorker in types
         assert StoreChangesWatcher in types
         assert EndedWorkSweeper in types
         assert TrainingManagerWorker in types
@@ -338,7 +329,6 @@ def test_assemble_non_control_registers_follower_inference_and_samples() -> None
     context = build_assembly_context(frozenset({"inference", "samples"}), live=live)
     assembled = call_assemble_service_workers(context)
     assert assembled.publisher is None
-    assert assembled.command_worker is None
     assert assembled.sweeper is None
     assert assembled.sample_workers is None
     types = worker_types(context.workers)
@@ -357,7 +347,7 @@ def test_assemble_inference_skips_serving_worker_when_runtime_cannot_serve() -> 
     assert worker_types(context.workers) == [DeletedScenarioFollower]
 
 
-def test_dispatcher_lease_loss_during_assembly_stops_workers_and_command_worker() -> None:
+def test_dispatcher_lease_loss_during_assembly_stops_the_local_cycles() -> None:
     dispatcher = Dispatcher.__new__(Dispatcher)
 
     class LeaseLosingRecipes(RecipeLoader):
@@ -381,41 +371,5 @@ def test_dispatcher_lease_loss_during_assembly_stops_workers_and_command_worker(
         assert dispatcher.lease_lost.is_set()
         assert not dispatcher.local_workers.cycles_run()
         assert dispatcher.workers.started
-        assert dispatcher.command_worker is not None
-        assert dispatcher.command_worker.stopped.is_set()
-    finally:
-        dispatcher.close()
-
-
-def test_dispatcher_sets_publisher_before_adding_command_worker_on_started_group() -> None:
-    dispatcher = Dispatcher.__new__(Dispatcher)
-    owner_checked: list[bool] = []
-
-    class CheckingRecipes(RecipeLoader):
-        """Verifies ``check_command_owner`` passes while ``assemble_service_workers`` reads ``stage_environ``."""
-
-        def load(self, recipe: Mapping[str, object]) -> Recipe:
-            return Recipe()
-
-        def stage_environ(self) -> Mapping[str, str]:
-            dispatcher.check_command_owner()
-            owner_checked.append(True)
-            return {}
-
-    workers = ServiceWorkers()
-    workers.start()
-    dispatcher.__init__(
-        InMemoryRepositoryBackend.factory(),
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-        components=frozenset({"control"}),
-        workers=workers,
-        recipes=CheckingRecipes(),
-    )
-    try:
-        assert owner_checked == [True]
-        assert dispatcher.publisher is not None
-        assert dispatcher.command_worker is not None
-        assert not dispatcher.command_worker.stopped.is_set()
     finally:
         dispatcher.close()

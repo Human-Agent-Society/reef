@@ -32,7 +32,6 @@ protocol definitions within Reef.
     `service_contracts.py` describes each service and its queues; the services reference is generated from it.
 - **`data/`**: the Data Service. Start at `app.py` for the HTTP application and `routes.py`
   for internal REST endpoints. Data registers the collections in `core/http/resources.py`. `worker.py` executes transfers.
-  Data also serves recipe snapshots and queues commands for Control.
 - **`assembly/`**: the list of the parts that build a Reef service, for a deployment that hosts Reef in a process of its own: the settings, the stores, the application and its dispatcher, and the backends from the settings. It defines nothing.
 - **`plugins/`**: the catalog of what code outside Reef can write: one module for each kind of plugin, with its base classes, their values and errors, and the built-in classes. It defines nothing. `docs/reference/plugins.rst` is made from it.
 - **`testing/`**: tools for the tests of code on Reef, with no server or GPU: a recipe's pipeline in memory, a recipe file loaded as control loads it, one generation of a task generator, and a Slime save root with a saved rollout.
@@ -50,7 +49,7 @@ Manages the scenarios and runs their training in the background.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `operations/`: the actions that a client can ask for. The HTTP routes call them.
   - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, and the decision
-    interface between control and a recipe. Recipes run on the same trainer and can call each other.
+    interface between control and a recipe.
 
 ### Domain
 
@@ -93,7 +92,7 @@ Shared building blocks that the layers above use.
 
 - **`core/`**: shared data types, snapshot locators and component manifests, config parsing and errors.
   Shared component selection, weight formats, checkpoint progress and model routes live in
-  `artifact_selection.py`, `weight_layout.py`, `training_jobs.py` and `serving.py`. `recipe_commands.py` defines command and snapshot API values.
+  `artifact_selection.py`, `weight_layout.py`, `training_jobs.py` and `serving.py`.
   `messages.py` validates service messages. `training_request.py` adds resolved sample IDs and client context.
   - `evaluation/`: rollout execution, evaluation requests, collection results, captured calls and candidate selection.
   - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
@@ -109,7 +108,6 @@ Shared building blocks that the layers above use.
   and the standard library. `records.py` describes recorded requests. `reports.py` defines
   the `Report` base class, its validation rules and its schema.
   - `evaluation/`: rollout scores, paired comparisons and acceptance rules.
-  - `recipe/`: versioned program entries and awaitable calls.
   - `samples/`: trajectories, tasks, sample stage results and generator inputs and outputs.
   - `training/`: input selectors, requests, job data and outcomes.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.

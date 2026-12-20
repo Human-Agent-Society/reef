@@ -23,8 +23,6 @@ from reef.config.layout import (
 from reef.config.loading import DeployConfigError, load_config
 from reef.config.parsing import mounted_recipe_settings, normalize_service_config, service_config_from_mapping
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
-from reef.control.recipe.config import recipe_config_from_file_layout, stage_config_in_pipeline
-from reef.control.recipe.loading import build_recipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.activation import ActivationRule
 from reef.core.plugins import import_plugin_class
@@ -273,60 +271,6 @@ def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
     recipe = {"implementation": "reef.control.recipe:WeightTrainingRecipe", "config": {"training-mode": None}}
     with pytest.raises(DeployConfigError, match="does not accept null"):
         mounted(recipe)
-
-
-def test_named_recipes_load_with_the_same_settings_from_a_file_and_a_scenario():
-    advisor = {
-        "protocol": "reef.recipe/v1",
-        "entrypoint": "reef.control.recipe.directed:Directed.run",
-        "config": {"max_steps": 3},
-    }
-    policy = {"entrypoints": ["advisor"]}
-    recipe = {"implementation": "reef.control.recipe:WeightTrainingRecipe", "jobs": {"job-samples": 4}}
-    config = {"recipes": {"advisor": advisor}, "run_policy": policy}
-    settings = mounted({**recipe, **config})
-    normalized = stage_config_in_pipeline({"recipe": recipe, **config})
-    assert stage_config_in_pipeline(normalized) == normalized
-    flat = recipe_config_from_file_layout({"recipe": recipe, **config})
-    loaded = build_recipe(flat["implementation"], {}, config=flat)
-    assert loaded.training_mode == "manual"
-    assert loaded.stages().runs == {"recipes": config["recipes"], **policy}
-    assert settings.pipeline_settings["recipes"] == config["recipes"]
-    assert settings.pipeline_settings["run_policy"] == policy
-    assert settings.pipeline_settings["jobs"]["config"] == {"job-samples": 4}
-    direct = {"implementation": "reef.control.recipe.directed:Directed", "config": advisor["config"]}
-    single = recipe_config_from_file_layout({"recipe": direct})
-    with pytest.raises(ValueError, match=r"declare Directed\.run in recipes"):
-        build_recipe(single["implementation"], {}, config=single)
-
-
-@pytest.mark.parametrize(
-    ("options", "error"),
-    [
-        ({"run_policy": {}}, "requires recipes"),
-        ({"recipes": None}, "recipes must be an object"),
-        ({"recipes": {}, "run_policy": []}, "run_policy must be an object"),
-        ({"recipes": {}, "pipeline": {"recipes": {}}}, "beside pipeline"),
-        ({"recipes": {}, "pipeline": {"procedure": {}}}, "cannot be combined"),
-        ({"recipes": {}, "run_policy": {}, "run-policy": {}}, "duplicate"),
-    ],
-)
-def test_named_recipe_settings_reject_conflicting_sections(options, error):
-    with pytest.raises(DeployConfigError, match=error):
-        translate_layout({"recipe": {"implementation": "recipe"}, **options}, recipe=True)
-
-
-@pytest.mark.parametrize(
-    "implementation",
-    ["reef.control.recipe.harness:HarnessEvolutionRecipe", "reef.control.recipe.composite:CompositeRecipe"],
-)
-def test_a_named_recipe_must_implement_run(implementation):
-    with pytest.raises(ValueError, match="must implement run"):
-        build_recipe(
-            "recipe",
-            {},
-            config={"recipes": {"test": {"protocol": "reef.recipe/v1", "entrypoint": implementation + ".run"}}},
-        )
 
 
 def test_a_deployment_file_holds_no_recipe_section(tmp_path):

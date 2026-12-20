@@ -204,23 +204,6 @@
       ]
     },
     {
-      "queue": "recipe_commands",
-      "producers": [
-        "data"
-      ],
-      "consumers": [
-        "control"
-      ],
-      "kinds": [
-        {
-          "kind": "recipe_command",
-          "payload": "RecipeCommand",
-          "result": "RecipeCommandResult",
-          "progress": "EmptyMessage"
-        }
-      ]
-    },
-    {
       "queue": "harness_sync",
       "producers": [
         "harness"
@@ -2366,92 +2349,6 @@
       ],
       "x-source": "reef/core/work/harness.py#L209"
     },
-    "RecipeCommand": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string",
-          "minLength": 1
-        },
-        "arguments": {
-          "$ref": "#/$defs/JsonObject"
-        },
-        "expected_version": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "expected_recipe_sha256": {
-          "type": "string",
-          "pattern": "^[a-f0-9]{64}$"
-        },
-        "component": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "required": [
-        "command",
-        "arguments",
-        "expected_version",
-        "expected_recipe_sha256"
-      ],
-      "additionalProperties": false,
-      "x-source": "reef/core/recipe_commands.py#L102"
-    },
-    "RecipeCommandResult": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "version": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "result": {
-              "type": "object",
-              "properties": {
-                "scenario": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "status": {
-                  "$ref": "#/$defs/JsonObject"
-                }
-              },
-              "required": [
-                "scenario",
-                "status"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "required": [
-            "version",
-            "result"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "version": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "error": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "required": [
-            "version",
-            "error"
-          ],
-          "additionalProperties": false
-        }
-      ],
-      "x-source": "reef/core/recipe_commands.py#L162"
-    },
     "ScenarioCleanupResult": {
       "oneOf": [
         {
@@ -2821,26 +2718,6 @@
           "x-message-type": "DataSyncRequest"
         },
         {
-          "title": "recipe_command",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "recipe_command"
-              ]
-            },
-            "payload": {
-              "$ref": "#/$defs/RecipeCommand"
-            }
-          },
-          "required": [
-            "kind",
-            "payload"
-          ],
-          "x-queue": "recipe_commands",
-          "x-message-type": "RecipeCommand"
-        },
-        {
           "title": "harness_sync",
           "type": "object",
           "properties": {
@@ -3138,15 +3015,6 @@
             "generation": null,
             "source_record_ids": [],
             "generation_settings": null
-          }
-        },
-        {
-          "kind": "recipe_command",
-          "payload": {
-            "command": "stop",
-            "arguments": {},
-            "expected_version": 4,
-            "expected_recipe_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           }
         }
       ],
@@ -3473,26 +3341,6 @@
           "x-message-type": "EmptyMessage"
         },
         {
-          "title": "recipe_command",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "recipe_command"
-              ]
-            },
-            "result": {
-              "$ref": "#/$defs/RecipeCommandResult"
-            }
-          },
-          "required": [
-            "kind",
-            "result"
-          ],
-          "x-queue": "recipe_commands",
-          "x-message-type": "RecipeCommandResult"
-        },
-        {
           "title": "harness_sync",
           "type": "object",
           "properties": {
@@ -3778,20 +3626,6 @@
           "result": {
             "prepared_images": [],
             "task_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-          }
-        },
-        {
-          "kind": "recipe_command",
-          "result": {
-            "version": 5,
-            "result": {
-              "scenario": "demo",
-              "status": {
-                "procedure": {
-                  "status": "stopped"
-                }
-              }
-            }
           }
         }
       ],
@@ -4118,26 +3952,6 @@
           "x-message-type": "EmptyMessage"
         },
         {
-          "title": "recipe_command",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "recipe_command"
-              ]
-            },
-            "progress": {
-              "$ref": "#/$defs/EmptyMessage"
-            }
-          },
-          "required": [
-            "kind",
-            "progress"
-          ],
-          "x-queue": "recipe_commands",
-          "x-message-type": "EmptyMessage"
-        },
-        {
           "title": "harness_sync",
           "type": "object",
           "properties": {
@@ -4269,10 +4083,6 @@
         },
         {
           "kind": "scenario_delete",
-          "progress": {}
-        },
-        {
-          "kind": "recipe_command",
           "progress": {}
         }
       ],

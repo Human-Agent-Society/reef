@@ -8,7 +8,6 @@ from typing import Any
 
 import yaml
 
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.stages import pipeline_section
@@ -40,13 +39,6 @@ def recipe_config_from_mapping(loaded: Any) -> dict[str, Any]:
     return config
 
 
-def runs_without_training(recipe_class: type[Recipe]) -> bool:
-    """Whether the class defines a call and needs no training component of its own."""
-    return recipe_class.trained_component is None and (
-        recipe_class.run is not Recipe.run or recipe_class.next_step is not Recipe.next_step
-    )
-
-
 #: The keys of a file's ``recipe`` section that hold the config of a recipe's stage, and the key of that stage in
 #: the ``pipeline`` section.
 RECIPE_STAGE_KEYS: Mapping[str, str] = {"samples": "samples", "jobs": "jobs"}
@@ -56,9 +48,8 @@ def stage_config_in_pipeline(config: Mapping[str, Any]) -> dict[str, Any]:
     """A copy of ``config``, a file's sections, with ``recipe.samples`` and ``recipe.jobs`` moved into ``pipeline``.
 
     ``recipe.samples`` becomes ``pipeline.samples.config``, the config of the recipe's samples class, and
-    ``recipe.jobs`` becomes ``pipeline.jobs.config``, the config of its jobs class. Carry the named recipes and
-    their policy with the stages of the trainer that runs them. Raise ``RecipeConfigError`` for an invalid
-    section or for two sources of the same setting.
+    ``recipe.jobs`` becomes ``pipeline.jobs.config``, the config of its jobs class. Raise ``RecipeConfigError`` for
+    an invalid section or for two sources of the same setting.
     """
     resolved = dict(config)
     if isinstance(resolved.get("pipeline"), Mapping):
@@ -66,28 +57,10 @@ def stage_config_in_pipeline(config: Mapping[str, Any]) -> dict[str, Any]:
             resolved["pipeline"] = pipeline_section(resolved["pipeline"])
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
-    if "run-policy" in resolved:
-        if "run_policy" in resolved:
-            raise RecipeConfigError("duplicate config section: run_policy")
-        resolved["run_policy"] = resolved.pop("run-policy")
     stages = resolved.get("pipeline", {})
     if not isinstance(stages, Mapping):
         raise RecipeConfigError("pipeline must be an object")
-    if ("recipes" in stages or "run_policy" in stages) and ("recipes" in resolved or "run_policy" in resolved):
-        raise RecipeConfigError("recipes and run_policy belong together beside pipeline")
     pipeline = dict(stages)
-    if "run_policy" in resolved and "recipes" not in resolved:
-        raise RecipeConfigError("run_policy requires recipes")
-    if "recipes" in resolved:
-        if pipeline.get("procedure") is not None:
-            raise RecipeConfigError("recipes and pipeline.procedure cannot be combined")
-        for key in ("recipes", "run_policy"):
-            if key in resolved:
-                value = resolved.pop(key)
-                if not isinstance(value, Mapping):
-                    raise RecipeConfigError(f"{key} must be an object")
-                pipeline[key] = dict(value)
-        resolved["pipeline"] = pipeline
     recipe = resolved.get("recipe")
     if not isinstance(recipe, Mapping) or not any(key in recipe for key in RECIPE_STAGE_KEYS):
         return resolved

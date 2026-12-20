@@ -12,11 +12,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 
-from reef.core.http.commands import INTERNAL_COMMANDS_PATH
 from reef.core.http.routes import Route, check_routes
 from reef.core.messages import read_texts
 from reef.core.work.catalog import CONTRACTS
-from reef.core.work.commands import RECIPE_COMMAND, RECIPE_COMMANDS
 from reef.core.work.data import (
     ARTIFACT_COPY_KIND,
     DATA_EXPORT_KIND,
@@ -152,7 +150,6 @@ RESOURCES = {
     ),
     DATA_SYNC_QUEUE: Resource("/data/syncs", "sync_id", "sync", {"sync": DATA_SYNC_KIND}),
     HARNESS_SYNC_QUEUE: Resource("/harness/imports", "import_id", "harness", {"import": HARNESS_SYNC_KIND}),
-    RECIPE_COMMANDS: Resource(INTERNAL_COMMANDS_PATH, "command_id", "request", {"command": RECIPE_COMMAND.kind}),
     DELETES_QUEUE: Resource("/scenarios/deletions", "deletion_id", "deletion", {"delete": DELETE_KIND}),
 }
 
@@ -253,9 +250,6 @@ def data_access(role: str, name: str, action: str, body: Mapping[str, JsonValue]
             or (action == "request" and role == "control")
             or (action in ("publish", "complete-stop", "recover") and role == "inference")
         )
-    if name == RECIPE_COMMANDS and action == "submit":
-        # Only the public scenario route checks the snapshot and assigns the ordering key.
-        return False
     contract = CONTRACTS[name]
     if action in (*READS, *RESOURCE_READS):
         return role in ("control", *contract.producers, *contract.consumers) or name == DELETES_QUEUE

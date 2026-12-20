@@ -239,9 +239,8 @@ names one: `job-parameters.objective` for weights, and `evolution.method` for a 
   wheel. The [full catalog](https://reefinfra.ai/docs/user-guide/recipes/) lists every recipe and algorithm, the beta
   ones included.
 - Start with [Python protocols](docs/reference/python-protocols.rst) to try `reef.protocol` without a server.
-  Use [`recipes/minimal/`](recipes/minimal/) to [write a recipe](docs/developer-guide/write-a-recipe.rst),
-  [write an algorithm](docs/developer-guide/write-an-algorithm.rst) or
-  [chain jobs in a recipe program](docs/user-guide/recipes/recipe-programs.rst).
+  Use [`recipes/minimal/`](recipes/minimal/) to [write a recipe](docs/developer-guide/write-a-recipe.rst) or
+  [write an algorithm](docs/developer-guide/write-an-algorithm.rst).
 
 **Recipes**
 

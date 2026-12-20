@@ -686,7 +686,6 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-c",
             "import importlib, pkgutil, reef.protocol, sys; "
             "from reef import AgentRecord, ReefError, Report, ReportValidationError, RequestType; "
-            "from reef.protocol.recipe import Entry, call; "
             "from reef.protocol.records import AgentRecord as Record; "
             "from reef.protocol.reports import Report as Feedback; "
             "from reef.protocol.samples import SampleResult, TaskSample, TrajectorySample; "
@@ -733,7 +732,6 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.core",
             "reef.protocol.evaluation",
             "reef.protocol.reports",
-            "reef.protocol.recipe",
             "reef.protocol.records",
             "reef.protocol.base",
             "reef.protocol.samples",

@@ -146,7 +146,6 @@ def queue_request(
     key: str,
     body: dict[str, JsonValue],
     query: Mapping[str, str],
-    dispatcher: Dispatcher | None,
 ) -> tuple[int, bytes]:
     """Run authorization and SQL on a worker thread."""
     original = body
@@ -206,7 +205,6 @@ def queue_request(
                 action,
                 body,
                 secret,
-                dispatcher=dispatcher,
                 exclude_item_ids=excluded_item_ids,
             )
             if action == "claims" and not reply["assignments"]:
@@ -368,7 +366,6 @@ def register_internal_routes(
                         key,
                         body,
                         dict(request.query),
-                        dispatcher,
                     )
                     break
                 except EmptyPollError:

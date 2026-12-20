@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 from threading import Condition, Event
 
@@ -26,7 +26,6 @@ from reef.observability import ExperimentLogger, ExperimentTracker
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service import ProducedSamples, Selection
 from reef.samples.staleness import ServedArtifacts
-from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SavedCheckpoint, TrainingJob
@@ -250,15 +249,13 @@ class SamplesHold:
             trainer: Trainer,
             selection: Selection | None = None,
             served: ServedArtifacts | None = None,
-            *,
-            history: Sequence[CommitRecord] = (),
         ) -> ProducedSamples:
             with hold.condition:
                 if not hold.condition.wait_for(lambda: not hold.closed, _ASYNC_WAIT_TIMEOUT_S):
                     raise TimeoutError("test did not release the held samples worker")
                 hold.running += 1
             try:
-                return produce_samples(trainer, selection, served, history=history)
+                return produce_samples(trainer, selection, served)
             finally:
                 with hold.condition:
                     hold.running -= 1

@@ -29,7 +29,7 @@ class ScenarioStoreConflictError(ReefError):
 
 
 #: The sections that a recipe file places beside ``recipe``. A scenario mount stores them under their names.
-RECIPE_FILE_SECTIONS = ("pipeline", "activation", "recipes", "run_policy")
+RECIPE_FILE_SECTIONS = ("pipeline", "activation")
 #: All keys in a mount except ``implementation`` and ``report`` hold an object.
 RECIPE_OBJECT_KEYS = ("config", "samples", "jobs", "algorithm", *RECIPE_FILE_SECTIONS)
 RECIPE_KEYS = ("implementation", "report", *RECIPE_OBJECT_KEYS)

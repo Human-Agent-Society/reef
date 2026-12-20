@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import replace
 from threading import Lock
 from typing import Any
 
-from reef.control.recipe.interface import CallFinished
-from reef.control.recipe.run_state import RunState, call_id_for, training_end
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult
 from reef.observability.operations import OperationMetrics
 from reef.storage.data.job_data import JobDataRef
-from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.records import RecordStore
 from reef.train.component import JobCheckPendingError
 from reef.train.types import JobData, PreparedCommit, TrainingCommit
@@ -77,52 +74,6 @@ class TrainerJobsBase(ABC):
 
 class TrainerJobsMixin(TrainerJobsBase):
     """Job polling, submission, cancellation, reconciliation, and commit preparation."""
-
-    def reconcile_training(self, history: Sequence[CommitRecord]) -> None:
-        """Finish an acknowledged training step whose terminal commit the runner missed.
-
-        A job can end before the pipeline reads its request ID, including on recovery. A cancelled request can
-        commit without a job. Answer only the outstanding call, so the samples stage sees each job end once.
-        The caller holds the trainer lock and has read the job IDs and artifacts of this history.
-        """
-        stored = self._pipeline.read_state(self._pipeline.run_key)
-        if not isinstance(stored, Mapping):
-            return
-        for run in RunState.from_json(stored).attempts():
-            self.reconcile_attempt(run, history)
-
-    def reconcile_attempt(self, run: RunState, history: Sequence[CommitRecord]) -> None:
-        """Match a single acknowledged training attempt to its terminal commit."""
-        request_id = run.request_id
-        if run.status != "running" or request_id is None:
-            return
-        for record in reversed(history):
-            metrics = record.metrics or {}
-            if record.training_job_id is None:
-                request = metrics.get("training_request")
-                if (
-                    isinstance(request, Mapping)
-                    and request.get("id") == request_id
-                    and metrics.get("skipped") == "request failed"
-                ):
-                    self._pipeline.give(
-                        CallFinished(
-                            call_id_for(self._pipeline.run_key, run),
-                            error=str(metrics["error"]),
-                            request_id=request_id,
-                        )
-                    )
-                    return
-                continue
-            job = self.committed_jobs.get(record.training_job_id)
-            if job is None or job.request_id != request_id:
-                continue
-            state = JobLoopState.from_dict(record.algorithm_state or {})
-            if state.last_job is not None and state.last_job.job_id == record.training_job_id:
-                self._pipeline.give(
-                    training_end(call_id_for(self._pipeline.run_key, run), request_id, state.last_job, job.artifact_id)
-                )
-            return
 
     def poll_jobs(self) -> TrainingCommit | None:
         """Read the progress of the running jobs. Return the next commit about one of them, or None: when a result

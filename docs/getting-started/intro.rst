@@ -36,7 +36,6 @@ Then choose the part you want to change.
 
 - `Write a recipe <../developer-guide/write-a-recipe.rst>`__ to decide which runs become examples.
 - `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__ to change how the model learns from them.
-- `Write a recipe program <../user-guide/recipes/recipe-programs.rst>`__ to pass results from one job to the next.
 
 Look things up
 --------------
