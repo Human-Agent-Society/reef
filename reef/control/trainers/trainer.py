@@ -25,6 +25,7 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.control.trainers.procedure import StaleProcedureError
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.job_data import SAMPLE_KINDS, SampleKind
 from reef.core.plugins import PluginConfigError
@@ -699,45 +700,55 @@ class Trainer:
         with self._lock:
             if not self.trains:
                 return ProducedSamples(changed=False, background=False)
-            self.read_job_end(JobLoopState.from_dict(self._state))
-            # Another samples process can have stored the samples of later records since this trainer loaded;
-            # the records that stored samples consumed never form a record set again.
-            newly_consumed, self._consumed_record_sequence = self._pipeline.store.consumed_record_ids_after(
-                after_sequence=self._consumed_record_sequence
-            )
-            self.consumed_record_ids.update(newly_consumed)
-            before_records = self._data_offset + self._used_read
+            # Capture before read_job_end so normal returns, progress reports, and StaleProcedureError count samples
+            # stored during read_job_end consistently.
             before_samples = self._pipeline.stored_sample_count
-
-            def report() -> None:
-                if selection is not None:
-                    selection.progress(
-                        self._data_offset + self._used_read - before_records,
-                        self._pipeline.stored_sample_count - before_samples,
-                    )
-
-            # Each write of the step checks first that the selection's worker still holds it.
-            self._pipeline.selection = selection
+            judged = False
             try:
-                # The selection judges the stored samples first, so that the samples that this step stores are
-                # judged against the same artifacts when they are stored.
-                judged = self._pipeline.mark_stale(ServedArtifacts() if served is None else served)
-                self._pipeline.selection_task = None if selection is None else selection.task_id
+                self.read_job_end(JobLoopState.from_dict(self._state))
+                # Another samples process can have stored the samples of later records since this trainer loaded;
+                # the records that stored samples consumed never form a record set again.
+                newly_consumed, self._consumed_record_sequence = self._pipeline.store.consumed_record_ids_after(
+                    after_sequence=self._consumed_record_sequence
+                )
+                self.consumed_record_ids.update(newly_consumed)
+                before_records = self._data_offset + self._used_read
+
+                def report() -> None:
+                    if selection is not None:
+                        selection.progress(
+                            self._data_offset + self._used_read - before_records,
+                            self._pipeline.stored_sample_count - before_samples,
+                        )
+
+                # Each write of the step checks first that the selection's worker still holds it.
+                self._pipeline.selection = selection
                 try:
-                    first_sequence = self.read_records(report)
-                    stored = self._pipeline.produce()
-                    if history and self._pipeline.has_procedure:
-                        self.reconcile_training(history)
+                    # The selection judges the stored samples first, so that the samples that this step stores are
+                    # judged against the same artifacts when they are stored.
+                    judged = self._pipeline.mark_stale(ServedArtifacts() if served is None else served)
+                    self._pipeline.selection_task = None if selection is None else selection.task_id
+                    try:
+                        first_sequence = self.read_records(report)
+                        stored = self._pipeline.produce()
+                        if history and self._pipeline.has_procedure:
+                            self.reconcile_training(history)
+                    finally:
+                        self._pipeline.selection_task = None
+                    report()
+                    self._pipeline.settle_ended_records(self.committed_record_ids)
+                    self.skipped_record_ids -= self.committed_record_ids
+                    if self.skipped_record_ids:
+                        self._pipeline.check_lease()
+                        self._pipeline.store.end_records(self.skipped_record_ids)
                 finally:
-                    self._pipeline.selection_task = None
-                report()
-                self._pipeline.settle_ended_records(self.committed_record_ids)
-                self.skipped_record_ids -= self.committed_record_ids
-                if self.skipped_record_ids:
-                    self._pipeline.check_lease()
-                    self._pipeline.store.end_records(self.skipped_record_ids)
-            finally:
-                self._pipeline.selection = None
+                    self._pipeline.selection = None
+            except StaleProcedureError as exc:
+                raise StaleProcedureError(
+                    str(exc),
+                    samples_created=self._pipeline.stored_sample_count - before_samples,
+                    judged=judged,
+                ) from exc
             due = self._pipeline.next_due()
             return ProducedSamples(
                 changed=stored or judged,
