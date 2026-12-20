@@ -18,7 +18,7 @@ from tests.support.native_harness import PROBE, ConstantToolRun, require_nested_
 
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import SandboxUnavailableError
-from reef.harness.runners.native import LoadError, ToolModule, _invoke, _ModuleRun, load_tools
+from reef.harness.runners.native import _invoke
 from reef.harness.runners.native.enforce import (
     CHILD,
     ENFORCE_ENV,
@@ -28,6 +28,7 @@ from reef.harness.runners.native.enforce import (
     denied,
     select_enforcer,
 )
+from reef.harness.runners.native.loader import LoadError, ToolModule, _ModuleRun, load_tools
 
 
 def _fake_python(tmp_path: Path) -> dict[str, Path]:

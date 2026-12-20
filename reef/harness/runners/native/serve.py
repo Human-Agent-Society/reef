@@ -36,7 +36,7 @@ from typing import Any
 
 from reef.harness.adapters import get_adapter
 from reef.harness.capture import CaptureError, CaptureProxy
-from reef.harness.runners.native import SESSION_VERSION, TOOL_OUTPUT_DIR, LoadError, Session, _Loop, binding_from
+from reef.harness.runners.native import SESSION_VERSION, TOOL_OUTPUT_DIR, Session, _Loop
 from reef.harness.runners.native.artifact_client import (
     ArtifactClient,
     ArtifactClientError,
@@ -47,6 +47,7 @@ from reef.harness.runners.native.enforce import Enforcer, select_enforcer
 from reef.harness.runners.native.graph import GraphError, Run, run_graph
 from reef.harness.runners.native.graph_loop import run_loop_module
 from reef.harness.runners.native.host import NativeHost
+from reef.harness.runners.native.loader import LoadError, binding_from
 from reef.harness.runners.native.mounts import HostMounts
 from reef.harness.runners.native.selftools import HostTool, ServeState, self_tools
 from reef.harness.runners.native.serve_types import (
