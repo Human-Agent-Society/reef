@@ -75,14 +75,20 @@ def test_dispatcher_context_manager_closes_without_starting(tmp_path: Path) -> N
 def test_dispatcher_start_failure_closes_and_is_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dispatcher = make_dispatcher(tmp_path, start=False)
     assert dispatcher.publisher is not None
+    publisher_threads_during_discovery: list[Thread | None] = []
 
     def fail_registrations() -> list[str]:
+        assert dispatcher.publisher is not None
+        publisher_threads_during_discovery.append(dispatcher.publisher.thread)
         raise RuntimeError("list registrations failed")
 
     monkeypatch.setattr(dispatcher.backend_factory, "list_registrations", fail_registrations)
     with pytest.raises(RuntimeError, match="list registrations failed"):
         dispatcher.start()
 
+    assert len(publisher_threads_during_discovery) == 1
+    assert publisher_threads_during_discovery[0] is not None
+    assert not publisher_threads_during_discovery[0].is_alive()
     assert dispatcher.started is False
     assert dispatcher.closed is True
     assert dispatcher.publisher.thread is None
@@ -140,6 +146,22 @@ def test_dispatcher_close_skips_unstarted_background_thread(tmp_path: Path) -> N
     dispatcher = make_dispatcher(tmp_path, start=False)
     assert dispatcher.publisher is not None
     dispatcher.background_threads.preload_thread = Thread(target=lambda: None, name="reef-preload-unstarted")
+    dispatcher.close()
+
+    assert dispatcher.closed is True
+    assert dispatcher.publisher.held is False
+
+
+@pytest.mark.unit
+def test_dispatcher_close_skips_unstarted_local_worker_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event
+
+    from reef.control.workers.training import LocalBackendWorker
+
+    dispatcher = make_dispatcher(tmp_path, start=False)
+    assert dispatcher.publisher is not None
+    unstarted = LocalBackendWorker(ready=Event(), thread=Thread(target=lambda: None, name="reef-local-unstarted"))
+    monkeypatch.setattr(dispatcher.local_workers, "begin_close", lambda: (unstarted,))
     dispatcher.close()
 
     assert dispatcher.closed is True

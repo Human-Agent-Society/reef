@@ -370,6 +370,9 @@ class Dispatcher(
                 return self
             try:
                 if self.services.runs_control:
+                    # Start lease renewal before registration discovery so slow Git lookups cannot expire it.
+                    if self.publisher is not None:
+                        self.publisher.start()
                     registrations = self.backend_factory.list_registrations()
                     preload = Thread(
                         target=self.preload_scenarios,
@@ -1361,7 +1364,8 @@ class Dispatcher(
             ):
                 self.background_threads.idle_unload_thread.join()
             for worker in local_workers:
-                worker.thread.join()
+                if worker.thread.ident is not None:
+                    worker.thread.join()
             errors: list[BaseException] = []
             # The service workers stop after the local cycles, so that the publisher releases the control lease only
             # when no cycle of this instance can commit any more.
