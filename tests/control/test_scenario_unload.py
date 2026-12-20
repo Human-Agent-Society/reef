@@ -23,12 +23,13 @@ from reef.control.scenario import Scenario
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import FixedRecipe
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
+from reef.core.training_jobs import SavedCheckpoint
 from reef.evaluation.harness import EvaluationSettings
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.harness_backend.settings import EvolutionSettings
 
 

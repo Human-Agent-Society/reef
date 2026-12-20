@@ -21,8 +21,7 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.context import Checkpoint, Invocation
 from reef.control.recipe.history import HistoryEntry, action_json
 from reef.core.plugins import PluginConfigError
-from reef.core.values import JsonValue, canonical_json, require_text
-from reef.protocol.base import json_copy
+from reef.protocol.base import JsonValue, canonical_json, json_copy, require_text
 from reef.protocol.recipe import Action, Step, call
 
 

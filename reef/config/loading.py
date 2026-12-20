@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from reef.core.config import config_value, interpolate_config
+from reef.core.config import interpolate_config
 from reef.core.errors import DeployConfigError
 
 try:
@@ -155,10 +155,4 @@ def recipe_source_root(config_path: str | Path) -> Path | None:
     return None
 
 
-__all__ = [
-    "PROJECT_ROOT",
-    "DeployConfigError",
-    "config_value",
-    "interpolate_config",
-    "load_config",
-]
+__all__ = ["PROJECT_ROOT", "load_config"]

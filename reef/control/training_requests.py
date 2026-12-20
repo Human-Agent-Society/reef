@@ -21,20 +21,18 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from reef.core.training_request import TrainingRequest
+from reef.core.work.queue import WorkItem
 from reef.core.work.training_requests import (
     REQUEST_CANCELLED_ERROR,
     REQUEST_FAILURE_KEY,
-    TRAINING_REQUEST_KIND_CONTRACT,
-    TRAINING_REQUESTS_CONTRACT,
     TRAINING_REQUESTS_QUEUE,
-    RequestCancel,
     RequestConsumed,
     request_failure,
     request_of,
     request_work,
     training_request_kind,
 )
-from reef.storage.coordination.work_queue import WorkConflictError, WorkItem, WorkQueue
+from reef.storage.coordination.work_queue import WorkConflictError, WorkQueue
 from reef.storage.scenario.records import RecordConflictError
 
 logger = logging.getLogger(__name__)
@@ -145,17 +143,4 @@ class ScenarioTrainingRequests:
             )
 
 
-__all__ = [
-    "REQUEST_CANCELLED_ERROR",
-    "REQUEST_FAILURE_KEY",
-    "TRAINING_REQUESTS_CONTRACT",
-    "TRAINING_REQUESTS_QUEUE",
-    "TRAINING_REQUEST_KIND_CONTRACT",
-    "RequestCancel",
-    "RequestConsumed",
-    "ScenarioTrainingRequests",
-    "TrainingRequestQueue",
-    "request_failure",
-    "request_of",
-    "training_request_kind",
-]
+__all__ = ["ScenarioTrainingRequests", "TrainingRequestQueue"]

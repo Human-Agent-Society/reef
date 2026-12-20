@@ -74,7 +74,7 @@ from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError
-from reef.core.evaluation import Evaluation, RolloutRequest, RolloutScore, VersionScores
+from reef.core.evaluation import RolloutRequest
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.prompts import untrusted_text
 from reef.core.reports import ScoredRolloutReport
@@ -90,7 +90,7 @@ from reef.evaluation.harness import (
     evaluation_selection,
     verifier_reward,
 )
-from reef.evaluation.harness.runner import BatchRuns, run_task
+from reef.evaluation.harness.runner import BatchRuns
 from reef.evaluation.harness.scoring import ScoredRun
 from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.bwrap import BwrapExecutor
@@ -98,10 +98,13 @@ from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError, ModelBindings
-from reef.harness.runs.run import TaskResult, TrajectoryKeepError
+from reef.harness.runs.run import TaskResult, TrajectoryKeepError, run_task
 from reef.harness.tree import HarnessTree, TreePatch
 from reef.inference.contracts import InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.protocol.evaluation.selection import Evaluation, VersionScores
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.storage.data.items import NewItem
@@ -115,7 +118,7 @@ from reef.train.harness_backend.job_values import ComponentArtifacts
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings, HarnessJobSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types import TrainingCommit
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 #: The models a scorer receives in a run worker's tests: the deployment's served model alone.

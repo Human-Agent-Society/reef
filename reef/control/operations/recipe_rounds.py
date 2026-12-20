@@ -22,9 +22,9 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.directory import read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.live_objects import component_objectives
-from reef.core.errors import MissingResourceError, ReefError, RequestStatusError
+from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential
-from reef.protocol.base import JsonValue, json_copy, object_copy
+from reef.protocol.base import JsonValue, ReefError, json_copy, object_copy
 from reef.storage.data.tasks import TaskStore
 
 RUNS_STORE_NAME = "recipe-runs"

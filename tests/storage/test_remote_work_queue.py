@@ -9,10 +9,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 
+from reef.core.http.data import task_response
+from reef.core.work.queue import NewWork, WorkItem
 from reef.data.client import RemoteQueueSizeError, RemoteQueueUnavailableError, RemoteWorkQueue
-from reef.data.wire import claim_for, task_response
+from reef.data.wire import claim_for
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.work_queue import NewWork, WorkConflictError, WorkItem
+from reef.storage.coordination.work_queue import WorkConflictError
 
 
 @pytest.mark.parametrize(

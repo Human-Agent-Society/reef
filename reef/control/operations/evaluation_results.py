@@ -37,7 +37,7 @@ from reef.control.operations.evaluation_progress import (
 )
 from reef.control.operations.evaluation_results_end import EvaluationResultsFinisher, EvaluationResultsFinisherHost
 from reef.core.errors import ScenarioNotFoundError
-from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation, RolloutScore, RolloutScores
+from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation
 from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
     DECIDED_STOP_BYPASS_METADATA,
@@ -54,10 +54,12 @@ from reef.core.work.evaluation import (
     template_item_id,
 )
 from reef.core.work.inference import SERVING_QUEUE
+from reef.core.work.queue import WorkItem
 from reef.evaluation.activation import EvaluatedActivation
 from reef.evaluation.service.harnesses import rollout_harness
 from reef.evaluation.service.worker import SERVE_POLL_S, SERVE_WAIT_S
-from reef.storage.coordination.work_queue import JsonValue, WorkItem
+from reef.protocol.base import JsonValue
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.evaluations import EvaluationStore, StoredEvaluation
 
 logger = logging.getLogger(__name__)

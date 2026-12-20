@@ -20,7 +20,6 @@ from typing import Any, ClassVar, Generic, Self, TypeVar, get_args
 from reef.core.messages import (
     DeclarativeMessage,
     Message,
-    MessageError,
     message_field,
     read_int,
     read_object,
@@ -32,7 +31,7 @@ from reef.core.messages import (
 )
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import SourceCounts, source_fields
-from reef.protocol.base import JsonValue
+from reef.protocol.base import JsonValue, MessageError
 from reef.protocol.training import JobDataKind, TrainingSource
 
 

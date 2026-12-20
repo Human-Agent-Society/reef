@@ -19,7 +19,6 @@ from reef.artifact.artifact import (
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactSourceError,
-    SnapshotRef,
     artifact_components,
     content_metadata,
 )
@@ -47,6 +46,7 @@ from reef.artifact.git_lfs_workspace import (
 )
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
+from reef.core.snapshot import SnapshotRef
 
 
 class GitLFSRepositoryBackend(RepositoryBackend, GitLFSPublishHost):

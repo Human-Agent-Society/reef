@@ -26,7 +26,7 @@ from reef.control.operations.recipe_rounds import (
 from reef.core.http.auth import RoundCredential, holds_service_token, round_credential
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route
-from reef.core.values import JsonValue, require_text
+from reef.protocol.base import JsonValue, require_text
 
 #: The state namespace of each script that owns one: ``src`` writes ``state``, the tests write ``tests_state``.
 NAMESPACES: dict[str, StateNamespace] = {"src": "state", "tests": "tests_state"}

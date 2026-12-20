@@ -7,8 +7,6 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-from reef.protocol.base import JsonValue, canonical_json, require_integer, require_text
-
 
 def strict_json_object(data: bytes) -> dict[str, object]:
     """Decode one JSON object, refusing repeated keys and non-finite numbers.
@@ -52,4 +50,4 @@ def deep_merge(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str,
     return merged
 
 
-__all__ = ["JsonValue", "canonical_json", "deep_merge", "require_integer", "require_text", "strict_json_object"]
+__all__ = ["deep_merge", "strict_json_object"]

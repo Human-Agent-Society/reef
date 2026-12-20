@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.core.errors import DeployConfigError
 from reef.deploy.process import log_status
 from reef.execution.executor.arguments import native_arguments
 from reef.execution.processes import http_readiness_command

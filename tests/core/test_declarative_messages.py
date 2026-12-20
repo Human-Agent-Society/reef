@@ -11,12 +11,12 @@ import pytest
 from reef.core.messages import (
     MESSAGE_FIELD_METADATA,
     DeclarativeMessage,
-    MessageError,
     MessageFieldSpec,
     message_field,
     message_field_specs,
 )
 from reef.core.work.data import DataSyncRequest, ItemCount
+from reef.protocol.base import MessageError
 
 
 @dataclass(frozen=True)

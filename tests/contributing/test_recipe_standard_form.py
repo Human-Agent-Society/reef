@@ -13,7 +13,7 @@ import pytest
 
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.core.evaluation import Evaluation
+from reef.protocol.evaluation.selection import Evaluation
 from reef.train.jobs import DistillJobData
 from reef.train.jobs.traces import TraceJobData
 

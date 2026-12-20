@@ -15,10 +15,11 @@ from reef_client.serve import CapturedTurn
 from tests.support.provider_streams import STREAMS, events, folded
 from tests.support.stand_in_reef import StandInReef
 
-from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutScore
+from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.tasks import HarborTask, TaskSplit, read_split_manifest, write_harbor_task, write_split_manifest
-from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages
+from reef.core.work.images import PreparedImage
+from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.task_environment import (
     HARBOR_E2B_ENVIRONMENT,
     HARBOR_MODAL_ENVIRONMENT,
@@ -30,7 +31,6 @@ from reef.harness.harbor.rollouts import (
     ReefEvalLab,
     RolloutRow,
     TaskLab,
-    TaskRollout,
     TaskRolloutError,
     TaskRolloutRunner,
     bound_agent,
@@ -41,6 +41,8 @@ from reef.harness.harbor.rollouts import (
     rollout_reward,
     task_identity,
 )
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.protocol.samples.generator import TaskRollout
 
 #: The Harbor environment config of an ``e2b`` trial of a task with no agent time limit: no lifetime, so the sandbox
 #: keeps Harbor's default.

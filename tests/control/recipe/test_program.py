@@ -16,7 +16,7 @@ from reef.control.recipe.context import Invocation
 from reef.control.recipe.history import action_json
 from reef.control.recipe.program import Program, RunResult, Sequence, advance
 from reef.core.plugins import PluginConfigError
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.protocol.recipe import Action, Entry, RunRecipe, Step, call
 
 

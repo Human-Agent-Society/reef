@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.core.evaluation import RolloutScore
+from reef.protocol.evaluation.scores import RolloutScore
 from reef.train import task_rollouts
 from reef.train.task_rollouts import HarborSettings, RolloutSettings, remaining_step_seconds, run_train_tasks
 

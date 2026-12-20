@@ -9,15 +9,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from reef.core.config import config_option
-from reef.core.http.remote import (
-    CONTROL_PATH,
-    DEFAULT_ENGINE_GROUP,
-    ENGINE_GROUP_NAME,
-    ENGINE_GROUPS_PATH,
-    OWNER_SEQUENCE_HEADER,
-    engine_group_url,
-)
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 
 DEFAULT_CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
 DEFAULT_INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"
@@ -270,18 +262,12 @@ def remote_component(value: object) -> RemoteComponent:
 
 
 __all__ = [
-    "CONTROL_PATH",
     "DEFAULT_CONTROL_TOKEN_ENV",
-    "DEFAULT_ENGINE_GROUP",
     "DEFAULT_INFERENCE_TOKEN_ENV",
-    "ENGINE_GROUPS_PATH",
-    "ENGINE_GROUP_NAME",
     "EXTERNAL_KV_CACHE_OPTIONS",
-    "OWNER_SEQUENCE_HEADER",
     "RemoteComponent",
     "RemoteInferenceSettings",
     "component_url",
-    "engine_group_url",
     "remote_component",
     "require_no_external_kv_cache",
 ]

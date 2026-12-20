@@ -39,6 +39,7 @@ from reef.core.work.inference import (
     ServeResult,
     StartupReport,
 )
+from reef.core.work.queue import WorkItem
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.inference.contracts import InferenceOwnerLostError, InferenceRuntime
 from reef.inference.startup import (
@@ -52,8 +53,9 @@ from reef.inference.startup import (
     serving_work,
     stopping,
 )
+from reef.protocol.base import JsonValue
 from reef.storage.coordination.store import Coordination
-from reef.storage.coordination.work_queue import JsonValue, LeaseExtender, WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
 #: How often held serving work looks whether a newer request replaced it.

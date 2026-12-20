@@ -16,8 +16,9 @@ from threading import Barrier, Event
 import pytest
 from tests.support.records import memory_records
 
-from reef.core.errors import ReefError, ScenarioDeletedError
+from reef.core.errors import ScenarioDeletedError
 from reef.core.snapshot import SnapshotRef
+from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore

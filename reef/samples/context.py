@@ -18,7 +18,7 @@ from reef.core.trajectory.index import RecordLink
 from reef.observability import ExperimentLogger, NullExperimentLogger
 from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
-from reef.protocol.training.job_data import SAMPLE_KINDS, SampleKind
+from reef.protocol.samples import SAMPLE_KINDS, SampleKind
 from reef.storage.data.tasks import TaskReads
 from reef.storage.scenario.samples import SampleListing
 

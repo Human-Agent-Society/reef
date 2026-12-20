@@ -60,7 +60,6 @@ from reef.artifact.artifact import (
     ArtifactPublicationError,
     ArtifactSourceError,
     ArtifactValidator,
-    SnapshotRef,
 )
 from reef.artifact.backend import (
     ArtifactBackend,
@@ -134,7 +133,6 @@ __all__ = [
     "S3PrefixFiles",
     "S3Reader",
     "SnapshotNotRestorableError",
-    "SnapshotRef",
     "SourceFiles",
     "StoredFiles",
     "base_root_of",

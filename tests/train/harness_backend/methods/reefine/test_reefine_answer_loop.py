@@ -37,10 +37,10 @@ from tests.train.harness_backend.methods.reefine.support import (
 from reef.core.training_request import TrainingRequest
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.methods.reefine import ReefineMethod
 from reef.train.harness_backend.methods.reefine import answer as reefine_answer
 from reef.train.harness_backend.methods.reefine import answer_formatting as reefine_formatting
-from reef.train.types import JobData
 
 #: An extension pi's validation refuses: it writes to the session's stdout while it has a UI.
 PI_LAYOUT = get_adapter("pi").layout

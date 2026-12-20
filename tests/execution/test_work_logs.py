@@ -10,10 +10,10 @@ from contextlib import closing
 
 import pytest
 
+from reef.core.work.queue import MAX_LOG_LINES, NewWork
 from reef.execution import work_logs
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
 from reef.execution.workers import QueueWorker
-from reef.storage.coordination.work_queue import MAX_LOG_LINES, NewWork
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 

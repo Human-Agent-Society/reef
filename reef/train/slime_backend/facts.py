@@ -16,7 +16,7 @@ from typing import Any, Self
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import BASE_FILE, MODEL_INPUT, BaseRoot
 from reef.core.weight_layout import ArtifactFormat
-from reef.storage.data.job_data import JobDataKind
+from reef.protocol.training import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
 from reef.train.slime_backend.checkpoints import PUBLISHED_START, published_start
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS

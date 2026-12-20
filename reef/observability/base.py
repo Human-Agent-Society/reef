@@ -152,7 +152,6 @@ class NullExperimentTracker(ExperimentTracker):
 
 __all__ = [
     "ExperimentLogger",
-    "ExperimentRun",
     "ExperimentTracker",
     "NullExperimentLogger",
     "NullExperimentTracker",

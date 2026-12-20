@@ -31,22 +31,8 @@ from typing import ClassVar, Literal
 
 FairGroup = Literal["scenario", "id_prefix"]
 
-from reef.core.errors import ReefError
-from reef.core.values import JsonValue, require_text
-from reef.core.work.queue import (
-    DEFERRED_ATTEMPTS,
-    FINAL_STATES,
-    HELD_STATES,
-    MAX_LOG_LINES,
-    MAX_LOG_MESSAGE,
-    RUN_SCOPE,
-    WORK_STATES,
-    NewWork,
-    WorkItem,
-    WorkLogLine,
-    WorkState,
-    is_finite_time,
-)
+from reef.core.work.queue import WORK_STATES, NewWork, WorkItem, WorkLogLine
+from reef.protocol.base import JsonValue, ReefError, require_text
 
 logger = logging.getLogger(__name__)
 
@@ -590,29 +576,16 @@ class LeaseExtender:
 
 
 __all__ = [
-    "DEFERRED_ATTEMPTS",
-    "FINAL_STATES",
-    "HELD_STATES",
     "LEASE_RETRY_MAX_SECONDS",
-    "MAX_LOG_LINES",
-    "MAX_LOG_MESSAGE",
-    "RUN_SCOPE",
-    "WORK_STATES",
     "FairGroup",
-    "JsonValue",
     "LeaseExtender",
-    "NewWork",
     "WorkConflictError",
-    "WorkItem",
     "WorkLeaseLostError",
-    "WorkLogLine",
     "WorkLogs",
     "WorkMaintenance",
     "WorkQueue",
-    "WorkState",
     "check_log_page",
     "check_page",
     "check_states",
     "clock",
-    "is_finite_time",
 ]

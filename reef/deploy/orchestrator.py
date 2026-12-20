@@ -36,18 +36,12 @@ from reef.config.layout import (
     translate_override_key,
     translate_references,
 )
-from reef.config.loading import (
-    DeployConfigError,
-    config_value,
-    interpolate_config,
-    interpolate_environment,
-    load_config,
-    recipe_source_root,
-)
+from reef.config.loading import interpolate_environment, load_config, recipe_source_root
 from reef.config.parsing import normalize_service_config, service_config_from_mapping, service_override
 from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.control.recipe.errors import RecipeConfigError
-from reef.core.errors import InternalError, RuntimeConfigError
+from reef.core.config import config_value, interpolate_config
+from reef.core.errors import DeployConfigError, InternalError, RuntimeConfigError
 from reef.deploy.cli import (
     PROVIDERS,
     InvalidOverrideError,

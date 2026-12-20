@@ -20,31 +20,6 @@ score cache, and the ``compare``, ``floor`` and ``none`` publication policies.
 evaluation from the ``evaluations`` queue.
 """
 
-from reef.core.activation import ActivationRule, MadeArtifact
-from reef.core.evaluation import (
-    CandidateEvaluationPlugin,
-    CandidateEvaluator,
-    CandidateSelector,
-    Evaluation,
-    EvaluationResult,
-    SelectionDecision,
-    UpdateCandidate,
-    VersionScores,
-)
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 
-__all__ = [
-    "ActivationRule",
-    "AlwaysActivate",
-    "CandidateEvaluationPlugin",
-    "CandidateEvaluator",
-    "CandidateSelector",
-    "EvaluatedActivation",
-    "Evaluation",
-    "EvaluationResult",
-    "MadeArtifact",
-    "NeverActivate",
-    "SelectionDecision",
-    "UpdateCandidate",
-    "VersionScores",
-]
+__all__ = ["AlwaysActivate", "EvaluatedActivation", "NeverActivate"]

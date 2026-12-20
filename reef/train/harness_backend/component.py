@@ -44,17 +44,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Self
 
-from reef.core.errors import ConfigError, InternalError, ReefError
-from reef.core.evaluation import (
-    EVALUATION_SIDES,
-    CandidateEvaluationPlugin,
-    Evaluation,
-    EvaluationResult,
-    UpdateCandidate,
-)
+from reef.core.errors import ConfigError, InternalError
+from reef.core.evaluation import CandidateEvaluationPlugin, EvaluationResult, UpdateCandidate
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import request_from_parameters
-from reef.core.values import JsonValue
 from reef.evaluation.harness import (
     POLICY_CLASSES,
     ComparePolicy,
@@ -79,12 +73,14 @@ from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.vendor_install import AdapterProgram
 from reef.harness.tree import HarnessTree
+from reef.protocol.base import JsonValue, ReefError
+from reef.protocol.evaluation.selection import EVALUATION_SIDES, Evaluation
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.component import JobStatus, SavedCheckpoint, TrainingJob
 from reef.train.harness_backend.agent.settings import DEFAULT_ADAPTER, AgentSettings, agent_settings
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.contract import HarnessAlgorithm
-from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
+from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.harness_backend.job_values import ArtifactTextFiles
 from reef.train.harness_backend.methods import build_method, method_reference
 from reef.train.harness_backend.records import JobRecord
@@ -662,11 +658,4 @@ class HarnessTrainingComponent(LocalJobComponent):
         self.backends.clear()
 
 
-__all__ = [
-    "HARNESS_COMPONENT",
-    "HISTORY_DIR",
-    "JOB_RECORDS_DIR",
-    "HarnessTrainingComponent",
-    "JobObjects",
-    "job_component",
-]
+__all__ = ["HISTORY_DIR", "JOB_RECORDS_DIR", "HarnessTrainingComponent", "JobObjects", "job_component"]

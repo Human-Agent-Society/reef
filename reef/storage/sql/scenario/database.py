@@ -12,7 +12,7 @@ from sqlalchemy import Table, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.serving_config import ServingConfig
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.storage.scenario.commit_history import Closeable
 from reef.storage.scenario.store import OLDER_BUILTIN_RECIPES, WEIGHT_TRAINING_RECIPE, ScenarioSettings
 from reef.storage.sql.tables import ScopedTable

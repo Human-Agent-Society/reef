@@ -16,21 +16,14 @@ from aiohttp.test_utils import TestClient
 from tests.support.queue_transport import headers, queue_server, remote
 
 from reef.control.workers.serving import QueueStartupReporter
-from reef.core.values import JsonValue
+from reef.core.http.data import task_incarnation, task_response
 from reef.core.work.inference import StartupReport
 from reef.core.work.jobs import JobPayload, JobResult, StoredCheckpoint
-from reef.core.work.training import FAILED_METRICS_KEY, JOB_KIND_CONTRACT, JobMetadata
-from reef.data.wire import task_incarnation, task_response
+from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
+from reef.core.work.training import FAILED_METRICS_KEY, JOB_KIND_CONTRACT, ExperimentRun, JobMetadata
 from reef.execution.workers import QueueWorker
-from reef.observability.base import ExperimentRun
-from reef.storage.coordination.work_queue import (
-    NewWork,
-    WorkConflictError,
-    WorkItem,
-    WorkLeaseLostError,
-    WorkLogLine,
-    WorkQueue,
-)
+from reef.protocol.base import JsonValue
+from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue
 
 KIND = "training_job:tinker"
 

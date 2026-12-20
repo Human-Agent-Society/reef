@@ -22,7 +22,7 @@ from reef.artifact import (
     InMemoryRepositoryBackend,
     Repository,
 )
-from reef.artifact.artifact import ArtifactValidator, SnapshotRef
+from reef.artifact.artifact import ArtifactValidator
 from reef.artifact.backend import StoredFiles
 from reef.artifact.components import AcceptAnyArtifact, ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.composite import compose_snapshot
@@ -35,9 +35,10 @@ from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, snapshot_components
-from reef.core.errors import ReefError
+from reef.core.snapshot import SnapshotRef
 from reef.evaluation.activation import activation_reference
 from reef.observability import NullExperimentTracker
+from reef.protocol.base import ReefError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types import TrainingCommit

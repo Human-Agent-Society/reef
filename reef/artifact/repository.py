@@ -12,14 +12,12 @@ from pathlib import Path
 from threading import Lock
 
 from reef.artifact.artifact import (
-    LOCAL_SNAPSHOT_PREFIX,
     Artifact,
     ArtifactConflictError,
     ArtifactError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactRepository,
-    SnapshotRef,
     artifact_components,
     content_metadata,
 )
@@ -27,7 +25,7 @@ from reef.artifact.backend import FileDownload, RepositoryBackend, StoredFiles, 
 from reef.artifact.composite import compose_snapshot
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
-from reef.core.snapshot import SELECTION_VIEW_PREFIX
+from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SELECTION_VIEW_PREFIX, SnapshotRef
 
 logger = logging.getLogger(__name__)
 

@@ -31,6 +31,7 @@ from reef.core.work.samples import (
     TaskWork,
 )
 from reef.execution.jobs import Failed
+from reef.protocol.base import JsonValue
 from reef.protocol.reports import Report
 from reef.protocol.samples import TaskSample
 from reef.samples.context import PipelineContext
@@ -55,7 +56,7 @@ from reef.samples.service.making import (
     trainer_context,
     trainer_task_storage,
 )
-from reef.storage.coordination.work_queue import JsonValue, WorkQueue
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.tasks import TaskStore
 
 logger = logging.getLogger(__name__)
@@ -269,11 +270,4 @@ class QueuedGenerations(GenerationRequests):
         self.closed = True
 
 
-__all__ = [
-    "GENERATE_TASKS_KIND",
-    "GENERATE_TASKS_KIND_CONTRACT",
-    "GeneratedTasks",
-    "QueuedGenerations",
-    "TaskGeneration",
-    "TaskWork",
-]
+__all__ = ["QueuedGenerations", "TaskGeneration"]

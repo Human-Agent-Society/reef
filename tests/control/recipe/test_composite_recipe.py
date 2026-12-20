@@ -49,6 +49,7 @@ from reef.control.trainers import builder as trainer_builder
 from reef.core.plugins import PluginReference
 from reef.core.reports import ScoredRolloutReport, TeacherContextReport
 from reef.core.snapshot import RootSource
+from reef.core.training_jobs import SavedCheckpoint
 from reef.deploy.server.startup_recipes import with_harness_components
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness import EvaluationSettings
@@ -61,11 +62,12 @@ from reef.inference.http import resolve_proxy_runtime
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
 from reef.samples.context import PipelineContext
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train import TrainingCommit
-from reef.train.component import SavedCheckpoint, ScenarioRoot, TrainingJob
+from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 
 

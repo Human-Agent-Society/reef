@@ -12,13 +12,7 @@ from contextlib import suppress
 from threading import RLock
 from typing import Any
 
-from reef.artifact.artifact import (
-    Artifact,
-    ArtifactConflictError,
-    ArtifactError,
-    ArtifactPublicationError,
-    SnapshotRef,
-)
+from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactError, ArtifactPublicationError
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.recipe.interface import Activate, ArtifactMade
@@ -27,6 +21,7 @@ from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.artifact_selection import ArtifactSelection
+from reef.core.snapshot import SnapshotRef
 from reef.observability.base import TrainingExperimentContext
 from reef.observability.commits import CommitExperimentObserver
 from reef.storage.scenario.commits import CommitOperation, CommitRecord, active_snapshot, to_json_value

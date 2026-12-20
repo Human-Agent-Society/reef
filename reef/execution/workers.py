@@ -18,16 +18,10 @@ from dataclasses import dataclass, field
 
 from reef.core.errors import ConfigError, InternalError
 from reef.core.plugins import PluginConfigError
+from reef.core.work.queue import RUN_SCOPE, WorkItem
 from reef.execution.work_logs import capture_log
-from reef.storage.coordination.work_queue import (
-    RUN_SCOPE,
-    FairGroup,
-    JsonValue,
-    LeaseExtender,
-    WorkItem,
-    WorkLeaseLostError,
-    WorkQueue,
-)
+from reef.protocol.base import JsonValue
+from reef.storage.coordination.work_queue import FairGroup, LeaseExtender, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
 

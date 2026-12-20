@@ -16,13 +16,13 @@ from pathlib import Path, PurePosixPath
 from harbor.models.trial.result import TrialResult
 from pydantic import ValidationError
 
-from reef.core.errors import ReefError
 from reef.core.recipe_rounds.manifest import RecipeManifest
 from reef.core.recipe_rounds.round_result import RoundCheckResult, read_round_check
 from reef.core.recipe_rounds.round_task import SRC_TOKEN_VARIABLE, TESTS_TOKEN_VARIABLE, RoundTask
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.harbor_cli import harbor_command
 from reef.execution.sandbox.prepared_images import TaskImages
+from reef.protocol.base import ReefError
 
 STOP_GRACE_SECONDS = 30.0
 #: The most characters of the last output line of a failed ``src`` that the error keeps.

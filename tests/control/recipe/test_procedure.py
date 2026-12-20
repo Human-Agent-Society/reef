@@ -20,7 +20,7 @@ from reef.control.recipe.interface import (
 )
 from reef.control.recipe.run_state import RunState
 from reef.control.recipe.runs import StepRunner
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.protocol.recipe import Await, Step
 from reef.protocol.training.job_data import JobOutcome
 

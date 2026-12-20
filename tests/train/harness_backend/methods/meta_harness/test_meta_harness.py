@@ -55,6 +55,7 @@ from reef.core.reports import ScoredRolloutReport
 from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness import ComparePolicy
 from reef.harness.tree import HarnessTree
+from reef.protocol.training.job_data import JobData
 from reef.samples.reports import ReportSamples
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.job_values import ComponentArtifacts
@@ -62,7 +63,7 @@ from reef.train.harness_backend.methods.meta_harness import MetaHarness, MetaHar
 from reef.train.harness_backend.methods.meta_harness.proposal import parse_proposal
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types import TrainingCommit
 
 #: A tree without the marker: it scores 0 like the seed, so compare rejects it.
 LOSER = HarnessTree({"rules.md": "Answer quickly.\n"})

@@ -24,14 +24,14 @@ from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.records import AgentRecord
+from reef.protocol.samples import Sample, TrajectorySample
+from reef.protocol.training.job_data import JobData, trajectory_groups
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.context import PipelineContext
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.train.jobs import Jobs, JobsSettings
-from reef.train.objectives import TrainingSignal
+from reef.train.objectives import TrainingSignal, next_steps
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
-from reef.train.slime_backend.schedule import next_steps
-from reef.train.types import JobData, Sample, TrajectorySample, trajectory_groups
 
 GROUPED_PG_OBJECTIVE = "tests.support.grouped_pg:GroupedPolicyObjective"
 PG_FAMILY = "tests.support.grouped_pg:PgAlgorithm"

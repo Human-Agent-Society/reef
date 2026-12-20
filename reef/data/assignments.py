@@ -26,7 +26,6 @@ from reef.core.http.data import (
 from reef.core.http.resources import RESOURCES
 from reef.core.messages import read_bool, read_int, read_number, read_optional_text, read_text, read_texts
 from reef.core.recipe_commands import RecipeCommandResult
-from reef.core.values import JsonValue, canonical_json
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.commands import RECIPE_COMMAND
 from reef.core.work.evaluation import (
@@ -38,7 +37,7 @@ from reef.core.work.evaluation import (
     SANDBOX_REQUEUE_COUNT_METADATA,
 )
 from reef.core.work.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
-from reef.core.work.queue import QueueContract
+from reef.core.work.queue import MAX_LOG_LINES, RUN_SCOPE, QueueContract, WorkItem, WorkLogLine
 from reef.core.work.samples import (
     BACKGROUND_POLL_METADATA_KEY,
     PROGRESS_METADATA_KEY,
@@ -59,16 +58,8 @@ from reef.core.work.training import (
 )
 from reef.core.work.training_requests import REQUEST_FAILURE_KEY
 from reef.data.wire import verify_claim, verify_log_claim
-from reef.storage.coordination.work_queue import (
-    MAX_LOG_LINES,
-    RUN_SCOPE,
-    FairGroup,
-    WorkConflictError,
-    WorkItem,
-    WorkLeaseLostError,
-    WorkLogLine,
-    WorkQueue,
-)
+from reef.protocol.base import JsonValue, canonical_json
+from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 

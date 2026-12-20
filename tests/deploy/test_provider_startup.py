@@ -21,8 +21,9 @@ from tests.support.polling import reef_server_url
 
 import reef
 from reef.cli import main
-from reef.config.loading import DeployConfigError, load_config
+from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping
+from reef.core.errors import DeployConfigError
 from reef.deploy import orchestrator
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import assemble_provider_processes

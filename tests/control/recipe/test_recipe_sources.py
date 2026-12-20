@@ -22,8 +22,9 @@ from reef.control.recipe.sources import (
 from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec, staleness_rule
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
+from reef.core.work.samples import SampleWork, SetToMake
 from reef.samples.context import PipelineContext
-from reef.samples.service.making import SampleMaker, SampleWork, SetToMake, StoredSampleSources
+from reef.samples.service.making import SampleMaker, StoredSampleSources
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 #: The package of the tests' source. The test process never imports it.

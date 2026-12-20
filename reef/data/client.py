@@ -19,19 +19,17 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from reef.core.errors import ReefError
 from reef.core.http.data import CLAIM_FIELDS, log_line, parse_log_line, task_incarnation, utc_time, work_item
 from reef.core.http.resources import RESOURCES, ROOT, Resource, data_path
-from reef.core.values import JsonValue, require_text, strict_json_object
+from reef.core.values import strict_json_object
+from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
 from reef.data.client_reads import RemoteQueueReadTransport, RemoteWorkQueueReads
+from reef.protocol.base import JsonValue, ReefError, require_text
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import (
     FairGroup,
-    NewWork,
     WorkConflictError,
-    WorkItem,
     WorkLeaseLostError,
-    WorkLogLine,
     WorkLogs,
     WorkMaintenance,
     WorkQueue,
@@ -818,6 +816,5 @@ __all__ = [
     "RemoteWorkLogs",
     "RemoteWorkMaintenance",
     "RemoteWorkQueue",
-    "RemoteWorkQueueReads",
     "RevisionConflictError",
 ]

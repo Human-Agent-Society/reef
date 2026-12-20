@@ -27,7 +27,6 @@ from tests.support.serving import wait_for_serving
 from tests.support.stored_checkpoints import store_checkpoints
 
 from reef.artifact import ArtifactBackend, InMemoryRepositoryBackend
-from reef.artifact.artifact import SnapshotRef
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import WeightTrainingRecipe
@@ -41,17 +40,19 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
+from reef.core.snapshot import SnapshotRef
+from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.deploy.scenario_cli import recipe_object
 from reef.deploy.server.startup_recipes import DeploymentRecipes
 from reef.protocol.records import AgentRecord, RequestType
+from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import PipelineContext
-from reef.train.component import SavedCheckpoint, TrainingJob
 from reef.train.jobs import DistillJobData
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling

@@ -12,8 +12,7 @@ from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.control.recipe import Recipe
 from reef.control.recipe.interface import CallFinished, ProcessTrajectories
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
-from reef.core.errors import ReefError
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue, ReefError
 
 REQUEST = {"evaluation_id": "e1", "steps": [{"operator": "score"}]}
 

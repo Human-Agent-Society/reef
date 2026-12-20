@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from reef.artifact.sources import ArtifactSources
-from reef.control.api.request_handling import InferenceRetryPolicy, RequestHandling
+from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes import register_routes
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.api.routes.records import register_record_routes
@@ -33,6 +33,7 @@ from reef.core.http.cors import configure_browser_access
 from reef.core.http.web import service_application
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
+from reef.inference.api.routed_inference import InferenceRetryPolicy
 from reef.inference.contracts import InferenceHandler
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import (
@@ -539,9 +540,4 @@ def create_app(
     return app
 
 
-__all__ = [
-    "RequestHandling",
-    "create_app",
-    "get_dispatcher",
-    "own_dispatcher",
-]
+__all__ = ["create_app", "get_dispatcher", "own_dispatcher"]

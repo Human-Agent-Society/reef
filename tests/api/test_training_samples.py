@@ -10,8 +10,14 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.trajectory_uploads import DATA, HEADERS, TOKEN, UploadRecipe, dispatcher_for, upload_trajectories
 
 from reef.control.api.app import create_app
-from reef.samples.service import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE, RecordSelection
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
+from reef.core.work.queue import WorkItem
+from reef.core.work.samples import (
+    RECORD_SELECTION_KIND,
+    RECORD_SELECTION_KIND_CONTRACT,
+    SAMPLES_QUEUE,
+    RecordSelection,
+)
+from reef.storage.coordination.work_queue import WorkQueue
 
 AUTH = {"Authorization": HEADERS["Authorization"]}
 #: The seconds until the test's own selections are due: no samples worker takes them while the test runs.
@@ -294,7 +300,7 @@ def test_sample_processing_folds_tasks_that_changed_nothing_and_shows_triggers_a
 
 
 def test_sample_processing_reads_the_log_of_each_attempt_of_a_task(tmp_path):
-    from reef.storage.coordination.work_queue import WorkLogLine
+    from reef.core.work.queue import WorkLogLine
 
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     queue = dispatcher.queue

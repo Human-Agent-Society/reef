@@ -27,7 +27,7 @@ import mimetypes
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef.core.values import canonical_json
+from reef.protocol.base import canonical_json
 
 #: The providers whose payload shapes this module knows.
 OPENAI_CHAT = "openai-chat"
@@ -565,7 +565,6 @@ __all__ = [
     "OPENAI_RESPONSES",
     "atif_agent",
     "atif_message",
-    "canonical_json",
     "message_entry",
     "patch_of",
     "patched",

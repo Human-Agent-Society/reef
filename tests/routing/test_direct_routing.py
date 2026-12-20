@@ -46,8 +46,8 @@ from reef.deploy.server.startup import build_app
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import LifecycleSettings
 from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
-from reef.routing.manifest import RoutingRequestError, RoutingSnapshot, check_policy_change
-from reef.routing.preview import EXPECTED_HASH_HEADER, PREVIEW_BODY_LIMIT_BYTES
+from reef.routing.manifest import PREVIEW_BODY_LIMIT_BYTES, RoutingRequestError, RoutingSnapshot, check_policy_change
+from reef.routing.preview import EXPECTED_HASH_HEADER
 
 pytestmark = pytest.mark.unit
 NEW_ROUTER_HASH = "2" * 64

@@ -46,7 +46,8 @@ from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.index import RecordLink
 from reef.execution.jobs import Failed
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import JobOutcome, TaskSample
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples import ReportSamples, ReportStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (

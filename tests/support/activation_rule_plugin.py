@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from reef.core.activation import ActivationRule, MadeArtifact
-from reef.evaluation import CandidateEvaluator, EvaluationResult, UpdateCandidate
+from reef.core.evaluation import CandidateEvaluator, EvaluationResult, UpdateCandidate
 
 
 class ComponentRule(ActivationRule):

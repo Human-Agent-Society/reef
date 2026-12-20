@@ -32,9 +32,10 @@ from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.control.scenario.registry_settings import ScenarioRegistrySettings, ScenarioRegistrySettingsHost
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_requests import TrainingRequestQueue
-from reef.core.errors import ReefError, ScenarioCapacityFullError, ScenarioNotFoundError
+from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import ExperimentReportQueue
+from reef.protocol.base import ReefError
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.store import ScenarioStorage, recipe_sha256
 

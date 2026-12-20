@@ -21,9 +21,10 @@ from reef.control.recipe.interface import (
     SkipRecords,
     StartJob,
 )
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
-from reef.protocol.training.job_data import JobData, Sample, TrajectorySample
+from reef.protocol.samples import Sample, TrajectorySample
+from reef.protocol.training.job_data import JobData
 
 
 @dataclass

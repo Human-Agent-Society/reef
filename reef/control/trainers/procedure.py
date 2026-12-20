@@ -18,10 +18,10 @@ from reef.control.recipe.interface.decisions import decision_from_json
 from reef.control.recipe.run_state import RUNS_KEY, RunState, call_id_for
 from reef.core.errors import InternalError
 from reef.core.recipe_commands import RecipeCommandResult, RecipeRevision
-from reef.core.values import JsonValue
 from reef.core.work.commands import RECIPE_COMMAND
+from reef.core.work.queue import WorkItem
+from reef.protocol.base import JsonValue
 from reef.storage.coordination.control_lease import ControlLease
-from reef.storage.coordination.work_queue import WorkItem
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.sql.scenario.recipe_journal import RecipeJournal, open_journal, read_journal
 from reef.storage.sql.scenario.tasks import SQLTaskStore

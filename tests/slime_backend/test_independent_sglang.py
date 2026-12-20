@@ -142,7 +142,7 @@ def test_group_rejects_noncontiguous_gpu_reservations_before_launch(monkeypatch)
 
 @pytest.mark.parametrize("visible,physical,expected", [("4,5,6,7", 6, 2), ("4,5,6,7", 2, 2), ("", 3, 3)])
 def test_native_launch_maps_physical_placement_to_visible_gpu(monkeypatch, visible, physical, expected):
-    from reef.inference.engines.sglang.process import local_gpu_id
+    from reef.inference.engines.process import local_gpu_id
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     assert local_gpu_id(physical) == expected

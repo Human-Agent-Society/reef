@@ -11,21 +11,20 @@ from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.core.errors import InternalError, RuntimeConfigError
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
+from reef.core.work.jobs import job_id_for
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
 from reef.train.component import (
     JobFailedWithMetricsError,
-    JobStatus,
-    SavedCheckpoint,
     TrainingArtifactLayout,
     TrainingBackendFacts,
     TrainingComponent,
     TrainingComponentFactory,
-    TrainingJob,
-    job_id_for,
     training_backend_facts,
 )
 from reef.train.slime_backend.preparation import PreparedJob
-from reef.train.types import JobData
 
 
 @pytest.mark.unit

@@ -7,10 +7,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from reef.artifact.artifact import Artifact, SnapshotRef
+from reef.artifact.artifact import Artifact
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain, SnapshotNotRestorableError
+from reef.artifact.snapshot_chain import ArtifactSnapshotChain
 from reef.artifact.sources import SourceFiles
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.scenario.binding import ScenarioBinding
@@ -25,20 +25,19 @@ from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT
-from reef.core.errors import ReefError
 from reef.core.serving_config import ServingConfig
-from reef.core.snapshot import ItemIdentity, RootSource
-from reef.core.values import JsonValue
+from reef.core.snapshot import ItemIdentity, RootSource, SnapshotRef
 from reef.core.work.inference import ScenarioModel, ServedBesideArtifact
 from reef.core.work.samples import ProducedSamples
 from reef.inference.contracts import InferenceRuntime
 from reef.observability.commits import CommitExperimentObserver
 from reef.observability.operations import OperationMetrics
+from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
 from reef.samples.service import Selection
 from reef.samples.staleness import ServedArtifacts
-from reef.storage.scenario.commits import SCENARIO_METADATA_KEY, CommitRecord
+from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.store import ScenarioStore, recipe_sha256
 from reef.train.component import TrainingComponent
@@ -685,9 +684,4 @@ def validate_component_trainers(
     return trainers
 
 
-__all__ = [
-    "SCENARIO_METADATA_KEY",
-    "Scenario",
-    "SnapshotNotRestorableError",
-    "validate_component_trainers",
-]
+__all__ = ["Scenario", "validate_component_trainers"]

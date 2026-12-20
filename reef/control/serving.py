@@ -9,7 +9,7 @@ from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.workers.served_models import ServedModelsPublisher
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 from reef.storage.coordination.store import Coordination
 
 

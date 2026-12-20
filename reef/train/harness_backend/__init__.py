@@ -37,7 +37,6 @@ The tree itself is ``reef.harness.tree``; the evaluation, the history and the
 publication policies are ``reef.evaluation.harness``.
 """
 
-from reef.harness.gateway import ModelCalls
 from reef.train.harness_backend.agent.method import AgentMethod
 from reef.train.harness_backend.contract import AgentExecution, AgentOutcome, HarnessAlgorithm, HarnessJob, Services
 from reef.train.harness_backend.workspace import Trace, Workspace
@@ -48,7 +47,6 @@ __all__ = [
     "AgentOutcome",
     "HarnessAlgorithm",
     "HarnessJob",
-    "ModelCalls",
     "Services",
     "Trace",
     "Workspace",

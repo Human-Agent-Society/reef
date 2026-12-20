@@ -16,12 +16,12 @@ from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
 from reef.core.errors import ConfigError
-from reef.core.values import JsonValue
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
 from reef.harness.sync import HarnessFiles, HarnessLayout
 from reef.harness.tree import HarnessTree, validate_tree
-from reef.storage.data.job_data import JobDataKind
+from reef.protocol.base import JsonValue
+from reef.protocol.training import JobDataKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
 from reef.train.harness_backend.methods import BUILTIN_METHODS
 from reef.train.harness_backend.settings import HarnessDeploymentSettings

@@ -16,8 +16,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import ReefError
-from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef, decode_snapshot_ref, encode_snapshot_ref
+from reef.core.snapshot import RootSource, SnapshotRef, decode_snapshot_ref, encode_snapshot_ref
+from reef.protocol.base import ReefError
 
 
 @dataclass(frozen=True)
@@ -665,7 +665,6 @@ def served_snapshot(value: Mapping[str, Any], *, checkpoint_head: SnapshotRef) -
 
 __all__ = [
     "RECORD_KIND",
-    "SCENARIO_METADATA_KEY",
     "SCENARIO_METADATA_KIND",
     "UNLOCATED_SNAPSHOT",
     "CommitHistoryError",

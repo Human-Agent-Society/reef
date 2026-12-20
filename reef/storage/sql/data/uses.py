@@ -9,10 +9,11 @@ from typing import Any
 from sqlalchemy import bindparam, delete, func, insert, select
 from sqlalchemy.engine import Connection
 
+from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import ItemUse, StoredItem
-from reef.storage.data.metadata import check_owner, record_link_scope
-from reef.storage.data.queries import MAX_QUERY_LIMIT, check_query
+from reef.storage.data.metadata import record_link_scope
+from reef.storage.data.queries import check_query
 from reef.storage.data.sets import held_sets
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets

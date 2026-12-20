@@ -13,11 +13,11 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError
 from reef.inference.serving import ArtifactWeightFiles
 from reef.integration.tinker.checkpoint import TinkerArtifact
 from reef.integration.tinker.weights import TinkerSamplerWeights
+from reef.protocol.base import ReefError
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 
 MODEL = "Qwen/Qwen3-8B"

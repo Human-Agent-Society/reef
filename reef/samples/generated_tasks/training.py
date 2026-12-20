@@ -21,8 +21,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.tasks import HarborTaskError, read_harbor_task
-from reef.core.values import canonical_json, require_integer, require_text
-from reef.protocol.training.job_data import TaskSample
+from reef.protocol.base import canonical_json, require_integer, require_text
+from reef.protocol.samples import TaskSample
 from reef.samples.generated_tasks.generator import check_rewards
 from reef.storage.data.tasks import GenerationState, StoredTask, TaskStore, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.samples import SampleListing, stage_item_id

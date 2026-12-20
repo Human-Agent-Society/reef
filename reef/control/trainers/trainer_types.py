@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
+from reef.protocol.training.job_data import JobData
 from reef.storage.scenario.commits import CommitRecord
-from reef.train.types import JobData, PreparedCommit, TrainingCommit
+from reef.train.types import PreparedCommit, TrainingCommit
 
 
 @dataclass(frozen=True)

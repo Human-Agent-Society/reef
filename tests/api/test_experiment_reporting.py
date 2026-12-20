@@ -9,7 +9,7 @@ from tests.support.component_trainers import HARNESS, _dispatcher, _RecordingTra
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 
-from reef.observability import ExperimentRun
+from reef.core.work.training import ExperimentRun
 from reef.train.service.job_queue import scenario_jobs
 
 

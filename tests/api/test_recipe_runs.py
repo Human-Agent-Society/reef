@@ -17,18 +17,12 @@ from reef.config.parsing import service_config_from_mapping
 from reef.control.api.app import get_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_results import EvaluationResults
-from reef.core.evaluation import (
-    ArtifactEvaluationRequest,
-    PolicyEvaluation,
-    PolicyHarness,
-    PolicyModel,
-    RolloutScore,
-    RolloutScores,
-)
+from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.values import deep_merge
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server import startup as assembly
 from reef.evaluation.activation import EvaluatedActivation
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 
 COMMANDS = "/reef/scenarios/s/recipe/commands"
 FIT_PARAMETERS = {"objective": "sft", "learning_rate": 0.0001}

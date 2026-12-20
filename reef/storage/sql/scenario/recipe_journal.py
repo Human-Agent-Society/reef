@@ -19,11 +19,12 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from reef.core.recipe_commands import RecipeCommandResult, RecipeRevision
-from reef.core.values import JsonValue
 from reef.core.work.commands import RECIPE_COMMANDS
+from reef.core.work.queue import WorkItem
+from reef.protocol.base import JsonValue
 from reef.storage.coordination.control_lease import ControlLease
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError
+from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue

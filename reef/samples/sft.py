@@ -19,7 +19,7 @@ from reef.core.plugins import PluginSettings
 from reef.core.reports import TeacherContextReport
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import trained_turns
-from reef.protocol.training.job_data import TrajectorySample
+from reef.protocol.samples import TrajectorySample
 from reef.samples import ReportContext, ReportSamples
 
 #: ``demonstration`` trains the report's ``teacher_context``. ``response`` trains the recorded response.

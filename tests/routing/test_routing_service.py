@@ -31,13 +31,13 @@ from tests.routing.routing_fakes import (
 from tests.support.runtime_stubs import DeclaredFacts
 
 from reef.artifact import InMemoryRepositoryBackend
-from reef.control.api.app import REQUEST_HANDLING_KEY, InferenceRetryPolicy, create_app
+from reef.control.api.app import REQUEST_HANDLING_KEY, create_app
 from reef.control.api.request_handling import RequestHandling
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
-from reef.inference.api.routed_inference import RoutedAttempt
+from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedAttempt
 from reef.inference.api.streaming import stream_record
 from reef.inference.contracts import InferenceStream
 from reef.inference.http import HttpInferenceHandler

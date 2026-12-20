@@ -13,8 +13,6 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
-from reef.core.errors import ReefError
-from reef.core.values import JsonValue
 from reef.core.work.evaluation import (
     EVALUATIONS_QUEUE,
     TASK_TEMPLATE_KIND,
@@ -28,6 +26,7 @@ from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.worker import run_while_held
 from reef.execution.workers import ItemFailedError, QueueWorker
+from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.work_queue import WorkQueue
 
 logger = logging.getLogger(__name__)

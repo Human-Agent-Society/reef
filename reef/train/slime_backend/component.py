@@ -63,9 +63,10 @@ from typing import Any
 
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.sources import model_directory
-from reef.protocol.training.job_data import TaskSample
+from reef.protocol.samples import TaskSample
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.component import ScenarioRoot, TrainingJob
+from reef.train.component import ScenarioRoot
 from reef.train.local_jobs import LocalJobComponent, saved_checkpoints
 from reef.train.slime_backend.arguments import (
     NO_ROLLOUT_ENGINES,
@@ -656,4 +657,4 @@ def objective_loss_family(objective: str) -> SlimeAlgorithm:
         raise ValueError(f"Slime has no loss family {family!r} for the job's objective: {exc}") from exc
 
 
-__all__ = ["SlimeStart", "SlimeTrainingComponent"]
+__all__ = ["SlimeTrainingComponent"]

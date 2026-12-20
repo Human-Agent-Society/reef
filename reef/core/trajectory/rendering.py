@@ -19,7 +19,8 @@ from typing import Any
 
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, TRUNCATED_FINISH_REASONS
-from reef.protocol.training.job_data import JobData, Sample, TrajectorySample
+from reef.protocol.samples import Sample, TrajectorySample
+from reef.protocol.training.job_data import JobData
 
 
 def flatten_content(content: Any) -> str:

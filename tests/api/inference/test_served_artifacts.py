@@ -29,12 +29,12 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.trainer import Trainer
 from reef.control.workers.serving import ServingWorker
-from reef.core.errors import ReefError
+from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import WITHDRAWAL, ScheduledStop
 from reef.inference.api.app import build_inference_app
-from reef.inference.api.service import ARTIFACT_HEADER, RECORD_HEADER
 from reef.inference.contracts import FixedEngineClients
+from reef.protocol.base import ReefError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

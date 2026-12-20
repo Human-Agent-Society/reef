@@ -19,7 +19,8 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
 from reef.core.work.jobs import JobRequestSummary
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
+from reef.core.work.queue import WorkItem
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.train.manager import (
     MANAGER_REQUEST_PREFIX,

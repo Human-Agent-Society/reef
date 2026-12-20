@@ -7,9 +7,10 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
+from reef.protocol.training.job_data import JobData
+from reef.train.objectives import next_steps
 from reef.train.step_scheduling import StepScheduling
-from reef.train.tinker_backend.schedule import StepRows, next_steps, schedule_job_data
-from reef.train.types import JobData
+from reef.train.tinker_backend.schedule import StepRows, schedule_job_data
 
 
 def job_data(group_ids, token_counts=None, data_id="grouped") -> JobData:

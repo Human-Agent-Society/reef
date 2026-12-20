@@ -15,22 +15,14 @@ import pytest
 from aiohttp import ClientSession
 from tests.support.queue_transport import headers, queue_server
 
+from reef.core.http.data import log_line, parse_log_line, parse_time, task_incarnation, task_response, work_item
 from reef.core.http.resources import RESOURCES
-from reef.core.values import JsonValue
+from reef.core.work.catalog import QUEUES
 from reef.core.work.data import DataExportRequest, DataImportRequest
-from reef.data.wire import (
-    claim_for,
-    log_line,
-    parse_log_line,
-    parse_time,
-    task_incarnation,
-    task_response,
-    verify_claim,
-    verify_log_claim,
-    work_item,
-)
-from reef.deploy.server.service_contracts import QUEUES
-from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkLogLine
+from reef.core.work.queue import WorkItem, WorkLogLine
+from reef.data.wire import claim_for, verify_claim, verify_log_claim
+from reef.protocol.base import JsonValue
+from reef.storage.coordination.work_queue import WorkLeaseLostError
 
 MESSAGES: list[dict[str, JsonValue]] = [
     {
@@ -447,8 +439,6 @@ def test_data_client_paths_match_every_server_action() -> None:
     from reef.core.http import data
     from reef.core.http.resources import DATA_ROUTES, ROOT, data_path
 
-    assert task_response is data.task_response
-    assert work_item is data.work_item
     for endpoint, name, action in DATA_ROUTES:
         if "{" in endpoint.path:
             identifier = endpoint.path.split("{")[1].split("}")[0]

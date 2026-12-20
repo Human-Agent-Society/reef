@@ -19,16 +19,11 @@ from dataclasses import dataclass
 
 from reef_client.client import ReefClient, ReefClientError
 
-from reef.core.errors import InternalError, ReefError
+from reef.core.errors import InternalError
 from reef.core.prompts import untrusted_text
 from reef.core.tasks.harbor import HarborTaskError, checked_files
-from reef.protocol.samples import generator as inputs
+from reef.protocol.base import ReefError
 from reef.protocol.samples.generator import DesignerRequest
-
-DIFFICULTIES = inputs.DIFFICULTIES
-SKILL_PATTERN = inputs.SKILL_PATTERN
-DEFAULT_TURN_LIMIT = inputs.DEFAULT_TURN_LIMIT
-TaskGenerationRequest = inputs.TaskGenerationRequest
 
 GROUNDING_CHARS = 6000
 DESIGNER_TIMEOUT_S = 1800.0

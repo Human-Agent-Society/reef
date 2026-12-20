@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from reef.core.errors import ResourceConflictError
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 
 
@@ -218,14 +218,4 @@ class RecordStore(ABC):
         """Release resources; repeated closes are harmless."""
 
 
-__all__ = [
-    "AgentRecord",
-    "AppendResult",
-    "RecordAccess",
-    "RecordConflictError",
-    "RecordLoss",
-    "RecordRetention",
-    "RecordStore",
-    "RequestType",
-    "StoredRecord",
-]
+__all__ = ["AppendResult", "RecordAccess", "RecordConflictError", "RecordRetention", "RecordStore", "StoredRecord"]

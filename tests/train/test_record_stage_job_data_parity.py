@@ -44,18 +44,19 @@ from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report
+from reef.protocol.samples import Sample, TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
+from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamples
 from reef.samples.grid import GridSamples
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
-from reef.train import PipelineContext
 from reef.train.jobs import DistillJobData, Jobs, JobsSettings
 from reef.train.jobs.grid import SiblingDemonstrationJobData
 from reef.train.jobs.traces import TraceJobData
-from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 
 GOLDENS_PATH = Path(__file__).parent / "data" / "record_stage_job_data_goldens.json"
 

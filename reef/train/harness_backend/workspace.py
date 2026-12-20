@@ -40,8 +40,8 @@ from reef.evaluation.harness import History, RunRecord
 from reef.evaluation.harness.tasks import client_of
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.tree import HarnessTree
+from reef.protocol.samples import TrajectorySample
 from reef.protocol.training import requests as learning
-from reef.protocol.training.job_data import TrajectorySample
 from reef.protocol.training.requirements import parse_requires
 
 HARNESS_DIR = "harness"

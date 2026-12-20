@@ -35,7 +35,6 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from reef.core.errors import ReefError
 from reef.execution.sandbox.environment import execute
 from reef.execution.sandbox.process import (
     LocalExecutor,
@@ -46,6 +45,7 @@ from reef.execution.sandbox.process import (
 )
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.trajectory import reader_for
+from reef.protocol.base import ReefError
 
 
 class TaskRunError(ReefError):

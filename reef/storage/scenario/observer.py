@@ -13,12 +13,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 
+from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
-from reef.storage.scenario.records import AppendResult, RecordLoss, RecordStore, StoredRecord
+from reef.storage.scenario.records import AppendResult, RecordStore, StoredRecord
 from reef.storage.scenario.samples import SampleStore, TrainingState
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 

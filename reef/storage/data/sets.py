@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.errors import MissingResourceError
-from reef.core.values import canonical_json
-from reef.storage.data.items import ItemKind
+from reef.core.work.data import ItemKind
+from reef.protocol.base import canonical_json
 from reef.storage.data.tasks import SPLIT_NAMES
 
 

@@ -209,8 +209,8 @@ def inference_component(tmp_path):
 
     The client carries no serving-owner sequence. The receiver accepts its calls only until a control plane starts
     engines with request pinning; after that, the test gives the client the owner's sequence."""
+    from reef.core.http.remote import engine_group_url
     from reef.inference.engine_groups import engine_group_name
-    from reef.inference.remote.config import engine_group_url
     from reef.inference.remote.service import RemoteControl
 
     log_path = tmp_path / "component.log"

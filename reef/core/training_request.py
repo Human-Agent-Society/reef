@@ -12,10 +12,9 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Self
 
-from reef.core.messages import Message, MessageError
-from reef.protocol.base import JsonValue
-from reef.protocol.training import TrainingSource, command_sets, request_sets
-from reef.protocol.training.requests import MAX_PARAMETERS_BYTES
+from reef.core.messages import Message
+from reef.protocol.base import JsonValue, MessageError
+from reef.protocol.training import TrainingSource, command_sets
 from reef.protocol.training.requests import TrainingRequest as LearningRequest
 
 SourceCounts = tuple[tuple[TrainingSource, int], ...]
@@ -224,18 +223,14 @@ __all__ = [
     "CLIENT_WORD",
     "COMMAND_NAME",
     "MAX_CLIENT_COMMANDS",
-    "MAX_PARAMETERS_BYTES",
     "ClientReport",
     "SourceCounts",
     "SourceMembers",
     "TrainingRequest",
-    "TrainingSource",
-    "command_sets",
     "parse_client",
     "read_members",
     "request_from_parameters",
     "request_parameter",
-    "request_sets",
     "source_fields",
     "utc_time",
 ]

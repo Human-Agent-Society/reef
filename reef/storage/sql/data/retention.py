@@ -9,7 +9,7 @@ from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.engine import RowMapping
 
 from reef.core.records_types import RecordLoss
-from reef.storage.data.metadata import check_owner
+from reef.core.work.data import check_owner
 from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.schema import node_of_scenario_call

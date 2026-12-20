@@ -13,6 +13,7 @@ from tests.support.grouped_pg import PgAlgorithm
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
 
+from reef.protocol.training.job_data import JobData
 from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend import preparation
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
@@ -20,7 +21,6 @@ from reef.train.slime_backend.objectives.loss_families import resolve_loss_famil
 from reef.train.slime_backend.preparation import build_slime_payload, to_slime_rollout_data
 from reef.train.slime_backend.schedule import schedule_job_data
 from reef.train.step_scheduling import RolloutUnit, StepScheduling
-from reef.train.types import JobData
 
 
 def wire_row(

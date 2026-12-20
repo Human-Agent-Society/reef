@@ -14,9 +14,9 @@ from typing import Concatenate, cast
 from sqlalchemy import ColumnElement, Select, Table, literal, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
-from reef.core.errors import ReefError
-from reef.core.values import canonical_json
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
+from reef.core.work.queue import WorkItem
+from reef.protocol.base import ReefError, canonical_json
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.sql.coordination.database import (
     CoordinationDatabase,
     SequenceCounter,
