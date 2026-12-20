@@ -94,7 +94,7 @@ class DispatcherCommandsMixin(_DispatcherCommandsBase):
 
     Operations:
     - ``give_recipe_command``: under ``registry.lock_for(scenario)``, runs the scenario command,
-      reloads on exception if any trainer's ``pipeline.needs_reload`` is true, wakes/requests samples,
+      reloads on exception if any trainer's ``pipeline.decisions.needs_reload`` is true, wakes/requests samples,
       and returns the serialized ``CommandReply``.
     - ``recipe_command_applied``: wakes ``local_workers`` for ``current``, then calls
       ``request_samples(current, "commit")``, logging any exception so committed commands stay committed.
@@ -122,7 +122,7 @@ class DispatcherCommandsMixin(_DispatcherCommandsBase):
             try:
                 status = current.give_recipe_command(command, arguments, component)
             except Exception:
-                if any(part.trainer.pipeline.needs_reload for part in current.trainers):
+                if any(part.trainer.pipeline.decisions.needs_reload for part in current.trainers):
                     self.registry.reload(scenario)
                 raise
             self.recipe_command_applied(current)

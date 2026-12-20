@@ -89,7 +89,7 @@ class LocalSampleProducers(SampleProducers):
                     return ProducedSamples(changed=False, background=False)
                 except Exception as error:
                     # The next selection must restore a failed host or an uncertain commit from storage.
-                    if isinstance(error, RecipeHostError) or component_trainer.trainer.pipeline.needs_reload:
+                    if isinstance(error, RecipeHostError) or component_trainer.trainer.pipeline.decisions.needs_reload:
                         self.local_workers.reload_after_local_failure(current)
                     raise
         # Only new input gives the trainer's worker something to build; a selection that brought none leaves it.

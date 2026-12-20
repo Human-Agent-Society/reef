@@ -454,7 +454,8 @@ def test_a_sample_that_the_samples_service_marks_stale_stays_stored_and_never_tr
     assert [stored.stale for stored in processor.store.read([stage_item_id("s", "r3:0")])] == [True]
     # A request can still name the stale sample: the client chose it.
     assert [
-        stored.sample_id for stored, _ in processor.request_entries(training_request(stage_item_id("s", "r1:0")))
+        stored.sample_id
+        for stored, _ in processor.sample_reads.request_entries(training_request(stage_item_id("s", "r1:0")))
     ] == [stage_item_id("s", "r1:0")]
 
 
@@ -810,7 +811,7 @@ class MadeStage(RecordingStage):
 
 def auto_ids(pipeline: TrainingPipeline) -> tuple[str, ...]:
     """The IDs of the samples that the pipeline's next automatic job takes."""
-    return tuple(stored.sample_id for stored, _ in pipeline.auto_entries())
+    return tuple(stored.sample_id for stored, _ in pipeline.sample_reads.auto_entries())
 
 
 def training_request(*samples: str) -> TrainingRequest:
@@ -923,19 +924,19 @@ def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train()
     upload(processor.store.store, "upload")
     processor.store.write_record_samples(None, ("r1",), (("r1:0", named_task("task")),))
     processor.store.store.for_trainer("other").write_record_samples(None, ("r2",), (("other:r2:0", TRAJECTORY),))
-    processor.check_request(training_request("upload"))
+    processor.sample_reads.check_request(training_request("upload"))
     with pytest.raises(ValueError, match="one kind"):
-        processor.check_request(training_request("upload", "s.r1:0"))
+        processor.sample_reads.check_request(training_request("upload", "s.r1:0"))
     with pytest.raises(ValueError, match="cannot train the samples"):
-        processor.check_request(training_request("s.other:r2:0"))
+        processor.sample_reads.check_request(training_request("s.other:r2:0"))
     with pytest.raises(ValueError, match="holds no samples"):
-        processor.check_request(training_request("missing"))
+        processor.sample_reads.check_request(training_request("missing"))
     with pytest.raises(ValueError, match="names no samples"):
-        processor.check_request(training_request())
+        processor.sample_reads.check_request(training_request())
     # A sample that left the scenario after the request was filed is left out of its job.
-    assert [stored.sample_id for stored, _ in processor.request_entries(training_request("upload", "gone"))] == [
-        "upload"
-    ]
+    assert [
+        stored.sample_id for stored, _ in processor.sample_reads.request_entries(training_request("upload", "gone"))
+    ] == ["upload"]
 
 
 @pytest.mark.unit
@@ -963,7 +964,7 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
     monkeypatch.setattr(SampleStore, "read", counted_read)
     request = training_request(*names)
     pages = [(MAX_QUERY_LIMIT, False), (1, False)]
-    processor.check_request(request)
+    processor.sample_reads.check_request(request)
     assert reads == pages, "the check reads the listing of the samples, one page at a time, without content"
     processor.queue_requests([request])
     assert processor.holds_job_data(None) and processor.holds_job_data(None)
@@ -1124,7 +1125,7 @@ def test_imported_train_tasks_are_buffer_samples_of_a_stage_that_trains_them(tmp
     data = manual.build_job_data(1)
     assert manual.jobs.job_parameters(data, ()) == {"rollout": {}}
     with pytest.raises(ValueError, match="cannot train the samples"):
-        manual.check_request(training_request("held"))
+        manual.sample_reads.check_request(training_request("held"))
 
 
 @pytest.mark.unit

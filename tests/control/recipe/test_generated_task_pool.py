@@ -555,9 +555,9 @@ def test_a_restart_makes_the_next_samples_that_a_stop_left_out(
     names = submit(first)
     # The service stops after the job's end saved the uses and the results and before the pipeline stored the next
     # samples.
-    carry_out = first.carry_out
+    carry_out = first.decisions.carry_out
     monkeypatch.setattr(
-        first,
+        first.decisions,
         "carry_out",
         lambda decisions: carry_out([d for d in decisions if isinstance(d, (WriteTaskDocuments, SaveTaskResults))]),
     )

@@ -62,6 +62,8 @@ from reef.control.recipe.interface import (
     CommandGiven,
     JobEnded,
     RecipeAlgorithm,
+    RecipeDecision,
+    RecipeEvent,
     RecordArrived,
     RecordsConsumed,
     SampleServiceStarted,
@@ -74,9 +76,9 @@ from reef.control.recipe.run_state import RUNS_KEY, STATE_KEY
 from reef.control.recipe.runs import StepRunner, with_runs
 from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
 from reef.control.trainers.memory_store import memory_data_store
-from reef.control.trainers.pipeline_decisions import RECIPE_STATE_STORE_NAME, PipelineDecisionsMixin
+from reef.control.trainers.pipeline_decisions import RECIPE_STATE_STORE_NAME, PipelineDecisions, PipelineDecisionsHost
 from reef.control.trainers.pipeline_job_data import JobDataPipeline, PipelineJobData, PipelineStores
-from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReadsMixin
+from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads, PipelineReadsBase
 from reef.control.trainers.procedure import ProcedureTransitions
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.plugins import PluginConfigError
@@ -113,7 +115,7 @@ logger = logging.getLogger(__name__)
 MAX_READ_RECORDS = 100_000
 
 
-class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, JobDataPipeline):
+class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline):
     """Turn a scenario's records into typed job data through a recipe's two stages.
 
     Without stages it is the no-update default: it reads records for audit
@@ -229,6 +231,10 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, JobDataPipeli
         #: of the recipe.
         self.facts = self.recipe.facts
         self.supported_training_modes = self.facts.training_modes
+        #: Sample listing, trainability checks, and request validation for this pipeline.
+        self.sample_reads = PipelineReads(self)
+        #: Recipe event dispatch, decision execution, and state persistence for this pipeline.
+        self.decisions = PipelineDecisions(self)
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)
         #: Whether this recipe runs a procedure, including when a recipe host runs it in another process.
@@ -439,7 +445,7 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, JobDataPipeli
             return request if self.facts.reads_requests else None
         if request.id not in self.takes_request:
             try:
-                self.takes_request[request.id] = self.count_request_entries(request, all_stored=False) > 0
+                self.takes_request[request.id] = self.sample_reads.count_request_entries(request, all_stored=False) > 0
             except ValueError:
                 # Another trainer's request.
                 self.takes_request[request.id] = False
@@ -572,7 +578,7 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, JobDataPipeli
             return False
         if self.judged_once and self.store.judged_commit(self.staleness_rule) >= served.commit_number:
             return False
-        self.reconcile_held()
+        self.sample_reads.reconcile_held()
         self.give(ServedChanged(served))
         self.check_lease()
         self.store.write_judged(served.commit_number, self.staleness_rule)
@@ -586,6 +592,10 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, JobDataPipeli
         artifact judged before is a new judgment, and so is a new rule."""
         return not served.artifact_ids or self.store.judged_commit(self.staleness_rule) >= served.commit_number
 
+    def give(self, event: RecipeEvent, *, item: WorkItem | None = None) -> tuple[RecipeDecision, ...]:
+        """Give ``event`` to the recipe through ``decisions`` and return every decision."""
+        return self.decisions.give(event, item=item)
+
     def check_lease(self) -> None:
         """Raise ``WorkLeaseLostError`` when the worker of the selection that runs now no longer holds it, before a
         write: another worker can then run the next selection of the trainer, and a write of this one could carry a
@@ -595,7 +605,8 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, JobDataPipeli
 
     # ------------------------------------------------------------ untrained samples
 
-    # ``PipelineReadsMixin`` (``pipeline_queries``) reads the samples that this trainer can train, and
+    # ``sample_reads`` (``PipelineReads``, ``pipeline_queries``) reads the samples that this trainer can train,
+    # ``decisions`` (``PipelineDecisions``, ``pipeline_decisions``) carries out recipe decisions, and
     # ``job_data`` (``PipelineJobData``, ``pipeline_job_data``) builds each job's data from them.
 
     def advance(self) -> None:
@@ -603,7 +614,7 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, JobDataPipeli
 
         Call it on the same serialized path as other pipeline operations; it starts no new thread.
         """
-        self.read_store()
+        self.sample_reads.read_store()
 
     def ready(self, sample_count: int | None) -> bool:
         """Advance the pipeline and check readiness (``holds_job_data``).
@@ -613,7 +624,7 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, JobDataPipeli
         """
         self.advance()
         while self.job_data.pending is None and self.next_request() is None and self.holds_job_data(sample_count):
-            ids = self.auto_sample_ids()
+            ids = self.sample_reads.auto_sample_ids()
             used = {entry.sample_id for entry in self.store.listed(ids) if entry.split == "train" and not entry.stale}
             left = [sample_id for sample_id in ids if sample_id not in used]
             if not left:
@@ -633,7 +644,7 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, JobDataPipeli
             return True
         if self.training_mode != "auto" or sample_count is None:
             return False
-        return len(self.auto_sample_ids()) >= sample_count
+        return len(self.sample_reads.auto_sample_ids()) >= sample_count
 
     def build_job_data(self, sample_count: int | None) -> JobData:
         """Return the handed out job data, or build the next job's data when ``ready`` for ``sample_count``.
@@ -819,7 +830,7 @@ class TrainingPipeline(PipelineReadsMixin, PipelineDecisionsMixin, JobDataPipeli
         The stages add terminal outcomes that can never train, so a bounded
         external wait can fail explicitly.
         """
-        state = {"ready_samples": len(self.auto_sample_ids()), "buffer_size": self.buffer_size}
+        state = {"ready_samples": len(self.sample_reads.auto_sample_ids()), "buffer_size": self.buffer_size}
         return {**state, **self.recipe.status()}
 
     def close(self) -> None:

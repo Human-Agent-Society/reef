@@ -199,7 +199,7 @@ class OfflinePipeline:
         """The samples that wait for an automatic job, oldest first: what the recipe made of the reports so far."""
         self.pipeline.produce()
         self.pipeline.advance()
-        return tuple(sample for _, sample in self.pipeline.auto_entries())
+        return tuple(sample for _, sample in self.pipeline.sample_reads.auto_entries())
 
     def next_job(self) -> OfflineJob | None:
         """The next automatic job, as control would submit it now; None while fewer than ``job-samples`` samples

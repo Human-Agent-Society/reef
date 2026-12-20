@@ -236,7 +236,9 @@ def test_a_training_request_trains_the_samples_that_it_names_as_the_pipeline_doe
     data = reference.pipeline.build_job_data(None)
     # SFT's jobs class writes a request's rows in batches, so the reference data holds none: its rows are the
     # request's samples with their stored groups.
-    rows = tuple(grouped(stored, sample) for stored, sample in reference.pipeline.request_entries(stored_request))
+    rows = tuple(
+        grouped(stored, sample) for stored, sample in reference.pipeline.sample_reads.request_entries(stored_request)
+    )
     control.give(TrainingRequested(request))
 
     assert len(control.jobs) == 1
