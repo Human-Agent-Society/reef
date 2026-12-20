@@ -853,3 +853,103 @@ def test_a_routed_stream_whose_headers_name_another_scenario_never_reaches_the_p
                 dispatcher.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "provider_body",
+    [
+        b'event: error\ndata: {"error": "boom"}\n\ndata: [DONE]\n\n',
+        (
+            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"abort"}]}\n\n'
+            b'event: error\ndata: {"error": "boom"}\n\n'
+            b"data: [DONE]\n\n"
+        ),
+    ],
+    ids=["error_frame", "abort_then_error_frame"],
+)
+def test_routed_stream_records_error_frame_without_terminal_or_receipt(tmp_path: Path, provider_body: bytes) -> None:
+    async def run() -> None:
+        async def upstream(request: web.Request) -> web.Response:
+            return web.Response(body=provider_body, content_type="text/event-stream")
+
+        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
+            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
+            dispatcher = routing_dispatcher(tmp_path)
+            try:
+                async with running_router(adapter.snapshot) as router:
+                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
+                    async with TestClient(TestServer(app)) as client:
+                        response = await client.post(
+                            "/v1/chat/completions",
+                            headers=routing_headers(),
+                            json={
+                                "model": "auto",
+                                "messages": [{"role": "user", "content": "x"}],
+                                "stream": True,
+                            },
+                        )
+                        body = await response.read()
+                        assert b"[DONE]" not in body
+                        assert b'"reef"' not in body
+                        scenario = dispatcher.get_or_create_scenario("coding")
+                        assert scenario is not None
+                        [record] = scenario.records.replay("coding")
+                        assert record.payload["response"]["complete"] is False
+                        assert record.payload["response"]["error"] == "the provider reported a stream error"
+            finally:
+                dispatcher.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_routed_stream_aborted_records_abort_error_and_writes_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.core.errors import INFERENCE_ABORT_ERROR
+
+    async def run() -> None:
+        async def upstream(request: web.Request) -> web.Response:
+            return web.Response(body=b"data: [DONE]\n\n", content_type="text/event-stream")
+
+        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
+            url = str(provider.make_url("")).rstrip("/")
+            adapter = routing_adapter(tmp_path, url)
+            original_post_stream = HttpInferenceHandler.post_stream
+
+            async def aborted_stream(
+                self: HttpInferenceHandler, path: str, payload: dict[str, object]
+            ) -> InferenceStream:
+                stream = await original_post_stream(self, path, payload)
+                stream.record_response = {"finish_reason": "abort"}
+                return stream
+
+            monkeypatch.setattr(HttpInferenceHandler, "post_stream", aborted_stream)
+            dispatcher = routing_dispatcher(tmp_path)
+            try:
+                async with running_router(adapter.snapshot) as router:
+                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
+                    async with TestClient(TestServer(app)) as client:
+                        response = await client.post(
+                            "/v1/chat/completions",
+                            headers=routing_headers(),
+                            json={
+                                "model": "auto",
+                                "messages": [{"role": "user", "content": "x"}],
+                                "stream": True,
+                            },
+                        )
+                        body = await response.read()
+                        assert b"[DONE]" in body
+                        assert b'"reef"' not in body
+                        scenario = dispatcher.get_or_create_scenario("coding")
+                        assert scenario is not None
+                        [record] = scenario.records.replay("coding")
+                        delivery = record.payload["response"]["stream_delivery"]
+                        assert delivery["complete"] is False
+                        assert delivery["error"] == INFERENCE_ABORT_ERROR
+            finally:
+                dispatcher.close()
+
+    asyncio.run(run())
