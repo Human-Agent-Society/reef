@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sqlite3
 import stat
 import sys
@@ -671,19 +672,28 @@ def test_unknown_trajectory_format_is_rejected() -> None:
 
 def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
     # Coding agents spawn tool children; a timeout must not orphan them.
-    hang = f"""\
-#!/usr/bin/env python3
-import os, subprocess, sys, time
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-open({str(tmp_path)!r} + "/child.pid", "w").write(str(child.pid))
-time.sleep(60)
-"""
+    pid_file = tmp_path / "child.pid"
+    tmp_pid_file = tmp_path / "child.pid.tmp"
+    hang = (
+        "#!/bin/sh\n"
+        "sleep 60 &\n"
+        "pid=$!\n"
+        f"printf '%s' \"$pid\" > {shlex.quote(str(tmp_pid_file))} && "
+        f"mv {shlex.quote(str(tmp_pid_file))} {shlex.quote(str(pid_file))}\n"
+        "wait\n"
+    )
     with pytest.raises(TaskRunError, match="timed out"):
         run_task(get_adapter("pi"), pi_files(), "x", binary=fake_binary(tmp_path, hang), timeout=1.5)
-    child_pid = int((tmp_path / "child.pid").read_text())
-    time.sleep(0.2)  # give the group kill a beat to land
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
+    assert pid_file.exists(), "child process did not record its PID before the timeout fired"
+    child_pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"child process {child_pid} survived 5.0s after process-group timeout kill")
 
 
 def test_render_path_may_not_escape_the_run_root(tmp_path: Path) -> None:
