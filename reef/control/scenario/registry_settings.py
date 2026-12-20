@@ -152,15 +152,17 @@ class ScenarioRegistrySettingsMixin(_ScenarioRegistrySettingsBase):
         self, scenario: str, settings: ScenarioSettings, changed: ScenarioSettings
     ) -> Scenario:
         """Store ``changed`` in place of ``settings``, whose samples config the scenario refuses to load
-        with, and load the scenario with it. Raise ``ValueError``, and store ``settings`` again, when the scenario
-        refuses ``changed`` too or when it names a component that has no trainer. The caller holds the scenario's
-        lock."""
+        with, and load the scenario with it. Restore ``settings`` when loading fails or when ``changed``
+        names a component that has no trainer, and raise ``ValueError`` when the scenario refuses
+        ``changed`` or names an unknown component. The caller holds the scenario's lock."""
         self._storage.write_settings(scenario, changed)
         try:
             current = self.require(scenario)
-        except (PluginConfigError, RecipeConfigError) as exc:
+        except BaseException as exc:
             self._storage.write_settings(scenario, settings)
-            raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
+            if isinstance(exc, PluginConfigError | RecipeConfigError):
+                raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
+            raise
         trainers = {component_trainer.component for component_trainer in current.trainers}
         unknown = sorted(set(changed.samples_config) - trainers)
         if unknown:

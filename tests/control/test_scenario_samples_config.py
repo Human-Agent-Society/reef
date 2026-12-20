@@ -122,3 +122,30 @@ def test_the_setter_repairs_a_stored_config_that_no_longer_loads(dispatcher):
         "samples_config": {"records": {"window": 2}}
     }
     assert window(dispatcher) == 2
+
+
+def test_repair_rolls_back_stored_config_on_non_config_error(dispatcher, monkeypatch):
+    # A stored config that fails to load on an unloaded scenario enters replace_refused_samples_config.
+    settings = dispatcher.storage.read_settings("s")
+    broken = {"records": {"max_staleness": 1}}
+    dispatcher.storage.write_settings("s", replace(settings, samples_config=broken))
+    with dispatcher.registry.lock_for("s"):
+        dropped = dispatcher.registry.unload("s")
+    assert dropped is not None
+    dropped.close()
+
+    real_require = dispatcher.registry.require
+    calls = 0
+
+    def fail_on_replacement(scenario: str):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("transient load failure")
+        return real_require(scenario)
+
+    monkeypatch.setattr(dispatcher.registry, "require", fail_on_replacement)
+    with pytest.raises(RuntimeError, match="transient load failure"):
+        dispatcher.set_samples_config("s", {"records": {"window": 2}})
+    assert calls == 2
+    assert dispatcher.stored_settings("s").samples_config == broken
