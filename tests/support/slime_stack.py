@@ -23,8 +23,8 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.train.component import TrainingJob
 from reef.train.learning_rate import LearningRateSchedule
-from reef.train.slime_backend.component import SlimeJobRunner
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY
+from reef.train.slime_backend.runner import SlimeJobRunner
 from reef.train.types import JobData
 
 

@@ -27,16 +27,9 @@ from types import FrameType
 
 from reef.storage.durable_files import read_json, write_json
 from reef.train.local_jobs import JOB_FILE, submitted_job
-from reef.train.slime_backend.component import (
-    DRIVER_FILE,
-    DRIVER_RESULT_FILE,
-    NO_ROLLOUT_ENGINES,
-    dispose_component_serving,
-    settings_from_json,
-    start_slime_runner,
-)
+from reef.train.slime_backend.component import DRIVER_FILE, DRIVER_RESULT_FILE, NO_ROLLOUT_ENGINES, settings_from_json
 from reef.train.slime_backend.rollout_group import SERVING_FILE
-
+from reef.train.slime_backend.runner import dispose_component_serving, start_slime_runner
 
 #: How long the disposal of the serving session may take, in seconds.
 DISPOSE_TIMEOUT_S = 120.0

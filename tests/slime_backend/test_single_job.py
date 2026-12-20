@@ -56,18 +56,20 @@ def test_an_objective_names_its_loss_family() -> None:
 def test_the_runner_of_a_job_starts_engines_only_for_a_job_that_rolls_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rolls_out: bool
 ) -> None:
-    # The component needs Ray and Slime, so a module of its three names stands in for it.
+    # The component needs Ray and Slime, so stub modules stand in for component and runner.
     component = ModuleType("reef.train.slime_backend.component")
     component.NO_ROLLOUT_ENGINES = "--rollout-num-gpus=0"  # type: ignore[attr-defined]
     component.SlimeSettings = lambda **settings: settings  # type: ignore[attr-defined]
+    runner_module = ModuleType("reef.train.slime_backend.runner")
     started = {}
 
     def start_slime_runner(settings, job, directory, *, serving):
         started.update(settings=settings, job=job, directory=directory, serving=serving)
         return "the runner"
 
-    component.start_slime_runner = start_slime_runner  # type: ignore[attr-defined]
+    runner_module.start_slime_runner = start_slime_runner  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, component.__name__, component)
+    monkeypatch.setitem(sys.modules, runner_module.__name__, runner_module)
     save = SaveRoot(tmp_path, tmp_path / "megatron")
     job = SimpleNamespace(job_id="a-job")
     runner = single_job.start_single_job(
