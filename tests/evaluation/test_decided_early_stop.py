@@ -513,6 +513,157 @@ def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row() -> None:
 
 
 @pytest.mark.unit
+def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
+    import json
+
+    from reef.core.work.queue import NewWork
+    from reef.storage.scenario.evaluations import KeyedEvaluationStore
+
+    class FakePendingStartStore(FakeEvalStore, KeyedEvaluationStore):
+        def __init__(self, stored: StoredEvaluation, first_work_json: str) -> None:
+            FakeEvalStore.__init__(self, stored=stored)
+            self.first_work_json = first_work_json
+            self.completed_starts: list[str] = []
+
+        def pending_start(self, evaluation_id: str) -> str | None:
+            return self.first_work_json if evaluation_id == self.stored.evaluation_id else None
+
+        def complete_start(self, evaluation_id: str) -> None:
+            self.completed_starts.append(evaluation_id)
+
+        def create(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def pending_starts(self) -> Any:
+            raise NotImplementedError
+
+        def read_started(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def start_ids(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def accept_if_absent(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def read_by_key(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def list_for_owner(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def finish(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def limit_rollouts(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def newest(self, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
+            raise NotImplementedError
+
+        def newest_for_owner(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def page(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def page_for_owner(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def count_running_for_owner(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def pending_activations(self) -> Any:
+            raise NotImplementedError
+
+        def clear_activation_pending(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def cancel_running(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+        def queued_or_running(self) -> Any:
+            raise NotImplementedError
+
+        def delete(self, *args: object, **kwargs: object) -> Any:
+            raise NotImplementedError
+
+    evaluation_id = "eval-pending-start"
+    request = ArtifactEvaluationRequest(
+        artifact_id="art-1",
+        component="weights",
+        model="m",
+        task_names=("t1", "t2"),
+        rollouts_per_task=1,
+        sandbox="docker",
+        stop_when_decided=True,
+    )
+    stored = StoredEvaluation(
+        evaluation_id=evaluation_id,
+        owner="owner-1",
+        request=request,
+        state="failed",
+        created_at=0.0,
+        finished_at=1.0,
+        error=CANCELLED_ERROR,
+        stop_reason="cancelled",
+    )
+    first_rollout = EvaluationRollout(
+        scenario="s1",
+        evaluation_id=evaluation_id,
+        artifact_id="art-1",
+        component="weights",
+        task_index=0,
+        task_name="t1",
+        repeat=0,
+        model=PolicyModel("m"),
+        agent={"name": "nop"},
+        sandbox="docker",
+        selection={"weights": "art-1"},
+    )
+    work = rollout_work(first_rollout)
+    first_work_json = json.dumps(
+        {
+            "queue": work.queue,
+            "id": work.id,
+            "scenario": work.scenario,
+            "kind": work.kind,
+            "payload": dict(work.payload),
+            "serial_key": work.serial_key,
+            "available_at": work.available_at,
+        }
+    )
+    assert isinstance(NewWork(**json.loads(first_work_json)), NewWork)
+    eval_store = FakePendingStartStore(stored=stored, first_work_json=first_work_json)
+    queue = memory_coordination().work_queue
+    scenario = SimpleNamespace(
+        name="s1",
+        activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=1.0),
+        store=SimpleNamespace(evaluations=eval_store),
+    )
+    dispatcher = SimpleNamespace(
+        queue=queue,
+        locked_scenario=lambda name: FakeLockedContext(scenario),
+        has_scenario=lambda name: True,
+    )
+    results = EvaluationResults(cast(Dispatcher, dispatcher))
+    evaluations = ArtifactEvaluations.__new__(ArtifactEvaluations)
+    evaluations.dispatcher = cast(Dispatcher, dispatcher)
+    evaluations.queue = queue
+    evaluations.results = results
+    evaluations._release_automatic_ownership = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    evaluations.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
+    evaluations.results.start_work_expired = lambda s: False  # type: ignore[method-assign]
+
+    resumed = evaluations.resume("s1", evaluation_id)
+    assert resumed is not None and resumed.state == "running"
+    assert eval_store.completed_starts == [evaluation_id]
+    queued = queue.read(EVALUATIONS_QUEUE, work.id)
+    assert queued is not None
+    assert queued.metadata.get(DECIDED_STOP_BYPASS_METADATA) is True
+
+
+@pytest.mark.unit
 def test_settle_does_not_cancel_rollouts_on_decided_pass() -> None:
     results, queue, eval_store, evaluation_id = make_harness_eval(stop_when_decided=True, min_mean_score=0.7)
     # Finish first 3 of 4 rollouts with score 1.0 => worst possible mean is 3/4 = 0.75 >= 0.7.

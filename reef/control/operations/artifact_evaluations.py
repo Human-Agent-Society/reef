@@ -878,13 +878,17 @@ class ArtifactEvaluations:
             # running.
             reopened = current.store.evaluations.reopen(evaluation_id) if ended else stored
             if start_store is not None and first_work_json is not None:
-                first_work = json.loads(first_work_json)
-                if bypass_decided_stop:
-                    first_work["metadata"] = {
-                        **(first_work.get("metadata") or {}),
-                        DECIDED_STOP_BYPASS_METADATA: True,
-                    }
-                self.queue.append(NewWork(**first_work))
+                first_work = NewWork(**json.loads(first_work_json))
+                self.queue.append(first_work)
+                if (
+                    bypass_decided_stop
+                    and first_work.queue == EVALUATIONS_QUEUE
+                    and self.queue.write_metadata(EVALUATIONS_QUEUE, first_work.id, DECIDED_STOP_BYPASS_METADATA, True)
+                    is None
+                ):
+                    raise EvaluationStateConflictError(
+                        f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts"
+                    )
                 start_store.complete_start(evaluation_id)
             if ended and preparation is not None:
                 # Retry the same serving item under a fresh lease. Mark the selected rollouts as waiting
