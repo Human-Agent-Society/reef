@@ -412,19 +412,20 @@ class DockerComposeRuntime(ContainerRuntime):
         inventory = self.inspect(ownership)
         for container in inventory.containers:
             current = self.inspect(ownership)
-            if container.resource_id not in {item.resource_id for item in current.containers}:
+            live = next((item for item in current.containers if item.resource_id == container.resource_id), None)
+            if live is None:
                 continue
-            if container.paused:
-                self.mutate(["unpause", container.resource_id], ownership)
-            if container.running:
+            if live.paused:
+                self.mutate(["unpause", live.resource_id], ownership)
+            if live.running:
                 self.mutate(
-                    ["stop", "--time", str(math.ceil(stop_timeout_seconds)), container.resource_id],
+                    ["stop", "--time", str(math.ceil(stop_timeout_seconds)), live.resource_id],
                     ownership,
                     stop_timeout_seconds + 5,
                 )
             # The router image declares an anonymous /app/models volume; --volumes removes this container's
             # anonymous volumes only, so restarts do not accumulate them. Named volumes are never removed.
-            self.mutate(["container", "rm", "--force", "--volumes", container.resource_id], ownership)
+            self.mutate(["container", "rm", "--force", "--volumes", live.resource_id], ownership)
         current = self.inspect(ownership)
         for resource_id in current.network_ids:
             self.mutate(["network", "rm", resource_id], ownership)
