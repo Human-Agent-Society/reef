@@ -695,10 +695,30 @@ class InferenceRuntime(ABC):
 
     An InferenceHandler executes individual requests. This runtime owns that
     handler and its endpoint, weight activation and serving version state;
-    training and optimizer state belong to a training component. A concrete
-    runtime gives ``inference_handler``, ``activate_checkpoint`` and
-    ``served_artifact``. A runtime that serves snapshots without weights also
-    overrides ``endpoint_model_name``, whose default refuses them.
+    training and optimizer state belong to a training component.
+
+    Values: ``base_url`` is the non-empty endpoint URL without a trailing slash, and ``inference_timeout_s`` is the
+    positive timeout in seconds of one model call through this endpoint. The constructor checks both.
+
+    A concrete runtime gives ``inference_handler``, ``activate_checkpoint`` and ``served_artifact``. A runtime that
+    serves snapshots without weights also overrides ``endpoint_model_name``, whose default refuses them. Each other
+    member has a default for a runtime that serves the full weights of one model to one scenario, with one engine and
+    no engine fields. A runtime overrides only the members whose default is not true for it:
+
+    - Capabilities, which Reef reads before it serves: ``serves_requests``, ``serving_slots``, ``model_path``,
+      ``api``, ``provider_key``, ``served_weight_kind``, ``serves_any_artifact``, ``served_artifact_capacity``,
+      ``per_scenario_adapters``, ``serves_scenario_models``, ``binds_per_scenario``,
+      ``shared_by_training_scenarios``.
+    - Routes and models: ``handler_for``, ``served_model_name``, ``set_scenario_model``, ``artifact_model``,
+      ``serve_artifact``.
+    - Serving fields: ``serving_config``, ``evaluation_serving_config``, ``apply_serving_config``.
+    - Engine life: ``set_owner_sequence``, ``open``, ``adopt``, ``stop_serving``,
+      ``release_unreferenced_artifacts``, ``shutdown``.
+    - Status: ``serving_adapter_runtime_load_id``, ``adapter_residency_status``.
+
+    The base class owns request admission: ``acquire_inference`` admits one request, ``close_admission`` admits no
+    more, and ``inference_admission_status`` reports both. A runtime that never answers requests, or that also closes
+    the admission of a runtime it wraps, overrides them.
     """
 
     def __init__(self, *, base_url: str, inference_timeout_s: float = 300.0) -> None:
@@ -707,7 +727,7 @@ class InferenceRuntime(ABC):
         if inference_timeout_s <= 0:
             raise ValueError("inference_timeout_s must be positive")
         self._base_url = base_url.rstrip("/")
-        self._inference_timeout_s = inference_timeout_s
+        self.inference_timeout_s = inference_timeout_s
         self._inference_admission = InferenceAdmissionController()
 
     # -- Requests
@@ -726,16 +746,14 @@ class InferenceRuntime(ABC):
 
     @property
     def base_url(self) -> str:
+        """The endpoint URL that the constructor got, without a trailing slash. A runtime whose engines move
+        overrides it."""
         return self._base_url
 
     @property
     def model_path(self) -> str:
         """The served model name, or empty when requests must select a model."""
         return ""
-
-    @property
-    def inference_timeout_s(self) -> float:
-        return self._inference_timeout_s
 
     @property
     @abstractmethod
@@ -914,6 +932,8 @@ class InferenceRuntime(ABC):
 
     @property
     def inference_admission_status(self) -> Mapping[str, Any]:
+        """``{"open": bool, "active": int}``: whether the runtime admits new requests, and how many it admitted that
+        have not ended (``InferenceAdmissionController.status``)."""
         return self._inference_admission.status
 
     def close_admission(self) -> None:
@@ -1052,6 +1072,8 @@ class InferenceRuntime(ABC):
         return None
 
     def adapter_residency_status(self) -> Mapping[str, Any] | None:
+        """What the runtime reports about the adapters that its engines hold now, for the status route; None, the
+        default, when it reports nothing."""
         return None
 
 
