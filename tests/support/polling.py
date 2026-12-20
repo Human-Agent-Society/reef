@@ -1,9 +1,11 @@
 """Wait for a condition that another thread or process makes true."""
 
+import asyncio
+import inspect
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 
@@ -50,6 +52,59 @@ def wait_for_value[
         if time.monotonic() >= deadline:
             raise AssertionError(f"{message} within {timeout_seconds} s")
         time.sleep(interval_seconds)
+    return value
+
+
+async def async_became_true(
+    condition: Callable[[], bool | Awaitable[bool]],
+    *,
+    timeout_seconds: float = 10.0,
+    interval_seconds: float = 0.01,
+) -> bool:
+    """Whether ``condition`` returned true within ``timeout_seconds``.
+
+    The call checks ``condition`` at once and then every ``interval_seconds`` using ``asyncio.sleep``. It awaits
+    awaitable results. It returns at the first true result, or False when the deadline passes.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        result = condition()
+        if inspect.isawaitable(result):
+            result = await result
+        if result:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(interval_seconds)
+
+
+async def async_wait_until(
+    condition: Callable[[], bool | Awaitable[bool]],
+    *,
+    timeout_seconds: float = 10.0,
+    interval_seconds: float = 0.01,
+    message: str = "the condition did not become true",
+) -> None:
+    """Return when ``condition`` returns true; raise ``AssertionError`` with ``message`` after ``timeout_seconds``."""
+    if not await async_became_true(condition, timeout_seconds=timeout_seconds, interval_seconds=interval_seconds):
+        raise AssertionError(f"{message} within {timeout_seconds} s")
+
+
+async def async_wait_for_value[
+    T
+](
+    read: Callable[[], Awaitable[T | None]],
+    *,
+    timeout_seconds: float = 10.0,
+    interval_seconds: float = 0.01,
+    message: str = "the value did not appear",
+) -> T:
+    """Return the first non-None value awaited from ``read``; raise ``AssertionError`` after ``timeout_seconds``."""
+    deadline = time.monotonic() + timeout_seconds
+    while (value := await read()) is None:
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{message} within {timeout_seconds} s")
+        await asyncio.sleep(interval_seconds)
     return value
 
 

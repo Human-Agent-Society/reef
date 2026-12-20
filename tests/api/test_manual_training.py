@@ -1106,12 +1106,20 @@ def test_the_job_of_a_request_lists_the_requests_parameters_and_its_times(tmp_pa
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
             assert response.status == 200, await response.text()
-            async with asyncio.timeout(10):
-                while True:
-                    listing = await (await client.get("/reef/scenarios/s/jobs")).json()
-                    if listing["jobs"] and listing["jobs"][0]["state"] == "finished":
-                        return listing["jobs"][0]
-                    await asyncio.sleep(0.05)
+            from tests.support.polling import async_wait_for_value
+
+            async def finished_job() -> dict[str, object] | None:
+                listing = await (await client.get("/reef/scenarios/s/jobs")).json()
+                if listing["jobs"] and listing["jobs"][0]["state"] == "finished":
+                    return listing["jobs"][0]
+                return None
+
+            return await async_wait_for_value(
+                finished_job,
+                timeout_seconds=10.0,
+                interval_seconds=0.05,
+                message="the training job did not finish",
+            )
 
     job = asyncio.run(run())
     # The recipe gives no job parameters, so the job's are the request's.

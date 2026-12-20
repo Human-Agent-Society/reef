@@ -458,12 +458,19 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
             # The link a browser opens: no header, the scenario and the page key in the query. The training
             # component writes the step's progress a moment after the method starts, so the page polls as a
             # browser's refresh does.
-            for _ in range(100):
-                response = await client.get(link, params=QUERY)
-                page = await response.text()
-                if '<span class="proposing">' in page:
-                    break
-                await asyncio.sleep(0.05)
+            from tests.support.polling import async_wait_for_value
+
+            async def proposing_page() -> tuple[object, str] | None:
+                resp = await client.get(link, params=QUERY)
+                text = await resp.text()
+                return (resp, text) if '<span class="proposing">' in text else None
+
+            response, page = await async_wait_for_value(
+                proposing_page,
+                timeout_seconds=5.0,
+                interval_seconds=0.05,
+                message="the request page did not show the proposing state",
+            )
             assert response.status == 200 and response.headers["content-type"].startswith("text/html"), page
             assert response.headers["Cache-Control"] == "no-store"
             page.encode("ascii")
@@ -516,12 +523,18 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
             )
 
             release.set()
-            for _ in range(200):
-                response = await client.get(link, params=QUERY)
-                page = await response.text()
-                if REFRESH not in page:
-                    break
-                await asyncio.sleep(0.05)
+
+            async def settled_page() -> tuple[object, str] | None:
+                resp = await client.get(link, params=QUERY)
+                text = await resp.text()
+                return (resp, text) if REFRESH not in text else None
+
+            response, page = await async_wait_for_value(
+                settled_page,
+                timeout_seconds=10.0,
+                interval_seconds=0.05,
+                message="the request page did not stop refreshing",
+            )
             assert response.status == 200 and REFRESH not in page, page
             # The settled request reads as settled on the JSON route too, naming the step its row landed as.
             settled = await (await client.get(progress_route, headers=headers)).json()
