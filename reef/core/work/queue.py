@@ -330,7 +330,7 @@ class QueueContract:
     kind of item, and no stored kind matches two of them. ``metadata`` maps each metadata key that code writes on the
     queue's items to one sentence about its value and its readers.
 
-    Purpose: the module that runs the queue's items defines it; ``reef.data.contracts`` lists it.
+    Purpose: the module that runs the queue's items defines it; ``reef.deploy.server.service_contracts`` lists it.
     """
 
     name: str

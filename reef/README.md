@@ -29,6 +29,7 @@ protocol definitions within Reef.
 - **`deploy/`**: runs `reef serve`, which reads the config and starts the processes.
   - `routing/`: commands for a deployment that uses Semantic Router.
   - `server/`: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
+    `service_contracts.py` describes each service and its queues; the services reference is generated from it.
 - **`data/`**: the Data Service. Start at `app.py` for the HTTP application and `routes.py`
   for internal REST endpoints. Data registers the collections in `core/http/resources.py`. `worker.py` executes transfers.
   Data also serves recipe snapshots and queues commands for Control.

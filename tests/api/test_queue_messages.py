@@ -18,7 +18,6 @@ from tests.support.queue_transport import headers, queue_server
 from reef.core.http.resources import RESOURCES
 from reef.core.values import JsonValue
 from reef.core.work.data import DataExportRequest, DataImportRequest
-from reef.data.contracts import QUEUES
 from reef.data.wire import (
     claim_for,
     log_line,
@@ -30,6 +29,7 @@ from reef.data.wire import (
     verify_log_claim,
     work_item,
 )
+from reef.deploy.server.service_contracts import QUEUES
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkLogLine
 
 MESSAGES: list[dict[str, JsonValue]] = [

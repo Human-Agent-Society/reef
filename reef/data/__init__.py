@@ -9,7 +9,6 @@ Data also serves recipe snapshots and admits commands for Control on the public 
 ``transport`` selects the local store or the HTTP clients at startup. ``client``,
 ``record_client`` and ``serving_client`` send requests to Data. ``worker`` executes
 artifact copies, imports and exports.
-``contracts`` lists the services, work kinds and role grants.
 Storage contracts and SQL implementations live under ``reef.storage``.
 
 Import each module directly. Importing this package starts no service.
