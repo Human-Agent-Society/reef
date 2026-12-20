@@ -248,7 +248,7 @@ def run_step(scenario: Scenario, suffix: str) -> TrainingCommit:
 def catalog(scenario: Scenario) -> list[dict[str, Any]]:
     """The catalog rows of ``scenario``, newest first, as ``GET /reef/harness/artifacts`` lists them."""
     rows = []
-    for row in scenario.harness_snapshot_rows():
+    for row in scenario.artifact_catalog.harness_snapshot_rows():
         rows.append({key: value for key, value in row.items() if key not in SNAPSHOT_ROW_KEYS})
     return rows
 

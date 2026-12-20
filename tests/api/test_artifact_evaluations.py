@@ -3942,7 +3942,9 @@ def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_th
             # queue, and the evaluation workers run them.
             with dispatcher.locked_scenario("s") as scenario:
                 snapshot = next(
-                    row["snapshot"] for row in scenario.artifact_rows() if row["artifact_id"] == artifact_id
+                    row["snapshot"]
+                    for row in scenario.artifact_catalog.artifact_rows()
+                    if row["artifact_id"] == artifact_id
                 )
             commit = CommitRecord(
                 scenario="s",

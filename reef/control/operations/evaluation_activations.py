@@ -109,7 +109,7 @@ class EvaluationActivations:
         """Return the active artifact's creation commit number for ``component``, or ``None`` if unavailable."""
         try:
             with self.dispatcher.locked_scenario(scenario) as current:
-                return current.active_commit_number(component)
+                return current.artifact_catalog.active_commit_number(component)
         except (ReefError, ScenarioNotFoundError, ValueError) as exc:
             logger.warning("could not read active commit for %s/%s: %s", scenario, component, exc)
             return None
@@ -289,7 +289,7 @@ class EvaluationActivations:
         # Hold the scenario lock across check, activate, and supersession cleanup so a concurrent restore cannot let
         # delayed cleanup drop a newly eligible intermediate commit.
         with self.dispatcher.locked_scenario(scenario) as current:
-            active_commit = current.active_commit_number(request.component)
+            active_commit = current.artifact_catalog.active_commit_number(request.component)
             if active_commit is not None and commit_number < active_commit:
                 with self.due_settles_lock:
                     self.due_activations.pop(activation_key, None)
@@ -390,7 +390,7 @@ class EvaluationActivations:
         try:
             with self.dispatcher.locked_scenario(scenario) as current:
                 if commit_number is not None:
-                    active_commit = current.active_commit_number(component)
+                    active_commit = current.artifact_catalog.active_commit_number(component)
                     if active_commit is not None and active_commit != commit_number:
                         return
                 evaluations = current.store.evaluations
@@ -398,7 +398,7 @@ class EvaluationActivations:
                     if stored.request.component != component or stored.finished_at is None:
                         continue
                     stored_commit = (
-                        current.artifact_commit_number(stored.request.artifact_id, component)
+                        current.artifact_catalog.artifact_commit_number(stored.request.artifact_id, component)
                         if commit_number is not None
                         else None
                     )
@@ -428,15 +428,15 @@ class EvaluationActivations:
                 with self.dispatcher.locked_scenario(scenario) as current:
                     evaluations = current.store.evaluations
                     for stored in evaluations.pending_activations():
-                        if current.isolated_artifact(stored.request.artifact_id) or (
+                        if current.artifact_catalog.isolated_artifact(stored.request.artifact_id) or (
                             harness_item(stored.request.harness) is not None
                         ):
                             evaluations.clear_activation_pending(stored.evaluation_id, stored.finished_at)
                             continue
-                        commit_number = current.artifact_commit_number(
+                        commit_number = current.artifact_catalog.artifact_commit_number(
                             stored.request.artifact_id, stored.request.component
                         )
-                        active_commit = current.active_commit_number(stored.request.component)
+                        active_commit = current.artifact_catalog.active_commit_number(stored.request.component)
                         if commit_number is not None and active_commit is not None and commit_number < active_commit:
                             evaluations.clear_activation_pending(stored.evaluation_id, stored.finished_at)
                             continue

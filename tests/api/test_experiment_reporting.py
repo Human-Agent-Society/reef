@@ -121,7 +121,7 @@ def test_local_tracker_read_locks(tmp_path, monkeypatch, callback, failing):
                     assert operation.result(timeout=2)
                     assert value.get_or_create_scenario("agent") is scenario
                 else:
-                    pool.submit(scenario.artifact_rows).result(timeout=2)
+                    pool.submit(scenario.artifact_catalog.artifact_rows).result(timeout=2)
                     assert not operation.done()
             finally:
                 release.set()

@@ -129,7 +129,7 @@ class AutomaticEvaluations:
         with self._host.dispatcher.locked_scenario(new.scenario) as current:
             made = any(
                 row["artifact_id"] == new.artifact_id and row["snapshot"].revision == new.revision
-                for row in current.artifact_rows()
+                for row in current.artifact_catalog.artifact_rows()
             )
         if not made:
             return None

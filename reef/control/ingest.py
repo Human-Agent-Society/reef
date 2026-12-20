@@ -97,7 +97,12 @@ def file_request(
                 request_trainer.job_loop_required().check_training()
             if request.train_from is not None:
                 start = next(
-                    (row for row in current.artifact_rows() if row["artifact_id"] == request.train_from), None
+                    (
+                        row
+                        for row in current.artifact_catalog.artifact_rows()
+                        if row["artifact_id"] == request.train_from
+                    ),
+                    None,
                 )
                 if start is None:
                     raise ValueError(f"train_from names no artifact of the scenario: {request.train_from!r}")

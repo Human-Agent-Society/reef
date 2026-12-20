@@ -1,72 +1,58 @@
-"""Artifact catalog, snapshot selection, and commit forwarding methods for ``Scenario``."""
+"""Artifact catalog, harness history, and snapshot selection queries for ``Scenario``."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
-from reef.artifact.artifact import Artifact, SnapshotRef
+from reef.artifact.artifact import SnapshotRef
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
 from reef.artifact.snapshot_chain import ArtifactSnapshotChain
-from reef.artifact.sources import SourceFiles
 from reef.control.scenario.committer import ScenarioCommitter
-from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.snapshots import ScenarioSnapshots
-from reef.control.trainers.trainer import ComponentTrainer
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.snapshot import ItemIdentity
 from reef.core.work.inference import ServedBesideArtifact
-from reef.protocol.records import AgentRecord
-from reef.storage.scenario.commits import CommitRecord, active_record
+from reef.storage.scenario.commits import active_record
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.types import TrainingCommit
 
-#: The keys of a ``Scenario.harness_snapshot_rows`` row that hold private storage locators.
+#: The keys of a ``ScenarioArtifactCatalog.harness_snapshot_rows`` row that hold private storage locators.
 SNAPSHOT_ROW_KEYS = frozenset({"snapshot", "artifact_snapshot", "parent_snapshot"})
 
 
-class _ScenarioArtifactsBase:
-    """Host attributes and hooks required by ``ScenarioArtifactsMixin``."""
+class ScenarioArtifactCatalog:
+    """Artifact catalog, harness history, and snapshot selection queries for a scenario.
 
-    _artifact_chain: ArtifactSnapshotChain
-    _committer: ScenarioCommitter
-    snapshot_queries: ScenarioSnapshots
+    Values: ``store`` is the scenario's commit history store, ``components`` is its component layout,
+    ``repository`` is its artifact repository, ``artifact_chain`` tracks the current snapshot ref,
+    ``committer`` provides commit numbers and component names, and ``snapshot_queries`` reads published snapshots.
 
-    @property
-    def components(self) -> ScenarioComponents:
-        raise NotImplementedError
+    Purpose: ``Scenario`` owns one as ``artifact_catalog`` to answer catalog, history, and selection queries
+    without mixin inheritance.
+    """
 
-    @property
-    def repository(self) -> Repository:
-        raise NotImplementedError
-
-    @property
-    def store(self) -> ScenarioStore:
-        raise NotImplementedError
-
-    def stepping_trainers(self) -> tuple[ComponentTrainer, ...]:
-        raise NotImplementedError
-
-
-class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
-    """Artifact catalog queries, snapshot selection, and committer delegation for ``Scenario``."""
-
-    @property
-    def commit_status(self) -> Mapping[str, Any]:
-        """The non-blocking commit number, training outcome, and artifact-head sync status."""
-        return self._committer.commit_status
-
-    def last_commit_for(self, component: str | None) -> CommitRecord | None:
-        """The newest durable commit made by ``component``'s trainer, read from the commit history without waiting on a commit."""
-        return self._committer.artifact_ops.last_record_for(component)
+    def __init__(
+        self,
+        *,
+        store: ScenarioStore,
+        components: ScenarioComponents,
+        repository: Repository,
+        artifact_chain: ArtifactSnapshotChain,
+        committer: ScenarioCommitter,
+        snapshot_queries: ScenarioSnapshots,
+    ) -> None:
+        self.store = store
+        self.components = components
+        self.repository = repository
+        self.artifact_chain = artifact_chain
+        self.committer = committer
+        self.snapshot_queries = snapshot_queries
 
     def artifact_rows(self) -> tuple[dict[str, Any], ...]:
         """Internal artifact catalog, including the storage locators needed to materialize each artifact."""
         with self.snapshot_queries.publication_lock:
             return self.snapshot_queries.artifacts(
-                self._committer.commit_number, self._committer.artifact_ops.component_names()
+                self.committer.commit_number, self.committer.artifact_ops.component_names()
             )
 
     def isolated_artifact(self, artifact_id: str) -> bool:
@@ -88,7 +74,7 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
         Root artifacts from scenario creation have no commit record and resolve to commit ``0`` so a later
         ``restore(0)`` record is not mistaken for their creation commit.
         """
-        creation = self.snapshot_queries.creation_components(self._committer.commit_number)
+        creation = self.snapshot_queries.creation_components(self.committer.commit_number)
         if creation:
             if component is not None and component in creation:
                 if creation[component] == artifact_id:
@@ -125,7 +111,7 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
         """Public artifact catalog, with opaque artifact identities and component-specific parent links."""
         with self.snapshot_queries.publication_lock:
             parents = self.snapshot_queries.artifact_parents(
-                self._committer.commit_number, self._committer.artifact_ops.component_names()
+                self.committer.commit_number, self.committer.artifact_ops.component_names()
             )
             return tuple(
                 {
@@ -154,7 +140,7 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
             harness = [row for row in self.artifact_rows() if self.components.single or row["component"] == component]
             by_snapshot = {row["snapshot"].revision: row for row in harness}
             by_artifact = {row["artifact_id"]: row for row in harness}
-            manifests = self.snapshot_queries.manifests(self._committer.commit_number)
+            manifests = self.snapshot_queries.manifests(self.committer.commit_number)
 
             def artifact_of(revision: str | None) -> dict[str, Any] | None:
                 if revision is None or revision in by_snapshot:
@@ -163,7 +149,7 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
 
             parents = {row["artifact_id"]: row["parent_artifact_id"] for row in self.artifacts()}
             kept: list[dict[str, Any]] = []
-            for row in self.snapshot_queries.snapshot_rows(self._committer.commit_number):
+            for row in self.snapshot_queries.snapshot_rows(self.committer.commit_number):
                 metrics = row.get("metrics") or {}
                 job = metrics.get("training_job")
                 if isinstance(job, Mapping) and (
@@ -194,93 +180,19 @@ class ScenarioArtifactsMixin(_ScenarioArtifactsBase):
 
     def current_snapshot(self) -> SnapshotRef:
         """The private storage or local-view locator of the current component selection."""
-        return self._artifact_chain.current
+        return self.artifact_chain.current
 
     def artifact_selection(self, ref: SnapshotRef | None = None) -> ArtifactSelection:
         """Return the complete component-to-artifact-ID mapping for independent serving workers."""
         with self.snapshot_queries.publication_lock:
             return self.repository.selection(
-                self.current_snapshot() if ref is None else ref, self._committer.artifact_ops.component_names()
+                self.current_snapshot() if ref is None else ref, self.committer.artifact_ops.component_names()
             )
-
-    def resume_training_starts(self) -> None:
-        """Give each trainer the training start of a ``train_from`` record that its own training commits do not hold yet."""
-        with self._committer.lock:
-            self._committer.resume_training_starts()
-
-    def activate(self, artifact_id: str, component: str | None = None) -> ComponentArtifact:
-        """Make ``artifact_id`` serve as ``component``; see :meth:`ScenarioCommitter.activate`."""
-        return self._committer.activate(artifact_id, component)
-
-    def restore(self, commit_number: int) -> Mapping[str, str]:
-        """Restore the full component selection after ``commit_number`` without changing training starts."""
-        return self._committer.restore(commit_number)
-
-    def serve(self, artifact_id: str, component: str | None = None) -> ComponentArtifact:
-        """Serve ``artifact_id`` beside the active selection; see :meth:`ScenarioCommitter.serve`."""
-        return self._committer.serve(artifact_id, component)
-
-    def stop_serving(self, artifact_id: str) -> ServedBesideArtifact:
-        """Stop serving ``artifact_id`` beside the active selection; see :meth:`ScenarioCommitter.stop_serving`."""
-        return self._committer.stop_serving(artifact_id)
 
     def served_beside(self) -> Mapping[str, ServedBesideArtifact]:
         """The artifacts that the scenario serves beside its active selection, by ``artifact_id``; see
         :meth:`ScenarioSnapshots.served_beside`."""
         with self.snapshot_queries.publication_lock:
             return self.snapshot_queries.served_beside(
-                self._committer.commit_number, self._committer.artifact_ops.component_names()
+                self.committer.commit_number, self.committer.artifact_ops.component_names()
             )
-
-    def train_from(self, artifact_id: str, component: str | None = None) -> ComponentArtifact:
-        """Start ``component``'s trainer from ``artifact_id``; see :meth:`ScenarioCommitter.train_from`."""
-        return self._committer.train_from(artifact_id, component)
-
-    def import_target(self, component: str | None) -> str:
-        """The component an import into ``component`` lands in; see :meth:`CommitterArtifacts.import_target`."""
-        return self._committer.artifact_ops.import_target(component)[0]
-
-    def import_artifact(
-        self,
-        files: SourceFiles,
-        component: str | None,
-        *,
-        source: Mapping[str, str],
-        directory: Path,
-        item: ItemIdentity | None = None,
-    ) -> ComponentArtifact:
-        """Publish ``files`` as an artifact of ``component``; see :meth:`ScenarioCommitter.import_artifact`."""
-        return self._committer.import_artifact(files, component, source=source, directory=directory, item=item)
-
-    def used_record(self, record_id: str) -> AgentRecord | None:
-        """The record item of another scenario that this scenario uses, read as its record, or None."""
-        return self.stepping_trainers()[0].trainer.used_record(record_id)
-
-    def artifact_status(self) -> dict[str, dict[str, str | None]]:
-        """Each component's active artifact and training start; see :meth:`CommitterArtifacts.artifact_status`."""
-        with self.snapshot_queries.publication_lock:
-            return self._committer.artifact_ops.artifact_status()
-
-    def artifact_snapshot(self, artifact_id: str, component: str | None = None) -> tuple[str, SnapshotRef]:
-        """The component that ``artifact_id`` names and the ref of the snapshot that minted it, without materializing
-        the snapshot; see :meth:`CommitterArtifacts.artifact_snapshot`."""
-        with self.snapshot_queries.publication_lock:
-            return self._committer.artifact_ops.artifact_snapshot(artifact_id, component)
-
-    def resolve_artifact(self, artifact_id: str, component: str | None = None) -> tuple[ComponentArtifact, Artifact]:
-        """The artifact ``artifact_id`` names and a snapshot that binds it; see :meth:`CommitterArtifacts.resolve_artifact`."""
-        with self.snapshot_queries.publication_lock:
-            return self._committer.artifact_ops.resolve_artifact(artifact_id, component)
-
-    def sync_artifact(
-        self, artifact: Artifact, *, component: str, expected_selection: ArtifactSelection, metrics: Mapping[str, Any]
-    ) -> ComponentArtifact:
-        """Make a person's merged ``component`` tree active and the training start; see
-        :meth:`ScenarioCommitter.sync_artifact`."""
-        return self._committer.sync_artifact(
-            artifact, component=component, expected_selection=expected_selection, metrics=metrics
-        )
-
-    def commit(self, result: TrainingCommit, *, component: str | None = None) -> Any:
-        """Commit ``component``'s pending result as one atomic version record."""
-        return self._committer.commit_ops.commit(result, component=component)

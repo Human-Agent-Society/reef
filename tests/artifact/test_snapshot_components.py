@@ -727,7 +727,7 @@ def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tm
         # The first harness artifact serves already: activating it changes nothing.
         assert scenario.activate(first_harness_id, HARNESS).artifact_id == first_harness_id
         assert scenario.commit_number == steps
-        rows = scenario.harness_rows()
+        rows = scenario.artifact_catalog.harness_rows()
         assert next(row["artifact_id"] for row in rows if row["active"]) == first_harness_id
         assert all("release_id" not in row and "snapshot" not in row for row in rows)
         # Newest first: the rejected step's row (named by the first harness artifact), that snapshot, the creation.

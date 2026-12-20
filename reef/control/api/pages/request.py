@@ -459,7 +459,7 @@ def harness_request_page(
     """
     scenario = file_scenario(dispatcher, scenario_name)
     # The step a request settled as counts the catalog rows, the ones the snapshot page opens.
-    rows = list(reversed(scenario.harness_rows()))
+    rows = list(reversed(scenario.artifact_catalog.harness_rows()))
     view = request_view(scenario, record_id, rows)
     progress = step_progress(scenario)
     reserved = files_trainer(scenario).pending_job_data
