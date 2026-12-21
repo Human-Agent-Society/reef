@@ -25,6 +25,7 @@ from reef.core.work.evaluation import (
 )
 from reef.execution.sandbox.task_environment import package_needs_overlay, package_source
 from reef.harness.adapters import get_adapter
+from reef.harness.deps import DEP_MANIFEST, artifact_deps
 from reef.harness.harbor.releases import (
     COMPOSE,
     PACKAGE,
@@ -64,7 +65,10 @@ def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
     return harness
 
 
-def artifact_agent(data: bytes) -> Mapping[str, object]:
+DEP_TERMINUS = "reef.harness.harbor.terminus:Terminus2WithDeps"
+
+
+def artifact_agent(data: bytes, deps: tuple[str, ...] = ()) -> Mapping[str, object]:
     """Resolve an uploaded Harbor AgentConfig to a runnable agent with Reef's model binding.
 
     An item can select a built-in agent and its supported options. The deployment supplies all model,
@@ -90,7 +94,20 @@ def artifact_agent(data: bytes) -> Mapping[str, object]:
         raise ValueError("enable_summarize must be a boolean")
     agent = AgentConfig.model_validate(raw)
     defaults = AgentConfig.model_validate(DEFAULT_AGENT)
-    return {**DEFAULT_AGENT, "kwargs": {**defaults.kwargs, **agent.kwargs}}
+    kwargs = {**defaults.kwargs, **agent.kwargs}
+    if deps:
+        return {
+            "import_path": DEP_TERMINUS,
+            "model_name": defaults.model_name,
+            "kwargs": {**kwargs, "deps": list(deps)},
+        }
+    return {**DEFAULT_AGENT, "kwargs": kwargs}
+
+
+def package_deps(root: Path) -> tuple[str, ...]:
+    """Read dependencies from the same verified release as the agent and services."""
+    path = root / DEP_MANIFEST
+    return artifact_deps(path.read_bytes()) if path.is_file() else ()
 
 
 RELEASE_AGENT = "reef.harness.harbor.release_agent:ReleaseAgent"
@@ -107,6 +124,7 @@ def package_agent(files: ArtifactFiles, owner: str, sandbox: str, *, item: str |
     release = staged_package(files) if digest is None else nullcontext(release_root(scope, digest))
     with release as root:
         project = check_layout(root)
+        package_deps(root)
         package_needs_overlay(sandbox, compose=bool(project["services"]))
         if (root / "agent.json").is_file():
             artifact_agent((root / "agent.json").read_bytes())
@@ -132,6 +150,7 @@ def resolve_package(
         raise ValueError("the pinned Harbor package source is no longer authorized")
     root = release_root(scope_of(owner), digest, isolated=workspace)
     compose = check_layout(root)
+    deps = package_deps(root)
     overlay = compose if package_needs_overlay(sandbox, compose=bool(compose["services"])) else None
     config = TaskConfig.model_validate_toml((task / "task.toml").read_text(encoding="utf-8"))
     if task_has_any_shared_verifier(config):
@@ -139,7 +158,7 @@ def resolve_package(
     if any((task / "environment" / filename).exists() for filename in COMPOSE):
         raise ValueError("a task with its own Compose file cannot add application services")
     if (root / "agent.json").is_file():
-        return artifact_agent((root / "agent.json").read_bytes()), overlay
+        return artifact_agent((root / "agent.json").read_bytes(), deps), overlay
     if not (catalog() / "runner").is_dir():
         raise ValueError("the offline Harbor ACP runner is unavailable")
     return {
@@ -149,6 +168,7 @@ def resolve_package(
             "release": digest,
             "evaluated_model": "{model}",
             "capture_url": "{base_url}",
+            **({"deps": list(deps)} if deps else {}),
         },
     }, overlay
 
@@ -160,6 +180,8 @@ def agent_harness(agent: Mapping[str, object]) -> PolicyHarness:
     if not isinstance(name, str) or not name:
         raise ValueError("a Harbor agent has a name or an import_path")
     params = agent.get("kwargs")
+    if name == DEP_TERMINUS:
+        return PolicyHarness("terminus-2")
     if name == PACKAGE and isinstance(params, dict):
         return PolicyHarness(name, {"release.json": json.dumps({"release": params["release"]})})
     return PolicyHarness(name)
@@ -187,9 +209,13 @@ class TreeHarness(TreeHarnessSpec):
         """Bind a serializable tree to the evaluation worker's rendering and launch operations."""
         return cls(tree.adapter, tree.api, tree.files, tree.env)
 
+    def tree(self) -> HarnessTree:
+        """The adapter sees only its own files. The queue snapshot also holds the dependency declaration."""
+        return HarnessTree({path: text for path, text in self.files.items() if path != DEP_MANIFEST})
+
     def policy_harness(self) -> PolicyHarness:
         """The harness side of the policy: the adapter, with the tree rendered with no model binding."""
-        return PolicyHarness(self.adapter, render_tree(HarnessTree(self.files), get_adapter(self.adapter)))
+        return PolicyHarness(self.adapter, render_tree(self.tree(), get_adapter(self.adapter)))
 
     def agent(
         self, directory: Path, *, bridge: bool = False, task_directory: Path | None = None
@@ -203,7 +229,8 @@ class TreeHarness(TreeHarnessSpec):
         one and caps any other. A limit that either variable sets goes to Harbor's ``override_timeout_sec``, the
         command timeout and the cloud sandbox lifetime."""
         tree_dir = directory / "tree"
-        HarnessTree(self.files).write(tree_dir)
+        self.tree().write(tree_dir)
+        deps = artifact_deps(self.files[DEP_MANIFEST].encode()) if DEP_MANIFEST in self.files else ()
         cap = agent_timeout_seconds(self.env)
         multiplier = agent_timeout_multiplier(self.env)
         override_timeout: float | None = None
@@ -224,6 +251,7 @@ class TreeHarness(TreeHarnessSpec):
             timeout=command_timeout,
             bridge=bridge,
             env=self.env,
+            deps=deps,
         )
         if override_timeout is not None:
             return {**config, "override_timeout_sec": override_timeout}

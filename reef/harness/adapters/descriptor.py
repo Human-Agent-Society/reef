@@ -33,6 +33,7 @@ declares four things and, optionally, the checks of the agent's config files:
   pinned version, which Reef installs on the host that runs the runs,
   and a client installs on a person's machine that lacks the agent; Reef
   never hosts or proxies binary bytes.
+- ``deps`` (optional) lists the commands Reef puts on the agent's PATH in Harbor trials.
 - ``self_isolating`` (optional): the adapter runs tasks inside its own
   container, so nesting in Reef's jail is refused unless its
   ``execution_validator`` accepts the configuration (such as a remote task
@@ -191,6 +192,7 @@ ADAPTER_KEYS = frozenset(
         "name",
         "binary",
         "install",
+        "deps",
         "renderer",
         "execution_validator",
         "evolve",
@@ -275,7 +277,7 @@ class InstallSpec:
     The ``git`` kind adds the ``repository`` to clone and the ``ref`` to
     check out. The ``npm`` kind can add ``packages``, more npm packages as
     ``name@version`` that the agent's npm bundle for a task container holds,
-    such as a tool that the agent runs. ``commands`` maps a command name to
+    such as pi's MCP SDK. ``commands`` maps a command name to
     a file under the bundle's npm prefix, where ``{cpu}`` is the container's
     CPU as npm names it: the bundle links the command into its ``bin``, which
     comes first on the agent's PATH (``reef.harness.harbor.agent_bundle``).
@@ -425,6 +427,8 @@ class AdapterDescriptor:
     #: How a person's machine runs the agent with a snapshot over its own configuration; ``None`` when the adapter
     #: does not run on a person's machine.
     layer: AdapterLayer | None = None
+    #: Commands the agent needs on its PATH in a Harbor trial, regardless of how the agent installs.
+    deps: tuple[str, ...] = ()
 
     def place_root(self, files: Mapping[str, str], root: str) -> dict[str, str]:
         """``files`` with ``{root}`` in each config file replaced by ``root``, the directory that holds the render

@@ -28,7 +28,7 @@ from reef.harness.runs.trajectory import reader_for
 
 
 def adapter_agent_kwargs(
-    descriptor: AdapterDescriptor, install: InstallSpec, files_dir: Path, timeout: float
+    descriptor: AdapterDescriptor, install: InstallSpec, files_dir: Path, timeout: float, *, deps: tuple[str, ...] = ()
 ) -> dict[str, object]:
     """The keyword arguments of an ``AdapterAgent`` for ``descriptor``, whose install is ``install``."""
     return {
@@ -47,6 +47,7 @@ def adapter_agent_kwargs(
         "timeout_s": timeout,
         "task_skills": descriptor.task_skills_path,
         "task_on_stdin": descriptor.task_on_stdin,
+        "deps": list(dict.fromkeys((*descriptor.deps, *deps))),
         "packages": list(install.packages),
         "commands": dict(install.commands),
     }
@@ -60,6 +61,7 @@ def tree_agent(
     files_dir: Path,
     timeout: float,
     bridge: bool = False,
+    deps: tuple[str, ...] = (),
     env: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     """The Harbor agent configuration that runs the tree in ``tree_dir``, with the placeholders of the model binding,
@@ -72,7 +74,7 @@ def tree_agent(
     return {
         "import_path": f"{TreeAgent.__module__}:{TreeAgent.__name__}",
         "kwargs": {
-            **adapter_agent_kwargs(descriptor, install, files_dir, timeout),
+            **adapter_agent_kwargs(descriptor, install, files_dir, timeout, deps=deps),
             "adapter": descriptor.name,
             "tree_dir": str(tree_dir),
             "model": "{model}",

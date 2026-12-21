@@ -36,6 +36,7 @@ from reef.execution.sandbox.task_environment import package_source
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
+from reef.harness.deps import DEP_MANIFEST, artifact_deps
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.harbor.releases import PACKAGE, catalog
 from reef.harness.tree import HarnessTree, validate_tree
@@ -188,9 +189,11 @@ class EvaluationAdmission:
             if api != "openai":
                 raise ValueError("a Harbor agent item requires the openai API")
             files = self.sources.open(uri)
-            if files.paths() != ("agent.json",):
-                raise ValueError("a Harbor agent item requires exactly one file, agent.json")
-            return artifact_agent(files.read_bytes("agent.json"))
+            paths = set(files.paths())
+            if paths - {DEP_MANIFEST} != {"agent.json"}:
+                raise ValueError(f"a Harbor agent item requires exactly one agent.json and optional {DEP_MANIFEST}")
+            deps = artifact_deps(files.read_bytes(DEP_MANIFEST)) if DEP_MANIFEST in paths else ()
+            return artifact_agent(files.read_bytes("agent.json"), deps)
         try:
             descriptor = get_adapter(adapter)
         except DescriptorError as exc:
@@ -200,7 +203,11 @@ class EvaluationAdmission:
         if api not in descriptor.model_binding:
             raise ValueError(f"adapter {adapter!r} cannot call this runtime's API dialect {api!r}")
         files = self.sources.open(uri)
-        tree = HarnessTree({path: files.read_bytes(path).decode("utf-8") for path in files.paths()})
+        contents = {path: files.read_bytes(path).decode("utf-8") for path in files.paths()}
+        manifest = contents.pop(DEP_MANIFEST, None)
+        if manifest is not None:
+            artifact_deps(manifest.encode())
+        tree = HarnessTree(contents)
         validation = validate_tree(tree, descriptor)
         if not validation.passed:
             raise ValueError(f"the harness tree of item {item_id!r} fails validation: {validation.message()}")
@@ -215,7 +222,10 @@ class EvaluationAdmission:
             validation = validate_tree(tree, descriptor)
             if not validation.passed:
                 raise ValueError(f"the harness config fails validation: {validation.message()}")
-        harness = TreeHarness(adapter, api, tree.files, env)
+        snapshot = dict(tree.files)
+        if manifest is not None:
+            snapshot[DEP_MANIFEST] = manifest
+        harness = TreeHarness(adapter, api, snapshot, env)
         # Rendering now refuses a bad tree here, and not at the end of the evaluation.
         harness.policy_harness()
         return harness

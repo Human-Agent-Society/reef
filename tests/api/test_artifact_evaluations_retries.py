@@ -500,6 +500,7 @@ def test_a_model_artifact_is_evaluated_with_a_harness_tree_from_an_artifact_item
             activated: list[str] = []
             evaluations.results.activations.activate = lambda scenario, request: activated.append(request.artifact_id)
             item_id = tree_item(dispatcher, harness_tree(tmp_path / "tree"))
+            (tmp_path / "tree" / "reef-deps.json").write_text('{"deps":["rg"]}')
             harness = {
                 "item": item_id,
                 "env": {"REEF_MAX_OUTPUT_TOKENS": "8192", "TASK_MODE": "fast"},
@@ -528,7 +529,9 @@ def test_a_model_artifact_is_evaluated_with_a_harness_tree_from_an_artifact_item
 
         assert answer["state"] == "finished", answer
         assert answer["request"]["harness"] == harness
-        assert lab.agent is not None and lab.agent.extra_env["TASK_MODE"] == "fast", "the agent's commands get the env"
+        assert lab.agent is not None and lab.agent.deps == ("rg",)
+        assert "reef-deps.json" not in lab.rendered
+        assert lab.agent.extra_env["TASK_MODE"] == "fast", "the agent's commands get the env"
         assert '"maxTokens": 8192' in lab.rendered["pi-agent/models.json"], "the env sets the binding's reply budget"
         assert json.loads(lab.rendered["plugin/settings.json"]) == {"defaultTools": []}, "the config merges in"
         evaluation = answer["policy_evaluation"]
@@ -575,7 +578,8 @@ def test_a_harbor_package_requires_a_catalog(tmp_path: Path, monkeypatch: pytest
 
 
 @pytest.mark.integration
-def test_an_uploaded_harbor_item_uses_the_existing_agent_rollout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("deps", [False, True])
+def test_an_uploaded_harbor_item_uses_the_existing_agent_rollout(tmp_path: Path, deps: bool) -> None:
     """Keep the item in the request and snapshot its bound config in the rollout, without a tree."""
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     root = tmp_path / "agent"
@@ -605,6 +609,12 @@ def test_an_uploaded_harbor_item_uses_the_existing_agent_rollout(tmp_path: Path)
             refused = await client.post(route, headers=AUTH, json=body)
             assert refused.status == 400 and "exactly one" in await refused.text()
             other.unlink()
+            if deps:
+                manifest = root / "reef-deps.json"
+                manifest.write_text('{"deps":["unknown"]}')
+                refused = await client.post(route, headers=AUTH, json=body)
+                assert refused.status == 400 and "supported commands" in await refused.text()
+                manifest.write_text('{"deps":["rg"]}')
             response = await client.post(route, headers=AUTH, json=body)
             assert response.status == 202, await response.text()
             profile.unlink()
@@ -615,6 +625,11 @@ def test_an_uploaded_harbor_item_uses_the_existing_agent_rollout(tmp_path: Path)
             assert answer["policy_evaluation"]["scores"] == [{"task": "add", "scores": [1.0]}]
             [row] = evaluations.results.rollouts(answer["evaluation_id"], "s")
             assert row.payload.get("tree") is None
+            if deps:
+                assert row.payload["agent"]["import_path"].endswith(":Terminus2WithDeps")
+                assert row.payload["agent"]["kwargs"]["deps"] == ["rg"]
+            else:
+                assert row.payload["agent"]["name"] == "terminus-2"
             assert row.payload["agent"]["kwargs"]["max_turns"] == 7
             assert row.payload["agent"]["kwargs"]["api_base"] == "{base_url}/v1"
 
@@ -1293,6 +1308,8 @@ def test_harbor_package_evaluation(
     monkeypatch.setenv("REEF_HARBOR_RELEASES", str(releases))
     root = tmp_path / "app"
     root.mkdir()
+    if source == "workspace":
+        (root / "reef-deps.json").write_text('{"deps":["rg"]}')
     if acp:
         (root / "harbor-agent.json").write_text(
             json.dumps(
@@ -1336,6 +1353,10 @@ def test_harbor_package_evaluation(
             else:
                 assert "extra_docker_compose" not in environment
             assert "harbor_application" not in environment.get("kwargs", {})
+            if source == "workspace":
+                assert agent["kwargs"]["deps"] == ["rg"]
+            else:
+                assert "deps" not in agent["kwargs"]
             if acp:
                 assert agent["import_path"].endswith(":ReleaseAgent")
                 assert agent["kwargs"]["release"] == digest

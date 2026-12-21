@@ -17,6 +17,7 @@ from harbor.models.task.config import NetworkMode, NetworkPolicy
 
 from reef.artifact.files import directory_checksum
 from reef.harness.harbor.agent import BridgedAgent
+from reef.harness.harbor.deps import DEP_PATH
 from reef.harness.harbor.releases import catalog, release_root
 from reef.harness.harbor.uv_runtime import UV_VERSION, uv_archive, uv_build_name, uv_cache_directory
 
@@ -65,6 +66,8 @@ class ReleaseAgent(AcpAgent, BridgedAgent):
             f"export OPENAI_BASE_URL=http://127.0.0.1:{self.bridge_port}/v1 OPENAI_API_KEY=reef "
             f"OPENAI_MODEL={shlex.quote(self.evaluated_model)}\n"
         )
+        if self.deps:
+            binding += DEP_PATH + "\n"
         return script.replace("set -eu\n", "set -eu\n" + binding, 1)
 
     @staticmethod

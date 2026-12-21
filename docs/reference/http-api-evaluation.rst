@@ -38,7 +38,18 @@ Starts an evaluation.
        ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>"}``, a ``harness`` artifact of
        the owner with a source and an adapter.
 
-       For a profile with ``metadata.adapter`` set to ``harbor``, the source holds only ``agent.json`` (up to 16 KiB).
+       To request command-line dependencies for a tree, a profile or an application, put
+       ``reef-deps.json`` at the source root (inside the ZIP for an archived application). For example,
+       ``{"deps":["rg"]}`` adds ripgrep to the agent's ``PATH``. The file takes at most 4 KiB and
+       accepts only ``deps``, a list of distinct supported commands. The initial catalog supplies ``rg``
+       from ``@vscode/ripgrep`` 1.18.0 for Linux x64 and arm64. The worker downloads the pinned build
+       from ``registry.npmjs.org`` on a cache miss, checks its SHA-256 and uploads the binary through Harbor.
+       The sandbox needs no network access for this step. Services and verifiers keep their own ``PATH``.
+       An adapter can set ``deps: [rg]`` in ``adapter.yaml``. An artifact can add dependencies but cannot
+       remove adapter defaults. OpenCode includes ``rg`` by default.
+
+       For a profile with ``metadata.adapter`` set to ``harbor``, supply ``agent.json`` (up to 16 KiB).
+       The only other file allowed is ``reef-deps.json``.
        Supply a Harbor trial agent configuration such as ``{"name":"terminus-2","kwargs":{"max_turns":8}}``.
        The supported agent is ``terminus-2`` with the OpenAI API. Its optional ``kwargs`` accept ``max_turns``
        (integer 1–1000), ``temperature`` (number 0–2) and ``enable_summarize`` (boolean). Reef supplies the
