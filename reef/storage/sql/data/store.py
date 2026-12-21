@@ -100,8 +100,8 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     ``False`` for PostgreSQL) and gives the tables, ``transaction`` (one database transaction on one connection),
     ``metadata_string`` and, where transactions run at once, ``lock_scenarios``. The store builds the dialect's
     insert of new items (``write_new_items``) and its JSON expressions from ``sqlite``. Each operation of ``DataStore`` is a method of one object of
-    the store, which runs its SQL in the store's transactions: ``item_reads``, ``item_writes``, ``item_deletes``,
-    ``item_uses``, ``item_sets``, ``call_totals``, ``record_retention`` and ``segment_compaction``. Its
+    the store, which runs its SQL in the store's transactions: ``item_reads``, ``item_writes``, ``deleted_items``,
+    ``uses``, ``holds``, ``call_totals``, ``record_retention`` and ``segment_compaction``. Its
     ``job_directories`` record their uses in its table ``data_job_directory`` (``SQLJobDirectoryUses``).
 
     Item changes and their scenario uses commit together. A job directory's first use commits before publication.
@@ -139,18 +139,15 @@ class SQLDataStore(DataStore, SQLDataDatabase):
             ttl_seconds=job_directory_ttl_seconds,
             writers=job_data_writers,
         )
-        self.item_sets = ItemSets(self)
-        self.item_uses = SQLItemUses(self, self.item_sets)
+        self.holds: ItemSets = ItemSets(self)
+        self.uses: SQLItemUses = SQLItemUses(self, self.holds)
         self.call_totals: CallTotals = CallTotals(self)
         self.item_reads = ItemReads(self)
-        self.item_deletes = ItemDeletes(self, self.item_uses, self.item_sets, self.call_totals)
-        self.item_writes = ItemWrites(self, self.item_uses, self.item_sets, self.call_totals, self.item_deletes)
+        self.deleted_items: ItemDeletes = ItemDeletes(self, self.uses, self.holds, self.call_totals)
+        self.item_writes = ItemWrites(self, self.uses, self.holds, self.call_totals, self.deleted_items)
         self.record_retention: RecordRetention = RecordRetention(self)
         self.segment_compaction = SegmentCompaction(self)
-        self.deleted_items = self.item_deletes
         self.task_collections = SQLTaskCollections(self)
-        self.uses = self.item_uses
-        self.holds = self.item_sets
         self.stored_sets = SQLStoredSets(self)
 
     def groups(
@@ -175,7 +172,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         before_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
     ) -> tuple[ItemGroup, ...]:
-        return self.item_sets.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
+        return self.holds.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
 
     def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
         return self.item_writes.create(owner, items, generation=generation)
@@ -247,7 +244,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         )
 
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:
-        return self.item_sets.benchmark_item_ids(owner, benchmarks)
+        return self.holds.benchmark_item_ids(owner, benchmarks)
 
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
         return self.item_writes.update(owner, item_ids, patch)
@@ -256,7 +253,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         return self.item_writes.scenario_generation(owner, scenario)
 
     def delete_scenario(self, owner: str, scenario: str) -> int:
-        return self.item_deletes.delete_scenario(owner, scenario)
+        return self.deleted_items.delete_scenario(owner, scenario)
 
     def replace_task(self, owner: str, item_id: str, files: Path | TaskFilesReference) -> StoredItem:
         return self.item_writes.replace_task(owner, item_id, files)
@@ -265,7 +262,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         return self.item_writes.replace_trajectory(owner, item_id, content)
 
     def delete(self, owner: str, item_id: str) -> bool:
-        return self.item_deletes.delete(owner, item_id)
+        return self.deleted_items.delete(owner, item_id)
 
     def maintain(self) -> None:
         super().maintain()
