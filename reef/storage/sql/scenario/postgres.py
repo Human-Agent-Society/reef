@@ -406,6 +406,15 @@ class PostgresScenarioStorage(ScenarioStorage):
         with self.operation(scenario), closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
             database.write_settings(settings)
 
+    def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
+        with self.operation(scenario), self._database.transaction() as connection:
+            _, storage_id = self._database.lock_generation(connection, scenario)
+            if storage_id is None:
+                return None
+            self._database.check_store(connection, storage_id, write=True)
+            settings = ScopedTable(self._database.settings_table, {"storage_id": storage_id})
+            return SQLScenarioDatabase.advance_owner_change_in(connection, settings, expected)
+
     def archive(self, scenario: str) -> tuple[str, ...]:
         with self.operation(scenario):
             self.data.delete_scenario(self._database.read_settings(scenario).owner or scenario, scenario)

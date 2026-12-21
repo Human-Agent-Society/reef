@@ -16,6 +16,7 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_activations import EvaluationActivations
 from reef.control.scenario.factory import FixedRecipe
+from reef.control.workers import training
 from reef.control.workers.store_changes import ScenarioWork
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -32,7 +33,9 @@ def make_dispatcher(tmp_path: Path) -> Dispatcher:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("hold_local_cycles", [False, True])
-def test_preloaded_training_waits_for_control_start(tmp_path: Path, hold_local_cycles: bool) -> None:
+def test_preloaded_training_waits_for_control_start(
+    tmp_path: Path, hold_local_cycles: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     with assemble_dispatcher(
         InMemoryRepositoryBackend.factory(),
         live=live_objects(StubTrainingComponent()),
@@ -50,6 +53,15 @@ def test_preloaded_training_waits_for_control_start(tmp_path: Path, hold_local_c
         assert dispatcher.coordination.control_lease.current() is not None
         if hold_local_cycles:
             assert not dispatcher.local_workers.cycles_run()
+
+            class FailedTrainerThread(Thread):
+                def start(self) -> None:
+                    raise RuntimeError("cannot start trainer")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(training, "Thread", FailedTrainerThread)
+                with pytest.raises(RuntimeError, match="cannot start trainer"):
+                    dispatcher.open_local_cycles()
             dispatcher.open_local_cycles()
         assert dispatcher.local_workers.cycles_run()
         assert dispatcher.local_workers.workers

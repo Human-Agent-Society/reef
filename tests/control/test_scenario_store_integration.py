@@ -116,6 +116,9 @@ class OpaqueStorage(ScenarioStorage):
         self.events.append(("write_settings", scenario))
         self._inner.write_settings(scenario, settings)
 
+    def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
+        return self._inner.advance_owner_change(scenario, expected)
+
     def open(self, scenario: str) -> ScenarioStore:
         store = OpaqueStore(scenario, self._inner.open(scenario), self.events, fail_recovery=self._fail_recovery)
         self.sessions.append(store)

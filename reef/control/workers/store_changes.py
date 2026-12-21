@@ -15,7 +15,6 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import replace
 from threading import Lock
 
 from reef.control.scenario.access import ScenarioAccess
@@ -126,11 +125,10 @@ class ScenarioWork(StoreChanges):
             registry.reload(scenario)
             settings = storage.read_settings(scenario)
         if settings.owner_change_step == "reload":
-            settings = replace(settings, owner_change_step="copy")
-            storage.write_settings(scenario, settings)
+            settings = storage.advance_owner_change(scenario, settings)
         self.request_artifact_copy(scenario)
-        if settings.owner_change_step == "copy":
-            storage.write_settings(scenario, replace(settings, owner_change_step=None))
+        if settings is not None and settings.owner_change_step == "copy":
+            storage.advance_owner_change(scenario, settings)
         with self.retry_lock:
             self.copy_retries.discard(scenario)
 

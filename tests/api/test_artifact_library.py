@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -306,6 +307,24 @@ def test_a_new_owner_gets_the_artifact_items_that_a_copy_made_for_the_default_ow
         wait_until(lambda: store.read("acme", item_id) is not None, message="the data service did not copy the item")
     finally:
         dispatcher.close()
+
+
+@pytest.mark.integration
+def test_owner_copy_cannot_overwrite_a_successors_policy(tmp_path, monkeypatch):
+    with dispatcher_for(tmp_path, UploadRecipe()) as dispatcher:
+        dispatcher.registry.get_or_create("s")
+        storage = dispatcher.registry.storage
+        policy = {"module": "never"}
+
+        def successor_updates_policy(scenario: str) -> None:
+            pending = storage.read_settings(scenario)
+            assert pending.owner_change_step == "copy"
+            storage.write_settings(scenario, replace(pending, activation=policy))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dispatcher.settings.work, "request_artifact_copy", successor_updates_policy)
+            dispatcher.settings.set_scenario_owner("s", "acme")
+        assert storage.read_settings("s").activation == policy
 
 
 @pytest.mark.integration

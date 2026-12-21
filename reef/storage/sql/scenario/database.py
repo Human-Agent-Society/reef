@@ -183,6 +183,23 @@ class SQLScenarioDatabase(Closeable):
             recipe=values.get("recipe"),
         )
 
+    @staticmethod
+    def advance_owner_change_in(
+        connection: Connection, settings: ScopedTable, expected: ScenarioSettings
+    ) -> ScenarioSettings | None:
+        """Advance only the marker. The caller holds the settings writer lock until commit."""
+        table = settings.table
+        current = SQLScenarioDatabase.read_settings_in(connection, settings)
+        changed = current.after_owner_step(expected)
+        if changed is None:
+            return None
+        marker = settings.condition() & (table.c.name == "owner_change_step")
+        if changed.owner_change_step is None:
+            connection.execute(delete(table).where(marker))
+        else:
+            connection.execute(update(table).where(marker).values(value_json=json.dumps(changed.owner_change_step)))
+        return changed
+
     def write_settings(self, settings: ScenarioSettings) -> None:
         """Replace the stored settings in one transaction; a ``None`` setting, a true ``serves`` and an empty
         ``samples_config`` are not stored."""

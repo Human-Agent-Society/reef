@@ -108,6 +108,9 @@ class DataScenarioStorage(ScenarioStorage):
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         self.inner.write_settings(scenario, settings)
 
+    def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
+        return self.inner.advance_owner_change(scenario, expected)
+
     def open(self, scenario: str) -> ScenarioStore:
         session = self.inner.open(scenario)
         try:

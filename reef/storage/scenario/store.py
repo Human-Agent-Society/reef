@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import Any, Literal
 
@@ -121,6 +121,15 @@ class ScenarioSettings:
     serves: bool = True
     samples_config: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     recipe: Mapping[str, Any] | None = None
+
+    def after_owner_step(self, expected: ScenarioSettings) -> ScenarioSettings | None:
+        """Advance a pending step once, or return None if the stored owner or pending step differs."""
+        if self.owner_change_step is None or (self.owner, self.owner_change_step) != (
+            expected.owner,
+            expected.owner_change_step,
+        ):
+            return None
+        return replace(self, owner_change_step="copy" if self.owner_change_step == "reload" else None)
 
     def __post_init__(self) -> None:
         if self.owner_change_step is not None and (
@@ -278,7 +287,7 @@ class ScenarioStorage(ABC):
 
     Every piece of per-scenario state that Reef owns goes through this
     interface: records, commits, generated tasks, training state and evaluations through sessions, settings
-    through ``read_settings`` and ``write_settings``. Archiving a scenario
+    through ``read_settings``, ``write_settings`` and ``advance_owner_change``. Archiving a scenario
     retires all of it. Reef keeps scenarios in SQLite or PostgreSQL (``storage.record_backend``).
     """
 
@@ -295,6 +304,11 @@ class ScenarioStorage(ABC):
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         """Replace the scenario's settings durably; the caller serializes writers of one scenario. Raise
         ``ScenarioDeletedError`` for a scenario that ``archive`` archived."""
+
+    @abstractmethod
+    def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
+        """Atomically advance the matching owner and step, preserving all other settings.
+        Return the updated settings on success or None when there is no matching pending step."""
 
     @abstractmethod
     def open(self, scenario: str) -> ScenarioStore:
