@@ -281,7 +281,7 @@ def handed_out_names(p: TrainingPipeline) -> list[str]:
     if p.training_mode == "auto":
         entries = p.sample_reads.auto_entries()
     else:
-        request = next(iter(p.training_requests.values()), None)
+        request = p.next_request()
         entries = () if request is None else p.sample_reads.request_entries(request)
     return [sample.metadata["task"]["name"] for _, sample in entries]
 

@@ -23,6 +23,7 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_decisions import PipelineDecisions
 from reef.control.trainers.pipeline_job_data import PipelineJobData
 from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads
+from reef.control.trainers.pipeline_requests import PipelineRequests
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import TrajectorySample
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -176,8 +177,7 @@ def make_pipeline(store: RecordingStore, *, trains_upload=None, auto_ids: list[s
     pipeline.held = {}
     pipeline.scenario = "s"
     pipeline.transitions = None
-    pipeline.training_requests = {}
-    pipeline.failed_requests = {}
+    pipeline.requests = PipelineRequests()
     pipeline.received_input = False
     pipeline.facts = SimpleNamespace(accepts_trajectories=True, accepts_imported_tasks=True, buffer_size=None)  # type: ignore[assignment]
     pipeline.recipe = SimpleNamespace(
@@ -508,8 +508,8 @@ def test_build_job_data_keeps_no_reservation_when_request_read_fails(batches: bo
             status=dict,
             handle=plan_request,
         )
-        pipeline.training_requests = {"r1": request}
-        pipeline.takes_request = {"r1": True}
+        pipeline.queue_requests([request])
+        pipeline.requests.selected = {"r1": True}
 
         with pytest.raises(ConnectionError, match="sample store unavailable"):
             pipeline.build_job_data(None)

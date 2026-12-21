@@ -76,6 +76,7 @@ from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline_decisions import RECIPE_STATE_STORE_NAME, PipelineDecisions, PipelineDecisionsHost
 from reef.control.trainers.pipeline_job_data import JobDataPipeline, PipelineJobData, PipelineStores
 from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads, PipelineReadsBase
+from reef.control.trainers.pipeline_requests import PipelineRequests
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
@@ -293,16 +294,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         self.trained_sample_ids: set[str] = set()
 
         # The training requests that the scenario queued (``queue_requests``).
-        #: The queued requests that this pipeline did not consume, by ID, oldest first.
-        self.training_requests: dict[str, TrainingRequest] = {}
-        #: Whether this trainer takes each queued request, by ID. ``count_request_entries`` decides it once: it reads
-        #: every sample of the request, and ``holds_job_data`` runs on each poll.
-        self.takes_request: dict[str, bool] = {}
-        #: What the failed step of each failed request said, by request ID.
-        self.failed_requests: dict[str, str] = {}
-        #: The requests that job data of this process consumed and whose commit is not durable yet
-        #: (``release_requests``).
-        self.consumed_requests: set[str] = set()
+        self.requests = PipelineRequests()
 
         #: The job data handed out (``build_job_data``) until the trainer acknowledges or releases it.
         self.job_data = PipelineJobData(self)
@@ -387,13 +379,8 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         step of each failed request said, by ID, as the queue stores it; they join the failures that this pipeline
         holds. A request that left the queue, because a commit consumed it, leaves the pipeline with its failure.
         """
-        queued = {request.id: request for request in requests if request.id not in self.consumed_requests}
-        if set(queued) - set(self.training_requests):
+        if self.requests.refresh(requests, failures):
             self.received_input = True
-        self.training_requests = queued
-        self.takes_request = {key: value for key, value in self.takes_request.items() if key in queued}
-        held = {**self.failed_requests, **(failures or {})}
-        self.failed_requests = {key: value for key, value in held.items() if key in queued}
 
     def next_request(self) -> TrainingRequest | None:
         """The request whose job data ``build_job_data`` builds next, in both training modes: the oldest queued
@@ -401,53 +388,22 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
 
         This trainer runs a request whose samples it trains (``request_entries``), one or more. A stage that reads
         requests (``Jobs.reads_requests``) runs a request with no sample too. A failed request
-        (``request_failure``) counts: its data is a skip row.
+        (``PipelineRequests.failure``) counts: its data is a skip row.
         """
-        request = next(iter(self.training_requests.values()), None)
-        if request is None or request.id in self.failed_requests:
+        request = next(iter(self.requests.queued.values()), None)
+        if request is None or request.id in self.requests.failures:
             return request
         if not request.samples:
             return request if self.facts.reads_requests else None
-        if request.id not in self.takes_request:
+        if request.id not in self.requests.selected:
             try:
-                self.takes_request[request.id] = self.sample_reads.count_request_entries(request, all_stored=False) > 0
+                self.requests.selected[request.id] = (
+                    self.sample_reads.count_request_entries(request, all_stored=False) > 0
+                )
             except ValueError:
                 # Another trainer's request.
-                self.takes_request[request.id] = False
-        return request if self.takes_request[request.id] else None
-
-    def request_failure(self, request_id: str) -> str | None:
-        """What the request's failed step said, when it failed at all."""
-        return self.failed_requests.get(request_id)
-
-    def mark_request_failed(self, request_id: str, error: str) -> None:
-        """Record that the request's step failed with ``error``; its next job data is consumed with a skip row."""
-        self.failed_requests[request_id] = error
-
-    def discard_request(self, request_id: str) -> frozenset[str]:
-        """Consume one queued request without job data; the committed row that names it is what recovery skips."""
-        pending = self.job_data.pending
-        if pending is not None and pending.request is not None and pending.request.id == request_id:
-            raise ValueError(f"training request {request_id!r} is reserved; release its job data first")
-        if request_id not in self.training_requests:
-            raise ValueError(f"unknown training request {request_id!r}")
-        self.consume_request(request_id)
-        return frozenset({request_id})
-
-    def consume_request(self, request_id: str) -> None:
-        """Take a queued request out of the pipeline; ``queue_requests`` no longer holds it."""
-        self.training_requests.pop(request_id, None)
-        self.takes_request.pop(request_id, None)
-        self.failed_requests.pop(request_id, None)
-        self.consumed_requests.add(request_id)
-        written = self.job_data.written_request
-        if written is not None and written.request_id == request_id:
-            # The request trains no more job, so what was written for it is of no use.
-            self.job_data.written_request = None
-
-    def release_requests(self, request_ids: frozenset[str]) -> None:
-        """Forget the consumed requests ``request_ids``, whose commit is durable: the queue no longer gives them."""
-        self.consumed_requests -= request_ids
+                self.requests.selected[request.id] = False
+        return request if self.requests.selected[request.id] else None
 
     # ---------------------------------------------------- recipe events and decisions
 
@@ -624,14 +580,14 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         A queued request trains first: the recipe plans its job (``TrainingRequested``). Else the recipe plans the next
         automatic job (``JobSlotFree``) of at least ``sample_count`` samples. ``job_data`` writes the job's data from
         the plan and keeps the job's parameters (``PipelineJobData.build``). The data of a failed request
-        (``request_failure``) holds no sample. Raise ``RuntimeError`` when no job data is ready.
+        (``PipelineRequests.failure``) holds no sample. Raise ``RuntimeError`` when no job data is ready.
         """
         if self.job_data.pending is not None:
             return self.job_data.pending
         if not self.ready(sample_count):
             raise RuntimeError(f"scenario {self.scenario!r} has no job data ready")
         request = self.next_request()
-        failed = request is not None and request.id in self.failed_requests
+        failed = request is not None and request.id in self.requests.failures
         return self.job_data.build(sample_count, request, request_failed=failed)
 
     def acknowledge(self, data_id: str) -> frozenset[str]:

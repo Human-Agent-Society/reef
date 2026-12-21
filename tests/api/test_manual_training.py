@@ -859,7 +859,7 @@ def test_a_failed_request_is_skipped_with_its_error_and_the_queue_moves_on(tmp_p
         assert "error" not in committed_row(dispatcher, "fine")
         current = dispatcher.get_or_create_scenario("s")
         assert current.pending_requests() == 0
-        assert current.trainer.pipeline.failed_requests == {}
+        assert current.trainer.pipeline.requests.failures == {}
         assert became_true(lambda: current.training_requests.get("poison").final)
         assert current.trainer.pipeline.training_mode == "manual"
     finally:
@@ -894,7 +894,7 @@ def test_a_failed_request_is_skipped_alone_and_its_units_wait_for_the_next_reque
         assert not any(item.startswith(CONSUMED_SAMPLE_PREFIX) for item in skip.consumed_ids)
         assert current.records.read("s", "report-a") is not None
         assert current.pending_requests() == 0
-        assert current.trainer.pipeline.failed_requests == {}
+        assert current.trainer.pipeline.requests.failures == {}
     finally:
         release.set()
     dispatcher.close()
@@ -957,7 +957,7 @@ def test_a_logless_scenario_ends_a_failed_requests_job_and_runs_the_next_request
         assert became_true(lambda: scenario.commit_number == 4)
         assert last_committed(scenario).get("skipped") == UNCHANGED
         assert scenario.pending_requests() == 0
-        assert scenario.trainer.pipeline.failed_requests == {}
+        assert scenario.trainer.pipeline.requests.failures == {}
         assert became_true(lambda: scenario.training_requests.get("poison").final)
     finally:
         release.set()
@@ -1529,7 +1529,7 @@ def test_manual_runs_a_harness_request_alone_when_no_units_are_held(records, bui
 def test_manual_runs_two_queued_requests_oldest_first_one_per_step():
     processor = reports_pipeline(PipelineContext("s", training_mode="manual"))
     processor.queue_requests([request("first"), request("second")])
-    assert len(processor.training_requests) == 2
+    assert len(processor.requests.queued) == 2
     assert processor.ready(1)
     batch = processor.build_job_data(1)
     assert batch.data_id == "s:request:first"

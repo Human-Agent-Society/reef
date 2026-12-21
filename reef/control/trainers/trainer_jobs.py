@@ -140,7 +140,7 @@ class TrainerJobs:
         # Submitting a job writes its data directory, which can take a while.
         # Keep the job data reserved, but release the trainer lock so status remains live.
         with self.trainer.operations.measure("execution"):
-            failure = None if data.request is None else self.trainer._pipeline.request_failure(data.request.id)
+            failure = None if data.request is None else self.trainer._pipeline.requests.failure(data.request.id)
             if data.request is not None and failure is not None:
                 # Committed without a job: the failed request is consumed alone and the catalog row names why.
                 result = self.skip_failed_request(data, data.request.id, failure)
@@ -222,7 +222,7 @@ class TrainerJobs:
                 raise RuntimeError("trainer reservation changed while its request was being skipped")
             self.trainer._pipeline.release_job_data(data.data_id)
             self.trainer.pending_commit = replace(
-                pending, consumed_ids=self.trainer._pipeline.discard_request(request_id)
+                pending, consumed_ids=self.trainer._pipeline.job_data.discard_request(request_id)
             )
         return TrainingCommit(dict(self.trainer._state), {"skipped": "request failed", "error": error})
 
@@ -280,7 +280,7 @@ class TrainerJobs:
             if consumed is None:
                 # A commit about a running job consumes no job data.
                 consumed = frozenset() if data_id is None else self.trainer._pipeline.acknowledge(data_id)
-            released = frozenset(self.trainer._pipeline.consumed_requests)
+            released = frozenset(self.trainer._pipeline.requests.consumed)
             # The records that the stages ended since the last commit, in whichever process the stages run.
             ended_records = self.trainer._pipeline.store.ended_record_ids() - self.trainer.committed_record_ids
             metrics = self.commit_metrics(result, pending.data, correlation_metrics)
@@ -324,7 +324,7 @@ class TrainerJobs:
                 or self.trainer.pending_commit.prepared_commit is not prepared
             ):
                 raise RuntimeError("prepared commit does not match the pending training commit")
-            self.trainer._pipeline.release_requests(prepared.released_ids)
+            self.trainer._pipeline.requests.release(prepared.released_ids)
             self.trainer._state = dict(prepared.algorithm_state)
             self.trainer.consumed_record_ids.update(prepared.consumed_ids)
             self.trainer.committed_record_ids.update(prepared.consumed_ids)

@@ -19,6 +19,7 @@ from reef.control.recipe.interface import (
     StartJob,
     TrainingRequested,
 )
+from reef.control.trainers.pipeline_requests import PipelineRequests
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
@@ -103,16 +104,18 @@ class JobDataPipeline(ABC):
 
     Values: ``scenario`` names the scenario and ``facts`` describes its trainer's recipe. ``store`` holds the
     trainer's samples. ``held`` maps untrained sample IDs to their listings. ``trained_sample_ids`` contains
-    the IDs consumed by this process. Job data updates both collections in place.
+    the IDs consumed by this process. Job data updates both collections in place. The trainer keeps queued
+    requests in ``requests``.
 
     Purpose: ``TrainingPipeline`` implements it. Its ``PipelineJobData`` asks it for the recipe's plan of each job,
-    reads the plan's samples from its store, and consumes the request of acknowledged job data.
+    and reads the planned samples from its store.
     """
 
     scenario: str
     facts: RecipeFacts
     held: dict[str, ListedSample]
     trained_sample_ids: set[str]
+    requests: PipelineRequests
 
     @property
     @abstractmethod
@@ -123,17 +126,14 @@ class JobDataPipeline(ABC):
     def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
         """Give the recipe ``event``, carry out its decisions about samples and records, and return every decision."""
 
-    @abstractmethod
-    def consume_request(self, request_id: str) -> None:
-        """Take the queued request ``request_id`` out of the pipeline."""
-
 
 class PipelineJobData:
     """The data of the one job that a training pipeline hands out, from its build until the trainer acknowledges or
     releases it.
 
-    Values: ``pipeline`` owns the recipe and sample state for this trainer. ``pending`` is the job data handed
-    out, or None. When set, ``reserved_sample_ids`` lists the samples its commit consumes in job order,
+    Values: ``pipeline`` owns the recipe and sample state for this trainer, including its queued requests.
+    ``pending`` is the job data handed out, or None. When set, ``reserved_sample_ids`` lists the samples its commit
+    consumes in job order,
     ``parameters`` are its job's parameters (``StartJob``), empty for a failed request, and ``directory`` is the job
     data directory that ``request_job_data`` wrote for it, or None when the data holds its samples.
     ``written_request`` is what ``request_job_data`` last wrote, or None. ``data_number`` counts the job data built;
@@ -324,6 +324,24 @@ class PipelineJobData:
         )
         return StoredJobData(data_id, (), request=request, written_samples=written_samples)
 
+    def discard_request(self, request_id: str) -> frozenset[str]:
+        """Consume one queued request without job data; the committed row that names it is what recovery skips."""
+        pending = self.pending
+        if pending is not None and pending.request is not None and pending.request.id == request_id:
+            raise ValueError(f"training request {request_id!r} is reserved; release its job data first")
+        if request_id not in self.pipeline.requests.queued:
+            raise ValueError(f"unknown training request {request_id!r}")
+        self.consume_request(request_id)
+        return frozenset({request_id})
+
+    def consume_request(self, request_id: str) -> None:
+        """Consume the request and drop only its own cached job data."""
+        self.pipeline.requests.consume(request_id)
+        written = self.written_request
+        if written is not None and written.request_id == request_id:
+            # The request trains no more job, so what was written for it is of no use.
+            self.written_request = None
+
     def acknowledge(self, data_id: str) -> frozenset[str]:
         """The commit that submits the job data's job consumed it: return the consumed IDs, ``sample:<id>`` for each
         stored sample of the data, and the request's ID, which the pipeline consumes. The commit counts the samples
@@ -337,7 +355,7 @@ class PipelineJobData:
         consumed = frozenset(consumed_sample_id(sample_id) for sample_id in self.reserved_sample_ids)
         self.reserved_sample_ids = ()
         if self.pending.request is not None:
-            self.pipeline.consume_request(self.pending.request.id)
+            self.consume_request(self.pending.request.id)
             consumed = consumed | {self.pending.request.id}
         self.pending = None
         self.parameters = {}
