@@ -282,3 +282,15 @@ def test_the_dispatcher_refuses_a_choice_that_the_scenario_does_not_list(tmp_pat
         dispatcher.activate_round_artifact("s", before, None)
     finally:
         dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_loop_that_began_to_stop_never_starts_again(tmp_path: Path) -> None:
+    dispatcher, loop, _, _ = open_loop(tmp_path, SRC_ONLY)
+    try:
+        # Control lost its lease: another instance runs the rounds now.
+        loop.begin_stop()
+        loop.start()
+        assert loop.thread is None
+    finally:
+        dispatcher.close()

@@ -181,6 +181,17 @@ class ScenarioRecipeRuns:
         so this record alone says which run runs: no second document can disagree with it."""
         return next((run for run in self.runs() if run.state == "running"), None)
 
+    def need_steps(self) -> bool:
+        """Whether the round loop still has a step to take on the scenario: a run runs, or a run that ended keeps a
+        round that is not decided, whose trial the loop cancels (``RoundLoop.close``)."""
+        for run in self.runs():
+            if run.state == "running":
+                return True
+            record = ScenarioRounds(self.store, run.run_id).current()
+            if record is not None and record.stage != "decided":
+                return True
+        return False
+
     def runs(self) -> list[RecipeRun]:
         """Every run of the scenario, in the order of their IDs."""
         keys = self.store.state_document_keys(prefix=RUN_KEY_PREFIX)

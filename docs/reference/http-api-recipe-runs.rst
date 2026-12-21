@@ -27,8 +27,9 @@ Control's round loop runs each running run, one round at a time:
 
 A round that fails (``src`` exits with an error, Harbor runs no trial, or the scenario cannot serve the chosen
 artifact) runs again as its next attempt, up to three attempts; then the run fails. A run also ends when its budget's
-deadline passes. A scenario with a running run stays loaded, and the loop goes on after a restart of control from
-what the store keeps.
+deadline passes. A scenario stays loaded while a run runs or a round of an ended run is not closed. After a restart
+of control, the loop goes on from what the store keeps. When the service holds its limit of loaded scenarios
+(``reef.max_loaded_scenarios``), the scenario loads again as soon as a load slot frees.
 
 Start a recipe run
 ------------------

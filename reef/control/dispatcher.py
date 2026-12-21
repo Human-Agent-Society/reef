@@ -10,10 +10,9 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Any, Self
 
-from reef.artifact.artifact import ArtifactNotFoundError
+from reef.artifact.artifact import ArtifactNotFoundError, SnapshotNotRestorableError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.artifact.snapshot_chain import SnapshotNotRestorableError
 from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
 from reef.control.candidates import ScenarioCandidates
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle, DispatcherLifecycleHost

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import logging
 import tempfile
-import threading
 import time
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime
@@ -47,7 +46,7 @@ from reef.core.work.recipe_rounds import (
     RoundWork,
     round_item_id,
 )
-from reef.execution.workers import ServiceWorker
+from reef.execution.workers import IntervalWorker
 from reef.protocol.base import ReefError
 from reef.storage.coordination.work_queue import WorkQueue
 
@@ -83,16 +82,18 @@ class RoundActivation(ABC):
         lease, says nothing of the choice: the loop decides the round again at its next step."""
 
 
-class RoundLoop(ServiceWorker):
+class RoundLoop(IntervalWorker):
     """The loop of a control process that runs the recipe runs of the loaded scenarios (module docstring).
 
     Values: ``registry`` holds the loaded scenarios; ``queue`` holds the round trials; ``sources`` holds the recipe
-    directories, or is None in a deployment that keeps none; ``activation`` serves the candidates;
-    ``step_seconds`` is the pause between two steps, a positive number. ``manifests`` keeps the manifest of each
-    recipe source that a step read, by digest: the bytes of a digest never change.
+    directories, or is None in a deployment that keeps none; ``activation`` serves the candidates. One step of every
+    loaded scenario runs each ``step_seconds``, a positive number. ``manifests`` keeps the manifest of each recipe
+    source that a step read, by digest: the bytes of a digest never change. A loop that began to stop never starts
+    again: control lost its lease, and another instance runs the rounds now.
 
-    Purpose: the assembly of a process that runs control starts one. ``step`` is one step for every scenario, and
-    ``step_scenario`` the step of one scenario, which a test calls directly.
+    Purpose: the assembly of a process that runs control starts one. ``run_round`` is one step of every scenario (an
+    ``IntervalWorker`` round, not a recipe round), and ``step_scenario`` the step of one scenario, which a test calls
+    directly.
     """
 
     def __init__(
@@ -104,38 +105,24 @@ class RoundLoop(ServiceWorker):
         *,
         step_seconds: float = STEP_SECONDS,
     ) -> None:
-        if not step_seconds > 0:
-            raise ValueError("step_seconds is a positive number")
+        super().__init__(
+            thread_name="reef-round-loop",
+            interval_seconds=step_seconds,
+            round_error="the round loop failed a step",
+        )
         self.registry = registry
         self.queue = queue
         self.sources = sources
         self.activation = activation
-        self.step_seconds = step_seconds
-        self.stopped = threading.Event()
-        self.thread: threading.Thread | None = None
         #: The manifest of each recipe source that the loop read, by its digest: a source never changes.
         self.manifests: dict[str, RecipeManifest] = {}
 
     def start(self) -> None:
-        # A loop that began to stop, such as when control lost its lease, never runs again.
-        if self.stopped.is_set() or (self.thread is not None and self.thread.is_alive()):
+        if self.stopped.is_set():
             return
-        self.thread = threading.Thread(target=self.run, name="reef-round-loop", daemon=True)
-        self.thread.start()
+        super().start()
 
-    def begin_stop(self) -> None:
-        self.stopped.set()
-
-    def stop(self) -> None:
-        self.begin_stop()
-        if self.thread is not None:
-            self.thread.join()
-
-    def run(self) -> None:
-        while not self.stopped.wait(self.step_seconds):
-            self.step()
-
-    def step(self) -> None:
+    def run_round(self) -> None:
         """One step of each loaded scenario; a step that fails is logged, and the next step tries again."""
         for current in self.registry.loaded_scenarios():
             if self.stopped.is_set():
