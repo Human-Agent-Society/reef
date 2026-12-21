@@ -536,6 +536,7 @@ def test_a_model_artifact_is_evaluated_with_a_harness_tree_from_an_artifact_item
         assert json.loads(lab.rendered["plugin/settings.json"]) == {"defaultTools": []}, "the config merges in"
         evaluation = answer["policy_evaluation"]
         assert evaluation["harness"]["base"] == "pi"
+        assert json.loads(evaluation["harness"]["plugin"]["reef-deps.json"]) == {"deps": ["rg"]}
         assert evaluation["scores"] == [{"task": "add", "scores": [1.0]}]
         assert runtime.handler.artifact_ids == [artifact_id]
         rendered = "".join(lab.rendered.values())
@@ -621,7 +622,12 @@ def test_an_uploaded_harbor_item_uses_the_existing_agent_rollout(tmp_path: Path,
             answer = await finished(client, (await response.json())["evaluation_id"])
             assert answer["state"] == "finished", answer
             assert answer["request"]["harness"] == body["harness"]
-            assert answer["policy_evaluation"]["harness"]["base"] == "terminus-2"
+            policy = answer["policy_evaluation"]["harness"]
+            assert policy["base"] == "terminus-2"
+            if deps:
+                assert json.loads(policy["plugin"]["reef-deps.json"]) == {"deps": ["rg"]}
+            else:
+                assert policy["plugin"] == {}
             assert answer["policy_evaluation"]["scores"] == [{"task": "add", "scores": [1.0]}]
             [row] = evaluations.results.rollouts(answer["evaluation_id"], "s")
             assert row.payload.get("tree") is None
@@ -1395,7 +1401,7 @@ def test_harbor_package_evaluation(
             item = NewItem(
                 "upload-app",
                 {"source_uri": upload.as_uri() + "/", "kind": "harness", "component": None},
-                {"kind": "artifact", "harbor_package": {"services": 1}},
+                {"kind": "artifact", "harbor_package": {"services": 1, "deps_manifest": source == "workspace"}},
             )
             DataAccess.of(dispatcher).require_store().create("s", [item])
             route = "/reef/scenarios/s/evaluations"
@@ -1414,7 +1420,14 @@ def test_harbor_package_evaluation(
             assert answer["state"] == "finished", answer
             assert answer["policy_evaluation"]["scores"] == [{"task": "add", "scores": [1.0]}]
             [row] = evaluations.results.rollouts(answer["evaluation_id"], "s")
-            expected = {"scope": scope_of("s"), "release": digest}
+            pin = {"digest": digest, "deps": ["rg"]} if source == "workspace" else digest
+            files = answer["policy_evaluation"]["harness"]["plugin"]
+            assert json.loads(files["release.json"]) == {"release": digest}
+            if source == "workspace":
+                assert json.loads(files["reef-deps.json"]) == {"deps": ["rg"]}
+            else:
+                assert "reef-deps.json" not in files
+            expected = {"scope": scope_of("s"), "release": pin}
             if source == "workspace":
                 expected["item"] = "upload-app"
                 assert reads == [(upload.as_uri() + "/", "s")] * 2

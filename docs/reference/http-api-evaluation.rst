@@ -48,6 +48,11 @@ Starts an evaluation.
        An adapter can set ``deps: [rg]`` in ``adapter.yaml``. An artifact can add dependencies but cannot
        remove adapter defaults. OpenCode includes ``rg`` by default.
 
+       For applications only, set ``metadata.harbor_package.deps_manifest`` to ``true`` at upload
+       to opt in. Without this flag, an existing application can keep using a file with that name as data.
+       The worker checks the declaration against the pinned release on every attempt. Workers predating
+       dependency support reject these new pins. Upgrade workers before accepting new declarations.
+
        For a profile with ``metadata.adapter`` set to ``harbor``, supply ``agent.json`` (up to 16 KiB).
        The only other file allowed is ``reef-deps.json``.
        Supply a Harbor trial agent configuration such as ``{"name":"terminus-2","kwargs":{"max_turns":8}}``.
@@ -249,7 +254,9 @@ Reads one evaluation.
        and the summaries leave it out.
 
    ``policy_evaluation`` : object
-       ``{harness, model, scores}`` when finished.
+       ``{harness, model, scores}`` when finished. For an artifact with explicit dependencies,
+       the result includes ``reef-deps.json`` in ``harness.plugin`` after rendering. The adapter never
+       receives that file. Applications also record the digest in ``release.json``.
 
    ``mean_score``, ``benchmark_scores`` : number, list
        The mean of the scored rollouts (a missing score does not count as 0), or of the benchmark means with

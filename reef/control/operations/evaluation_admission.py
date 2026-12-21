@@ -176,11 +176,15 @@ class EvaluationAdmission:
         if "harbor_package" in item.metadata:
             if adapter not in (None, "harbor") or env or config or api != "openai":
                 raise ValueError("a Harbor package requires openai and no overrides")
+            package = item.metadata["harbor_package"]
+            has_manifest = package.get("deps_manifest", False) if isinstance(package, Mapping) else False
+            if not isinstance(has_manifest, bool):
+                raise ValueError("harbor_package.deps_manifest must be a boolean")
             if package_source(sandbox) == "workspace":
                 files = self.sources.reader(uri).open_harbor_package(uri, owner)
-                return package_agent(files, owner, sandbox, item=item_id)
+                return package_agent(files, owner, sandbox, item=item_id, deps_manifest=has_manifest)
             catalog()
-            return package_agent(self.sources.open(uri), owner, sandbox)
+            return package_agent(self.sources.open(uri), owner, sandbox, deps_manifest=has_manifest)
         if not isinstance(adapter, str):
             raise ValueError(f"artifact item {item_id!r} names no adapter in its metadata")
         if adapter == "harbor":

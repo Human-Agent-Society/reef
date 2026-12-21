@@ -68,6 +68,47 @@ def test_recheck_the_grant_before_every_attempt(tmp_path: Path, monkeypatch: pyt
         resolve_package(agent, "owner", "docker", tmp_path)
 
 
+def test_package_dependency_pin_preserves_legacy_file_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REEF_HARBOR_RELEASES", str(tmp_path))
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "agent.json").write_text('{"name":"terminus-2"}')
+    (root / "compose.yaml").write_text(json.dumps({"services": {"index": {"image": IMAGE}}}))
+    (tmp_path / "task.toml").write_text('schema_version = "1.4"\n[verifier]\nenvironment_mode = "separate"')
+    files = DirectoryFiles(root)
+    manifest = root / "reef-deps.json"
+    manifest.write_text("ordinary application data")
+    digest = directory_checksum(root)
+    shutil.copytree(root, tmp_path / scope_of("owner") / digest[7:])
+    legacy = package_agent(files, "owner", "docker")
+    assert legacy["kwargs"]["release"] == digest
+    agent, _ = resolve_package(legacy, "owner", "docker", tmp_path)
+    assert agent["name"] == "terminus-2" and "deps" not in agent["kwargs"]
+    with pytest.raises(ValueError):
+        package_agent(files, "owner", "docker", deps_manifest=True)
+
+    manifest.write_text('{"deps":["rg"]}')
+    digest = directory_checksum(root)
+    shutil.copytree(root, tmp_path / scope_of("owner") / digest[7:])
+    pinned = package_agent(files, "owner", "docker", deps_manifest=True)
+    # Old workers require a string here and must not accept a dependency-bearing pin.
+    assert pinned["kwargs"]["release"] == {"digest": digest, "deps": ["rg"]}
+    for _ in range(2):
+        agent, _ = resolve_package(pinned, "owner", "docker", tmp_path)
+        assert agent["kwargs"]["deps"] == ["rg"]
+    manifest.write_text('{"deps":[]}')
+    other = directory_checksum(root)
+    shutil.copytree(root, tmp_path / scope_of("owner") / other[7:])
+    pinned["kwargs"]["release"]["digest"] = other
+    with pytest.raises(ValueError, match="pinned dependencies differ"):
+        resolve_package(pinned, "owner", "docker", tmp_path)
+    pinned["kwargs"]["release"]["deps"] = []
+    with pytest.raises(ValueError, match="invalid pinned"):
+        resolve_package(pinned, "owner", "docker", tmp_path)
+
+
 def test_acp_launcher_adds_dependencies_to_the_project_path(tmp_path: Path) -> None:
     from harbor.models.agent.acp_source import AcpSourceManifest
 
