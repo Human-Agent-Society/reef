@@ -26,7 +26,7 @@ dependencies = [
     "huggingface_hub",
     # Harbor's environment contract backs reef.execution.sandbox; task directory rollouts, the task player and the
     # generator service play Harbor tasks with reef-eval.
-    "harbor>=0.25,<0.28",
+    "harbor==0.30.0",
     "httpx",  # The Data Service client (reef.data.client) and the scenario stores that read through it.
     "pyyaml",
     "reef-client>=0.6.2",
@@ -51,12 +51,10 @@ postgres = ["psycopg[binary]>=3.1,<4"]
 # Reads s3:// sources of an artifact import (storage.artifact_sources).
 s3 = ["boto3"]
 # Cloud sandboxes for evaluation rollouts and the Reefine agent: E2B, and Modal. Harbor's extra of each
-# environment adds what its sandbox needs to build a task's image (dockerfile-parse). The e2b extra needs Harbor
-# 0.25 because Reef's E2B trial environment uses its sandbox timeout. Harbor 0.26 removes that attribute and the
-# template methods that the environment overrides (_create_template, _does_template_exist). e2b 2.61 adds the
-# idempotency key of a sandbox create call, which the environment sends.
-e2b = ["harbor[e2b]>=0.25,<0.28", "e2b>=2.61", "connectrpc>=0.11.1,<0.15"]
-modal = ["harbor[modal]", "modal>=1.6"]
+# environment adds what its sandbox needs to build a task's image (dockerfile-parse).
+# e2b 2.61 adds the idempotency key of a sandbox create call, which the environment sends.
+e2b = ["harbor[e2b]==0.30.0", "e2b>=2.61", "connectrpc>=0.11.1,<0.15"]
+modal = ["harbor[modal]==0.30.0", "modal>=1.7"]
 # Provider-neutral experiment tracking. Non-Slime training backends can opt in
 # without installing the Slime/GPU dependency stack.
 wandb = [

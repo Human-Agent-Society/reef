@@ -273,8 +273,9 @@ def test_an_agent_that_reads_its_task_from_stdin_gets_an_instruction_longer_than
     assert environment.uploads[CONTAINER_INSTRUCTION] == instruction
     assert command.endswith(f'"$agent" run --format json --auto -- <{CONTAINER_INSTRUCTION}') and len(command) < 4096
     position = environment.commands.index(command)
-    assert environment.commands.index(f"set -o pipefail; chmod a+r {CONTAINER_INSTRUCTION}") < position
-    assert environment.commands[position + 1] == f"set -o pipefail; rm -f {CONTAINER_INSTRUCTION}"
+    # Harbor may probe the shell for pipefail support before running the requested command.
+    assert any(cmd.endswith(f"chmod a+r {CONTAINER_INSTRUCTION}") for cmd in environment.commands[:position])
+    assert environment.commands[position + 1].endswith(f"rm -f {CONTAINER_INSTRUCTION}")
 
 
 def test_the_hermes_adapter_installs_its_pinned_checkout_editable_and_runs_its_binary(
