@@ -13,7 +13,8 @@ from reef.control.operations.evaluation_activations import ACTIVATION_ATTEMPTS
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe import Recipe
 from reef.core.errors import CommitPendingError
-from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.evaluation.activation import EvaluatedActivation
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores

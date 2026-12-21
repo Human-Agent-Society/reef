@@ -30,7 +30,7 @@ from fractions import Fraction
 from typing import Any, Literal, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
-from reef.core.evaluation import PolicyEvaluation
+from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.plugins import PluginConfigError, PluginReference, class_reference, import_plugin_class
 from reef.protocol.evaluation.scores import RolloutScores
 from reef.protocol.evaluation.selection import Evaluation, VersionScores

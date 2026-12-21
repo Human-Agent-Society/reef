@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.errors import MissingResourceError
-from reef.core.evaluation import COLLECTION_AVERAGES, CollectionAverage
+from reef.core.evaluation.collection import COLLECTION_AVERAGES, CollectionAverage
 
 
 class CollectionNotFoundError(MissingResourceError):

@@ -27,15 +27,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from reef.core.evaluation import (
-    CandidateEvaluator,
-    EvaluationResult,
-    PolicyHarness,
-    PolicyModel,
-    RolloutRequest,
-    RolloutRunner,
-    UpdateCandidate,
-)
+from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner
+from reef.core.evaluation.selection import CandidateEvaluator, EvaluationResult, UpdateCandidate
 from reef.evaluation.harness.history import History, RunRecord
 from reef.evaluation.harness.runner import BatchRuns, EvaluationWorkerPool, TaskEvaluationWorker, TaskRun
 from reef.evaluation.harness.scoring import ScoredRun, TaskScorer

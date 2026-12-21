@@ -16,7 +16,8 @@ from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe.interface import Activate
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError
-from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.snapshot import SnapshotRef
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.commits import CommitRecord

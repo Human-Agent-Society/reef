@@ -12,7 +12,7 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
-from reef.core.evaluation import EvaluationCallTotals
+from reef.core.evaluation.calls import EvaluationCallTotals
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
 from reef.storage.data.call_totals import EvaluationCallTotalStore

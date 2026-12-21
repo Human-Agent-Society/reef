@@ -18,7 +18,7 @@ from pathlib import Path
 from reef.artifact.artifact import Artifact
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.sources import ArtifactSources
-from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
+from reef.core.evaluation.calls import EvaluationCall, EvaluationTrajectory
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns

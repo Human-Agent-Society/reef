@@ -8,7 +8,7 @@ from pathlib import Path
 from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
 
 from reef.control.dispatcher import Dispatcher
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service import SamplesWorker
 

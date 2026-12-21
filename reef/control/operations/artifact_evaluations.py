@@ -49,13 +49,13 @@ from reef.control.operations.evaluation_progress import (
     template_work,
 )
 from reef.control.operations.evaluation_results import EvaluationResults
-from reef.core.evaluation import (
+from reef.core.evaluation.requests import (
     ArtifactEvaluationRequest,
     ArtifactEvaluationSettings,
     harness_item,
     refuse_legacy_sandbox_key,
+    request_settings,
 )
-from reef.core.evaluation.requests import request_settings
 from reef.core.work.evaluation import (
     DECIDED_STOP_BYPASS_METADATA,
     EVALUATIONS_QUEUE,

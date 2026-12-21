@@ -12,7 +12,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import fields
 from typing import Any
 
-from reef.core.evaluation import Caller, EvaluationCallSummary, EvaluationCallTotals
+from reef.core.evaluation.calls import Caller, EvaluationCallSummary, EvaluationCallTotals
 from reef.core.model_calls import CallSummary
 from reef.core.trajectory.index import declared_parent
 from reef.core.work.data import ITEM_KINDS, ItemKind, check_owner

@@ -21,7 +21,12 @@ from tests.support.records import item_records
 from tests.support.trajectories import policy_trajectory
 
 from reef.config.settings import ServiceSettings
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory
+from reef.core.evaluation.calls import (
+    EvaluationCall,
+    EvaluationCallSummary,
+    EvaluationCallTotals,
+    EvaluationTrajectory,
+)
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink, TrajectoryIndex, call_key, trajectory_calls

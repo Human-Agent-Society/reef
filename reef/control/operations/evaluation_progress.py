@@ -10,12 +10,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import cast
 
-from reef.core.evaluation import (
-    OTHER_FAILURE_CAUSE,
-    ROLLOUT_FAILURE_CAUSES,
-    TRIAL_EXCEPTION_CAUSES,
-    ArtifactEvaluationRequest,
-)
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES, TRIAL_EXCEPTION_CAUSES
 from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,

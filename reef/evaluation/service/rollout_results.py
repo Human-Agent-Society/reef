@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from reef.core.evaluation import TRIAL_EXCEPTION_CAUSES
+from reef.core.evaluation.scores import TRIAL_EXCEPTION_CAUSES
 from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
     EVALUATIONS_QUEUE,

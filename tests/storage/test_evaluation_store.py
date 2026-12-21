@@ -8,14 +8,9 @@ from sqlalchemy.schema import DropTable
 
 from reef.control.operations.evaluation_progress import evaluation_stop_reason
 from reef.core.errors import ScenarioDeletedError
-from reef.core.evaluation import (
-    ArtifactEvaluationRequest,
-    ArtifactEvaluationSettings,
-    EvaluationCollection,
-    PolicyEvaluation,
-    PolicyHarness,
-    PolicyModel,
-)
+from reef.core.evaluation.collection import EvaluationCollection
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,

@@ -6,7 +6,7 @@ import math
 
 import pytest
 
-from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest
+from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
 from reef.evaluation.harness.policy import FloorCheck, ScoreComparison, check_floor, compare_scores
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores, mean_score
 

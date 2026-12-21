@@ -28,7 +28,7 @@ from reef.control.scenario.factory import FixedRecipe, RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import RuntimeConfigError, UpstreamStatusError
-from reef.core.evaluation import PolicyModel
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.plugins import class_reference
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource

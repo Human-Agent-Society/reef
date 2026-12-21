@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from reef.core.activation import MadeArtifact
-from reef.core.evaluation import PolicyEvaluation
+from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.samples import MadeSet, SetToMake

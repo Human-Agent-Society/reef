@@ -27,7 +27,7 @@ from reef.control.operations.evaluation_progress import (
 )
 from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
 from reef.control.operations.evaluation_results import EvaluationResults
-from reef.core.evaluation import Caller, EvaluationCallTotals
+from reef.core.evaluation.calls import Caller, EvaluationCallTotals
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,

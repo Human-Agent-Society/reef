@@ -22,12 +22,9 @@ from reef.control.operations.evaluation_progress import (
     rollout_work,
 )
 from reef.control.operations.evaluation_results import EvaluationResults
-from reef.core.evaluation import (
-    ArtifactEvaluationRequest,
-    ArtifactEvaluationSettings,
-    EvaluationCollection,
-    PolicyModel,
-)
+from reef.core.evaluation.collection import EvaluationCollection
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
 from reef.core.work.evaluation import (
     DECIDED_STOP_BYPASS_METADATA,
     EVALUATIONS_CONTRACT,

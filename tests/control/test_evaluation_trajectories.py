@@ -15,7 +15,8 @@ from reef.control.operations.evaluation_trajectories import (
     attempt_trajectories,
     iter_attempt_trajectories,
 )
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, PolicyModel
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.trajectory.atif import CONVERSATION_FIELDS
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout
 from reef.core.work.queue import WorkItem

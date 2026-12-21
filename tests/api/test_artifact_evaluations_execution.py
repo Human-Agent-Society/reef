@@ -25,7 +25,7 @@ from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_reads_calls import CALLS_SETTLE_SECONDS
 from reef.control.recipe import Recipe
 from reef.control.workers import work_retention
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.tasks import write_harbor_task
 from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,

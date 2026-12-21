@@ -28,7 +28,8 @@ from typing import Any
 
 from reef_client.sse import synthesize_sse_events
 
-from reef.core.evaluation import LEGACY_SANDBOX_KEY, RolloutRequest
+from reef.core.evaluation.policy import RolloutRequest
+from reef.core.evaluation.requests import LEGACY_SANDBOX_KEY
 from reef.core.http.wire import parse_content_length
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner

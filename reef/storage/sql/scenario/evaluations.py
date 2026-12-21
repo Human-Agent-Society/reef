@@ -31,7 +31,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import RowMapping
 
-from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation
+from reef.core.evaluation.policy import PolicyEvaluation
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.protocol.base import JsonValue
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,

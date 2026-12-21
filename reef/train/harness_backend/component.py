@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.core.errors import ConfigError, InternalError
-from reef.core.evaluation import CandidateEvaluationPlugin, EvaluationResult, UpdateCandidate
+from reef.core.evaluation.selection import CandidateEvaluationPlugin, EvaluationResult, UpdateCandidate
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import request_from_parameters

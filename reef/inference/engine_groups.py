@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.artifact.artifact import Artifact
-from reef.core.evaluation import ArtifactKind
+from reef.core.evaluation.policy import ArtifactKind
 from reef.core.serving import ServedArtifact
 from reef.inference.contracts import InferenceHandler, InferenceRuntime, full_weight_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, SavedWeightServingRuntime

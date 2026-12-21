@@ -16,7 +16,7 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.stages import PipelineSpec
 from reef.core.activation import MadeArtifact
 from reef.core.config import config_option
-from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.reports import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate

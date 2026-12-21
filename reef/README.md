@@ -95,7 +95,7 @@ Shared building blocks that the layers above use.
   Shared component selection, weight formats, checkpoint progress and model routes live in
   `artifact_selection.py`, `weight_layout.py`, `training_jobs.py` and `serving.py`.
   `messages.py` validates service messages. `training_request.py` adds resolved sample IDs and client context.
-  - `evaluation/`: rollout execution, evaluation requests, collection results, captured calls and candidate selection.
+  - `evaluation/`: separate modules for rollout policy, requests, scores, collection results, calls and candidate selection.
   - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
     It also provides web server setup, authentication, CORS and error responses.
   - `work/`: internal messages and queue declarations, grouped by domain. `queue.py` defines work items,

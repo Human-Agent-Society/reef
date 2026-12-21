@@ -13,7 +13,8 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.control.operations.evaluation_progress import rollout_work
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe import Recipe
-from reef.core.evaluation import ArtifactEvaluationRequest, PolicyModel
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.evaluation import EvaluationRollout
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 

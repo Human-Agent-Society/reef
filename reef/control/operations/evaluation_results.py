@@ -44,7 +44,8 @@ from reef.control.operations.evaluation_scheduling import queue_waiting_rollouts
 from reef.control.recipe.interface import Activate, ArtifactEvaluated
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import InternalError, ScenarioNotFoundError
-from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation, harness_item
+from reef.core.evaluation.policy import PolicyEvaluation
+from reef.core.evaluation.requests import ArtifactEvaluationRequest, harness_item
 from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
     DECIDED_STOP_BYPASS_METADATA,

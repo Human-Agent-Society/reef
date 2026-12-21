@@ -8,7 +8,7 @@ from dataclasses import asdict, replace
 import pytest
 from tests.support.conversations import conversation
 
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.model_calls import CallSummary
 from reef.core.trajectory.atif import make_trajectory
 from reef.protocol.records import AgentRecord, RequestType

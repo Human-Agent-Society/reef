@@ -10,13 +10,8 @@ import pytest
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.evaluation import (
-    ArtifactEvaluationRequest,
-    ArtifactEvaluationSettings,
-    PolicyEvaluation,
-    PolicyHarness,
-    PolicyModel,
-)
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
 from reef.core.snapshot import SnapshotRef
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.commits import CommitRecord

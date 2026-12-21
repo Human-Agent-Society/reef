@@ -20,7 +20,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 from reef.core.errors import ResourceConflictError
-from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation
+from reef.core.evaluation.policy import PolicyEvaluation
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.protocol.base import JsonValue
 
 #: The state of an evaluation: it waits for its turn, it runs, it finished with a result, or it failed with an error.

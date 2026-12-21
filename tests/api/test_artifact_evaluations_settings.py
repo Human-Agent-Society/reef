@@ -49,7 +49,9 @@ from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError, InternalError
-from reef.core.evaluation import ArtifactEvaluationRequest, EvaluationCall, EvaluationCallSummary, PolicyModel
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND, rollout_of
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
 from reef.harness.adapters import get_adapter
@@ -915,16 +917,6 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
             assert (await finished(client, evaluation_id))["state"] == "finished"
 
     asyncio.run(run())
-
-
-def test_client_evaluation_types_have_one_definition() -> None:
-    from reef.core import evaluation
-    from reef.core.evaluation import calls, collection, requests
-
-    assert evaluation.request_settings is requests.request_settings
-    assert evaluation.ArtifactEvaluationRequest is requests.ArtifactEvaluationRequest
-    assert evaluation.EvaluationCollection is collection.EvaluationCollection
-    assert evaluation.EvaluationCall is calls.EvaluationCall
 
 
 @pytest.mark.integration

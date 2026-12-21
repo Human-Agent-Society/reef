@@ -13,7 +13,7 @@ from reef.control.operations.evaluation_trajectories import (
     iter_attempt_trajectories,
     verifier_trajectory,
 )
-from reef.core.evaluation import Caller, EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.calls import Caller, EvaluationCall, EvaluationCallSummary
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, agent_calls_kept, item_position, rollout_item_id, rollout_of
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue

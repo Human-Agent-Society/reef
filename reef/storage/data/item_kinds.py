@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.core.evaluation import ARTIFACT_KINDS
+from reef.core.evaluation.policy import ARTIFACT_KINDS
 from reef.core.records_types import stored_record_artifact_id
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType

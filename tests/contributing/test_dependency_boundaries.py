@@ -680,6 +680,16 @@ def test_slime_training_component_import_does_not_load_megatron_stack() -> None:
     )
 
 
+def test_importing_evaluation_scores_does_not_load_rollout_or_request_code() -> None:
+    _assert_isolated_import(
+        "import sys; "
+        "from reef.core.evaluation.scores import ROLLOUT_FAILURE_CAUSES; "
+        "assert 'reef.core.evaluation.requests' not in sys.modules; "
+        "assert 'reef.core.evaluation.policy' not in sys.modules; "
+        "assert 'reef.core.evaluation.calls' not in sys.modules"
+    )
+
+
 def test_storage_subpackages_import_in_one_direction() -> None:
     # ``sql`` implements the contracts of the other three. ``scenario`` builds on ``data``, and ``data`` on
     # ``coordination``.

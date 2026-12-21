@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from reef.core.evaluation import (
+from reef.core.evaluation.selection import (
     CandidateEvaluationPlugin,
     CandidateEvaluator,
     CandidateSelector,

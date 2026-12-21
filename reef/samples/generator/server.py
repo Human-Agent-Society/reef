@@ -47,7 +47,7 @@ from pathlib import Path
 from aiohttp import web
 from reef_client.client import ReefClientError
 
-from reef.core.evaluation import RolloutRequest
+from reef.core.evaluation.policy import RolloutRequest
 from reef.core.http import generator
 from reef.core.http.generator import (
     WireError,

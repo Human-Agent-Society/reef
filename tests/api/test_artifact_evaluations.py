@@ -36,7 +36,9 @@ from reef.control.operations.evaluation_progress import CANCELLED_ERROR, STOPPED
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe import Recipe
-from reef.core.evaluation import ArtifactEvaluationRequest, EvaluationCall, EvaluationCallSummary, PolicyModel
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.tasks import write_harbor_task
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,

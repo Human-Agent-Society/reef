@@ -30,7 +30,7 @@ from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.errors import ConfigError
-from reef.core.evaluation import CandidateEvaluationPlugin
+from reef.core.evaluation.selection import CandidateEvaluationPlugin
 from reef.core.plugins import PluginReference
 from reef.deploy.server.startup_recipes import with_harness_components
 from reef.evaluation.harness import POLICY_CLASSES, EvaluationSettings, History, TaskCollector, TaskScorer

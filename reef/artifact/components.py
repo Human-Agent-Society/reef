@@ -18,7 +18,7 @@ from reef.artifact.artifact import REPOSITORY_FILES, Artifact, ArtifactValidator
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.sources import SourceFiles
 from reef.core.artifact_selection import validate_component_name
-from reef.core.evaluation import ARTIFACT_KINDS, ArtifactKind
+from reef.core.evaluation.policy import ARTIFACT_KINDS, ArtifactKind
 
 #: The kinds of a component that the inference runtime loads.
 WEIGHT_KINDS: tuple[ArtifactKind, ...] = ("model", "model_adapter")
