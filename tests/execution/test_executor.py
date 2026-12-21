@@ -62,16 +62,6 @@ class CustomExecutor(UniProcExecutor):
     pass
 
 
-class RendezvousWorker(Worker):
-    def __init__(self, rank, barrier):
-        super().__init__(rank)
-        self.barrier = barrier
-
-    def rendezvous(self):
-        self.barrier.wait(timeout=2)
-        return self.rank
-
-
 class WaitingWorker(Worker):
     def __init__(self, event):
         super().__init__()
