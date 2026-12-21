@@ -214,3 +214,50 @@ def test_a_reserved_key_refuses_another_request_and_lets_the_same_one_finish(tmp
         asyncio.run(run())
     finally:
         dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path: Path, monkeypatch) -> None:
+    batches: list[RecordedJob] = []
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
+    dispatcher = dispatcher_for(
+        tmp_path, Recipe(), live=live_objects(UploadComponent(batches, DefaultStart()), runtime)
+    )
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            dispatcher.records.accept_record(call("i1", "2+2"))
+            artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
+            target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start(
+                    "0" * 64, target, {}, actions=("register_set", "train"), objectives=("sft",)
+                )
+                rounds = scenario_rounds(dispatcher, "s", started.run_id)
+                rounds.open(0, 1, None, None)
+                # A train call reserved "pending" and has not filed its request yet.
+                rounds.write_action("pending", RoundAction("train", "0" * 64, None))
+            src = bearer(started.run_id, "src")
+            pending = await (await client.get(f"{ROUND}/train/pending", headers=src)).json()
+            assert pending["state"] == "queued"
+
+            made = await (
+                await client.post(f"{ROUND}/sets", headers=src, json={"key": "s0", "records": ["i1"]})
+            ).json()
+
+            def no_wake(current) -> None:
+                raise RuntimeError("cannot start a thread")
+
+            monkeypatch.setattr(dispatcher.local_workers, "wake", no_wake)
+            train = {"key": "t0", "sets": [{"name": made["set"]}], "objective": "sft"}
+            filed = await client.post(f"{ROUND}/train", headers=src, json=train)
+            assert filed.status == 200, await filed.text()
+            with dispatcher.registry.lock_for("s"):
+                assert rounds.action("t0").result == await filed.json()
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()

@@ -6,6 +6,7 @@ import json
 import math
 import tracemalloc
 from contextlib import closing
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -313,10 +314,27 @@ def test_a_new_start_cancels_only_the_job_that_continues_the_start_and_cancel_ca
     loop = loop_with(component)
     named, continuing = RunningJob("named", "fake:a1", train_from="a1"), RunningJob("continuing", "fake:base")
     state = JobLoopState("fake:base", (named, continuing), 1, FINISHED)
-    assert loop.started_from(state, "fake:new") == JobLoopState("fake:new", (named,), 1, FINISHED)
+    moved = loop.started_from(state, "fake:new")
+    cancelled = replace(continuing, cancelled=True)
+    assert moved == JobLoopState("fake:new", (named, cancelled), 1, FINISHED)
+    assert moved.continuing_job is None and JobLoopState.from_dict(moved.to_dict()) == moved
     assert component.cancelled == ["continuing"]
     loop.cancel(state)
     assert component.cancelled == ["continuing", "named", "continuing"]
+
+
+@pytest.mark.unit
+def test_a_cancelled_job_publishes_no_checkpoint_and_its_end_is_committed_as_failed(component, tmp_path):
+    loop = loop_with(component)
+    state = loop.started_from(JobLoopState("fake:base", (RunningJob("old", "fake:base"),)), "fake:new")
+    saved = SavedCheckpoint(1, str(tmp_path / "1"), None, content="old:1")
+    component.statuses["old"] = JobStatus("old", "running", (saved,))
+    assert loop.poll(state) is None
+    component.statuses["old"] = JobStatus("old", "finished", (saved,))
+    ended = loop.poll(state).result
+    event = ended.metrics["training_job"]
+    assert ended.training_job_id == "old" and event["event"] == "failed" and "start changed" in event["error"]
+    assert JobLoopState.from_dict(ended.state).jobs == ()
 
 
 @pytest.mark.unit
@@ -453,8 +471,10 @@ def test_start_from_an_imported_artifact_cancels_the_continuing_job_and_keeps_a_
     trainer.data.start_from(trainer.data.import_start(Artifact.local(Path("/snapshots/old"))))
     assert component.imported == [Path("/snapshots/old")]
     assert component.cancelled == ["job-1"]
-    # The job with its own start runs on, and the jobs that ended stay counted.
-    assert JobLoopState.from_dict(trainer.state) == JobLoopState("fake:old", (named,), 1, FINISHED)
+    # The job with its own start runs on, and the jobs that ended stay counted. The cancelled job stays until its
+    # end is committed.
+    cancelled = RunningJob("job-1", "/start", cancelled=True)
+    assert JobLoopState.from_dict(trainer.state) == JobLoopState("fake:old", (cancelled, named), 1, FINISHED)
     assert trainer.job_running
 
 
@@ -507,7 +527,9 @@ def test_a_poll_result_is_dropped_when_a_new_start_was_set_while_the_poll_ran(tm
     component.trainer = trainer
     assert trainer.jobs.advance_job() is None
     assert not trainer.has_pending_commit and component.cancelled == ["job-1"]
-    assert JobLoopState.from_dict(trainer.state) == JobLoopState("fake:old")
+    assert JobLoopState.from_dict(trainer.state) == JobLoopState(
+        "fake:old", (RunningJob("job-1", "/start", cancelled=True),)
+    )
 
 
 @pytest.mark.unit

@@ -216,10 +216,11 @@ class RoundLoop(IntervalWorker):
             and resume.lost_before is not None
         ):
             records = current.records
-            kept = records.count(current.name, after_sequence=resume.after_sequence)
             # Retention removes the oldest records first: of those it removed since the call, the ones beyond the
-            # records kept then came after the call.
+            # records kept then came after the call. The loss is read before the count, so a record that retention
+            # removes between the two reads counts in neither, never in both.
             removed = records.loss(current.name).record_count - resume.lost_before
+            kept = records.count(current.name, after_sequence=resume.after_sequence)
             return kept + max(0, removed - resume.retained_before) >= resume.new_records
         progress = train_action_progress(current, self.queue, rounds, str(resume.done))
         # The resume route checked the key, so a missing action holds back no round.

@@ -55,7 +55,9 @@ class RunningJob:
     training component reads it. ``checkpoints_handled`` is the number of its saved checkpoints that the trainer
     committed, a non-negative int. ``train_from`` is the non-empty ID of the artifact that the job's request named as
     its start, or None for a job that continues the training start. ``isolated`` is true for a candidate job
-    with its own start whose checkpoints never activate automatically.
+    with its own start whose checkpoints never activate automatically. ``cancelled`` is true for a job that continued
+    the training start before the start changed (``JobLoop.started_from``): control cancelled it at the component,
+    publishes none of its checkpoints any more, and commits its end as failed once the component reports it ended.
     Purpose: ``JobLoop`` makes the value; ``JobLoopState`` holds it.
     """
 
@@ -64,6 +66,7 @@ class RunningJob:
     checkpoints_handled: int = 0
     train_from: str | None = None
     isolated: bool = False
+    cancelled: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.job_id, str) or not self.job_id:
@@ -75,6 +78,8 @@ class RunningJob:
             raise ValueError("RunningJob.train_from must be a non-empty string or None")
         if not isinstance(self.isolated, bool) or (self.isolated and self.train_from is None):
             raise ValueError("RunningJob.isolated must be a boolean and requires train_from when true")
+        if not isinstance(self.cancelled, bool) or (self.cancelled and self.train_from is not None):
+            raise ValueError("RunningJob.cancelled must be a boolean, and only a job that continued the start is")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -83,6 +88,7 @@ class RunningJob:
             "checkpoints_handled": self.checkpoints_handled,
             "train_from": self.train_from,
             **({"isolated": True} if self.isolated else {}),
+            **({"cancelled": True} if self.cancelled else {}),
         }
 
 
@@ -121,8 +127,8 @@ class JobLoopState:
 
     @property
     def continuing_job(self) -> RunningJob | None:
-        """The running job that continues the training start, or None."""
-        return next((job for job in self.jobs if job.train_from is None), None)
+        """The running job that continues the training start, or None. A cancelled job continues no start."""
+        return next((job for job in self.jobs if job.train_from is None and not job.cancelled), None)
 
     def to_dict(self) -> dict[str, Any]:
         """The value as a JSON object; ``from_dict`` of the result is an equal value."""
@@ -151,7 +157,7 @@ class JobLoopState:
         elif set(value) == keys | {"jobs"}:
             job_keys = {"job_id", "start", "checkpoints_handled", "train_from"}
             if not isinstance(value["jobs"], list) or not all(
-                isinstance(job, Mapping) and set(job) - {"isolated"} == job_keys for job in value["jobs"]
+                isinstance(job, Mapping) and set(job) - {"isolated", "cancelled"} == job_keys for job in value["jobs"]
             ):
                 raise ValueError(f"a job loop state's jobs each have the keys {sorted(job_keys)}")
             jobs = tuple(RunningJob(**job) for job in value["jobs"])
@@ -369,11 +375,12 @@ class JobLoop:
 
         For the first job with news, in the order of submission, the result is the publication of its next
         unpublished checkpoint (``publish``) while one exists, else its end once it ended (``end``). A job the
-        component does not know ends as failed.
+        component does not know ends as failed; a cancelled job publishes no checkpoint and ends as failed.
         """
         for job in state.jobs:
             status = self.job_status(job.job_id)
-            if len(status.checkpoints) > job.checkpoints_handled:
+            # A cancelled job's checkpoints train from a start that the trainer left: they publish nothing.
+            if not job.cancelled and len(status.checkpoints) > job.checkpoints_handled:
                 return self.publish(state, job, status.checkpoints[job.checkpoints_handled])
             if status.state != "running":
                 return self.end(state, job, status)
@@ -433,7 +440,12 @@ class JobLoop:
         """
         if status.state == "running":
             raise ValueError("a running job has not ended")
-        outcome = JobOutcome(job.job_id, self.component.facts.name, status.state, status.metrics, status.error)
+        if job.cancelled:
+            # The job trained from a start that the trainer left, so none of its work counts.
+            error = "the training start changed while the job ran: control cancelled it"
+            outcome = JobOutcome(job.job_id, self.component.facts.name, "failed", status.metrics, error)
+        else:
+            outcome = JobOutcome(job.job_id, self.component.facts.name, status.state, status.metrics, status.error)
         ended = JobLoopState(
             state.start,
             tuple(running for running in state.jobs if running is not job),
@@ -457,10 +469,13 @@ class JobLoop:
     def started_from(self, state: JobLoopState, start: str) -> JobLoopState:
         """The state after the training start is set to ``start``, which the component imported of a snapshot.
 
-        The running job that continues the start before is cancelled; the next such job starts from ``start``. The
-        jobs with their own start keep running, and the jobs that ended stay counted.
+        The running job that continues the start before is cancelled at the component and stays, marked
+        ``cancelled``, until ``poll`` commits its end as failed; the next job that continues the start starts from
+        ``start``. The jobs with their own start keep running, and the jobs that ended stay counted.
         """
         continuing = state.continuing_job
         if continuing is not None:
             self.component.cancel(continuing.job_id)
-        return replace(state, start=start, jobs=tuple(job for job in state.jobs if job is not continuing))
+        # The cancelled job stays until the component reports its end, so its end is committed as any job's is.
+        jobs = tuple(replace(job, cancelled=True) if job is continuing else job for job in state.jobs)
+        return replace(state, start=start, jobs=jobs)

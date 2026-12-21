@@ -17,6 +17,7 @@ token opens the current round (``open_round``).
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from itertools import batched
@@ -44,9 +45,12 @@ from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.protocol.base import JsonValue, require_text
 from reef.protocol.records import RequestType
 from reef.storage.data.items import NewItem
+
+logger = logging.getLogger(__name__)
 
 #: What an action's ``prepare`` gives its ``publish`` (``keyed_action``).
 Prepared = TypeVar("Prepared")
@@ -265,7 +269,7 @@ class TrainingFiling(KeyedAction[None]):
     The objective is ``parameters.objective``, one of the run's ``objectives``, or none for the backend's default.
     The text defaults to one of the run and the key, the same in every round, so a later round can repeat the call.
     The request's ID comes from the run and the key (``round_request_id``). A training request is queued or refused as
-    a whole (``accept_request``), so the action is atomic.
+    a whole (``accept_request``), so the action is atomic: ``publish`` raises only when no request was queued.
     """
 
     kind: ClassVar[ActionKind] = "train"
@@ -303,7 +307,22 @@ class TrainingFiling(KeyedAction[None]):
 
     def publish(self, prepared: None) -> dict[str, JsonValue]:
         request_id = round_request_id(self.credential.run_id, self.key)
-        self.dispatcher.records.accept_request(self.credential.scenario, self.training_request, request_id=request_id)
+        try:
+            self.dispatcher.records.accept_request(
+                self.credential.scenario, self.training_request, request_id=request_id
+            )
+        except Exception:
+            # ``accept_request`` wakes the trainer after it queued the request. When the wake fails, the request is
+            # queued all the same: the action took place and keeps its key, and the trainer takes the request at
+            # its next wake.
+            queued = self.dispatcher.queue.read(TRAINING_REQUESTS_QUEUE, request_id)
+            if queued is None or queued.scenario != self.credential.scenario:
+                raise
+            logger.exception(
+                "recipe run %s queued training request %s; its trainer did not wake",
+                self.credential.run_id,
+                request_id,
+            )
         return {"request_id": request_id}
 
 
@@ -348,11 +367,16 @@ def resume_when(
             if isinstance(new_records, bool) or not isinstance(new_records, int):
                 raise ValueError("new_records is an integer from 1")
             records, scenario = dispatcher.registry.require(credential.scenario).records, credential.scenario
+            # Read in this order, a record that comes or goes between two reads makes the loop count fewer new
+            # records, never more: the next round can open late by one record, never early.
+            after_sequence = records.last_sequence(scenario)
+            retained_before = records.count(scenario)
+            lost_before = records.loss(scenario).record_count
             resume = RoundResume(
                 new_records=new_records,
-                after_sequence=records.last_sequence(scenario),
-                retained_before=records.count(scenario),
-                lost_before=records.loss(scenario).record_count,
+                after_sequence=after_sequence,
+                retained_before=retained_before,
+                lost_before=lost_before,
             )
         elif "at" in body:
             at = body["at"]
