@@ -19,7 +19,6 @@ from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.core.work.data import check_owner
 from reef.evaluation.activation import activation_setting, scenario_activation_reference
-from reef.protocol.base import ReefError
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
@@ -53,13 +52,16 @@ class DispatcherSettings(ItemSync, ScenarioUses):
 
     Values: ``dispatcher`` is the host that supplies scenario access and schedules work. The registry
     behind that access provides both the scenario lock and the storage used under it. This object
-    keeps no separate registry, storage or settings.
+    keeps no separate registry, storage or settings. Construction rejects local workers whose
+    registry differs from the one that supplies the loaded scenarios.
 
     Purpose: the dispatcher uses this object to report and change scenario settings. Data writes use
     ``ScenarioUses`` to check ownership and item use. The sync worker calls ``sync_items`` after a write.
     """
 
     def __init__(self, dispatcher: DispatcherSettingsHost) -> None:
+        if dispatcher.access.registry is not dispatcher.local_workers.registry:
+            raise ValueError("settings and local training workers must use the same scenario registry")
         self.dispatcher = dispatcher
 
     def scenario_contract(self, scenario: str) -> dict[str, Any]:
@@ -131,7 +133,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
             ingest.check_use(current, trajectories, train_tasks)
 
     def sync_items(self, owner: str, scenarios: Iterable[str]) -> None:
-        """Sync each loaded scenario of ``owner`` among ``scenarios`` with that owner's items (``apply_sync``).
+        """Sync each loaded scenario of ``owner`` among ``scenarios`` with that owner's items.
 
         A scenario that is not loaded syncs when it opens. A scenario of another owner does not use the items.
         """
@@ -141,20 +143,13 @@ class DispatcherSettings(ItemSync, ScenarioUses):
         for scenario in sorted(set(scenarios)):
             with registry.lock_for(scenario):
                 current = registry.get_loaded(scenario)
-                if current is not None and registry.storage.read_settings(scenario).owner == owner:
-                    self.apply_sync(current, owner)
-
-    def apply_sync(self, current: Scenario, owner: str) -> None:
-        """Wake the workers of the loaded scenario ``current``, which read the items that the write changed, and queue
-        a record selection, which reads the record items that it uses. The caller holds the scenario's lock.
-        """
-        if self.dispatcher.data_store is None:
-            raise ReefError("this dispatcher has no data store")
-        self.dispatcher.request_samples(current, "data")
-        self.dispatcher.local_workers.wake(current)
-        for component_trainer in current.trainers:
-            if not component_trainer.trainer.trains:
-                component_trainer.trainer.data.read_new_records()
+                if current is None or registry.storage.read_settings(scenario).owner != owner:
+                    continue
+                self.dispatcher.request_samples(current, "data")
+                self.dispatcher.local_workers.wake(current)
+                for component_trainer in current.trainers:
+                    if not component_trainer.trainer.trains:
+                        component_trainer.trainer.data.read_new_records()
 
     def set_evaluation_and_activation(
         self,
