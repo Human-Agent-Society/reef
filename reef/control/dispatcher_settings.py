@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 
 from reef.control import ingest
 from reef.control.serving import ScenarioServing
@@ -23,6 +23,11 @@ class DispatcherSettings(ItemSync, ScenarioUses):
 
     Dispatcher pairs its ScenarioWork (work) with its ScenarioServing (serving).
     Both must use one registry, so ``work.access.registry is serving.registry``.
+    Under each scenario's lock, pending_owner_steps maps its name to the first unfinished step
+    after storing a new owner. The step is "reload" until the new instance loads, then "copy"
+    until the copy request succeeds. Completed changes have no entry. This map starts empty
+    because control loads the stored owner and requests a copy on first load after restart.
+
     Scenario routes use this service for settings. The data sync worker calls sync_items after a write.
     """
 
@@ -31,6 +36,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
             raise ValueError("settings and serving must use the same scenario registry")
         self.work = work
         self.serving = serving
+        self.pending_owner_steps: dict[str, Literal["reload", "copy"]] = {}
 
     def scenario_contract(self, scenario: str) -> dict[str, Any]:
         """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
@@ -69,6 +75,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
     def set_scenario_owner(self, scenario: str, owner: str) -> None:
         """Give ``scenario`` the owner ``owner``, and load it again, so that it reads the items of that owner.
 
+        Repeating the same owner resumes an interrupted reload or copy request and otherwise does nothing.
         A scenario gets its owner when it is created, so only a scenario that still has the default owner (its
         own name) and uses none of its trajectory or task items can take another. The data service then copies the
         scenario's artifacts and records to items of ``owner``. Raise ``ValueError`` otherwise, and
@@ -78,16 +85,20 @@ class DispatcherSettings(ItemSync, ScenarioUses):
         access = self.work.access
         with access.locked(scenario) as current:
             settings = access.registry.storage.read_settings(scenario)
-            if settings.owner == owner:
-                return
-            samples = access.registry.storage.sample_store(scenario, current.store)
-            if settings.owner != scenario or (samples is not None and samples.page(limit=1)):
-                raise ValueError(f"scenario {scenario!r} has the owner {settings.owner!r}; it is set at creation")
-            access.registry.storage.write_settings(scenario, replace(settings, owner=owner))
-        access.registry.reload(scenario)
-        # A copy that ran before, such as the one that the creation commit asked for, filled the default owner's
-        # store; the new owner's store gets the scenario's artifacts too.
-        self.work.request_artifact_copy(scenario)
+            if settings.owner != owner:
+                samples = access.registry.storage.sample_store(scenario, current.store)
+                if settings.owner != scenario or (samples is not None and samples.page(limit=1)):
+                    raise ValueError(f"scenario {scenario!r} has the owner {settings.owner!r}; it is set at creation")
+                access.registry.storage.write_settings(scenario, replace(settings, owner=owner))
+                self.pending_owner_steps[scenario] = "reload"
+
+            if self.pending_owner_steps.get(scenario) == "reload":
+                access.registry.reload(scenario)
+                self.pending_owner_steps[scenario] = "copy"
+            if self.pending_owner_steps.get(scenario) == "copy":
+                # The creation commit may already have copied the artifacts to the default owner.
+                self.work.request_artifact_copy(scenario)
+                self.pending_owner_steps.pop(scenario)
 
     def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
         """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``)."""

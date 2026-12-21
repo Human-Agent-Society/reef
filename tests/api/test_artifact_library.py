@@ -308,6 +308,43 @@ def test_a_new_owner_gets_the_artifact_items_that_a_copy_made_for_the_default_ow
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("interrupted", ["reload", "copy"])
+def test_owner_retry_finishes_the_change_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: str
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    try:
+        current = dispatcher.get_or_create_scenario("s")
+        item_id = f"s/{current.artifacts()[0]['artifact_id']}"
+        store = dispatcher.data_store
+        assert store is not None
+        wait_until(lambda: store.read("s", item_id) is not None)
+
+        def unavailable(scenario: str) -> None:
+            raise OSError("interrupted owner change")
+
+        with monkeypatch.context() as failure:
+            if interrupted == "reload":
+                failure.setattr(dispatcher.registry, "reload", unavailable)
+            else:
+                failure.setattr(dispatcher.settings.work, "request_artifact_copy", unavailable)
+            with pytest.raises(OSError, match="interrupted owner change"):
+                dispatcher.settings.set_scenario_owner("s", "acme")
+
+        if interrupted == "copy":
+            monkeypatch.setattr(dispatcher.registry, "reload", unavailable)
+        dispatcher.settings.set_scenario_owner("s", "acme")
+        assert dispatcher.registry.require("s") is not current
+        wait_until(lambda: store.read("acme", item_id) is not None, timeout_seconds=3)
+        # A completed change must not enqueue another copy or replace the loaded instance.
+        monkeypatch.setattr(dispatcher.registry, "reload", unavailable)
+        monkeypatch.setattr(dispatcher.settings.work, "request_artifact_copy", unavailable)
+        dispatcher.settings.set_scenario_owner("s", "acme")
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
 def test_a_copy_reads_the_items_of_all_artifacts_in_one_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
