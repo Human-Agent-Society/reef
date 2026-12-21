@@ -18,8 +18,10 @@ from reef.core.snapshot import ItemIdentity
 class ArtifactOperations:
     """Change a scenario's artifacts and queue copies on the deployment that owns its registry.
 
-    The registry supplies locks and commit notifications. Imports leave serving and training
-    unchanged until an explicit activation or training request.
+    Dispatcher builds this service for scenario routes, manager actions and artifact operations.
+    Its work is the deployment's ScenarioWork. Its registry is always work.access.registry,
+    so locks, commit notifications and copy requests belong to the same deployment.
+    Imports leave serving and training unchanged until an explicit activation or training request.
     """
 
     def __init__(self, work: ScenarioWork) -> None:
