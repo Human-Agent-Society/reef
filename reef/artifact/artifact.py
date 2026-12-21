@@ -10,8 +10,8 @@ from types import MappingProxyType
 
 from reef.core.components import COMPONENTS_METADATA_KEY, SnapshotComponents, snapshot_components
 from reef.core.errors import MissingResourceError, ResourceConflictError, ServiceUnavailableError
-
 from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SCENARIO_METADATA_KEY, SnapshotRef
+from reef.protocol.base import ReefError
 
 __all__ = [
     "ARTIFACT_ID_METADATA_KEY",
@@ -26,6 +26,7 @@ __all__ = [
     "ArtifactRepository",
     "ArtifactSourceError",
     "ArtifactValidator",
+    "SnapshotNotRestorableError",
     "artifact_components",
     "content_metadata",
     "training_starts_of",
@@ -65,6 +66,10 @@ class ArtifactMaterializationError(ArtifactError):
 
 class ArtifactPublicationError(ArtifactError):
     pass
+
+
+class SnapshotNotRestorableError(ReefError):
+    """A snapshot has identity but no durable bytes to restore."""
 
 
 class ArtifactRepository(ABC):

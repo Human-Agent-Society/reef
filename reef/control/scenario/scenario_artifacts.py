@@ -7,7 +7,6 @@ from typing import Any
 
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain
 from reef.control.scenario.committer import ScenarioCommitter
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.core.artifact_selection import ArtifactSelection
@@ -24,7 +23,7 @@ class ScenarioArtifactCatalog:
     """Artifact catalog, harness history, and snapshot selection queries for a scenario.
 
     Values: ``store`` is the scenario's commit history store, ``components`` is its component layout,
-    ``repository`` is its artifact repository, ``artifact_chain`` tracks the current snapshot ref,
+    ``repository`` is its artifact repository and holds the current snapshot ref,
     ``committer`` provides commit numbers and component names, and ``snapshot_queries`` reads published snapshots.
 
     Purpose: ``Scenario`` owns one as ``artifact_catalog`` to answer catalog, history, and selection queries
@@ -37,14 +36,12 @@ class ScenarioArtifactCatalog:
         store: ScenarioStore,
         components: ScenarioComponents,
         repository: Repository,
-        artifact_chain: ArtifactSnapshotChain,
         committer: ScenarioCommitter,
         snapshot_queries: ScenarioSnapshots,
     ) -> None:
         self.store = store
         self.components = components
         self.repository = repository
-        self.artifact_chain = artifact_chain
         self.committer = committer
         self.snapshot_queries = snapshot_queries
 
@@ -180,7 +177,7 @@ class ScenarioArtifactCatalog:
 
     def current_snapshot(self) -> SnapshotRef:
         """The private storage or local-view locator of the current component selection."""
-        return self.artifact_chain.current
+        return self.repository.require_current_artifact()
 
     def artifact_selection(self, ref: SnapshotRef | None = None) -> ArtifactSelection:
         """Return the complete component-to-artifact-ID mapping for independent serving workers."""

@@ -952,7 +952,7 @@ def test_artifact_commit_failure_keeps_the_pending_job_data_retryable(tmp_path, 
         method_name = "append"
         assert target is not None
     else:
-        target = committer._artifacts
+        target = committer._repository
         method_name = failure_point
     original = getattr(target, method_name)
     calls_before_failure = 1

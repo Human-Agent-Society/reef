@@ -17,8 +17,12 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.artifact.artifact import ArtifactConflictError, ArtifactNotFoundError, ArtifactSourceError
-from reef.artifact.snapshot_chain import SnapshotNotRestorableError
+from reef.artifact.artifact import (
+    ArtifactConflictError,
+    ArtifactNotFoundError,
+    ArtifactSourceError,
+    SnapshotNotRestorableError,
+)
 from reef.control.operations.data import DataStoreUnavailableError
 from reef.core.errors import (
     CommitPendingError,

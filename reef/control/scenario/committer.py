@@ -17,7 +17,7 @@ from threading import RLock
 from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain
+from reef.artifact.repository import Repository
 from reef.artifact.sources import SourceFiles
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.scenario.binding import ScenarioBinding
@@ -66,7 +66,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
         *,
         name: str,
         binding: ScenarioBinding,
-        artifacts: ArtifactSnapshotChain,
+        repository: Repository,
         trainers: tuple[ComponentTrainer, ...],
         root_source: RootSource,
         commit_number: int = 0,
@@ -83,7 +83,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
         self._binding = binding
         #: Decides whether a training step's artifact serves, through events. It starts with the binding's rule.
         self.activation = ScenarioActivation(binding.activation_rule)
-        self._artifacts = artifacts
+        self._repository = repository
         #: Where the scenario's root snapshot came from; every snapshot that a training step makes records it.
         self.root_source = root_source
         self.trainers = trainers
@@ -101,7 +101,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
         #: Read-only snapshot queries. They share the publication lock with commit and activation.
         self.snapshot_queries = ScenarioSnapshots(
             name=name,
-            artifacts=artifacts,
+            repository=repository,
             store=store,
             publication_lock=self._publication_lock,
             root_source=root_source,
@@ -172,10 +172,10 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
         with self._lock, self._publication_lock:
             selected, snapshot = self.artifact_ops.resolve_artifact(artifact_id, component)
             components = self._binding.components
-            current_ref = self._artifacts.current
-            served = Artifact(current_ref, self._artifacts.repository)
+            current_ref = self._repository.require_current_artifact()
+            served = Artifact(current_ref, self._repository)
             # The active selection is read from metadata: selecting fetches no file.
-            active = self._artifacts.repository.selection(current_ref, self.artifact_ops.component_names())
+            active = self._repository.selection(current_ref, self.artifact_ops.component_names())
             if active.components[selected.component] == selected.artifact_id:
                 return selected
             self.artifact_ops.require_no_pending_commit("activate an artifact")
@@ -186,7 +186,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
                 component=None if components.single else selected.component,
                 components=self.artifact_ops.recorded_components(target, target.ref.revision),
             )
-            self._artifacts.activate(target.ref, expected=current_ref)
+            self._repository.activate(target.ref, expected=current_ref)
             self.advance_to(record.commit_number)
             return selected
 
@@ -209,23 +209,22 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
             if commit_number and previous is None and preceding[0].commit_number > 1:
                 raise ValueError(f"cannot restore commit {commit_number}: earlier operation history is unavailable")
             ref = self.snapshot_queries.creation_artifact if previous is None else previous.snapshot
-            repository = self._artifacts.repository
             selection = (
                 previous.selection
                 if previous is not None and previous.selection is not None
-                else repository.selection(ref, self.artifact_ops.component_names())
+                else self._repository.selection(ref, self.artifact_ops.component_names())
             )
-            current_ref = self._artifacts.current
+            current_ref = self._repository.require_current_artifact()
             if (
-                repository.selection(current_ref, self.artifact_ops.component_names()).artifact_ids
+                self._repository.selection(current_ref, self.artifact_ops.component_names()).artifact_ids
                 == selection.artifact_ids
             ):
                 return selection.artifact_ids
-            target = repository.select(selection)
+            target = self._repository.select(selection)
             record = self.commit_ops.append_operation_record(
                 "restore", target.ref, component=None, components=selection.artifact_ids, selection=selection
             )
-            self._artifacts.activate(target.ref, expected=current_ref)
+            self._repository.activate(target.ref, expected=current_ref)
             self.advance_to(record.commit_number)
             return selection.artifact_ids
 
@@ -270,7 +269,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
                 return selected
             self.artifact_ops.require_no_pending_commit("serve an artifact")
             components = self._binding.components
-            current = Artifact(self._artifacts.current, self._artifacts.repository)
+            current = Artifact(self._repository.require_current_artifact(), self._repository)
             loaded = components.loaded_component
             runtime = self._binding.runtime
             # The calls use the artifact's own weights, or the active selection's weights for an artifact of another
@@ -322,7 +321,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
             else:
                 recorded_component = served.component
                 components = served.selection.artifact_ids
-            view = self._artifacts.repository.select(served.selection)
+            view = self._repository.select(served.selection)
             record = self.commit_ops.append_operation_record(
                 "stop_serving",
                 view.ref,
@@ -407,7 +406,9 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
             next_commit_number = self._commit_number + 1
             components.validate(directory, component)
             if components.single:
-                staged = self._artifacts.stage(next_commit_number, imported, parent=self._artifacts.checkpoint)
+                staged = self._repository.stage(
+                    next_commit_number, imported, parent=self._repository.require_checkpoint_artifact()
+                )
                 metadata = dict(staged.metadata)
             else:
                 staged = self.artifact_ops.stage_combination(next_commit_number, component, imported)
@@ -416,11 +417,14 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
                     COMPONENTS_METADATA_KEY: self.artifact_ops.snapshot_manifest(staged).to_dict(),
                 }
             # Published beside the chain: the chain tip, the backend head and the active selection stay.
-            published_ref = self._artifacts.publish(
-                staged, expected_parent=self._artifacts.checkpoint, metadata=metadata, advance_heads=False
+            published_ref = self._repository.publish(
+                staged,
+                expected_parent=self._repository.require_checkpoint_artifact(),
+                metadata=metadata,
+                advance_heads=False,
             )
             # The record needs the snapshot's metadata, not its files.
-            published = self._artifacts.repository.snapshot(published_ref)
+            published = self._repository.snapshot(published_ref)
             record = self.commit_ops.append_operation_record(
                 "import",
                 published_ref,
@@ -462,8 +466,11 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
                 for component_trainer in self.trainers
             ):
                 raise ArtifactConflictError(f"scenario {self.name!r} is running a step; sync again when it ends")
-            current_ref, checkpoint = self._artifacts.current, self._artifacts.checkpoint
-            current_selection = self._artifacts.repository.selection(current_ref, self.artifact_ops.component_names())
+            current_ref, checkpoint = (
+                self._repository.require_current_artifact(),
+                self._repository.require_checkpoint_artifact(),
+            )
+            current_selection = self._repository.selection(current_ref, self.artifact_ops.component_names())
             if current_selection != expected_selection:
                 raise ArtifactConflictError(
                     f"scenario {self.name!r} changed its active artifacts during the sync; sync again"
@@ -475,7 +482,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
             )
             try:
                 # Published beside the chain: the chain tip and the backend head stay.
-                published_ref = self._artifacts.publish(
+                published_ref = self._repository.publish(
                     staged,
                     expected_parent=checkpoint,
                     metadata={
@@ -485,7 +492,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
                     advance_heads=False,
                 )
                 # The trainer reads its own component of the snapshot, and no other component's files.
-                published = self._artifacts.repository.snapshot(published_ref)
+                published = self._repository.snapshot(published_ref)
                 self.commit_ops.start_trainer(component_trainer, published)
                 record = self.commit_ops.append_operation_record(
                     "sync",
@@ -497,9 +504,9 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
             except Exception:
                 # A lost append acknowledgment can leave the record on file: its bytes must survive for the retry.
                 if not any(row.snapshot == staged.ref for row in self._store.history()):
-                    self._artifacts.discard(staged)
+                    self._repository.discard(staged)
                 raise
-            self._artifacts.activate(published_ref, expected=current_ref)
+            self._repository.activate(published_ref, expected=current_ref)
             self.advance_to(record.commit_number)
             return ComponentArtifact(
                 component,
@@ -529,7 +536,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
                 None,
             )
             if start is not None:
-                self.commit_ops.start_trainer(component_trainer, self._artifacts.repository.snapshot(start.snapshot))
+                self.commit_ops.start_trainer(component_trainer, self._repository.snapshot(start.snapshot))
 
     def training_start(self, component_trainer: ComponentTrainer, snapshot: Artifact) -> str:
         """The start of a job of ``component_trainer`` that trains from its component of ``snapshot``: the name of

@@ -10,7 +10,6 @@ from typing import Any
 from reef.artifact.artifact import Artifact
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain
 from reef.artifact.sources import SourceFiles
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.scenario.binding import ScenarioBinding
@@ -102,11 +101,11 @@ class Scenario:
         self.selected_commit_number = 0
         #: Every trainer of this scenario with the component it evolves, in recipe order.
         self.trainers = validate_component_trainers(trainers, binding.components)
-        self._artifact_chain = ArtifactSnapshotChain(repository)
+        self._repository = repository
         self._committer = ScenarioCommitter(
             name=name,
             binding=binding,
-            artifacts=self._artifact_chain,
+            repository=repository,
             trainers=self.trainers,
             root_source=root_source,
             commit_number=commit_number,
@@ -121,7 +120,6 @@ class Scenario:
             store=store,
             components=self._components,
             repository=repository,
-            artifact_chain=self._artifact_chain,
             committer=self._committer,
             snapshot_queries=self.snapshot_queries,
         )
@@ -227,7 +225,7 @@ class Scenario:
         chain tip (``checkpoint``); mutation goes through Scenario methods so it stays serialized with activation
         and commit.
         """
-        return self._artifact_chain.repository
+        return self._repository
 
     @property
     def records(self) -> RecordStore:

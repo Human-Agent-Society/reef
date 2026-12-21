@@ -39,6 +39,12 @@ class Repository(ArtifactRepository):
     """Scenario-scoped snapshot chain and persistence facade.
 
     ``start_artifact`` is the scenario's root snapshot, the snapshot that the scenario was created with.
+    ``current_artifact`` is the active artifact, the one that serves. ``checkpoint_artifact`` is the tip of the
+    published chain: the parent of the next publication. Publication of an activated artifact moves both; an
+    activation moves only ``current_artifact``.
+
+    The repository knows nothing about scenarios, trainers, or commit histories. Its caller, the scenario
+    committer, decides transaction ordering and records the outcome after each artifact operation.
     """
 
     def __init__(

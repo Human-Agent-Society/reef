@@ -13,7 +13,7 @@ from threading import RLock
 from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactError, ArtifactPublicationError
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain
+from reef.artifact.repository import Repository
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.recipe.interface import Activate, ArtifactMade
 from reef.control.scenario.committer_artifacts import ArtifactHeadSync, CommitterArtifacts
@@ -45,7 +45,7 @@ class CommitterCommitsHost(ABC):
     _lock: RLock
     _publication_lock: RLock
     _store: ScenarioStore
-    _artifacts: ArtifactSnapshotChain
+    _repository: Repository
     _commit_number: int
     _latest_training_record: CommitRecord | None
     _artifact_head_sync: ArtifactHeadSync
@@ -135,7 +135,7 @@ class CommitterCommits:
                 if isinstance(publication, NoArtifactPublication):
                     record = self.append_training_record(
                         commit_number=next_commit_number,
-                        snapshot=self._host._artifacts.current,
+                        snapshot=self._host._repository.require_current_artifact(),
                         checkpoint=False,
                         prepared=prepared,
                         component=component,
@@ -144,8 +144,8 @@ class CommitterCommits:
                         prepared,
                         record,
                         trainer,
-                        expected=self._host._artifacts.current,
-                        expected_checkpoint=self._host._artifacts.checkpoint,
+                        expected=self._host._repository.require_current_artifact(),
+                        expected_checkpoint=self._host._repository.require_checkpoint_artifact(),
                     )
                 else:
                     self.commit_saved_artifact(publication, prepared, trainer, component, activated=activated)
@@ -176,9 +176,7 @@ class CommitterCommits:
             backend_config=backend_config,
             component=self._artifact_ops.component_on_record(component),
         )
-        return observer.prepare(
-            context, repository=None if result.artifact is None else self._host._artifacts.repository
-        )
+        return observer.prepare(context, repository=None if result.artifact is None else self._host._repository)
 
     def activates(self, made: ArtifactMade) -> bool:
         """Whether the recipe's activation answers ``made`` with ``Activate`` of its artifact. ``ValueError``: the
@@ -206,10 +204,10 @@ class CommitterCommits:
         holds, and this process reads none of them. The content stays stored until the commit's record landed, so
         a retry after a failure, also after a restart, finds it; then it is discarded.
         """
-        artifacts = self._host._artifacts
+        repository = self._host._repository
         next_commit_number = self._host._commit_number + 1
-        checkpoint = artifacts.checkpoint
-        head = artifacts.current
+        checkpoint = repository.require_checkpoint_artifact()
+        head = repository.require_current_artifact()
         durable = self._host._store.durable
         if publication.component is None:
             publication = SavedArtifactPublication(publication.artifact, component)
@@ -219,7 +217,7 @@ class CommitterCommits:
             # The durable snapshot must exist before inference can take the committed selection.
             published_ref = self._artifact_ops.published_attempt(publication, checkpoint) if durable else None
             if published_ref is None:
-                published_ref = artifacts.publish(
+                published_ref = repository.publish(
                     local_artifact,
                     expected_parent=checkpoint,
                     metadata=self._artifact_ops.snapshot_metadata(
@@ -233,7 +231,7 @@ class CommitterCommits:
                     activate=False,
                 )
             else:
-                artifacts.discard(local_artifact)
+                repository.discard(local_artifact)
             record = self.append_training_record(
                 commit_number=next_commit_number,
                 snapshot=published_ref,
@@ -247,7 +245,7 @@ class CommitterCommits:
             # A lost append acknowledgment can leave a committed local snapshot.
             # Its bytes must survive so retry can settle that exact record.
             if not any(row.snapshot == local_artifact.ref for row in self._host._store.history()):
-                artifacts.discard(local_artifact)
+                repository.discard(local_artifact)
             raise
 
         self.finish_commit(prepared, record, trainer, expected=head, expected_checkpoint=checkpoint)
@@ -256,7 +254,7 @@ class CommitterCommits:
             # The snapshot keeps the files. Content that stays is removed with its job's item
             # (``reef.train.service.worker.discard_ended_content``), so a failure here loses nothing.
             try:
-                artifacts.repository.backend.contents.discard(content)
+                repository.backend.contents.discard(content)
             except ArtifactError:
                 logger.warning("scenario %s: could not discard the stored content %s", self._host.name, content)
 
@@ -265,7 +263,7 @@ class CommitterCommits:
         ``commit_status``: ``"synchronized"``, or ``"conflict"`` or ``"pending"`` with the error, which is raised
         again."""
         try:
-            self._host._artifacts.repository.synchronize_checkpoint()
+            self._host._repository.synchronize_checkpoint()
         except ArtifactConflictError as exc:
             self._host._artifact_head_sync = ArtifactHeadSync("conflict", str(exc))
             raise
@@ -294,9 +292,9 @@ class CommitterCommits:
         artifact becomes the chain tip. It also becomes the active artifact when the record is ``activated``.
         """
         if record.trained_artifact:
-            installed = self._host._artifacts.checkpoint != record.snapshot
+            installed = self._host._repository.require_checkpoint_artifact() != record.snapshot
             if installed:
-                self._host._artifacts.install_checkpoint(
+                self._host._repository.install_checkpoint(
                     record.snapshot,
                     expected=expected,
                     expected_checkpoint=expected_checkpoint,
@@ -309,7 +307,7 @@ class CommitterCommits:
                     self.synchronize_checkpoint()
             elif record.activated:
                 # Publication moved the chain tip alone; the snapshot serves now that its record landed.
-                self._host._artifacts.activate(record.snapshot, expected=expected)
+                self._host._repository.activate(record.snapshot, expected=expected)
         trainer.jobs.settle_commit(prepared)
         if not self._host._store.durable:
             self._host._artifact_head_sync = ArtifactHeadSync("synchronized")
@@ -323,7 +321,11 @@ class CommitterCommits:
         record = self._host._store.append_commit(expected_commit_number=self._host._commit_number, commit=record)
         previous = active_snapshot(self._host._store.history()[:-1], self._host.snapshot_queries.creation_artifact)
         self.finish_commit(
-            prepared, record, trainer, expected=previous, expected_checkpoint=self._host._artifacts.checkpoint
+            prepared,
+            record,
+            trainer,
+            expected=previous,
+            expected_checkpoint=self._host._repository.require_checkpoint_artifact(),
         )
 
     def recorded_retry(
