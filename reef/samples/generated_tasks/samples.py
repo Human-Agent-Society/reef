@@ -389,7 +389,9 @@ class GeneratedTaskStage(ReportStage):
         self.waiting_job_ends: deque[JobOutcome] = deque()
 
     def store_failed(self, error: TaskStoreError) -> None:
-        self.started = False
+        # Reloading a running round would count its persisted tasks again when its outcome arrives.
+        if self.running_round is None:
+            self.started = False
         self.last_error = f"the stage cannot read its task store: {error}"
         logger.warning("scenario %r: %s", self.scenario, self.last_error)
 
@@ -554,7 +556,8 @@ class GeneratedTaskStage(ReportStage):
     def advance(self, now: float) -> None:
         """Start the stage when it has not (``start``), end the job ends that waited for it, end the rounds that
         finished, then start the next round when it is due, or stop the rounds at the limit. A read of the task store
-        that fails stops the step and leaves the stage not started, so the next step reads everything again."""
+        that fails stops the step. A running round keeps its pending outcome for the next step.
+        Otherwise the stage reloads the stored tasks on the next step."""
         super().advance(now)
         if not self.started and not self.start():
             return
@@ -690,6 +693,16 @@ class GeneratedTaskStage(ReportStage):
 
     def finished_rounds(self) -> tuple[RoundResult, ...]:
         """Return each round that ended since the last call."""
+        # Read before polling drains the outcomes. A store failure must leave both queues intact.
+        if self.generations is not None:
+            for outcome in self.generations.outcomes:
+                if outcome.receipt == DELIVERY_RECEIPT:
+                    continue
+                if self.task_store is not None:
+                    self.has_incomplete_generation = newest_incomplete_generation(self.task_store) is not None
+                    self.ended_generations = ended_generations(self.task_store)
+                if isinstance(outcome, GenerationOutcome) and outcome.tasks:
+                    self.task_training.tasks_published()
         finished, self.ended_rounds = self.ended_rounds, []
         if self.generations is None:
             return tuple(finished)
@@ -700,9 +713,6 @@ class GeneratedTaskStage(ReportStage):
                 )
                 continue
             self.generation_in_flight = None
-            if self.task_store is not None:
-                self.has_incomplete_generation = newest_incomplete_generation(self.task_store) is not None
-                self.ended_generations = ended_generations(self.task_store)
             if isinstance(outcome, Failed):
                 self.last_error = f"{outcome.receipt} did not finish; see the service log"
                 logger.error("generated-task %s failed on scenario %r", outcome.receipt, self.scenario)
@@ -721,8 +731,6 @@ class GeneratedTaskStage(ReportStage):
             finished.append(RoundResult(made_train_tasks=bool(outcome.tasks), retry=not outcome.is_complete))
             self.made.extend(outcome.tasks)
             self.unfinished.update(task.metadata["task"]["name"] for task in outcome.tasks)
-            if outcome.tasks:
-                self.task_training.tasks_published()
         return tuple(finished)
 
     def close(self) -> None:

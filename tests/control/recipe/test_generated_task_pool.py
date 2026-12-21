@@ -8,12 +8,14 @@ from typing import Any
 
 import pytest
 from tests.control.recipe.support import (
+    FailingTaskReads,
     ScriptedGenerator,
     finished_job,
     generated,
     handed_out_names,
     job_size,
     rounds,
+    scenario_session,
     submit_job,
     train_job,
 )
@@ -213,6 +215,33 @@ def test_a_failed_job_returns_its_tasks_with_uses_that_have_no_rewards(tmp_path:
         TASK_B: [()],
     }
     assert waiting(stages) == [TASK_C, TASK_A, TASK_B]
+
+
+@pytest.mark.unit
+def test_queued_job_ends_count_each_use_once_after_the_store_recovers(tmp_path: Path) -> None:
+    reads = FailingTaskReads(scenario_session(tmp_path)[0].tasks)
+    reads.failing[0] = False
+    stages = pool_pipeline(
+        tmp_path,
+        ScriptedGenerator([generated(0, 0, 1)]),
+        task_reads=reads,
+        job_samples=1,
+        pool_capacity=2,
+        review_interval=0,
+    )
+    assert submit(stages) == [TASK_A] and submit(stages) == [TASK_B]
+    reads.failing[0] = True
+    stages.job_ended(finished_job("first", {TASK_A: (1.0,)}))
+    stages.job_ended(finished_job("second", {TASK_B: (0.0,)}))
+    reads.failing[0] = False
+    look_until_ready(stages)
+    uses = task_uses(task_store(stages).documents())
+    assert {name: [use.job_id for use in found] for name, found in uses.items()} == {
+        TASK_A: ["first"],
+        TASK_B: ["second"],
+    }
+    assert waiting(stages) == [TASK_A, TASK_B]
+    stages.close()
 
 
 @pytest.mark.unit

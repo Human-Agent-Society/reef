@@ -1836,6 +1836,23 @@ def test_a_retry_wait_that_passed_is_no_longer_due(tmp_path: Path, monkeypatch: 
     p.close()
 
 
+def test_a_finished_generation_waits_for_store_reads_to_recover(tmp_path: Path) -> None:
+    reads = FailingTaskReads(scenario_session(tmp_path)[0].tasks)
+    reads.failing[0] = False
+    generator = ScriptedGenerator([generated(0, 0, 1)])
+    pipeline, _ = rounds(tmp_path, generator, task_reads=reads, rounds=1)
+    advance_stage(pipeline, 1.0)
+    assert len(generator.requests) == 1
+    reads.failing[0] = True
+    advance_stage(pipeline, 2.0)
+    reads.failing[0] = False
+    assert looked(pipeline)
+    assert pipeline.status()["task_generation"]["completed"] == 1
+    assert not pipeline.background_jobs_running()
+    assert len(generator.requests) == 1
+    pipeline.close()
+
+
 def test_a_stage_whose_store_cannot_be_read_loads_waits_and_starts_when_the_reads_come_back(tmp_path: Path) -> None:
     session, _ = scenario_session(tmp_path)
     reads = FailingTaskReads(session.tasks)
