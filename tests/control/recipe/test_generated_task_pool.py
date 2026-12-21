@@ -218,8 +218,22 @@ def test_a_failed_job_returns_its_tasks_with_uses_that_have_no_rewards(tmp_path:
 
 
 @pytest.mark.unit
+def test_invalid_rollout_rewards_do_not_block_the_next_job(tmp_path: Path) -> None:
+    stages = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]))
+    assert submit(stages) == [TASK_A, TASK_B]
+    with pytest.raises(TypeError, match="rollout_rewards"):
+        stages.job_ended(JobOutcome("invalid", "tinker", "finished", {"rollout_rewards": []}))
+    stages.job_ended(finished_job("valid", {TASK_A: (1.0,), TASK_B: (0.0,)}))
+    assert rollout_results(task_store(stages))[TASK_A].rollout_rewards == (1.0,)
+    stages.close()
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("capacity", [0, 2])
-def test_queued_job_ends_count_each_use_once_after_the_store_recovers(tmp_path: Path, capacity: int) -> None:
+@pytest.mark.parametrize("first_failed", [False, True])
+def test_queued_job_ends_count_each_use_once_after_the_store_recovers(
+    tmp_path: Path, capacity: int, first_failed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     reads = FailingTaskReads(scenario_session(tmp_path)[0].tasks)
     reads.failing[0] = False
     stages = pool_pipeline(
@@ -231,12 +245,28 @@ def test_queued_job_ends_count_each_use_once_after_the_store_recovers(tmp_path: 
     )
     assert submit(stages) == [TASK_A] and submit(stages) == [TASK_B]
     reads.failing[0] = True
-    stages.job_ended(finished_job("first", {TASK_A: (1.0,)}))
+    if first_failed:
+        stages.job_ended(JobOutcome("first", "tinker", "failed", error="sampler stopped"))
+    else:
+        stages.job_ended(finished_job("first", {TASK_A: (1.0,)}))
     stages.job_ended(finished_job("second", {TASK_B: (0.0,)}))
     reads.failing[0] = False
+    if capacity:
+        store = pool_store(stages)
+        write = store.write_document
+
+        def interrupt(*, key: str, document: str) -> None:
+            if key.startswith(f"use/{TASK_B}/"):
+                raise OSError("connection reset")
+            write(key=key, document=document)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "write_document", interrupt)
+            with pytest.raises(OSError, match="connection reset"):
+                look_until_ready(stages)
     look_until_ready(stages)
     saved = rollout_results(task_store(stages))
-    assert saved[TASK_A].rollout_rewards == (1.0,)
+    assert saved[TASK_A].rollout_rewards == (() if first_failed else (1.0,))
     assert saved[TASK_B].rollout_rewards == (0.0,)
     if capacity:
         uses = task_uses(task_store(stages).documents())
@@ -737,7 +767,9 @@ def test_a_review_that_a_failed_write_cut_short_keeps_its_retirements_at_a_later
         stages = pool_pipeline(tmp_path, ScriptedGenerator(), job_samples=1, **config)
     stages.job_ended(finished_job("job-3", {TASK_A: (0.0, 0.0)}))
     store = task_store(stages)
-    assert pool_reviews(store.documents()) == (PoolReview(0, 3, 1, {TASK_A: "above_band"}),)
+    # The live pipeline retries the exact interrupted review. A restart reconstructs it at the next job.
+    reviewed_jobs = 3 if restart else 2
+    assert pool_reviews(store.documents()) == (PoolReview(0, reviewed_jobs, 1, {TASK_A: "above_band"}),)
     assert retired_tasks(store.documents()) == {TASK_A: RetiredTask(TASK_A, 0, (1.0, 1.0), "above_band")}
     assert waiting(stages) == [TASK_B]
 

@@ -106,17 +106,23 @@ class PipelineDecisionsHost(ABC):
 class PipelineDecisions:
     """Recipe event handling, decision execution, and state persistence for ``TrainingPipeline``.
 
-    Values: ``pipeline`` is the owning pipeline (``PipelineDecisionsHost``).
+    Values: ``pipeline`` is the owning pipeline (``PipelineDecisionsHost``). ``pending_tasks`` is empty
+    until a task document write fails with an I/O error. It then holds that decision and its
+    dependent task operations in order. The next event retries them before the recipe reads the store.
 
     Purpose: ``TrainingPipeline`` owns one as ``decisions`` to pass events to the recipe and carry out decisions.
     """
 
     def __init__(self, pipeline: PipelineDecisionsHost) -> None:
         self.pipeline = pipeline
+        self.pending_tasks: tuple[RecipeDecision, ...] = ()
 
     def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
         """Give ``event`` to the recipe, carry out its decisions about samples and records (``carry_out``), and return
         every decision, so that the caller carries out the ``StartJob`` among them."""
+        if self.pending_tasks:
+            self.carry_out(self.pending_tasks)
+            self.pending_tasks = ()
         self.pipeline.queries.forget()
         decisions = self.pipeline.recipe.handle(event, self.pipeline.queries)
         self.carry_out(decisions)
@@ -146,7 +152,7 @@ class PipelineDecisions:
         """
         prefix = self.pipeline.sample_id_prefix
         stored = made = False
-        for decision in decisions:
+        for position, decision in enumerate(decisions):
             if isinstance(decision, MakeSamples):
                 samples = tuple(
                     (f"{prefix}{sample_set.set_id}:{index}", sample)
@@ -187,8 +193,22 @@ class PipelineDecisions:
                 decision, (RequestSamples, GenerateTasks, StartEvaluation, RequestTraining, ProcessTrajectories)
             ):
                 self.start_work(decision)
-            elif isinstance(decision, (WriteTaskDocuments, SaveTaskResults)):
+            elif isinstance(decision, SaveTaskResults):
                 self.write_task_store(decision)
+            elif isinstance(decision, WriteTaskDocuments):
+                try:
+                    self.write_task_store(decision)
+                except OSError:
+                    # A document can be written again. Keep the task operations that depend on it.
+                    self.pending_tasks = tuple(
+                        task
+                        for task in decisions[position:]
+                        if isinstance(
+                            task,
+                            (WriteTaskDocuments, WithdrawSamples, SaveTaskResults, StorePublishedTasks, GenerateTasks),
+                        )
+                    )
+                    raise
             elif isinstance(decision, PutState):
                 self.write_state(decision.key, decision.value)
             elif isinstance(decision, LogMetrics):

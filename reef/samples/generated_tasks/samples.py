@@ -781,6 +781,8 @@ class GeneratedTaskStage(ReportStage):
 
     def job_ended(self, outcome: JobOutcome) -> None:
         """Process job ends in order. Retry a failed store read on the next advance."""
+        if not isinstance(outcome.metrics.get("rollout_rewards", {}), Mapping):
+            raise TypeError("a task job's rollout_rewards metric must map task names to rewards")
         self.waiting_job_ends.append(outcome)
         if not self.started and not self.start():
             return
@@ -806,13 +808,20 @@ class GeneratedTaskStage(ReportStage):
         the generator.
         """
         rewards = outcome.metrics.get("rollout_rewards", {})
-        if not isinstance(rewards, Mapping):
-            raise TypeError("a task job's rollout_rewards metric must map task names to rewards")
         error = outcome.error or "no rollout of the task ran"
         store = self.task_store
         if store is not None and self.sample_listing is not None:
             items = self.task_items()
             uses = self.task_training.ended_uses(outcome.job_id, rewards, items, self.trainer)
+            if len(self.waiting_job_ends) > 1:
+                # A later job's explicit rewards take precedence over inferred cancellations.
+                later = {
+                    name
+                    for pending in self.waiting_job_ends
+                    if pending.job_id != outcome.job_id
+                    for name in pending.metrics.get("rollout_rewards", {})
+                }
+                uses = tuple(use for use in uses if use.task_name in rewards or use.task_name not in later)
             saved = rollout_results(store)
             for use in uses:
                 if use.task_name in saved or use.task_name in self.results_to_save:
