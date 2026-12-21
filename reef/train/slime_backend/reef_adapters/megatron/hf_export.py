@@ -79,11 +79,11 @@ class MegatronToHfWeightIterator:
     def __init__(self, args, model, model_name, quantization_config, **_kwargs):
         from megatron.bridge import AutoBridge
 
-        from reef.train.slime_backend.reef_adapters.megatron.bridges import register_reef_model_bridges
+        from reef.train.slime_backend.reef_adapters.megatron.bridges.qwen3_5 import register_slime_qwen35_bridge
 
         # Bridge dispatches on the HF architecture; Reef's bridges for the
         # layouts slime builds must be registered before that resolution.
-        register_reef_model_bridges()
+        register_slime_qwen35_bridge()
         self.args = args
         self.model = model
         self.quantization_config = quantization_config

@@ -14,17 +14,12 @@ from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.artifact import (
-    ArtifactNotFoundError,
-    ArtifactPublicationError,
-    GitLFSArtifactBackend,
-    GitLFSRepositoryBackend,
-    InMemoryRepositoryBackend,
-)
+from reef.artifact.artifact import ArtifactNotFoundError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ScenarioComponents
-from reef.artifact.memory import InMemoryContents
+from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
+from reef.artifact.memory import InMemoryContents, InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe
@@ -34,8 +29,7 @@ from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
-from reef.core import ScenarioNotFoundError
-from reef.core.errors import ScenarioDeletedError
+from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.reports import ScoredRolloutReport
 from reef.core.work.queue import NewWork
 from reef.core.work.samples import SAMPLES_QUEUE
@@ -103,7 +97,7 @@ def test_list_scenarios_empty_when_nothing_exists(tmp_path) -> None:
 def test_scenario_contract_returns_processor_and_request_types(tmp_path) -> None:
     dispatcher = _dispatcher(tmp_path)
     dispatcher.get_or_create_scenario("math")
-    contract = dispatcher.scenario_contract("math")
+    contract = dispatcher.settings.scenario_contract("math")
     assert contract["scenario"] == "math"
     assert "recipe" not in contract
     assert contract["jobs"] == "NoJobData"
@@ -148,12 +142,12 @@ def test_scenario_contract_serves_the_training_components_schema_by_sample_kind(
     dispatcher = _dispatcher(tmp_path)
     scenario = dispatcher.get_or_create_scenario("math")
     scenario._binding = replace(scenario._binding, training_component=Declaring())
-    assert dispatcher.scenario_contract("math")["parameters_schema"] == {"task": {"title": "task"}}
+    assert dispatcher.settings.scenario_contract("math")["parameters_schema"] == {"task": {"title": "task"}}
 
 
 def test_scenario_contract_raises_for_unknown_scenario(tmp_path) -> None:
     with pytest.raises(ScenarioNotFoundError):
-        _dispatcher(tmp_path).scenario_contract("nope")
+        _dispatcher(tmp_path).settings.scenario_contract("nope")
 
 
 def test_a_deleted_scenario_leaves_the_registry_and_its_id_is_never_created_again(tmp_path) -> None:
@@ -162,14 +156,14 @@ def test_a_deleted_scenario_leaves_the_registry_and_its_id_is_never_created_agai
     value = _dispatcher(tmp_path)
     assert value.get_or_create_scenario("delivery") is not None
 
-    result = value.delete_scenario("delivery")
+    result = value.lifecycle.delete_scenario("delivery")
 
     assert result["scenario"] == "delivery"
     assert not value.has_scenario("delivery")
     assert "delivery" not in {row["scenario"] for row in value.list_scenarios()}
     assert value.get_or_create_scenario("delivery", allow_implicit_creation=False) is None
     with pytest.raises(ScenarioNotFoundError):
-        value.delete_scenario("delivery")
+        value.lifecycle.delete_scenario("delivery")
     with pytest.raises(ScenarioDeletedError, match="create a scenario with a new ID"):
         value.get_or_create_scenario("delivery", allow_implicit_creation=True)
     with pytest.raises(ScenarioDeletedError):
@@ -218,7 +212,7 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
     # A backend that cannot archive a registration, such as a remote Git repository, refuses first.
     monkeypatch.setattr(type(factory), "archives_registrations", False)
     with pytest.raises(NotImplementedError, match="cannot archive a scenario"):
-        value.delete_scenario("delivery")
+        value.lifecycle.delete_scenario("delivery")
     assert value.get_or_create_scenario("delivery", allow_implicit_creation=False) is created
     assert cleanup_items(value, "delivery") == []
     monkeypatch.undo()
@@ -229,9 +223,9 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
         cache_dir=tmp_path / "c",
     ).archives_registrations
 
-    assert value.delete_scenario("delivery")["scenario"] == "delivery"
+    assert value.lifecycle.delete_scenario("delivery")["scenario"] == "delivery"
     with pytest.raises(ScenarioNotFoundError):
-        value.delete_scenario("delivery")
+        value.lifecycle.delete_scenario("delivery")
     assert [state for state, _ in cleanup_items(value, "delivery")] == ["queued"]
     # The store does not answer the discard: the scenario stays deleted, and its item waits for the next sweep.
     value.sweeper.sweep()
@@ -284,13 +278,13 @@ def test_a_delete_that_stopped_after_its_mark_is_finished_by_the_next_sweep_and_
     assert not value.has_scenario("delivery")
     assert "delivery" not in {row["scenario"] for row in value.list_scenarios()}
     with pytest.raises(ScenarioNotFoundError):
-        value.scenario_contract("delivery")
+        value.settings.scenario_contract("delivery")
     with pytest.raises(ScenarioNotFoundError):
-        value.delete_scenario("delivery")
+        value.lifecycle.delete_scenario("delivery")
     with pytest.raises(ScenarioDeletedError):
         value.create_scenario("delivery")
     with pytest.raises(ScenarioDeletedError):
-        value.accept_record(token_inference("i1", scenario="delivery", artifact_id=root))
+        value.records.accept_record(token_inference("i1", scenario="delivery", artifact_id=root))
     with pytest.raises(ScenarioDeletedError):
         value.registry.reload("delivery")
     assert [state for state, _ in cleanup_items(value, "delivery")] == ["queued"]
@@ -317,7 +311,7 @@ def test_a_delete_that_stopped_before_its_mark_leaves_the_scenario_whole_and_a_r
     assert value.get_or_create_scenario("delivery", allow_implicit_creation=False) is not None
     assert any(path.suffix == ".sqlite3" for path in (tmp_path / "records").iterdir())
 
-    value.delete_scenario("delivery")
+    value.lifecycle.delete_scenario("delivery")
     value.sweeper.sweep()
     assert cleanup_items(value, "delivery")[-1] == ("finished", {"deleted": True, "archived": ANY})
     assert not value.has_scenario("delivery")
@@ -373,7 +367,7 @@ def test_the_records_that_an_orphan_job_stores_while_its_scenario_is_deleted_do_
         worker_id="training-1",
     )
     try:
-        value.delete_scenario("delivery")
+        value.lifecycle.delete_scenario("delivery")
         value.sweeper.sweep()
     finally:
         StoringOrphanJob.worker = None
@@ -387,7 +381,7 @@ def test_delete_scenario_refuses_names_that_are_paths() -> None:
     value = build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
     for name in ("", ".", "..", "a/b"):
         with pytest.raises(ScenarioNotFoundError):
-            value.delete_scenario(name)
+            value.lifecycle.delete_scenario(name)
 
 
 def test_delete_scenario_archives_its_records_and_commit_log(tmp_path) -> None:
@@ -404,7 +398,7 @@ def test_delete_scenario_archives_its_records_and_commit_log(tmp_path) -> None:
     before = {path.name for path in record_dir.iterdir() if path.is_file()}
     assert any(name.endswith(".sqlite3") for name in before)
 
-    value.delete_scenario("delivery")
+    value.lifecycle.delete_scenario("delivery")
     value.sweeper.sweep()
 
     assert not [path for path in record_dir.iterdir() if path.is_file()]
@@ -643,8 +637,8 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
         current = dispatcher.get_or_create_scenario("math")
         assert current is not None
         root = current.serving_artifact_id()
-        dispatcher.accept_record(token_inference("i1", artifact_id=root))
-        dispatcher.accept_record(report("r1", "i1"))
+        dispatcher.records.accept_record(token_inference("i1", artifact_id=root))
+        dispatcher.records.accept_record(report("r1", "i1"))
         assert sweep_started.wait(30)
         sweeping[0].join(30)
         assert not sweeping[0].is_alive()
@@ -695,7 +689,7 @@ def test_a_mark_that_lands_after_another_instances_sweep_ended_the_first_item_st
             value.sweeper.sweep()
 
     monkeypatch.setattr(dispatcher_lifecycle_module, "request_cleanup", then_swept)
-    value.delete_scenario("delivery")
+    value.lifecycle.delete_scenario("delivery")
     assert cleanup_items(value, "delivery") == [("finished", {"deleted": False}), ("queued", None)]
     value.sweeper.sweep()
     assert cleanup_items(value, "delivery")[-1] == ("finished", {"deleted": True, "archived": ANY})
@@ -714,7 +708,7 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     )
     value.sweeper.deletions.answer_seconds = 0.2
     assert value.get_or_create_scenario("math") is not None
-    value.delete_scenario("math")
+    value.lifecycle.delete_scenario("math")
     value.sweeper.sweep()
     # No training service answers: the cleanup waits, and the next sweep tries again.
     assert [state for state, _ in cleanup_items(value, "math")] == ["failed"]
@@ -742,7 +736,7 @@ def test_a_control_instance_without_the_lease_fails_the_withdraw_step(tmp_path, 
     value = durable_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts"))
     assert value.get_or_create_scenario("delivery") is not None
     value.publisher.held = False
-    value.delete_scenario("delivery")
+    value.lifecycle.delete_scenario("delivery")
     value.sweeper.sweep()
     ((state, _),) = cleanup_items(value, "delivery")
     assert state == "failed" and "control lease" in value.queue.items(DELETES_QUEUE)[0].error

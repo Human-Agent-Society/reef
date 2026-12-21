@@ -1,4 +1,4 @@
-"""Automatic evaluation observer and tracking mixin for ``ArtifactEvaluations``."""
+"""The automatic evaluations of ``ArtifactEvaluations``: evaluate each new artifact, and track those evaluations."""
 
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ class AutomaticEvaluations:
         Return None when the scenario has no settings, or when the artifact catalog lists ``new`` at an earlier
         snapshot: the commit carried that component, and it was evaluated when it was made.
         """
-        stored = self._host.dispatcher.stored_settings(new.scenario).artifact_evaluation
+        stored = self._host.dispatcher.settings.stored_settings(new.scenario).artifact_evaluation
         if stored is None:
             return None
         with self._host.dispatcher.locked_scenario(new.scenario) as current:

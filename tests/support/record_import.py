@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from tests.support.runtime_stubs import RecordedJob, RecordingComponent, StubInferenceRuntime, job_sized_stages
 from tests.support.samples import made_task
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSpec
@@ -18,7 +18,7 @@ from reef.protocol.training.job_data import JobData
 from reef.samples import ReportSamples
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.jobs import Jobs, JobsSettings
+from reef.train.jobs import Jobs
 
 
 def inference_payload(text):
@@ -44,11 +44,6 @@ class FeedbackSamples(ReportSamples):
 
 
 class FeedbackJobData(Jobs):
-    @classmethod
-    def from_config(cls, config, *, context, samples, environ):
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
     def make_job_data(self, samples, data_id):
         return JobData(data_id, samples)
 

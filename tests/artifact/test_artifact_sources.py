@@ -14,12 +14,12 @@ from typing import Any
 import pytest
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 
-from reef.artifact import (
+from reef.artifact.artifact import ArtifactSourceError
+from reef.artifact.files import DirectoryFiles, directory_checksum
+from reef.artifact.sources import (
     REFERENCE_FILE,
-    ArtifactSourceError,
     ArtifactSourceReader,
     ArtifactSources,
-    DirectoryFiles,
     DownloadedSnapshot,
     FileReader,
     HuggingFaceReader,
@@ -27,7 +27,6 @@ from reef.artifact import (
     HuggingFaceRevisionFiles,
     S3Reader,
     SourceFiles,
-    directory_checksum,
     model_directory,
     read_reference,
 )

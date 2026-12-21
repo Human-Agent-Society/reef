@@ -11,7 +11,10 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.artifact import Artifact, DefaultStart, DirectorySource, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import DefaultStart
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.sources import DirectorySource
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.recipe import Recipe, RecipeConfigError
 from reef.control.recipe.stages import PipelineSettings
@@ -164,7 +167,7 @@ def test_dispatcher_restores_algorithm_state_from_artifact_metadata(tmp_path) ->
         scenario_storage=SQLiteScenarioStorage(agent_record_dir),
         coordination=memory_coordination(),
     )
-    first.accept_record(
+    first.records.accept_record(
         AgentRecord.create(
             agent_record_id="first",
             scenario="math",
@@ -186,7 +189,7 @@ def test_dispatcher_restores_algorithm_state_from_artifact_metadata(tmp_path) ->
     # recipe publishes no artifact, so algorithm_state is not recovered
     # from artifact metadata. The trainer restarts from step 0.
     assert recovered.trainer.state == {}
-    second.accept_record(
+    second.records.accept_record(
         AgentRecord.create(
             agent_record_id="second",
             scenario="math",

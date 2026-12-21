@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from harness import benchmark
-from reef.artifact import GitLFSRepositoryBackend
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.config.loading import load_config
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.config import recipe_config_from_file_layout
@@ -222,7 +222,7 @@ def search(dispatcher: Dispatcher, scenario: Scenario, recipe: HarnessEvolutionR
     summary = write_summary(scenario, recipe, directory)
     while steps_done(scenario) < steps:
         step = steps_done(scenario) + 1
-        dispatcher.accept_request(
+        dispatcher.records.accept_request(
             scenario.name, {"text": STEP_REQUEST, "session": "", "artifact_id": ""}, request_id=f"step-{step}"
         )
         if not commit_job(scenario):

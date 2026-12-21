@@ -132,17 +132,20 @@ def test_a_restart_collects_from_the_run_of_its_generation(tmp_path: Path) -> No
     assert len(service.started) == 1 and len(tasks) == 1
 
 
+class LostReply(MemoryGenerationService):
+    """A generation service whose first start makes its run and then loses the answer."""
+
+    lost = False
+
+    async def start(self, **body):
+        run = await super().start(**body)
+        if not self.lost:
+            self.lost = True
+            raise generator_module.GenerationServiceError("POST /runs did not reach the generation service")
+        return run
+
+
 def test_a_start_whose_answer_was_lost_gets_its_run_again_and_another_window_gets_its_own(tmp_path: Path) -> None:
-    class LostReply(MemoryGenerationService):
-        lost = False
-
-        async def start(self, **body):
-            run = await super().start(**body)
-            if not self.lost:
-                self.lost = True
-                raise generator_module.GenerationServiceError("POST /runs did not reach the generation service")
-            return run
-
     service = LostReply()
     first = request(*session("a", 0.0), generation=2)
     with pytest.raises(generator_module.GenerationServiceError):
@@ -196,16 +199,6 @@ def test_an_older_start_record_without_a_run_needs_its_verified_run_id(tmp_path:
 
 
 def test_a_conflict_after_a_config_change_ends_the_attempt_and_the_next_one_starts_a_run(tmp_path: Path) -> None:
-    class LostReply(MemoryGenerationService):
-        lost = False
-
-        async def start(self, **body):
-            run = await super().start(**body)
-            if not self.lost:
-                self.lost = True
-                raise generator_module.GenerationServiceError("POST /runs did not reach the generation service")
-            return run
-
     service = LostReply()
     window = request(*session("a", 0.0), generation=2)
     with pytest.raises(generator_module.GenerationServiceError):

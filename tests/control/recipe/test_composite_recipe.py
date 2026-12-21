@@ -23,10 +23,12 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.artifact import Artifact, DefaultStart, GitLFSArtifactBackend, InMemoryRepositoryBackend
-from reef.artifact.artifact import ArtifactValidator
+from reef.artifact.artifact import Artifact, ArtifactValidator
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.composite import compose_snapshot
+from reef.artifact.git_lfs import GitLFSArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
@@ -66,9 +68,9 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import TrainingCommit
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
+from reef.train.types import TrainingCommit
 
 
 class _FileJobs(StubTrainingComponent):
@@ -474,7 +476,6 @@ def test_the_recipes_algorithm_options_reach_the_recipe_that_trains_weights() ->
 
 @pytest.mark.unit
 def test_deployment_trains_by_its_backend_and_a_composite_names_its_weight_component(tmp_path: Path) -> None:
-    from reef.config.layout import selected_weight_training
     from reef.deploy.execution import validate_processes
     from reef.deploy.orchestrator import resolve_deployment_config
 
@@ -486,7 +487,8 @@ def test_deployment_trains_by_its_backend_and_a_composite_names_its_weight_compo
 
     # The service trains the weight component's class and loss family.
     mounted = {"reef": {"recipe": COMPOSITE, "components": _WEIGHTS_AND_HARNESS}}
-    assert selected_weight_training(CompositeRecipe, mounted) is OpenClawRLRecipe
+    selected = weight_training_selection(CompositeRecipe, mounted["reef"])
+    assert selected is not None and selected[0] is OpenClawRLRecipe
 
     # An unimportable component is refused the way an unimportable recipe is.
     broken = {
@@ -496,7 +498,7 @@ def test_deployment_trains_by_its_backend_and_a_composite_names_its_weight_compo
         }
     }
     with pytest.raises(RecipeConfigError, match=r"cannot import recipe reference 'no\.such\.module:Recipe'"):
-        selected_weight_training(CompositeRecipe, broken)
+        weight_training_selection(CompositeRecipe, broken["reef"])
 
 
 @pytest.mark.unit
@@ -723,7 +725,7 @@ def test_composite_scenario_enforces_the_agreed_report_type_whatever_the_compone
             references=("i1",),
         )
         with pytest.raises(ReportValidationError):
-            dispatcher.accept_record(scoreless)
+            dispatcher.records.accept_record(scoreless)
 
 
 class _EchoHandler(InferenceHandler):
@@ -878,7 +880,7 @@ def test_an_evaluation_call_during_a_delete_neither_holds_it_up_nor_brings_the_s
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, inference_handler=_EchoHandler()))) as client:
             assert dispatcher.get_or_create_scenario("agent") is not None
-            deleting = asyncio.create_task(asyncio.to_thread(dispatcher.delete_scenario, "agent"))
+            deleting = asyncio.create_task(asyncio.to_thread(dispatcher.lifecycle.delete_scenario, "agent"))
             assert await asyncio.to_thread(harness.closing.wait, 10)
             try:
                 # The rollout's call answers while the delete still waits for it: the scenario is gone.
@@ -1089,7 +1091,7 @@ def test_status_and_contract_speak_of_the_trainer_that_steps(tmp_path: Path) -> 
             **harness.pipeline_status(),
             "pending_requests": scenario.pending_requests(),
         }
-        contract = dispatcher.scenario_contract("agent")
+        contract = dispatcher.settings.scenario_contract("agent")
         assert contract["training_mode"] == "manual"
         assert contract["jobs"] == type(harness.pipeline.jobs).__name__
 

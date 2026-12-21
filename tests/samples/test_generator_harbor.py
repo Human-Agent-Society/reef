@@ -18,12 +18,16 @@ from reef.core.work.images import PreparedImage
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
-from reef.samples.generator import GeneratedHarborTask, HarborReply, OracleUnavailableError, harbor_task, oracle_check
+from reef.samples.generator.designer import HarborReply
 from reef.samples.generator.harbor import (
+    GeneratedHarborTask,
+    OracleUnavailableError,
     content_hash,
     dockerfile_logical_lines,
     dockerfile_parse_errors,
+    harbor_task,
     missing_copy_sources,
+    oracle_check,
     reply_errors,
     run_harbor_agent,
 )

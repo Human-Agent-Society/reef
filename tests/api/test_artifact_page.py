@@ -119,7 +119,7 @@ def _chain(tmp_path: Path) -> Dispatcher:
                 await wait_for_rows(scenario, count)
             select_mode("auto")
             for record in report_records(SCENARIO, "3"):
-                dispatcher.accept_record(record)
+                dispatcher.records.accept_record(record)
             await wait_for_rows(scenario, 4)
             select_mode("manual")
             body = train_request(FOURTH, session="s4", artifact_id="rel-1")

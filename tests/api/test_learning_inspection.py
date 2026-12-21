@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
@@ -132,7 +132,7 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
                 assert (await client.get(route, headers=headers)).status == 404
             for query in ("limit=0", "limit=101", "after_sequence=-1", "after_sequence=oops"):
                 assert (await client.get(f"/reef/scenarios/one/records?{query}", headers=headers)).status == 400
-            dispatcher.prune_record_archives(RecordRetention(max_bytes=1))
+            dispatcher.lifecycle.prune_record_archives(RecordRetention(max_bytes=1))
             assert (await client.get("/reef/scenarios/one/records/consumed", headers=headers)).status == 404
             assert before == 3
             assert scenario.records.count("one") == 0

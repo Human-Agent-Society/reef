@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -95,23 +94,6 @@ def resolve_tensor_dtype(name: str):
         return dtypes[name]
     except KeyError:
         raise ValueError(f"unknown tensor dtype name {name!r}; expected one of {sorted(dtypes)}") from None
-
-
-def reef_rollout_env_vars(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Environment that must cross Slime's explicit Ray runtime boundary."""
-    source = os.environ if environ is None else environ
-    values = {name: value for name, value in source.items() if name.startswith("SGLANG_")}
-    host_ip = source.get("SLIME_HOST_IP", "").strip()
-    if not host_ip:
-        return values
-
-    bypass: list[str] = []
-    for name in ("NO_PROXY", "no_proxy"):
-        bypass.extend(part.strip() for part in source.get(name, "").split(",") if part.strip())
-    bypass.extend(("127.0.0.1", "localhost", "::1", host_ip.strip("[]")))
-    no_proxy = ",".join(dict.fromkeys(bypass))
-    values.update(SLIME_HOST_IP=host_ip, NO_PROXY=no_proxy, no_proxy=no_proxy)
-    return values
 
 
 def reef_node_ip_and_free_port(start_port: int = 10000, consecutive: int = 1):

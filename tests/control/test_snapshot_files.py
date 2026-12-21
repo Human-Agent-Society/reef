@@ -13,7 +13,7 @@ import pytest
 from tests.support.harness_jobs import COMPONENT, PI_SEED, changed_rules, harness_recipe
 from tests.support.harness_service import harness_repository, run_step
 
-from reef.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
+from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario
@@ -110,7 +110,7 @@ def test_a_training_start_moves_the_head_and_an_activation_does_not(tmp_path: Pa
         run_step(scenario, "1")
         made = snapshots.head(COMPONENT).artifact_id
         assert seed_artifact_id is not None
-        dispatcher.train_from("demo", seed_artifact_id)
+        dispatcher.settings.train_from("demo", seed_artifact_id)
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(created, dict(PI_SEED.files))
         dispatcher.serving.activate("demo", made)
         assert scenario.artifact_status()[COMPONENT]["active"] == made

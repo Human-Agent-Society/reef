@@ -78,8 +78,8 @@ class ExperimentRun:
     each is None or a non-empty string, None when the tracker does not know it.
 
     Purpose: ``ExperimentTracker.experiment_run`` makes it. Control writes ``to_dict()`` into the work item of
-    each training job that the run records (``reef.train.service.worker.JobExperimentRecorder``), and the job listing
-    reads it back with ``from_dict``.
+    each training job that the run records (``reef.train.service.job_queue.JobExperimentRecorder``), and the job
+    listing reads it back with ``from_dict``.
     """
 
     tracker: str

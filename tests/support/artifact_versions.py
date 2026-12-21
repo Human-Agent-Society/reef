@@ -7,7 +7,7 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.observability import ExperimentTracker, NullExperimentLogger
@@ -123,8 +123,8 @@ def train(dispatcher: Dispatcher, index: int) -> None:
     A job commits three times: its submission, the decision on its checkpoint, and its end.
     """
     finished = finished_jobs(dispatcher)
-    dispatcher.accept_record(inference(index, dispatcher.get_or_create_scenario("math").serving_artifact_id()))
-    dispatcher.accept_record(report(index))
+    dispatcher.records.accept_record(inference(index, dispatcher.get_or_create_scenario("math").serving_artifact_id()))
+    dispatcher.records.accept_record(report(index))
     # Each check builds the whole status, so a shorter interval mostly takes processor time from the job.
     if not became_true(lambda: finished_jobs(dispatcher) > finished, timeout_seconds=10.0, interval_seconds=0.02):
         raise AssertionError("async training did not finish its job")

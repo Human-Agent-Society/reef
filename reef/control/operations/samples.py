@@ -31,7 +31,7 @@ def list_samples(
         raise ValueError(f"after must be non-negative and limit between 1 and {MAX_SAMPLES_PER_PAGE}")
     if kind is not None and kind not in SAMPLE_KINDS:
         raise ValueError(f"kind is one of {SAMPLE_KINDS}")
-    page = dispatcher.listed_samples(scenario, after_sequence=after_sequence, limit=limit, kind=kind)
+    page = dispatcher.records.listed_samples(scenario, after_sequence=after_sequence, limit=limit, kind=kind)
     return {
         "scenario": scenario,
         "samples": [stored.to_json() for stored in page],

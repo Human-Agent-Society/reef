@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from tests.support.job_data import job_data_ref
+from tests.support.scenario_roots import refusal
 from tests.support.slime_launch import MODEL, deployment_config, settings_of
 from tests.support.slime_stack import worker_args
 
@@ -74,15 +75,6 @@ def roots(tmp_path: Path, facts: SlimeFacts) -> list[ScenarioRoot]:
         ScenarioRoot(artifact, RootSource("default", inputs={**inputs, "other": "input"})),
         ScenarioRoot(artifact, RootSource("item", item="upload-1", uri="file:///upload/", version="")),
     ]
-
-
-def refusal(check, root: ScenarioRoot) -> str | None:
-    """The message with which ``check`` refuses ``root``, or None when it accepts it."""
-    try:
-        check(root)
-    except ValueError as exc:
-        return str(exc)
-    return None
 
 
 @pytest.mark.unit

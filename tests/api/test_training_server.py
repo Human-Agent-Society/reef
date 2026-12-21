@@ -20,7 +20,10 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef.artifact import Artifact, GitLFSArtifactBackend, InMemoryRepositoryBackend, RepositoryBackendContext
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import RepositoryBackendContext
+from reef.artifact.git_lfs import GitLFSArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.loading import PROJECT_ROOT
 from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping, service_config_from_mapping
 from reef.config.recipe_settings import RecipeSettings
@@ -54,7 +57,7 @@ def test_configured_handler_rejects_a_function() -> None:
     from reef.deploy.server.serving import inference_handler_factory_for
 
     with pytest.raises(ValueError, match="must name a class that inherits InferenceHandler"):
-        inference_handler_factory_for("reef.inference.http:provider_request_headers")
+        inference_handler_factory_for("reef.inference.http:artifact_identity_headers")
     with pytest.raises(ValueError, match=r"must be 'package\.module:ClassName'"):
         inference_handler_factory_for("reef.inference.engines.sglang.chat.SGLangInferenceHandler")
 
@@ -556,8 +559,8 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
             assert "last_drain_at" not in idle and "checkpoint_storage" not in idle
             assert ("adapter_runtime_load_id" in idle) is per_scenario_adapters
 
-            dispatcher.accept_record(inference(1, idle["served_artifact_id"]))
-            dispatcher.accept_record(report(1))
+            dispatcher.records.accept_record(inference(1, idle["served_artifact_id"]))
+            dispatcher.records.accept_record(report(1))
             running = await wait_for(client, finished_jobs=0, running=True)
             # The training service hands the queued job to the component on its own thread.
             deadline = time.monotonic() + synchronization_timeout_seconds

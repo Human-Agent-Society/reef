@@ -7,10 +7,10 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.history import read_record, read_records
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioNotFoundError
-from reef.core.http.data import closed_fields, integer_value, object_value, text_value
+from reef.core.http.data import closed_fields, integer_value, object_value
 from reef.core.http.records import record_from_json
 from reef.core.messages import read_text
-from reef.protocol.base import JsonValue
+from reef.protocol.base import JsonValue, require_text
 from reef.protocol.records import AgentRecord, RequestType
 
 
@@ -41,7 +41,7 @@ def record_operation(dispatcher: Dispatcher, action: str, body: dict[str, JsonVa
         scenario = items[0].scenario
         if any(item.scenario != scenario for item in items):
             raise ValueError("a record batch must contain records from one scenario")
-        dispatcher.check_record_images(items)
+        dispatcher.records.check_record_images(items)
         with dispatcher.registry.lock_for(scenario):
             current = record_scenario(dispatcher, scenario)
             if action == "append":
@@ -51,18 +51,18 @@ def record_operation(dispatcher: Dispatcher, action: str, body: dict[str, JsonVa
             return {"records": [object_value(item.to_json(), "record") for item in stored_many], "inserted": inserted}
     if action == "read":
         closed_fields(body, {"scenario", "record_id"})
-        scenario = text_value(body["scenario"], "scenario")
+        scenario = require_text(body["scenario"], "scenario")
         record_id = read_text(body, "record_id")
         with dispatcher.registry.lock_for(scenario):
             detail = read_record(record_scenario(dispatcher, scenario), record_id)
         return None if detail is None else {"record": object_value(detail, "record detail")}
     if action == "list":
         closed_fields(body, {"scenario"}, {"after_sequence", "limit", "request_type"})
-        scenario = text_value(body["scenario"], "scenario")
+        scenario = require_text(body["scenario"], "scenario")
         after = integer_value(body.get("after_sequence", 0), "after_sequence")
         limit = integer_value(body.get("limit", 50), "limit", minimum=1)
         request_type = body.get("request_type")
-        selected_type = None if request_type is None else RequestType(text_value(request_type, "request_type"))
+        selected_type = None if request_type is None else RequestType(require_text(request_type, "request_type"))
         with dispatcher.registry.lock_for(scenario):
             page = object_value(
                 read_records(

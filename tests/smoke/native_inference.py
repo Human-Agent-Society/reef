@@ -71,7 +71,8 @@ from tests.smoke.inference_features import (
 from tests.smoke.inference_lifecycle import NoTraining, SeededWeights
 from tests.smoke.inference_recovery import ObservedEngines, ServingLog, ended_checks, first_check, serving_log
 
-from reef.artifact import Artifact, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects

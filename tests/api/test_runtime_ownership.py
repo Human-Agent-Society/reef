@@ -8,7 +8,8 @@ import pytest
 from aiohttp import web
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
 
-from reef.artifact import GitLFSArtifactBackend, InMemoryRepositoryBackend
+from reef.artifact.git_lfs import GitLFSArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.dispatcher import Dispatcher

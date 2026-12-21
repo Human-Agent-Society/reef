@@ -14,14 +14,14 @@ from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects, job_sized_stages
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario import Scenario
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
 from reef.core.training_jobs import SavedCheckpoint
 from reef.evaluation.harness import EvaluationSettings
@@ -113,7 +113,7 @@ def trained(dispatcher: Dispatcher, name: str, step: int) -> Scenario:
     checkpoint and its end, commit number ``3 * step``."""
     current = dispatcher.get_or_create_scenario(name)
     assert current is not None
-    dispatcher.accept_records(scored_pair(name, step))
+    dispatcher.records.accept_records(scored_pair(name, step))
     wait_until(lambda: current.commit_number == 3 * step and not current.trainer.holds_untrained_records())
     return current
 
@@ -126,7 +126,7 @@ def test_idle_scenario_unloads_and_loads_again_with_its_history(tmp_path) -> Non
         artifacts = before.snapshot_queries.snapshot_rows(before.commit_number)
 
         # The samples of the step's records come from the samples queue, so the scenario is idle a moment later.
-        wait_until(lambda: dispatcher.unload_if_idle("math"))
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
         assert loaded_names(dispatcher) == []
         assert [row["scenario"] for row in dispatcher.list_scenarios()] == ["math"]
         assert dispatcher.build_training_status()["loaded_scenarios"] == 0
@@ -135,7 +135,7 @@ def test_idle_scenario_unloads_and_loads_again_with_its_history(tmp_path) -> Non
         assert after is not None and after is not before
         assert after.commit_number == 3
         assert after.snapshot_queries.snapshot_rows(after.commit_number) == artifacts
-        assert [row["agent_record_id"] for row in dispatcher.read_records("math")["records"]] == ["i1", "r1"]
+        assert [row["agent_record_id"] for row in dispatcher.records.read_records("math")["records"]] == ["i1", "r1"]
         # The reloaded scenario trains on, with a new local worker.
         trained(dispatcher, "math", 2)
     finally:
@@ -146,7 +146,7 @@ def test_idle_scenario_unloads_and_loads_again_with_its_history(tmp_path) -> Non
 def test_idle_unload_runs_after_the_configured_idle_time(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, idle_unload_seconds=0.05)
     try:
-        dispatcher.accept_record(scored_pair("math", 1)[0])
+        dispatcher.records.accept_record(scored_pair("math", 1)[0])
         wait_until(lambda: loaded_names(dispatcher) == [])
         assert dispatcher.get_or_create_scenario("math", allow_implicit_creation=False) is not None
     finally:
@@ -176,7 +176,7 @@ def test_scenario_with_untrained_records_stays_loaded(tmp_path) -> None:
         for item in scored_pair("math", 1):
             current.records.append(item)
 
-        assert not dispatcher.unload_if_idle("math")
+        assert not dispatcher.lifecycle.unload_if_idle("math")
         assert loaded_names(dispatcher) == ["math"]
     finally:
         dispatcher.close()
@@ -188,10 +188,10 @@ def test_scenario_with_a_running_job_stays_loaded(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, backend=backend)
     try:
         backend.block = True
-        dispatcher.accept_records(scored_pair("math", 1))
+        dispatcher.records.accept_records(scored_pair("math", 1))
         assert backend.started.wait(10)
 
-        assert not dispatcher.unload_if_idle("math")
+        assert not dispatcher.lifecycle.unload_if_idle("math")
     finally:
         backend.resume.set()
         dispatcher.close()
@@ -204,9 +204,9 @@ def test_scenario_with_a_request_in_flight_stays_loaded(tmp_path) -> None:
         current = dispatcher.get_or_create_scenario("math")
         assert current is not None
         measurement = current.operations.start("ingest/write")
-        assert not dispatcher.unload_if_idle("math")
+        assert not dispatcher.lifecycle.unload_if_idle("math")
         measurement.finish(succeeded=True)
-        assert dispatcher.unload_if_idle("math")
+        assert dispatcher.lifecycle.unload_if_idle("math")
     finally:
         dispatcher.close()
 
@@ -282,7 +282,7 @@ def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) 
     dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_scenarios=1), storage=storage)
     try:
         dispatcher.get_or_create_scenario("a")
-        assert dispatcher.unload_if_idle("a")
+        assert dispatcher.lifecycle.unload_if_idle("a")
 
         # A registered scenario loads again. The limit counts registrations, not loads.
         assert dispatcher.get_or_create_scenario("a") is not None
@@ -317,9 +317,9 @@ def test_unload_returns_without_waiting_for_scenario_locks(tmp_path, held_lock) 
             lock = dispatcher.local_workers.cycle_lock("math")
         with ThreadPoolExecutor(max_workers=1) as pool:
             with lock:
-                assert pool.submit(dispatcher.unload_if_idle, "math").result(timeout=2) is False
+                assert pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2) is False
                 assert loaded_names(dispatcher) == ["math"]
-            assert pool.submit(dispatcher.unload_if_idle, "math").result(timeout=2) is True
+            assert pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2) is True
         assert loaded_names(dispatcher) == []
     finally:
         dispatcher.close()

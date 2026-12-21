@@ -60,7 +60,8 @@ from tests.support.strategies import resolve_task_scorer
 from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import recorded_trajectory
 
-from reef.artifact import Artifact
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import ArtifactBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import RecipeConfigError
@@ -1419,41 +1420,15 @@ def test_never_activation_keeps_the_kept_tree_inactive_until_activated(tmp_path:
 def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: Path) -> None:
     """``train-from`` sets the tree the next step evolves; what serves stays, and a restart keeps the start."""
 
-    def markers(task: str, result: TaskResult) -> float:
-        return float(result.trajectory[-1]["rules"].count("marker"))
-
-    def recipe(*labels: str) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
-        """Each step appends one marker line, named by the next label, to the rules of the tree it evolves."""
-        remaining = iter(labels)
-
-        def method(workspace, services):
-            label = next(remaining, None)
-            if label is None:
-                return None
-            return TreePatch(changed_rules(workspace.tree().files["rules.md"] + f"marker {label}\n"))
-
-        return harness_recipe(tmp_path, method, score=markers)
-
-    def open_dispatcher(built: HarnessEvolutionRecipe, live: LiveObjects) -> Dispatcher:
-        return Dispatcher(
-            factory,
-            live=live,
-            local_artifact_dir=tmp_path / "staged",
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
-            hold_local_cycles=True,
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(built),
-        )
-
     def rules_of(scenario, artifact_id: str) -> str:
         """Every file text of ``artifact_id``, joined: the rules render into one of them."""
         files = scenario.components.read_files(scenario.resolve_artifact(artifact_id)[1])
         return "".join(files.values())
 
-    first_recipe = recipe("r1", "r2")
+    first_recipe = marker_recipe(tmp_path, "r1", "r2")
     # One repository across the restart, as a durable backend keeps it.
     factory = harness_repository(tmp_path)
-    dispatcher = open_dispatcher(*first_recipe)
+    dispatcher = restartable_dispatcher(tmp_path, factory, *first_recipe)
     try:
         scenario = dispatcher.get_or_create_scenario("start")
         assert scenario is not None
@@ -1463,7 +1438,7 @@ def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: 
         second, first = scenario.artifacts()[:2]
         assert second["active"] and "marker r2" in rules_of(scenario, second["artifact_id"])
 
-        started = dispatcher.train_from("start", first["artifact_id"])
+        started = dispatcher.settings.train_from("start", first["artifact_id"])
         assert (started.artifact_id, started.component) == (first["artifact_id"], first["component"])
         # What serves stays the second snapshot.
         assert scenario.artifact_status()[COMPONENT]["active"] == second["artifact_id"]
@@ -1476,7 +1451,7 @@ def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: 
         dispatcher.close()
 
     # A restart before the trainer's next commit takes the start again from the train_from record.
-    restarted = open_dispatcher(*recipe("r3"))
+    restarted = restartable_dispatcher(tmp_path, factory, *marker_recipe(tmp_path, "r3"))
     try:
         scenario = restarted.get_or_create_scenario("start")
         assert scenario is not None
@@ -1500,36 +1475,10 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
     """A sync commits a person's tree as a snapshot that serves at once and that the next step evolves; a restart
     reads both from the sync record."""
 
-    def markers(task: str, result: TaskResult) -> float:
-        return float(result.trajectory[-1]["rules"].count("marker"))
-
-    def recipe(*labels: str) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
-        """Each step appends one marker line, named by the next label, to the rules of the tree it evolves."""
-        remaining = iter(labels)
-
-        def method(workspace, services):
-            label = next(remaining, None)
-            if label is None:
-                return None
-            return TreePatch(changed_rules(workspace.tree().files["rules.md"] + f"marker {label}\n"))
-
-        return harness_recipe(tmp_path, method, score=markers)
-
-    def open_dispatcher(built: HarnessEvolutionRecipe, live: LiveObjects) -> Dispatcher:
-        return Dispatcher(
-            factory,
-            live=live,
-            local_artifact_dir=tmp_path / "staged",
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
-            hold_local_cycles=True,
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(built),
-        )
-
-    first_recipe = recipe("r1")
+    first_recipe = marker_recipe(tmp_path, "r1")
     # One repository across the restart, as a durable backend keeps it.
     factory = harness_repository(tmp_path)
-    dispatcher = open_dispatcher(*first_recipe)
+    dispatcher = restartable_dispatcher(tmp_path, factory, *first_recipe)
     try:
         scenario = dispatcher.get_or_create_scenario("sync")
         assert scenario is not None
@@ -1556,7 +1505,7 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
     finally:
         dispatcher.close()
 
-    restarted = open_dispatcher(*recipe("r2"))
+    restarted = restartable_dispatcher(tmp_path, factory, *marker_recipe(tmp_path, "r2"))
     try:
         scenario = restarted.get_or_create_scenario("sync")
         assert scenario is not None
@@ -1610,6 +1559,39 @@ def test_a_publish_keeps_the_source_tree_and_the_jobs_tree_is_the_next_start(tmp
         assert (committed.local_path / "rules.md").read_text() == "marker rules\n"
     finally:
         dispatcher.close()
+
+
+def marker_count(task: str, result: TaskResult) -> float:
+    """The score of a run: the number of marker lines in the rules it ran with."""
+    return float(result.trajectory[-1]["rules"].count("marker"))
+
+
+def marker_recipe(tmp_path: Path, *labels: str) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
+    """Each step appends one marker line, named by the next label, to the rules of the tree it evolves."""
+    remaining = iter(labels)
+
+    def method(workspace, services):
+        label = next(remaining, None)
+        if label is None:
+            return None
+        return TreePatch(changed_rules(workspace.tree().files["rules.md"] + f"marker {label}\n"))
+
+    return harness_recipe(tmp_path, method, score=marker_count)
+
+
+def restartable_dispatcher(
+    tmp_path: Path, repository: ArtifactBackend, built: HarnessEvolutionRecipe, live: LiveObjects
+) -> Dispatcher:
+    """A dispatcher over ``built`` whose repository and commit history outlive it, so a second one restarts it."""
+    return Dispatcher(
+        repository,
+        live=live,
+        local_artifact_dir=tmp_path / "staged",
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
+        hold_local_cycles=True,
+        coordination=memory_coordination(),
+        recipes=FixedRecipe(built),
+    )
 
 
 def last_made(scenario):

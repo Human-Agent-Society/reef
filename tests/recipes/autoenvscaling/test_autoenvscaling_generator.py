@@ -70,7 +70,7 @@ from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, Reje
 from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
 from reef.samples.generated_tasks.settings import DEFAULT_GENERATION_DEADLINE_SECONDS
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
-from reef.samples.generator import DuplicateTaskError, GeneratorError, WrittenTask
+from reef.samples.generator.client import DuplicateTaskError, GeneratorError, WrittenTask
 from reef.samples.generator.harbor import ORACLE_TIMEOUT_S
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family

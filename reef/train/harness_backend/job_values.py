@@ -57,7 +57,7 @@ class ArtifactTextFiles:
     """One committed component artifact's ID and text files.
 
     Values: ``artifact_id`` is the non-empty opaque ID of the component artifact; ``files`` maps
-    each tree path (``reef.harness.tree.normalized_path``) to its UTF-8 text. The mapping is
+    each tree path (``reef.harness.tree.tree.normalized_path``) to its UTF-8 text. The mapping is
     immutable and excludes repository metadata.
     Purpose: ``CommittedArtifacts`` makes it; a harness job builds its
     head from ``files``.

@@ -11,8 +11,6 @@ import pytest
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.automatic_evaluations import AutomaticEvaluations
-from reef.control.operations.evaluation_admission import EvaluationAdmission
 from reef.control.operations.evaluation_progress import (
     CANCELLED_ERROR,
     DECIDED_ERROR,
@@ -234,6 +232,13 @@ def make_harness_eval(
     return results, coordination.work_queue, eval_store, evaluation_id
 
 
+def evaluations_over(dispatcher: SimpleNamespace, results: EvaluationResults) -> ArtifactEvaluations:
+    """The evaluation operations of ``dispatcher`` that end their evaluations through ``results``."""
+    evaluations = ArtifactEvaluations(cast(Dispatcher, dispatcher))
+    evaluations.results = evaluations.admission.results = results
+    return evaluations
+
+
 @pytest.mark.unit
 def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
     results, queue, eval_store, evaluation_id = make_harness_eval(
@@ -335,11 +340,7 @@ def test_resume_bypasses_decided_stop() -> None:
         locked_scenario=lambda name: FakeLockedContext(scenario),
         has_scenario=lambda name: True,
     )
-    evaluations = ArtifactEvaluations.__new__(ArtifactEvaluations)
-    evaluations.dispatcher = cast(Dispatcher, dispatcher)
-    evaluations.queue = queue
-    evaluations.results = results
-    evaluations.automatic = AutomaticEvaluations(evaluations, EvaluationAdmission(evaluations))
+    evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
     resumed = evaluations.resume("s1", evaluation_id)
@@ -412,11 +413,7 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
     assert eval_store.stored.stop_reason == "decided_stop"
     assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 1, 0)) is None
 
-    evaluations = ArtifactEvaluations.__new__(ArtifactEvaluations)
-    evaluations.dispatcher = cast(Dispatcher, dispatcher)
-    evaluations.queue = queue
-    evaluations.results = results
-    evaluations.automatic = AutomaticEvaluations(evaluations, EvaluationAdmission(evaluations))
+    evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
     retried = evaluations.retry("s1", evaluation_id)
@@ -483,11 +480,7 @@ def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row() -> None:
         locked_scenario=lambda name: FakeLockedContext(scenario),
         has_scenario=lambda name: True,
     )
-    evaluations = ArtifactEvaluations.__new__(ArtifactEvaluations)
-    evaluations.dispatcher = cast(Dispatcher, dispatcher)
-    evaluations.queue = queue
-    evaluations.results = results
-    evaluations.automatic = AutomaticEvaluations(evaluations, EvaluationAdmission(evaluations))
+    evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
     resumed = evaluations.resume("s1", evaluation_id)
@@ -649,11 +642,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
         has_scenario=lambda name: True,
     )
     results = EvaluationResults(cast(Dispatcher, dispatcher))
-    evaluations = ArtifactEvaluations.__new__(ArtifactEvaluations)
-    evaluations.dispatcher = cast(Dispatcher, dispatcher)
-    evaluations.queue = queue
-    evaluations.results = results
-    evaluations.automatic = AutomaticEvaluations(evaluations, EvaluationAdmission(evaluations))
+    evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
     evaluations.results.finisher.start_work_expired = lambda s: False  # type: ignore[method-assign]
 
@@ -679,11 +668,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
             has_scenario=lambda name: True,
         )
         fail_results = EvaluationResults(cast(Dispatcher, fail_dispatcher))
-        fail_evals = ArtifactEvaluations.__new__(ArtifactEvaluations)
-        fail_evals.dispatcher = cast(Dispatcher, fail_dispatcher)
-        fail_evals.queue = fail_queue
-        fail_evals.results = fail_results
-        fail_evals.automatic = AutomaticEvaluations(fail_evals, EvaluationAdmission(fail_evals))
+        fail_evals = evaluations_over(fail_dispatcher, fail_results)
         fail_evals.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
         fail_evals.results.finisher.start_work_expired = lambda s: False  # type: ignore[method-assign]
 

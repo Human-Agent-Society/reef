@@ -4,7 +4,9 @@ import inspect
 from abc import ABC
 
 from recipes.openclawrl import OpenClawRLRecipe
-from reef.artifact import GitLFSRepositoryBackend, InMemoryRepositoryBackend, RepositoryBackend
+from reef.artifact.backend import RepositoryBackend
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.recipe import Recipe
 
 

@@ -337,8 +337,8 @@ def train_one_step(dispatcher, inference) -> None:
     # The staleness check keeps only data of the artifact that the scenario serves.
     version = scenario.serving_artifact_id()
     for index in range(4):
-        dispatcher.accept_record(served_call(version, index))
-        dispatcher.accept_record(
+        dispatcher.records.accept_record(served_call(version, index))
+        dispatcher.records.accept_record(
             AgentRecord.create(
                 scenario=SCENARIO,
                 request_type=RequestType.REPORT,
@@ -431,7 +431,7 @@ def refusal_status(inference: AdapterGroupsRuntime, served: ServedArtifact) -> i
 
 @pytest.mark.integration
 def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component(tmp_path, monkeypatch):
-    from reef.artifact import InMemoryRepositoryBackend
+    from reef.artifact.memory import InMemoryRepositoryBackend
 
     pytest.importorskip("ray")  # the component process starts its own Ray session
     # The default start is a base root, which control writes from the backend's facts: the engines serve the base

@@ -16,7 +16,7 @@ from reef.deploy.generator import GeneratorSettings, attach_generator_process, g
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.scenario_cli import recipe_object
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings, select_executor
-from reef.samples.generator import HarborChecks, ReefGeneratorRollouts
+from reef.samples.generator.server import HarborChecks, ReefGeneratorRollouts
 
 pytestmark = pytest.mark.unit
 

@@ -20,7 +20,7 @@ from reef.core.work.evaluation import (
 )
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.training import JOBS_QUEUE
-from reef.execution.workers import ServiceWorker
+from reef.execution.workers import IntervalWorker
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.train.service.worker import discard_ended_content
 
@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 SWEEP_INTERVAL_SECONDS = 3600.0
 
 
-class EndedWorkSweeper(ServiceWorker):
+class EndedWorkSweeper(IntervalWorker):
     """Deletes the final work items that changed last more than ``retention_seconds`` ago, every
     ``interval_seconds``.
 
@@ -64,46 +64,35 @@ class EndedWorkSweeper(ServiceWorker):
         deletions: DeletedScenarioCleanup | None = None,
         scenarios: ScenarioAccess | None = None,
     ) -> None:
-        if retention_seconds <= 0 or interval_seconds <= 0:
-            raise ValueError("retention_seconds and interval_seconds are positive")
+        if retention_seconds <= 0:
+            raise ValueError("retention_seconds is positive")
+        super().__init__(
+            thread_name="reef-ended-work-sweep",
+            interval_seconds=interval_seconds,
+            round_error="could not sweep the ended work items",
+        )
         self.queue = queue
         self.backends = backends
         self.retention_seconds = retention_seconds
-        self.interval_seconds = interval_seconds
         self.deletions = deletions
         self.scenarios = scenarios
-        self.stopped = threading.Event()
-        #: Set by ``wake`` and ``stop``: the thread sweeps at once, or ends.
-        self.woken = threading.Event()
         #: Held for one whole sweep, so a sweep that a caller runs waits for the one that the thread runs.
         self.sweep_lock = threading.Lock()
-        self.thread: threading.Thread | None = None
 
-    def start(self) -> None:
-        if self.thread is not None:
-            return
-        self.stopped.clear()
-        self.thread = threading.Thread(target=self.run, name="reef-ended-work-sweep", daemon=True)
-        self.thread.start()
-
-    def stop(self) -> None:
-        self.stopped.set()
-        self.woken.set()
+    def begin_stop(self) -> None:
+        """Let the thread end after its current sweep, and end the wait of a running cleanup of deleted scenarios."""
+        super().begin_stop()
         if self.deletions is not None:
             self.deletions.stop()
-        if self.thread is not None:
-            self.thread.join()
-            self.thread = None
 
-    def run(self) -> None:
-        while not self.stopped.is_set():
-            self.sweep()
-            self.woken.wait(self.interval_seconds)
-            self.woken.clear()
+    def stop(self) -> None:
+        """End the wait of a running cleanup, then end the thread and wait for it."""
+        self.begin_stop()
+        super().stop()
 
-    def wake(self) -> None:
-        """Let the thread sweep now, not at the end of its interval."""
-        self.woken.set()
+    def run_round(self) -> None:
+        """One round of the thread: one ``sweep``."""
+        self.sweep()
 
     def sweep(self) -> int:
         """Clean up the deleted scenarios, delete the items that ended before the retention, then free the storage

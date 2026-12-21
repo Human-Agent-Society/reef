@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from reef.artifact import Artifact
+from reef.artifact.artifact import Artifact
 from reef.artifact.components import ENTRIES_FILE, AcceptAnyArtifact, ComponentSpec, ScenarioComponents, TextFileTree
 from reef.control.scenario.live_objects import LiveObjects, scenario_components
 

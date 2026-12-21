@@ -7,10 +7,9 @@ is logged and ends the round of that trainer; the next round reads its state aga
 from __future__ import annotations
 
 import logging
-import threading
 from abc import ABC, abstractmethod
 
-from reef.execution.workers import ServiceWorker
+from reef.execution.workers import IntervalWorker
 from reef.train.manager import ManagerAction, ManagerView, TrainingManager
 
 logger = logging.getLogger(__name__)
@@ -36,7 +35,7 @@ class ManagedTraining(ABC):
         error for an action that Reef refuses."""
 
 
-class TrainingManagerWorker(ServiceWorker):
+class TrainingManagerWorker(IntervalWorker):
     """Asks ``manager`` for the actions of each view of ``target`` and runs them, every ``interval_seconds``.
 
     Values: ``manager`` decides; ``target`` gives the views and runs the actions; ``interval_seconds`` is positive.
@@ -50,33 +49,15 @@ class TrainingManagerWorker(ServiceWorker):
         *,
         interval_seconds: float = MANAGER_INTERVAL_SECONDS,
     ) -> None:
-        if interval_seconds <= 0:
-            raise ValueError("interval_seconds is positive")
+        super().__init__(
+            thread_name="reef-training-manager",
+            interval_seconds=interval_seconds,
+            round_error="the training manager's round failed",
+        )
         self.manager = manager
         self.target = target
-        self.interval_seconds = interval_seconds
-        self.stopped = threading.Event()
-        self.thread: threading.Thread | None = None
 
-    def start(self) -> None:
-        if self.thread is not None:
-            return
-        self.stopped.clear()
-        self.thread = threading.Thread(target=self.run, name="reef-training-manager", daemon=True)
-        self.thread.start()
-
-    def stop(self) -> None:
-        self.stopped.set()
-        if self.thread is not None:
-            self.thread.join()
-            self.thread = None
-
-    def run(self) -> None:
-        while not self.stopped.is_set():
-            self.manage()
-            self.stopped.wait(self.interval_seconds)
-
-    def manage(self) -> None:
+    def run_round(self) -> None:
         """One round: read the views, and for each one ask the manager and run its actions in order."""
         try:
             views = self.target.manager_views()

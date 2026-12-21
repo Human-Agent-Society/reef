@@ -25,9 +25,9 @@ from tests.support.serving import wait_for_serving
 from tests.support.trainers import recipe_trainer
 
 from reef.core.evaluation import PolicyHarness, RolloutRequest
-from reef.harness import TaskResult
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
 from reef.train.harness_backend.job_values import ComponentArtifacts
 

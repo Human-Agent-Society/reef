@@ -37,17 +37,6 @@ RESULT = PolicyEvaluation(
 )
 
 
-@pytest.fixture(params=["memory", "sqlite", "postgres"])
-def storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        opened = PostgresScenarioStorage(url, tmp_path, schema=schema)
-    else:
-        opened = SQLiteScenarioStorage(None if request.param == "memory" else tmp_path)
-    with closing(opened):
-        yield opened
-
-
 @pytest.fixture(params=["sqlite", "postgres"])
 def open_durable_storage(request, tmp_path):
     if request.param == "postgres":

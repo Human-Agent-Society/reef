@@ -17,11 +17,13 @@ from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-from reef.artifact import Artifact, ArtifactPublicationError, DefaultStart, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact, ArtifactPublicationError
+from reef.artifact.backend import DefaultStart
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario import Scenario
 from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.work.training import CHECKS_QUEUE
@@ -31,8 +33,8 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import TrainingCommit
 from reef.train.service.job_queue import JobQueueComponent
+from reef.train.types import TrainingCommit
 
 
 class _LocalJobs(StubTrainingComponent):

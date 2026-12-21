@@ -311,7 +311,7 @@ class GitLFSPublisher:
         if files.content is not None:
             content = self.host.contents.commit(files.content)
             self.host._workspace.git("fetch", "origin", content)
-            holds_files = bool(self._workspace_git("ls-tree", content, CONTENT_DIRECTORY))
+            holds_files = bool(self.host._workspace.git("ls-tree", content, CONTENT_DIRECTORY))
             return (f"{content}:{CONTENT_DIRECTORY}" if holds_files else None), False
         artifact_id = str(files.artifact_id)
         commit = self.host._workspace.ls_remote(self.host.artifact_ref_name(artifact_id))
@@ -330,9 +330,6 @@ class GitLFSPublisher:
         if not self.host._workspace.git("ls-tree", commit, component):
             return None, False
         return f"{commit}:{component}", False
-
-    def _workspace_git(self, *args: str) -> str:
-        return self.host._workspace.git(*args)
 
     def cache_snapshot(self, revision: str, source: Path, paths: Sequence[str], files: Mapping[str, str]) -> None:
         """Fill a just-published snapshot's cache entry from the staged tree it was committed from.

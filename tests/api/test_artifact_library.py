@@ -15,8 +15,8 @@ from tests.support.polling import wait_until
 from tests.support.runtime_stubs import live_objects
 from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
 
-from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.files import directory_checksum
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
@@ -301,7 +301,7 @@ def test_a_new_owner_gets_the_artifact_items_that_a_copy_made_for_the_default_ow
         store = dispatcher.data_store
         assert store is not None
         wait_until(lambda: store.read("s", item_id) is not None, message="the data service did not copy the item")
-        dispatcher.set_scenario_owner("s", "acme")
+        dispatcher.settings.set_scenario_owner("s", "acme")
         wait_until(lambda: store.read("acme", item_id) is not None, message="the data service did not copy the item")
     finally:
         dispatcher.close()
@@ -315,7 +315,7 @@ def test_a_copy_reads_the_items_of_all_artifacts_in_one_read(tmp_path: Path, mon
         item_id = f"s/{scenario.artifacts()[0]['artifact_id']}"
         store = dispatcher.data_store
         assert store is not None
-        dispatcher.set_scenario_owner("s", "acme")
+        dispatcher.settings.set_scenario_owner("s", "acme")
         wait_until(lambda: store.read("acme", item_id) is not None, message="the data service did not copy the item")
         read, read_many = store.read, store.read_many
         single_reads: list[str] = []

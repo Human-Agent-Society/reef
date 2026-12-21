@@ -13,7 +13,8 @@ from tests.support.polling import became_true, wait_for_value
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.artifact import Artifact, ArtifactPublicationError, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact, ArtifactPublicationError
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operational_metrics import OperationalMetrics
@@ -198,7 +199,7 @@ def _submit_pair(dispatcher: Dispatcher, suffix: str = "1") -> None:
         ),
     )
     for record in records:
-        dispatcher.accept_record(record)
+        dispatcher.records.accept_record(record)
 
 
 def _wait_for_jobs(dispatcher: Dispatcher, finished_jobs: int) -> None:
@@ -278,21 +279,6 @@ class SamplesHold:
         with self.condition:
             self.closed = False
             self.condition.notify_all()
-
-
-def _wait_for_error(dispatcher: Dispatcher) -> str:
-    found: list[str] = []
-
-    def has_error() -> bool:
-        error = dispatcher.build_training_status()["error"]
-        if isinstance(error, str):
-            found.append(error)
-            return True
-        return False
-
-    if not became_true(has_error, timeout_seconds=_ASYNC_WAIT_TIMEOUT_S, interval_seconds=_ASYNC_WAIT_POLL_S):
-        pytest.fail(f"training error was not reported: {dispatcher.build_training_status()}")
-    return found[0]
 
 
 @pytest.mark.unit

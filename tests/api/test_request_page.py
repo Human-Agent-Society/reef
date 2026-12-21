@@ -560,7 +560,7 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
                 payload={"messages": [{"role": "user", "content": "q"}]},
                 agent_record_id="i1",
             )
-            await asyncio.to_thread(dispatcher.accept_record, inference)
+            await asyncio.to_thread(dispatcher.records.accept_record, inference)
             response = await client.get("/reef/harness/requests/i1/page", params=QUERY)
             assert response.status == 404 and "has no harness request 'i1'" in await response.text()
         finally:

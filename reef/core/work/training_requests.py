@@ -106,7 +106,7 @@ class RequestCancel:
     Values: ``queued`` is whether no commit had consumed the request, so the cancel made it fail and it trains no
     job. ``job`` is the newest training job of the request after the cancel, as ``job_json`` gives it, or None for a
     request with no job.
-    Purpose: ``Dispatcher.cancel_request`` makes it, and the cancel route answers with it.
+    Purpose: ``DispatcherRecords.cancel_request`` makes it, and the cancel route answers with it.
     """
 
     queued: bool

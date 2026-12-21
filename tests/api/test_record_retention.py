@@ -9,7 +9,7 @@ import pytest
 from aiohttp import web
 from sqlalchemy.exc import OperationalError
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings, recipe_owned_config
 from reef.control.dispatcher import Dispatcher
@@ -66,7 +66,7 @@ def test_service_runs_retention_retries_failure_and_stops_on_cleanup(tmp_path, m
     dispatcher = retention_dispatcher(tmp_path, data, task_files)
     monkeypatch.setattr(assembly, "build_dispatcher", lambda *args, **kwargs: dispatcher)
     monkeypatch.setattr("reef.control.api.app.RECORD_RETENTION_SECONDS", 0.005)
-    original = dispatcher.prune_record_archives
+    original = dispatcher.lifecycle.prune_record_archives
     attempts = []
 
     def flaky(retention):
@@ -77,7 +77,7 @@ def test_service_runs_retention_retries_failure_and_stops_on_cleanup(tmp_path, m
             )
         return original(retention)
 
-    monkeypatch.setattr(dispatcher, "prune_record_archives", flaky)
+    monkeypatch.setattr(dispatcher.lifecycle, "prune_record_archives", flaky)
     data.create("math", [record_item(trace("expired"))])
 
     async def run():
@@ -118,7 +118,7 @@ def test_retention_serializes_with_scenario_file_archival(tmp_path, monkeypatch)
 
     def remove():
         deleting.set()
-        dispatcher.delete_scenario("math")
+        dispatcher.lifecycle.delete_scenario("math")
         # The sweep archives the scenario's storage, and waits for the retention that runs.
         dispatcher.sweeper.sweep()
         (cleanup,) = dispatcher.queue.items(DELETES_QUEUE, scenario="math")
@@ -127,7 +127,7 @@ def test_retention_serializes_with_scenario_file_archival(tmp_path, monkeypatch)
     monkeypatch.setattr(data.record_retention, "prune", held)
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
-            pruning = executor.submit(dispatcher.prune_record_archives, RecordRetention())
+            pruning = executor.submit(dispatcher.lifecycle.prune_record_archives, RecordRetention())
             assert started.wait(3)
             deletion = executor.submit(remove)
             try:

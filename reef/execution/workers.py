@@ -121,6 +121,72 @@ class ServiceWorker(ABC):
         """Stop, wait for the thread, and release what the worker owns."""
 
 
+class IntervalWorker(ServiceWorker):
+    """A worker that runs ``run_round`` on one background thread, and again ``interval_seconds`` after each round
+    ends, until it stops.
+
+    Values: ``thread_name`` names the thread. ``interval_seconds`` is positive. ``round_error`` is the log message of
+    a round that raises: the error goes to the log of the subclass's module, and the next round runs after the
+    interval. ``stopped`` is set from ``begin_stop`` until the next ``start``. ``woken`` is set by ``wake`` and
+    ``begin_stop``: the thread then starts its next round at once, or ends. ``thread`` is the running thread, or None
+    before ``start`` and after ``stop``.
+
+    Purpose: a control worker that polls the shared store subclasses it and implements ``run_round``.
+    """
+
+    def __init__(self, *, thread_name: str, interval_seconds: float, round_error: str) -> None:
+        if interval_seconds <= 0:
+            raise ValueError("interval_seconds is positive")
+        self.thread_name = thread_name
+        self.interval_seconds = interval_seconds
+        self.round_error = round_error
+        self.stopped = threading.Event()
+        self.woken = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    @abstractmethod
+    def run_round(self) -> None:
+        """Do one round of the worker's work."""
+
+    def start(self) -> None:
+        """Start the thread, or do nothing when it runs."""
+        if self.thread is not None:
+            return
+        # A wake that the last stop left must not shorten the new thread's first wait.
+        self.stopped.clear()
+        self.woken.clear()
+        self.thread = threading.Thread(target=self.run, name=self.thread_name, daemon=True)
+        self.thread.start()
+
+    def wake(self) -> None:
+        """Let the thread start its next round now, not at the end of its interval."""
+        self.woken.set()
+
+    def begin_stop(self) -> None:
+        """Let the thread end after its current round, without waiting for it."""
+        self.stopped.set()
+        self.woken.set()
+
+    def stop(self) -> None:
+        """End the thread after its current round, and wait for it. A subclass whose ``begin_stop`` does more
+        calls it first."""
+        self.stopped.set()
+        self.woken.set()
+        if self.thread is not None:
+            self.thread.join()
+            self.thread = None
+
+    def run(self) -> None:
+        """Run rounds until the worker stops; log the error of a round that raises."""
+        while not self.stopped.is_set():
+            try:
+                self.run_round()
+            except Exception:
+                logging.getLogger(type(self).__module__).exception(self.round_error)
+            self.woken.wait(self.interval_seconds)
+            self.woken.clear()
+
+
 class WorkerStoppedError(InternalError):
     """``run_item`` stopped because its worker stops: the item goes back to the queue, and another worker runs it."""
 

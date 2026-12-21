@@ -6,7 +6,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Self
 
-from reef.artifact import ArtifactBackend, InMemoryRepositoryBackend, RepositoryBackend, RepositoryBackendContext
+from reef.artifact.backend import ArtifactBackend, RepositoryBackend, RepositoryBackendContext
+from reef.artifact.memory import InMemoryRepositoryBackend
 
 
 class MemoryArtifactBackend(ArtifactBackend):

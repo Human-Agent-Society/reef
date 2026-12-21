@@ -29,7 +29,7 @@ from tests.support.runtime_stubs import served_weights_live
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.evaluation_progress import CANCELLED_ERROR, STOPPED_ERROR, rollout_work

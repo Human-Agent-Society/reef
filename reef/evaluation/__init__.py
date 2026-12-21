@@ -19,7 +19,3 @@ score cache, and the ``compare``, ``floor`` and ``none`` publication policies.
 ``service`` is the evaluation service: it runs the rollouts of an artifact
 evaluation from the ``evaluations`` queue.
 """
-
-from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
-
-__all__ = ["AlwaysActivate", "EvaluatedActivation", "NeverActivate"]

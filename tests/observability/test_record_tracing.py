@@ -12,7 +12,7 @@ from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import live_objects
 from tests.support.sse_streams import FakeStream
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
@@ -448,9 +448,9 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
     )
     try:
         served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
-        dispatcher.accept_record(token_inference("i1", artifact_id=served))
-        dispatcher.accept_record(token_inference("i1", artifact_id=served))
-        dispatcher.accept_record(report("r1", "i1"))
+        dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
+        dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
+        dispatcher.records.accept_record(report("r1", "i1"))
         for _ in range(5000):
             if finished_jobs(dispatcher):
                 break

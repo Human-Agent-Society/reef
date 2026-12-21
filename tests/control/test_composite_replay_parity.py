@@ -46,7 +46,7 @@ from tests.support.trajectories import policy_trajectory
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSettings
-from reef.control.scenario import Scenario
+from reef.control.scenario.scenario import Scenario
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
 from reef.protocol.records import AgentRecord, RequestType

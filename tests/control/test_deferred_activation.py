@@ -10,7 +10,8 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 from tests.support.samples_service import make_samples
 from tests.support.stored_checkpoints import store_checkpoints
 
-from reef.artifact import Artifact, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
 from reef.control.training_requests import TrainingRequestQueue
 from reef.core.serving import ServedArtifact

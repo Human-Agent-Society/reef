@@ -11,6 +11,7 @@ import yaml
 from tests.support.harness_jobs import configured_live, configured_objects, rebuilt_recipe
 from tests.support.harness_methods import QueueChat, served_runtime
 from tests.support.harness_service import drive_job, harness_dispatcher
+from tests.support.records import recorded_call
 from tests.support.samples_service import make_samples
 
 from reef.control.recipe.config import recipe_config_from_file_layout
@@ -20,7 +21,6 @@ from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.reports import ScoredRolloutReport
-from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import FinishedRunSamples
@@ -33,21 +33,6 @@ EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "reasoning_bank" / "
 
 def example_file() -> dict[str, Any]:
     return yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
-
-
-def recorded_call(record: str, task: str | None, *, calls_tool: bool = False, scenario: str = "s") -> AgentRecord:
-    """One recorded model call of ``scenario``: it answers the user prompt ``task``, or a request without a user
-    message for None, and it ends with a reply, or with a tool call when ``calls_tool``."""
-    message: dict[str, Any] = {"role": "assistant", "content": "my answer"}
-    if calls_tool:
-        message["tool_calls"] = [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
-    messages = [{"role": "system", "content": "rules"}]
-    if task is not None:
-        messages.append({"role": "user", "content": task})
-    payload = {"messages": messages, "response": {"choices": [{"message": message}]}}
-    return AgentRecord.create(
-        scenario=scenario, request_type=RequestType.INFERENCE, payload=payload, agent_record_id=record, created_at=0.0
-    )
 
 
 def test_the_example_names_the_method_the_samples_stage_and_the_policy() -> None:

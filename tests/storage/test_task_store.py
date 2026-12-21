@@ -64,17 +64,6 @@ def candidates(root: Path, *tasks: HarborTask) -> tuple[Path, ...]:
     return tuple(write_harbor_task(task, staging / str(index)) for index, task in enumerate(tasks))
 
 
-@pytest.fixture(params=["memory", "sqlite", "postgres"])
-def storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        opened = PostgresScenarioStorage(url, tmp_path, schema=schema)
-    else:
-        opened = SQLiteScenarioStorage(None if request.param == "memory" else tmp_path)
-    with closing(opened):
-        yield opened
-
-
 @pytest.fixture
 def session(storage):
     with closing(storage.open("math")) as session:

@@ -168,11 +168,19 @@ class EngineGroup(ABC):
     port_ranges: dict[int, tuple[str, range]]
 
     @abstractmethod
+    def launch_actor(self, index: int) -> Any:
+        """Start the actor of engine ``index`` on the placement reserved for it, and return the actor."""
+
     def start_engines(self, cursors: dict[str, int]) -> dict[int, Any]:
         """Launch an actor for every empty slot; return each new slot's pending ``init`` call.
 
-        ``cursors`` holds the next port to probe on each host.
+        ``cursors`` holds the next port to probe on each host, so the engines of one deployment never take the same
+        ports.
         """
+        created = [index for index, engine in enumerate(self.all_engines) if engine is None]
+        for index in created:
+            self.all_engines[index] = self.launch_actor(index)
+        return self.init_engines(created, cursors)
 
     @abstractmethod
     def init_engines(self, slots: list[int], cursors: dict[str, int]) -> dict[int, Any]:
@@ -181,6 +189,12 @@ class EngineGroup(ABC):
         Returns:
             The pending ``init`` call of each slot in ``slots``.
         """
+
+    def recover(self) -> None:
+        """Relaunch the dead engines, and wait until they serve."""
+        startup = EngineStartup()
+        startup.start(self)
+        startup.wait()
 
 
 class EngineStartup:

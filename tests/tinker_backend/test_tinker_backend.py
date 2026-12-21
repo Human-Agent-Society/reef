@@ -1001,7 +1001,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
     from tests.support.runtime_stubs import job_sized_stages
     from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
-    from reef.artifact import InMemoryRepositoryBackend
+    from reef.artifact.memory import InMemoryRepositoryBackend
     from reef.control.dispatcher import Dispatcher
     from reef.control.recipe.base import WeightTrainingRecipe
     from reef.control.recipe.stages import PipelineSpec
@@ -1054,7 +1054,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
                 ),
             )
         )
-        first.accept_record(
+        first.records.accept_record(
             AgentRecord.create(
                 scenario="math",
                 request_type=RequestType.INFERENCE,
@@ -1063,7 +1063,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
                 agent_record_id="i1",
             )
         )
-        first.accept_record(
+        first.records.accept_record(
             AgentRecord.create(
                 scenario="math",
                 request_type=RequestType.REPORT,
@@ -1125,7 +1125,7 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     from aiohttp.test_utils import TestClient, TestServer
 
     from recipes.tttd.recipe import TTTDRecipe
-    from reef.artifact import InMemoryRepositoryBackend
+    from reef.artifact.memory import InMemoryRepositoryBackend
     from reef.control.api.app import create_app
     from reef.control.dispatcher import Dispatcher
     from reef.control.recipe.stages import PipelineSettings

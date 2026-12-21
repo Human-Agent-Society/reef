@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 from aiohttp import ClientResponse
-from aiohttp.test_utils import TestClient
+from aiohttp.test_utils import TestClient, TestServer
 from tests.support.runtime_stubs import (
     RecordedJob,
     RecordingComponent,
@@ -18,9 +19,10 @@ from tests.support.runtime_stubs import (
     live_objects,
 )
 
-from reef.artifact import DefaultStart, InMemoryRepositoryBackend
-from reef.artifact.backend import ArtifactBackend
+from reef.artifact.backend import ArtifactBackend, DefaultStart
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.recipe import Recipe
@@ -30,14 +32,13 @@ from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.data.worker import DataWorker, data_jobs
 from reef.protocol.training.job_data import JobData
-from reef.samples import NoSamples, Samples
-from reef.samples.context import PipelineContext
+from reef.samples import NoSamples
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.jobs import Jobs, JobsSettings
+from reef.train.jobs import Jobs
 
 TOKEN = "upload-test-token"
 HEADERS = {"x-reef-scenario": "s", "Authorization": f"Bearer {TOKEN}"}
@@ -85,18 +86,6 @@ async def upload_trajectories(
 
 class UploadJobData(Jobs):
     accepts_trajectories = True
-
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        samples: Samples,
-        environ: Mapping[str, str],
-    ) -> Self:
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples, data_id):
         return JobData(data_id, samples)
@@ -191,3 +180,16 @@ def dispatcher_for(
         )
     )
     return dispatcher
+
+
+def served(dispatcher: Dispatcher, check: Callable[[TestClient], Awaitable[None]]) -> None:
+    """Run ``check`` with a client of the service of ``dispatcher``, and then close ``dispatcher``."""
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await check(client)
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()

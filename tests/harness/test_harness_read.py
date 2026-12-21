@@ -6,8 +6,10 @@ import pytest
 from tests.support.harness_jobs import configured_live, evolution_config
 from tests.support.runtime_stubs import DeclaredFacts
 
-from reef.artifact import Artifact, ArtifactNotFoundError, DefaultStart, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact, ArtifactNotFoundError
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ScenarioComponents
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.recipe import Recipe

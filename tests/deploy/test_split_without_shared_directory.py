@@ -38,8 +38,10 @@ from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import VERSION_FILE, StubFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.samples import data_storage
 
-from reef.artifact import Artifact, ArtifactBackend, ArtifactValidator, GitLFSRepositoryBackend
+from reef.artifact.artifact import Artifact, ArtifactValidator
+from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentSpec
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRevision
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import, harness_manifest, harness_step_records, step_progress
@@ -284,8 +286,8 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
     ) as control:
         scenario = control.get_or_create_scenario("math")
         root = scenario.serving_artifact_id()
-        control.accept_record(token_inference("i1", artifact_id=root))
-        control.accept_record(report("r1", "i1"))
+        control.records.accept_record(token_inference("i1", artifact_id=root))
+        control.records.accept_record(report("r1", "i1"))
         wait_until(
             lambda: scenario.trainer.state["finished_jobs"] == 1,
             timeout_seconds=WAIT_SECONDS,
@@ -308,14 +310,14 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
         assert trained != root
         control.serving.activate("math", root)
         control.serving.activate("math", trained)
-        control.train_from("math", root)
+        control.settings.train_from("math", root)
         _, snapshot = scenario.resolve_artifact(trained)
         # The serving runtime of this process made the weights local, as the reader of the weights; a snapshot
         # that the committer resolved has no file.
         assert snapshot.local_path is None
         assert (snapshot.materialize().local_path / VERSION_FILE).read_text() == "w1"
 
-        assert control.delete_scenario("math")["scenario"] == "math"
+        assert control.lifecycle.delete_scenario("math")["scenario"] == "math"
         control.sweeper.sweep()
         wait_until(
             lambda: all(item.final for item in control.queue.items(CHECKS_QUEUE)),
@@ -352,8 +354,8 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
     with split(tmp_path, recipe, live, (component,), inference_apart=True) as control:
         scenario = control.get_or_create_scenario("math")
         root = scenario.serving_artifact_id()
-        control.accept_record(token_inference("i1", artifact_id=root))
-        control.accept_record(report("r1", "i1"))
+        control.records.accept_record(token_inference("i1", artifact_id=root))
+        control.records.accept_record(report("r1", "i1"))
         wait_until(
             lambda: scenario.trainer.state["finished_jobs"] == 1,
             timeout_seconds=WAIT_SECONDS,
@@ -368,8 +370,8 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         checked("a training commit")
 
         component.marker = REFUSED
-        control.accept_record(token_inference("i2", artifact_id=trained))
-        control.accept_record(report("r2", "i2"))
+        control.records.accept_record(token_inference("i2", artifact_id=trained))
+        control.records.accept_record(report("r2", "i2"))
         wait_until(
             lambda: scenario.trainer.state["finished_jobs"] == 2,
             timeout_seconds=WAIT_SECONDS,
@@ -419,12 +421,12 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         # A selection checks nothing: each artifact was admitted when it was stored.
         assert len(check.directories) == checks
         # The facts' start check of a train-from reads only the files that the facts name, and the stub's none.
-        control.train_from("math", trained)
+        control.settings.train_from("math", trained)
         checked("train from an earlier commit")
 
         # A scenario whose root is an artifact item: its new trainer's start check reads only those files too. The
         # stub trains one scenario per process, so the first goes first.
-        control.delete_scenario("math")
+        control.lifecycle.delete_scenario("math")
         item = ItemStart(
             ItemIdentity("weights-item"),
             f"hf://org/weights@{'0' * 40}",
@@ -453,7 +455,7 @@ def test_a_harness_scenario_trains_shows_its_step_and_is_deleted_with_no_directo
     with split(tmp_path, recipe, control_live, (component,)) as control:
         scenario = control.get_or_create_scenario("demo")
         for record in report_records("demo", "1"):
-            control.accept_record(record)
+            control.records.accept_record(record)
         wait_until(
             lambda: scenario.trainer.state["finished_jobs"] == 1,
             timeout_seconds=WAIT_SECONDS,
@@ -475,7 +477,7 @@ def test_a_harness_scenario_trains_shows_its_step_and_is_deleted_with_no_directo
         # The step's records are stored content, which lives as long as the scenario: the checkpoint's is gone.
         # They are one content for each job, and a harness step is one job.
         assert len(stored_content_refs(tmp_path)) == 1
-        control.delete_scenario("demo")
+        control.lifecycle.delete_scenario("demo")
         control.sweeper.sweep()
         wait_until(
             lambda: not (training_state / "demo").exists(),
@@ -543,7 +545,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
     ) as control:
         scenario = control.get_or_create_scenario("demo")
         for record in report_records("demo", "1"):
-            control.accept_record(record)
+            control.records.accept_record(record)
         wait_until(
             lambda: scenario.trainer.state["finished_jobs"] == 1,
             timeout_seconds=WAIT_SECONDS,
@@ -555,7 +557,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         assert stored_content_refs(tmp_path) and scenario_files(tmp_path / "training", "demo")
         assert scenario_files(tmp_path / "harness", "demo")
 
-        control.delete_scenario("demo")
+        control.lifecycle.delete_scenario("demo")
         # The mark alone: the scenario is gone for every caller before any cleanup.
         assert not control.has_scenario("demo")
         control.sweeper.sweep()
@@ -642,8 +644,8 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         # operation below sees both components trained in one order. A harness trace never goes stale, so the
         # other order would train the harness too.
         weights.may_train.clear()
-        control.accept_record(token_inference("i1", scenario="agent", artifact_id=root["weights"]))
-        control.accept_record(report("r1", "i1", scenario="agent"))
+        control.records.accept_record(token_inference("i1", scenario="agent", artifact_id=root["weights"]))
+        control.records.accept_record(report("r1", "i1", scenario="agent"))
         if not became_true(lambda: trained("harness"), timeout_seconds=WAIT_SECONDS, interval_seconds=0.02):
             raise AssertionError(f"the harness did not train: {state()}")
         weights.may_train.set()
@@ -708,24 +710,24 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         checked("restore")
         control.serving.set_served("agent", {active["weights"]: 50, root["weights"]: 50}, "weights")
         checked("serve two weights")
-        control.train_from("agent", root["weights"], "weights")
-        control.train_from("agent", active["weights"], "weights")
-        control.train_from("agent", active["harness"], "harness")
+        control.settings.train_from("agent", root["weights"], "weights")
+        control.settings.train_from("agent", active["weights"], "weights")
+        control.settings.train_from("agent", active["harness"], "harness")
         checked("train from")
         EndedWorkSweeper(control.queue, control.backend_factory, retention_seconds=1e-6).sweep()
         checked("sweep")
 
         # A scenario that is deleted while a job runs or waits in the queue, also a job that its trainer submitted
         # and has not committed yet: the job is cancelled, and nothing that it stored stays.
-        control.accept_record(token_inference("i2", scenario="agent", artifact_id=root["weights"]))
-        control.accept_record(report("r2", "i2", scenario="agent"))
+        control.records.accept_record(token_inference("i2", scenario="agent", artifact_id=root["weights"]))
+        control.records.accept_record(report("r2", "i2", scenario="agent"))
         if not became_true(
             lambda: len(control.queue.items(JOBS_QUEUE, scenario="agent")) > 0,
             timeout_seconds=WAIT_SECONDS,
             interval_seconds=0.02,
         ):
             raise AssertionError(f"no further job was queued: {state()}")
-        control.delete_scenario("agent")
+        control.lifecycle.delete_scenario("agent")
         control.sweeper.sweep()
         checked("delete during a job")
         wait_until(
@@ -764,7 +766,7 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
         backend = earlier("demo")
         backend.materialize(backend.current())
         assert scenario_files(tmp_path / "data", "demo")
-        control.delete_scenario("demo")
+        control.lifecycle.delete_scenario("demo")
         control.sweeper.sweep()
         control.queue.maintenance.delete_final(finished_before=time.time() + 1)
         assert control.queue.items(DELETES_QUEUE) == ()

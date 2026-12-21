@@ -14,7 +14,7 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.errors import RecipeConfigError
@@ -90,14 +90,14 @@ def held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_a_running_job_finishes_and_the_waiting_records_train_with_the_new_recipe(held) -> None:
     dispatcher, component = held
     served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
-    dispatcher.accept_records((inference(1, served), report(1)))
+    dispatcher.records.accept_records((inference(1, served), report(1)))
     wait_until(
         lambda: len(component.submitted) == 1,
         timeout_seconds=WAIT_SECONDS,
         message="the first record did not start a job",
     )
     # A continuing job runs one at a time: the second record waits for the first job.
-    dispatcher.accept_records((inference(2, served), report(2)))
+    dispatcher.records.accept_records((inference(2, served), report(2)))
     loaded = dispatcher.registry.require("math")
 
     mounted = {"implementation": POLICY, "config": {"job_parameters": {"marker": "new"}}}
@@ -130,9 +130,9 @@ def test_a_running_job_finishes_and_the_waiting_records_train_with_the_new_recip
     # Unmount: the scenario runs the deployment's recipe again, from the same training start.
     start = training_start(dispatcher)
     assert dispatcher.set_recipe("math", None) == {"recipe": None}
-    assert dispatcher.stored_settings("math").recipe is None
+    assert dispatcher.settings.stored_settings("math").recipe is None
     assert training_start(dispatcher) == start
-    assert dispatcher.scenario_settings("math")["job_parameters"]["trajectory"] == {"objective": "sft"}
+    assert dispatcher.settings.scenario_settings("math")["job_parameters"]["trajectory"] == {"objective": "sft"}
 
 
 class RefusingRecipes(RecipeLoader):
@@ -180,12 +180,12 @@ def test_set_recipe_unloads_published_instance_when_scenario_reloaded_fails(held
     monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_reloaded", fail_on_reloaded)
     with pytest.raises(RuntimeError, match="reload hook failed"):
         dispatcher.set_recipe("math", mounted)
-    assert dispatcher.stored_settings("math").recipe is None
+    assert dispatcher.settings.stored_settings("math").recipe is None
     assert dispatcher.registry.get_optional("math") is None
 
     monkeypatch.undo()
     assert dispatcher.set_recipe("math", mounted) == {"recipe": mounted}
-    assert dispatcher.stored_settings("math").recipe == mounted
+    assert dispatcher.settings.stored_settings("math").recipe == mounted
     assert dispatcher.registry.require("math").recipe_setting == mounted
 
 
@@ -206,10 +206,10 @@ def test_set_recipe_on_unloaded_scenario_unloads_published_instance_when_scenari
     monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_loaded", fail_on_loaded)
     with pytest.raises(RuntimeError, match="load hook failed"):
         dispatcher.set_recipe("math", mounted)
-    assert dispatcher.stored_settings("math").recipe is None
+    assert dispatcher.settings.stored_settings("math").recipe is None
     assert dispatcher.registry.get_optional("math") is None
 
     monkeypatch.undo()
     assert dispatcher.set_recipe("math", mounted) == {"recipe": mounted}
-    assert dispatcher.stored_settings("math").recipe == mounted
+    assert dispatcher.settings.stored_settings("math").recipe == mounted
     assert dispatcher.registry.require("math").recipe_setting == mounted

@@ -14,19 +14,17 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.artifact import (
-    BASE_FILE,
+from reef.artifact.artifact import training_starts_of
+from reef.artifact.base_root import BASE_FILE, BaseRoot, read_base_root
+from reef.artifact.files import directory_checksum
+from reef.artifact.sources import (
     REFERENCE_FILE,
     ArtifactSourceReader,
     ArtifactSources,
-    BaseRoot,
     DirectorySource,
     SourceFiles,
-    directory_checksum,
-    read_base_root,
     read_reference,
 )
-from reef.artifact.artifact import training_starts_of
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
@@ -82,10 +80,10 @@ def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
             directory=store(tmp_path),
             item=ItemIdentity("qwen-base"),
         )
-        value.train_from("math", imported.artifact_id)
+        value.settings.train_from("math", imported.artifact_id)
         train(value, 1)
         first = value.list_artifacts("math")[0]["artifact_id"]
-        value.train_from("math", first)
+        value.settings.train_from("math", first)
         train(value, 2)
         second = value.list_artifacts("math")[0]["artifact_id"]
 
@@ -171,7 +169,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     # The artifact is then an ordinary row: it serves and trains as any other.
     activated = value.serving.activate("math", imported.artifact_id)
     assert scenario.serving_artifact_id() == imported.artifact_id == activated.artifact_id
-    value.train_from("math", imported.artifact_id)
+    value.settings.train_from("math", imported.artifact_id)
     # The training start names the imported artifact's snapshot; the training service imports it for a job.
     assert SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start) is not None
     value.close()

@@ -77,7 +77,7 @@ from reef.execution.sandbox.process import ProcessOutcome
 from reef.protocol.samples.generator import OracleResult
 from reef.samples.generated_tasks.generation import split_source_ids
 from reef.samples.generated_tasks.generator import HeldOutTask, RejectedTask, RolledOutTask
-from reef.samples.generator import WrittenTask
+from reef.samples.generator.client import WrittenTask
 
 # The session rules and prompts, rendered before seed tasks existed: a seeded run must not change them.
 SESSION_RULES_SHA256 = "98840322e47c9f267ef5fe41b23439225ed2565f58b58e46979881f20aed4047"

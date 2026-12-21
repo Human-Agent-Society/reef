@@ -1090,16 +1090,17 @@ def test_adapter_renderer_steps_run_in_order_on_their_own_files() -> None:
         descriptor,
     )
     # Every config first, in target order; then each skill and command file; the model route sees them processed.
-    assert calls[:3] == [
+    assert calls[:4] == [
         ("process_config", "plugin/settings.json"),
         ("process_config", "pi-agent/settings.json"),
         ("process_config", "pi-agent/models.json"),
+        ("process_config", "pi-agent/mcp.json"),
     ]
-    assert sorted(calls[3:5]) == [
+    assert sorted(calls[4:6]) == [
         ("process_command", "plugin/prompts/summarize.md"),
         ("process_skill", "plugin/skills/notes/SKILL.md"),
     ]
-    assert calls[5:] == [
+    assert calls[6:] == [
         ("check_model_route", "# NOTES SKILL\n\nKEEP SHORT NOTES.\n plugin/prompts/summarize.md"),
         ("finalize_render", ""),
     ]

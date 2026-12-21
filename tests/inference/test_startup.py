@@ -23,9 +23,9 @@ from tests.support.runtime_stubs import (
 )
 from tests.support.serving import Engines
 
-from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact
 from reef.artifact.components import ComponentSpec, TextFileTree
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
@@ -382,7 +382,7 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
             work = asyncio.create_task(asyncio.to_thread(worker.run_once))
             try:
                 assert await asyncio.to_thread(runtime.entered.wait, 2)
-                await asyncio.wait_for(asyncio.to_thread(control.delete_scenario, "math"), 2)
+                await asyncio.wait_for(asyncio.to_thread(control.lifecycle.delete_scenario, "math"), 2)
                 assert (await client.get(STATUS)).status == 404
                 with pytest.raises(ScenarioDeletedError):
                     control.create_scenario("math")
@@ -554,7 +554,7 @@ def test_a_fresh_owner_opens_the_runtime_before_cleanup(startup, tmp_path):
     runtime.release.set()
     assert worker.run_once()
     [served] = set(control.coordination.served_models.read_scenario("math").values())
-    control.delete_scenario("math")
+    control.lifecycle.delete_scenario("math")
     control.coordination.served_models.schedule_stop(
         ScheduledStop(served, 0), control_lease_number=control.publisher.lease_number
     )
@@ -577,7 +577,7 @@ def test_a_stop_item_whose_stop_after_is_no_number_fails_before_it_stops_an_engi
     runtime.release.set()
     assert worker.run_once()
     [served] = set(control.coordination.served_models.read_scenario("math").values())
-    control.delete_scenario("math")
+    control.lifecycle.delete_scenario("math")
     routes = control.coordination.served_models
     routes.schedule_stop(ScheduledStop(served, 1.0), control_lease_number=control.publisher.lease_number)
     payload = {"served": served.to_json(), "stop_after": True}
@@ -1281,7 +1281,7 @@ def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
     assert not worker.run_once()
     assert len(runtime.activated) == 1 and runtime.opens == 1
     assert routes.read_scenario("math") == {}
-    assert control.scenario_settings("math")["served"] == {"weights": {}}
+    assert control.settings.scenario_settings("math")["served"] == {"weights": {}}
 
 
 def deployment(tmp_path, runtime):

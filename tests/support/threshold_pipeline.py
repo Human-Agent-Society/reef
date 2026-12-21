@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any, Self
 
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.protocol.samples import Sample, TrajectorySample
@@ -11,7 +9,7 @@ from reef.protocol.training.job_data import JobData
 from reef.samples import ReportContext, ReportGrouping, ReportSamples, Samples
 from reef.samples.context import PipelineContext
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.train.jobs import Jobs, JobsSettings
+from reef.train.jobs import Jobs
 
 #: The config of ``ThresholdSamples``: the sample assembly. A recipe file's ``recipe.samples.max-artifact-lag``, the
 #: older place of the staleness bound, reaches the pipeline as its bound, not this class.
@@ -30,18 +28,6 @@ class ThresholdSamples(ReportSamples):
 
 class ThresholdJobData(Jobs):
     """Batch the tasks of ``ThresholdSamples`` as they come."""
-
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        samples: Samples,
-        environ: Mapping[str, str],
-    ) -> Self:
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
 
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         return JobData(data_id, samples)

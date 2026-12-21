@@ -33,8 +33,8 @@ def test_each_accepted_report_becomes_a_record_item(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
         dispatcher.get_or_create_scenario("s")
-        dispatcher.accept_record(report("r1"))
-        dispatcher.accept_record(report("r2"))
+        dispatcher.records.accept_record(report("r1"))
+        dispatcher.records.accept_record(report("r2"))
         assert record_item_ids(dispatcher, 2) == ["s/r1", "s/r2"]
         (item,) = dispatcher.data_store.query("s", kind="record", limit=1)
         assert item.scenarios == {"s": "train"}
@@ -47,8 +47,8 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
     try:
         for scenario in ("s", "t"):
             dispatcher.get_or_create_scenario(scenario)
-        dispatcher.set_scenario_owner("t", "s")
-        dispatcher.accept_record(report("r1"))
+        dispatcher.settings.set_scenario_owner("t", "s")
+        dispatcher.records.accept_record(report("r1"))
         record_item_ids(dispatcher, 1)
         # The test reads the records itself from here on: the samples service must not read them first.
         samples = [worker for worker in dispatcher.workers.workers if isinstance(worker, SamplesWorker)]
@@ -56,7 +56,7 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
         for worker in samples:
             worker.stop()
         dispatcher.data_store.update("s", ["s/r1"], {"scenarios": {"t": "train"}})
-        dispatcher.sync_items("s", ["t"])
+        dispatcher.settings.sync_items("s", ["t"])
         with dispatcher.locked_scenario("t") as current:
             trainer = current.trainers[0].trainer
             assert trainer.holds_untrained_records()
@@ -80,13 +80,13 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
         for worker in samples:
             worker.start()
         # Archiving t releases the item; the record stays an item of its origin.
-        dispatcher.delete_scenario("t")
+        dispatcher.lifecycle.delete_scenario("t")
         dispatcher.sweeper.sweep()
         (item,) = dispatcher.data_store.query("s", kind="record")
         assert item.scenarios == {"s": "train"}
 
         # Deleting the origin releases its record items too: no scenario reads them.
-        dispatcher.delete_scenario("s")
+        dispatcher.lifecycle.delete_scenario("s")
         dispatcher.sweeper.sweep()
         (item,) = dispatcher.data_store.query("s", kind="record")
         assert item.scenarios == {}
@@ -107,7 +107,7 @@ def test_the_calls_of_an_evaluation_read_the_scenarios_generation_once_and_again
     try:
         for scenario in ("s", "t"):
             dispatcher.get_or_create_scenario(scenario)
-        dispatcher.set_scenario_owner("t", "s")
+        dispatcher.settings.set_scenario_owner("t", "s")
         data = dispatcher.data_store
         reads: list[str] = []
         generation = data.scenario_generation
