@@ -3,7 +3,8 @@
 TTT-Discover ([Learning to Discover at Test Time, arXiv:2601.16175](https://arxiv.org/abs/2601.16175)) makes
 repeated attempts at one hard problem, and trains the model while it searches. Each attempt is a program with a
 measurable score, such as a packing or a bound to improve. The model specializes on that one problem while the
-search goes on.
+search goes on. The TTT-Discover recipe is a recipe directory, `recipe/`: each round trains the built-in `tttd`
+algorithm on the first complete step of reports.
 
 - **You will:** run one step of Erdős minimum overlap with Qwen3-8B: eight groups of 64 rollouts, then one LoRA
   update.
@@ -14,7 +15,40 @@ search goes on.
   - On [Tinker](../../docs/user-guide/production.rst#train-with-tinker) instead of Slime: a Tinker account and `TINKER_API_KEY`. Start with
     the [Tinker smoke](../../tutorials/tinker/README.md).
 
+## Run the recipe directory
+
+The deployment needs Docker on the host of Reef for the rounds, and the two keys that run recipe directories:
+
+```yaml
+reef:
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: work/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: http://host.docker.internal:8900
+```
+
+Start the recipe directory on the problem's scenario:
+
+```bash
+reef recipe run tttd-erdos-min-overlap recipes/tttd/recipe --model ~/models/Qwen3-8B --config @tttd-config.json
+```
+
+`tttd-config.json` holds the keys of the recipe's `config` to replace, and Slime's job options, such as the `options`
+of the example's `recipe.yaml`: `{"job_parameters": {"options": {"global-batch-size": 512, "kl-coef": 0.1, ...}}}`.
+
+Each round reads the reports after the last job, with each report's place in its step's grid. Once one step holds a
+rollout at each place, the round registers the step's reports and trains `tttd` on them. The next round proposes
+the trained artifact, and the recipe, which has no tests, serves it. Without a complete step, a round waits for the
+missing reports. A step trains only when all its calls name one artifact. One step is one `register_set` request,
+so a grid holds at most 1000 rollouts. `reef recipe status tttd-erdos-min-overlap` shows the runs.
+
 ## Run the example
+
+The examples still mount a recipe file with `reef scenario mount`: `recipe.yaml` names `TTTDRecipe`
+(`recipe.py`), the recipe class of the same built-in classes. Their move to `reef recipe run` needs a GPU run.
 
 ```bash
 cd recipes/tttd/examples/tttd
@@ -41,11 +75,18 @@ The served model's weights, as a LoRA adapter. Each step is a grid of `groups-pe
  "metadata": {"step": 0, "group": 0, "rollout": 0, "groups_per_step": 8, "rollouts_per_group": 64}}
 ```
 
-When the grid is complete, the job trains the built-in `tttd` algorithm of the training backend, Slime or Tinker,
-with grouped adaptive-entropic advantages and a KL term to the frozen base model. The recipe names it by its name
-(`algorithm = "tttd"`); the code is in
+Each round registers a complete step with these parts, which ship with Reef:
+
+- the report type `reef.plugins.samples:TTTDGroupedRolloutReport`: one rollout's score and its place in the grid.
+- the samples class `reef.plugins.samples:TTTDSamples`: each rollout becomes one sample, with its score as its
+  reward, and a step trains only as a whole.
+- the job data class `reef.plugins.samples:TTTDJobData`: each group is one comparison set, without the groups whose
+  rollouts all have the same score.
+
+The job trains the built-in `tttd` algorithm of the training backend, Slime or Tinker, with grouped
+adaptive-entropic advantages and a KL term to the frozen base model. The code is in
 [`reef/train/slime_backend/objectives/tttd/`](../../reef/train/slime_backend/objectives/tttd/) and
-[`reef/train/tinker_backend/objectives/tttd.py`](../../reef/train/tinker_backend/objectives/tttd.py). The step drops each group whose rollouts all have the same reward. The next grid
+[`reef/train/tinker_backend/objectives/tttd.py`](../../reef/train/tinker_backend/objectives/tttd.py). The next grid
 runs on the new weights.
 
 ## When to use it
@@ -58,10 +99,18 @@ For several independent questions with a checker, use [SAO](../sao/README.md) or
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
+Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
+
+- `groups_per_step` and `rollouts_per_group`: the grid (8 by 64). Each report must announce the same grid. Use at
+  least three rollouts per group. The grid holds at most 1000 rollouts.
+- `job_parameters`: the parameters of each job. On Slime, `options` holds Slime's training hyperparameters, such as
+  `lr` and `kl-coef`: set `global-batch-size` to groups times rollouts, `rollout-batch-size` to the groups and
+  `n-samples-per-prompt` to the rollouts per group.
+
+The examples' recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.samples.groups-per-step` and `rollouts-per-group`: the grid (8 by 64 by default,
-  [`TTTDSettings`](samples.py)). A report must announce the same grid. Use at least three rollouts per
+  [`TTTDSettings`](../../reef/samples/tttd.py)). A report must announce the same grid. Use at least three rollouts per
   group: with two different scores, the winner's advantage can approach one trillion.
 - `recipe.jobs.job-samples`: set it to groups times rollouts.
 - On Slime, `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job, such as `lr` and
@@ -89,21 +138,29 @@ The Tinker backend has no measured results.
 
 ## Files
 
-Each file holds the part of the method that one service runs. The recipe names the built-in `tttd` algorithm,
-so the package holds no training code:
-
 ```text
 tttd/
-  __init__.py            exports the recipe, its report and its stages
-  recipe.py              TTTDRecipe: the class of each step, and the name of the algorithm, tttd
-  report.py              control: TTTDGroupedRolloutReport, one rollout's score and its place in the grid
-  samples.py             samples service: TTTDSamples, one rollout as one sample; a step waits for its complete grid
-  jobs.py                samples, the data of a job: TTTDJobData, one complete grid as one job, without its constant-reward groups
+  recipe/                the recipe directory that reef recipe run uploads, and nothing else
+    recipe.yml           the manifest: the script, the config, and the actions and objective that it may use
+    environment/
+      Dockerfile         the image of each round: Python and reef-client
+    src/
+      run.py             one round: propose the finished job's artifact, then train tttd on the first complete step
+  recipe.py              TTTDRecipe: the recipe class that the examples' recipe files mount
   examples/
     tttd/                Erdős minimum overlap and circle packing as Harbor tasks, with a PUCT search
     guidance_ttt/        Guidance-TTT on four discovery tasks
 ```
 
-The tests are in [`tests/recipes/tttd/`](../../tests/recipes/tttd/). The tests of the `tttd` algorithm are in
+The classes of the method ship with Reef, one file for each service that runs a part:
+
+- [`reef/core/reports/tttd.py`](../../reef/core/reports/tttd.py): control, `TTTDGroupedRolloutReport`.
+- [`reef/samples/tttd.py`](../../reef/samples/tttd.py): samples service, `TTTDSamples`: one rollout as one sample; a
+  step waits for its complete grid of one artifact.
+- [`reef/train/jobs/tttd.py`](../../reef/train/jobs/tttd.py): the data of a job, `TTTDJobData`: one complete grid
+  as one job, without its constant-reward groups.
+
+The tests are in [`tests/recipes/tttd/`](../../tests/recipes/tttd/). They check that a round makes the samples of the
+job that the example's recipe file makes. The tests of the `tttd` algorithm are in
 [`tests/slime_backend/test_tttd_algorithm.py`](../../tests/slime_backend/test_tttd_algorithm.py) and
 [`tests/tinker_backend/test_tinker_objectives.py`](../../tests/tinker_backend/test_tinker_objectives.py).

@@ -26,11 +26,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from recipes.tttd.jobs import TTTDJobData
-from recipes.tttd.report import TTTDGroupedRolloutReport
-from recipes.tttd.samples import TTTDSamples
 from reef.control.recipe.base import WeightTrainingRecipe
+from reef.core.reports.tttd import TTTDGroupedRolloutReport
 from reef.evaluation.activation import AlwaysActivate
+from reef.samples.tttd import TTTDSamples
+from reef.train.jobs.tttd import TTTDJobData
 
 
 @dataclass(frozen=True, kw_only=True)

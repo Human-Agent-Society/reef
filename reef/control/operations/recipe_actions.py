@@ -52,6 +52,7 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports.grid_rollout import GridRolloutReport
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
+from reef.core.reports.tttd import TTTDGroupedRolloutReport
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.work.samples import SetToMake
 from reef.protocol.base import JsonValue, require_text
@@ -65,11 +66,13 @@ from reef.samples.reports import GroupDecision, ReportContext, ReportSamples, re
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.samples.service.making import built_set
 from reef.samples.sft import SFTSamples
+from reef.samples.tttd import TTTDSamples
 from reef.storage.data.items import NewItem
 from reef.storage.data.sets import StoredSet, check_set_attributes
 from reef.storage.scenario.records import RecordConflictError, RecordStore
 from reef.train.jobs.base import Jobs
 from reef.train.jobs.grid import SiblingDemonstrationJobData
+from reef.train.jobs.tttd import TTTDJobData
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +89,7 @@ BUILT_IN_SAMPLES: dict[str, type[ReportSamples]] = {
         StudentSequenceSamples,
         ScoredRolloutSamples,
         GridSamples,
+        TTTDSamples,
     )
 }
 #: The report type that a built-in samples class needs, by the class's name: each report is parsed with it or a
@@ -96,16 +100,19 @@ REQUIRED_REPORTS: dict[str, type[Report]] = {
         for declared in (SFTSamples, DemonstrationSamples, StudentSequenceSamples)
     },
     GridSamples.__name__: GridRolloutReport,
+    TTTDSamples.__name__: TTTDGroupedRolloutReport,
 }
 #: The report types that a built-in samples class may parse its reports with, by name.
 BUILT_IN_REPORTS: dict[str, type[Report]] = {
-    declared.__name__: declared for declared in (TeacherContextReport, ScoredRolloutReport, GridRolloutReport)
+    declared.__name__: declared
+    for declared in (TeacherContextReport, ScoredRolloutReport, GridRolloutReport, TTTDGroupedRolloutReport)
 }
 
 #: The built-in job data classes that ``register_set`` runs on the samples of a set, by name, each with the samples
 #: class that it needs.
 BUILT_IN_JOBS: dict[str, tuple[type[Jobs], type[ReportSamples]]] = {
     SiblingDemonstrationJobData.__name__: (SiblingDemonstrationJobData, GridSamples),
+    TTTDJobData.__name__: (TTTDJobData, TTTDSamples),
 }
 
 #: The most records that one ``register_set`` names.

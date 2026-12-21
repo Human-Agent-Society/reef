@@ -43,10 +43,10 @@ from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
 
-from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.scenario import Scenario
+from reef.core.reports.tttd import TTTDGroupedRolloutReport
 from reef.evaluation.harness import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
 from reef.protocol.records import AgentRecord, RequestType
@@ -55,7 +55,9 @@ from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData
 from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
+from reef.samples.tttd import TTTDSamples
 from reef.train.harness_backend.settings import EvolutionSettings
+from reef.train.jobs.tttd import TTTDJobData
 
 
 class _SessionSamples(JudgedTurns):

@@ -1,8 +1,8 @@
 """Samples, the data of one job in TTT-Discover: one complete step without its constant-reward groups.
 
-When a step is ready (``samples.py``), the trainer of the scenario calls ``make_job_data`` with the samples of
+When a step is ready (``reef.samples.tttd``), the trainer of the scenario calls ``make_job_data`` with the samples of
 the step. The job's data is the step's grid, group by group. Each group is one comparison set: the training
-service computes the advantages of a rollout from the rewards of its own group (``advantages.py``).
+service computes the advantages of a rollout from the rewards of its own group (``reef.train.entropic_advantages``).
 
 A group whose rollouts all have the same reward has no relative signal, so the stage leaves it out. It does that
 only now, with the complete step, as ``remove_constant_reward_groups`` of the reference implementation does. When
@@ -20,14 +20,14 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, Self
 
-from recipes.tttd.samples import TTTDSamples
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData, trajectories
-from reef.samples import Samples
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
-from reef.train.jobs import Jobs
+from reef.samples.tttd import TTTDSamples
+from reef.train.jobs.base import Jobs
 
 
 class TTTDJobData(Jobs):
@@ -36,10 +36,10 @@ class TTTDJobData(Jobs):
     Values: the fields of ``Jobs``; ``settings`` is a ``JobsSettings`` (``buffer_size`` and
     ``job_samples``). ``groups_per_step`` and ``rollouts_per_group`` are the grid of the scenario's
     ``TTTDSamples``, and ``max_job_samples`` is their product.
-    Purpose: ``TTTDRecipe.jobs`` names it. ``make_job_data`` returns the rollouts of the step's groups that have
-    different rewards, in grid order, each with the number of its group as ``group_id``. When every group is
-    constant, it returns the first group. It raises ``RuntimeError`` for samples that are not of exactly one step,
-    and it logs the reward statistics of the step in the namespace ``tttd``.
+    Purpose: a recipe names it, and so does ``register_set`` of a round. ``make_job_data`` returns the rollouts of the
+    step's groups that have different rewards, in grid order, each with the number of its group as ``group_id``. When
+    every group is constant, it returns the first group. It raises ``RuntimeError`` for samples that are not of exactly
+    one step, and it logs the reward statistics of the step in the namespace ``tttd``.
 
     The stage has a constructor and a ``from_config`` of its own because it needs the scenario's ``TTTDSamples``
     stage, whose settings hold the grid.

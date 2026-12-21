@@ -1,0 +1,79 @@
+"""The round script of the TTT-Discover recipe directory, run as Reef runs it, against a Reef app with a stub
+trainer."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from tests.support.records import inference, report
+from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
+
+from reef.control.operations.recipe_rounds import scenario_rounds
+
+GRID = {"groups_per_step": 2, "rollouts_per_group": 3}
+
+
+@pytest.fixture
+def reef(tmp_path: Path):
+    served = ServedReef(tmp_path)
+    try:
+        yield served
+    finally:
+        served.close()
+
+
+def accept_step(reef: ServedReef, step: int, *, leave_out: int = 0, grid: dict = GRID) -> None:
+    """The reports of ``step`` on the grid ``grid``, of the version v1, but the last ``leave_out`` ones. Group 0's
+    scores differ; group 1's are all 0.5."""
+    places = [
+        (group, rollout) for group in range(grid["groups_per_step"]) for rollout in range(grid["rollouts_per_group"])
+    ]
+    for group, rollout in places[: len(places) - leave_out]:
+        name = f"{step}-{group}-{rollout}-{grid['groups_per_step']}"
+        messages = [{"role": "user", "content": "Improve the bound."}]
+        called = inference(f"i{name}", scenario="s", messages=messages, response=REPLY)
+        reef.dispatcher.records.accept_record(replace(called, artifact_id="v1"))
+        metadata = {"step": step, "group": group, "rollout": rollout, **grid}
+        score = rollout / 10 if group == 0 else 0.5
+        reef.dispatcher.records.accept_record(
+            report(f"r{name}", f"i{name}", scenario="s", score=score, metadata=metadata)
+        )
+
+
+@pytest.mark.integration
+def test_a_round_trains_the_first_complete_step_without_its_constant_groups(reef: ServedReef, tmp_path: Path) -> None:
+    accept_step(reef, 0, leave_out=1)
+    # A report of another grid does not count.
+    accept_step(reef, 1, grid={"groups_per_step": 1, "rollouts_per_group": 3})
+    accept_step(reef, 1)
+    run_id = run_round(tmp_path, reef, "tttd", GRID)
+
+    rounds = scenario_rounds(reef.dispatcher, "s", run_id)
+    with reef.dispatcher.registry.lock_for("s"):
+        plan = rounds.set_plan("round-0-grid")
+    assert plan is not None and (plan.records, plan.trajectory_count) == (6, 3)
+    # Group 1's rollouts all score 0.5: the job trains group 0 alone.
+    job = reef.wait_for_job()
+    assert sorted(sample.trajectory["extra"]["reef"]["tttd"]["group"] for sample in job.samples) == [0, 0, 0]
+
+
+@pytest.mark.integration
+def test_a_grid_of_more_records_than_one_set_takes_fails_before_it_reads_a_report(
+    reef: ServedReef, tmp_path: Path
+) -> None:
+    with pytest.raises(RuntimeError, match="at most 1000"):
+        run_round(tmp_path, reef, "tttd", {"groups_per_step": 16, "rollouts_per_group": 64})
+
+
+@pytest.mark.integration
+def test_a_round_without_a_complete_step_waits_for_the_missing_places(reef: ServedReef, tmp_path: Path) -> None:
+    accept_step(reef, 0, leave_out=2)
+    last = reef.dispatcher.registry.require("s").records.last_sequence("s")
+    run_id = run_round(tmp_path, reef, "tttd", GRID)
+
+    resume = current_resume(reef, run_id)
+    assert resume is not None
+    assert (resume.new_records, resume.after_sequence, resume.request_type) == (2, last, "report")
+    assert not reef.batches

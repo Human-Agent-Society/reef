@@ -10,7 +10,7 @@ rollouts, which the policy of one artifact sampled. ``TTTDGrouping`` holds the s
 of its grid has a report. It discards a complete step whose rollouts come from more than one artifact.
 
 The deployment writes the grid one time, under ``recipe.samples`` (``TTTDSettings``). The jobs class reads
-the grid from this stage's settings (``jobs.py``).
+the grid from this stage's settings (``reef.train.jobs.tttd``).
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ from typing import Any, ClassVar
 
 from reef.core.config import config_option
 from reef.protocol.samples import TrajectorySample
-from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
+from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +78,7 @@ class TTTDGrouping(ReportGrouping):
             return GroupDecision.INCOMPLETE
         # 2. One policy sampled the step. The rewards of rollouts from different artifacts are not comparable, so
         #    a step whose reports span artifacts is discarded as a whole.
-        versions = {member.ends[0].artifact_id for member in members} - {None}
+        versions = {artifact_id for member in members if (artifact_id := member.ends[0].artifact_id) is not None}
         if len(versions) <= 1:
             return GroupDecision.READY
         if not isinstance(key, int):
@@ -114,10 +114,10 @@ class TTTDSamples(ReportSamples):
     Values: the fields of ``ReportSamples``; ``settings`` is a ``TTTDSettings``, whose ``groups_per_step`` and
     ``rollouts_per_group`` are the grid. The grouping is a ``TTTDGrouping`` of that grid. A report that ends owns
     its inference records.
-    Purpose: ``TTTDRecipe.samples`` names it. ``make_sample`` returns the rollout as a trajectory sample with its
-    grid coordinates and its artifact in the metadata ``tttd``. It raises ``ValueError`` for a report without the
-    recipe's report type, and for a report that announces another grid than the scenario's. ``TTTDJobData`` reads
-    the grid from this stage's settings.
+    Purpose: a recipe names it, and so does ``register_set`` of a round. ``make_sample`` returns the rollout as a
+    trajectory sample with its grid coordinates and its artifact in the metadata ``tttd``. It raises ``ValueError`` for
+    a report without the recipe's report type, and for a report that announces another grid than the scenario's.
+    ``TTTDJobData`` reads the grid from this stage's settings.
     """
 
     settings_type: ClassVar[type[TTTDSettings]] = TTTDSettings
