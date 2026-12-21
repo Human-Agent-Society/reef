@@ -36,7 +36,7 @@ from dataclasses import asdict, replace
 from itertools import batched
 from typing import Any, cast
 
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary, EvaluationTrajectory
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.atif import TrajectoryBuilder

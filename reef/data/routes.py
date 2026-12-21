@@ -54,7 +54,8 @@ from reef.protocol.base import JsonValue, ReefError, canonical_json, require_tex
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
 from reef.storage.scenario.records import RecordConflictError
-from reef.storage.sql.coordination.work_queue import SQLWorkQueue, WorkRequestConflictError
+from reef.storage.sql.coordination.request_receipts import WorkRequestConflictError, request_transaction, signing_key
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 logger = logging.getLogger(__name__)
 
@@ -334,7 +335,7 @@ def queue_request(
             excluded_item_ids=excluded_item_ids,
         )
         try:
-            receipt, replayed = queue.request_transaction(principal, "POST", path, key, fingerprint, operation)
+            receipt, replayed = request_transaction(queue, principal, "POST", path, key, fingerprint, operation)
             break
         except QueueResponseTooLargeError:
             if action == "claims" and (len(excluded_item_ids) > previous_excluded or body.get("limit", 1) != 1):
@@ -400,7 +401,7 @@ def register_internal_routes(
     credentials = {
         role: hashlib.sha256(require_text(token, "queue token").encode()).digest() for role, token in tokens.items()
     }
-    signing_key = queue.signing_key().encode()
+    claim_key = signing_key(queue).encode()
     routes: set[web.AbstractRoute] = set()
     app[QUEUE_ROUTES] = routes
     operations: dict[web.AbstractRoute, tuple[str, str]] = {}
@@ -414,7 +415,7 @@ def register_internal_routes(
         if request.headers.get("X-Reef-Deployment") != deployment:
             return problem(403, "forbidden", "deployment is outside the credential's scope")
         principal = canonical_json([deployment, role, presented.hex()])
-        secret = hmac.new(signing_key, principal.encode(), hashlib.sha256).hexdigest()
+        secret = hmac.new(claim_key, principal.encode(), hashlib.sha256).hexdigest()
         name, action = operations[request.match_info.route]
         item_id = next(iter(request.match_info.values()), "")
         key = request.headers.get("Idempotency-Key", "")

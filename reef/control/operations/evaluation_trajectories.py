@@ -16,7 +16,7 @@ from typing import Any, cast, overload
 
 from reef_client.serve import has_tools
 
-from reef.core.evaluation import Caller, EvaluationCall
+from reef.core.evaluation.calls import Caller, EvaluationCall
 from reef.core.trajectory.atif import TrajectoryBuilder
 from reef.core.trajectory.index import RequestValues, TrajectoryIndex
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, EvaluationRollout, rollout_of

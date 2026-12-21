@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.artifact.artifact import Artifact
-from reef.core.evaluation import EvaluationResult, SelectionDecision, UpdateCandidate
+from reef.core.evaluation.selection import EvaluationResult, SelectionDecision, UpdateCandidate
 from reef.core.requirements import merge_requires
 from reef.evaluation.harness import (
     DecisionRecord,

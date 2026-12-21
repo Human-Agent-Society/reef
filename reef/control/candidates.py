@@ -13,7 +13,7 @@ from threading import Lock
 
 from reef.artifact.artifact import Artifact
 from reef.control.scenario.access import ScenarioAccess
-from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
+from reef.core.evaluation.calls import EvaluationCall, EvaluationTrajectory
 from reef.evaluation.service.endpoints import CandidateArtifacts
 from reef.inference.contracts import InferenceRuntime
 from reef.protocol.base import ReefError

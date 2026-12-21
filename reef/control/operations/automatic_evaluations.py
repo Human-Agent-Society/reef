@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 
 from reef.control.operations.evaluation_admission import EvaluationAdmission
 from reef.control.operations.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
-from reef.core.evaluation import ArtifactEvaluationSettings
+from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
 from reef.core.work.inference import SERVING_QUEUE
 from reef.storage.scenario.commits import CommitRecord

@@ -25,7 +25,7 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings, settings_from_args
+from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithmSettings, settings_from_args
 from reef.train.slime_backend.objectives.distill.objective import (
     batch_sample_weights,
     check_teacher_engine_columns,

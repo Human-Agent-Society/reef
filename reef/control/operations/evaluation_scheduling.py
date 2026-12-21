@@ -11,6 +11,7 @@ from reef.control.operations.evaluation_progress import (
     rollout_work,
     template_work,
 )
+from reef.control.operations.evaluation_retries import RolloutAdmission
 from reef.core.work.evaluation import (
     EVALUATIONS_QUEUE,
     RETRY_WAIT_METADATA,
@@ -20,7 +21,7 @@ from reef.core.work.evaluation import (
     rollout_of,
 )
 from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
-from reef.core.work.queue import NewWork, WorkItem
+from reef.core.work.queue import DEFERRED_ATTEMPTS, NewWork, WorkItem
 from reef.protocol.base import MessageError
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.evaluations import StoredEvaluation
@@ -126,3 +127,21 @@ def queue_waiting_rollouts(
         queue.append(batch[0])
     elif batch:
         queue.append_many(batch)
+
+
+def apply_admission(
+    queue: WorkQueue, admission: RolloutAdmission, template_work_items: Sequence[NewWork | WorkItem]
+) -> None:
+    """Publish prepared templates, mark blocked retries and then start ready retries under the scenario lock."""
+    for work in template_work_items:
+        if isinstance(work, NewWork):
+            queue.append(work)
+        else:
+            queue.retry(EVALUATIONS_QUEUE, work.id)
+    for item in admission.waiting:
+        # A chosen rollout starts its capacity wait from zero, even after a previous deferral.
+        if item.deferred_attempt_count:
+            queue.write_metadata(EVALUATIONS_QUEUE, item.id, DEFERRED_ATTEMPTS, 0)
+        queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, True)
+    for item in admission.runnable:
+        queue.retry(EVALUATIONS_QUEUE, item.id)

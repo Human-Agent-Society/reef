@@ -10,12 +10,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import cast
 
-from reef.core.evaluation import (
-    OTHER_FAILURE_CAUSE,
-    ROLLOUT_FAILURE_CAUSES,
-    TRIAL_EXCEPTION_CAUSES,
-    ArtifactEvaluationRequest,
-)
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES, TRIAL_EXCEPTION_CAUSES
 from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
@@ -135,6 +131,18 @@ def rollout_cancelled(item: WorkItem) -> bool:
         and item.state == "failed"
         and item.error in (CANCELLED_ERROR, FAILURES_ERROR, DECIDED_ERROR)
     )
+
+
+def check_rollout_order(items: Sequence[WorkItem]) -> None:
+    """Require distinct rollouts of one evaluation in increasing task and repeat order."""
+    previous = None
+    for item in items:
+        position = item_position(item.id)
+        if item.kind != EVALUATION_ROLLOUT_KIND or (
+            previous is not None and (position[0] != previous[0] or position <= previous)
+        ):
+            raise ValueError("expected distinct rollouts of one evaluation in task and repeat order")
+        previous = position
 
 
 def rollout_waits(item: WorkItem) -> bool:

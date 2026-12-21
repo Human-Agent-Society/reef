@@ -19,7 +19,7 @@ from reef.artifact.files import DirectoryFiles
 from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, read_reference
 from reef.config.training import training_deployment_for
 from reef.core.errors import DeployConfigError
-from reef.core.evaluation import PolicyModel
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import job_id_for
 from reef.deploy.orchestrator import resolve_deployment_config

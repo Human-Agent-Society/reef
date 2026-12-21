@@ -9,7 +9,7 @@ from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipelin
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
-from reef.core.evaluation import UpdateCandidate
+from reef.core.evaluation.selection import UpdateCandidate
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.index import RecordLink
 from reef.protocol.records import AgentRecord, RequestType

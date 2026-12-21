@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from reef.core.evaluation import PolicyEvaluation
+from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.plugins import ConfiguredPlugin
 from reef.protocol.evaluation.selection import Evaluation, VersionScores
 

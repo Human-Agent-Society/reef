@@ -29,8 +29,8 @@ from reef.train.learning_rate import (
 )
 from reef.train.slime_backend.arguments import job_slime_arguments
 from reef.train.slime_backend.checkpoints import START_STATE, SlimeRound, SlimeStart, write_rollout_start
-from reef.train.slime_backend.component import ROLLOUT_FILE, SlimeJobs, continued_rollout_id, objective_loss_family
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
+from reef.train.slime_backend.jobs import ROLLOUT_FILE, SlimeJobs, continued_rollout_id, objective_loss_family
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.objectives.score_centering import ScoreCentering, settings_from_args

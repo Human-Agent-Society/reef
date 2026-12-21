@@ -55,7 +55,7 @@ from reef.control.recipe.interface import (
     event_from_json,
 )
 from reef.core.activation import MadeArtifact
-from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.samples import MadeSet, SetToMake

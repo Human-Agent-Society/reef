@@ -9,7 +9,7 @@ from typing import Any
 
 from reef.train.learning_rate import LearningRateScheduleState
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
-from reef.train.slime_backend.objectives.distill import DistillAlgorithm
+from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithm
 from reef.train.slime_backend.objectives.loss_families import (
     UnknownLossFamilyError,
     resolve_args_loss_family,

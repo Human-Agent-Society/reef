@@ -16,9 +16,9 @@ from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamplesSettings, StudentSequenceSamples
 from reef.train.jobs import DistillJobData
 from reef.train.slime_backend.objectives import resolve_objective
-from reef.train.slime_backend.objectives.distill import settings_from_args
+from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-from reef.train.slime_backend.objectives.opd import OpdAlgorithm, OpdSettings
+from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm, OpdSettings
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 

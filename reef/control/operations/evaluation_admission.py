@@ -18,11 +18,11 @@ from reef.control.operations.data import DataStoreUnavailableError
 from reef.control.operations.evaluation_progress import rollout_work, template_work
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.scenario.scenario import Scenario
-from reef.core.evaluation import (
+from reef.core.evaluation.collection import EvaluationCollection
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.evaluation.requests import (
     ArtifactEvaluationRequest,
     ArtifactEvaluationSettings,
-    EvaluationCollection,
-    PolicyModel,
     harness_item,
     harness_item_config,
     harness_item_env,

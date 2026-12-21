@@ -17,7 +17,7 @@ from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
-from reef.core.evaluation import PolicyModel
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.evaluation.service import artifact_endpoint, artifact_endpoint_server

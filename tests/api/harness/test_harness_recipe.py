@@ -76,7 +76,7 @@ from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError
-from reef.core.evaluation import RolloutRequest
+from reef.core.evaluation.policy import RolloutRequest
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.prompts import untrusted_text
 from reef.core.reports import ScoredRolloutReport

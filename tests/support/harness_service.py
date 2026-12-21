@@ -37,7 +37,7 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.scenario_artifacts import SNAPSHOT_ROW_KEYS
 from reef.control.trainers.trainer import Trainer
-from reef.core.evaluation import CandidateEvaluationPlugin
+from reef.core.evaluation.selection import CandidateEvaluationPlugin
 from reef.core.snapshot import RootSource
 from reef.evaluation.harness import ComparePolicy
 from reef.inference.contracts import InferenceHandler

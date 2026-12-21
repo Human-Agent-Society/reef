@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from tests.support.harness_jobs import build_harness_backend, harness_recipe
 
-from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest
+from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
 from reef.evaluation.harness import EvaluationWorkerPool, TaskScorer, evaluation_selection
 from reef.execution.executor import ExecutorFailedError, WorkerSpec
 from reef.execution.executor.config import ExecutorSettings

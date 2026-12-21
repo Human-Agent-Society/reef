@@ -34,7 +34,7 @@ from reef.samples.distill import DEFAULT_CONTEXT_TEMPLATE, DemonstrationSamples,
 from reef.train.jobs import DistillJobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-from reef.train.slime_backend.objectives.sdft import SdftAlgorithm, SdftSettings
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 

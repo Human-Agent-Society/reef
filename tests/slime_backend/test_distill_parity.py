@@ -24,7 +24,7 @@ from tests.support.distill_cpu import FakeActor
 from tests.support.distill_cpu import student_and_teacher_rows as _rows
 from tests.support.reference_algorithms import distill
 
-from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings
+from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithmSettings
 from reef.train.slime_backend.objectives.distill.objective import (
     chunked_token_divergence,
     restricted_divergence,

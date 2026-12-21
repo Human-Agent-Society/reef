@@ -19,7 +19,11 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.core.trajectory.atif import source_record_id
 from reef.protocol.samples import TrajectorySample
-from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args
+from reef.train.slime_backend.objectives.distill.algorithm import (
+    DistillAlgorithm,
+    DistillAlgorithmSettings,
+    settings_from_args,
+)
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.preparation import to_slime_rollout_data
 

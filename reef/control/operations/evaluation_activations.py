@@ -9,7 +9,7 @@ import time
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.serving import ScenarioServing
 from reef.core.errors import CommitPendingError, InternalError, ScenarioNotFoundError
-from reef.core.evaluation import ArtifactEvaluationRequest, harness_item
+from reef.core.evaluation.requests import ArtifactEvaluationRequest, harness_item
 from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)

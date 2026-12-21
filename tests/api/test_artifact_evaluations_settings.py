@@ -49,7 +49,9 @@ from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError, InternalError
-from reef.core.evaluation import ArtifactEvaluationRequest, EvaluationCall, EvaluationCallSummary, PolicyModel
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND, rollout_of
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
 from reef.harness.adapters import get_adapter
@@ -853,7 +855,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 assert await asyncio.to_thread(entered[0].wait, 8)
                 evaluations.cancel("s", evaluation_id)
                 assert evaluations.results.preparation(evaluation_id).cancelled
-                evaluations.resume("s", evaluation_id)
+                evaluations.run_again("s", evaluation_id, "resume")
                 # The old attempt returns after resume. Its answer cannot release the new attempt.
                 ready[0].set()
                 assert await asyncio.to_thread(entered[1].wait, 8)
@@ -874,7 +876,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 dispatcher.lifecycle.sweeper.sweep()
                 assert evaluations.results.preparation(evaluation_id).state == "finished"
                 evaluations.cancel("s", evaluation_id)
-                evaluations.resume("s", evaluation_id)
+                evaluations.run_again("s", evaluation_id, "resume")
                 assert await asyncio.to_thread(entered[2].wait, 8)
                 assert queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]) is None
                 ready[2].set()
@@ -911,20 +913,10 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
             assert answer["progress"]["failed"] == 0
             assert not dispatcher.queue.items(EVALUATIONS_QUEUE)
             runtime.serve_error = None
-            evaluations.resume("s", evaluation_id)
+            evaluations.run_again("s", evaluation_id, "resume")
             assert (await finished(client, evaluation_id))["state"] == "finished"
 
     asyncio.run(run())
-
-
-def test_client_evaluation_types_have_one_definition() -> None:
-    from reef.core import evaluation
-    from reef.core.evaluation import calls, collection, requests
-
-    assert evaluation.request_settings is requests.request_settings
-    assert evaluation.ArtifactEvaluationRequest is requests.ArtifactEvaluationRequest
-    assert evaluation.EvaluationCollection is collection.EvaluationCollection
-    assert evaluation.EvaluationCall is calls.EvaluationCall
 
 
 @pytest.mark.integration

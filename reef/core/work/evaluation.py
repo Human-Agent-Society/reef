@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 from typing import Self, cast
 
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.evaluation import LEGACY_SANDBOX_KEY, PolicyModel
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.evaluation.requests import LEGACY_SANDBOX_KEY
 from reef.core.messages import (
     EmptyMessage,
     Message,

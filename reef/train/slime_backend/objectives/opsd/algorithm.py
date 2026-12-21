@@ -29,8 +29,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.protocol.samples import TrajectorySample
-from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings
-from reef.train.slime_backend.objectives.distill.algorithm import distill_sample_row
+from reef.train.slime_backend.objectives.distill.algorithm import (
+    DistillAlgorithm,
+    DistillAlgorithmSettings,
+    distill_sample_row,
+)
 
 
 @dataclass(frozen=True)

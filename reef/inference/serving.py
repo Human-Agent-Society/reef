@@ -29,7 +29,7 @@ from typing import Any
 from reef.artifact.artifact import Artifact, ArtifactSourceError
 from reef.artifact.base_root import read_base_root
 from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, model_directory, read_reference
-from reef.core.evaluation import ArtifactKind
+from reef.core.evaluation.policy import ArtifactKind
 from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactWeights, WeightFiles, WeightLayout
 from reef.inference.contracts import (

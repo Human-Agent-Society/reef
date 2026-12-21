@@ -8,6 +8,7 @@
   reads item rows and holds what these parts share.
 - ``served_models`` holds ``served_models`` (``SQLServedModels``).
 - ``control_lease`` holds the control lease (``SQLControlLease``).
+- ``request_receipts`` commits an idempotent request and its reply in one queue transaction.
 - ``store`` opens the tables in a deployment's database (``open_coordination``).
 
 Import each module directly; this package exports nothing.

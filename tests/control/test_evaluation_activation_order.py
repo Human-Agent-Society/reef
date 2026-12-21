@@ -16,7 +16,8 @@ from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe.interface import Activate
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError
-from reef.core.evaluation import ArtifactEvaluationRequest, PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.snapshot import SnapshotRef
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.commits import CommitRecord
@@ -215,14 +216,14 @@ def test_older_commit_finishing_later_does_not_replace_newer_commit() -> None:
 
     # Commit 2 finishes and activates first.
     req2 = make_request("a2")
-    assert results.end(scenario, "ev2", req2, result=passing_result(), error=None) is True  # type: ignore[arg-type]
+    assert results.end(scenario, "ev2", req2, result=passing_result()) is True  # type: ignore[arg-type]
     results.activations.remember_activation_commit("s", req2, 2)
     results.activations.activate("s", req2)
     scenario.active_by_component["weights"] = 2
 
     # Commit 1 finishes later: both end() and activate() reject it.
     req1 = make_request("a1")
-    assert results.end(scenario, "ev1", req1, result=passing_result(), error=None) is False  # type: ignore[arg-type]
+    assert results.end(scenario, "ev1", req1, result=passing_result()) is False  # type: ignore[arg-type]
     results.activations.remember_activation_commit("s", req1, 1)
     results.activations.activate("s", req1)
 
@@ -318,7 +319,7 @@ def test_commit_order_is_independent_per_component() -> None:
     results.activations.remember_activation_commit("s", req_w, 2)
     results.activations.activate("s", req_w)
     req_h = make_request("h3", "harness")
-    assert results.end(scenario, "ev-h", req_h, result=passing_result(), error=None) is True  # type: ignore[arg-type]
+    assert results.end(scenario, "ev-h", req_h, result=passing_result()) is True  # type: ignore[arg-type]
     results.activations.remember_activation_commit("s", req_h, 3)
     results.activations.activate("s", req_h)
 
@@ -438,7 +439,7 @@ def test_rollback_allows_intermediate_commit_activation() -> None:
 
     # Commit 3 activates first.
     req3 = make_request("a3")
-    assert results.end(scenario, "ev3", req3, result=passing_result(), error=None) is True  # type: ignore[arg-type]
+    assert results.end(scenario, "ev3", req3, result=passing_result()) is True  # type: ignore[arg-type]
     results.activations.activate("s", req3)
     # Operator rolls active selection back to commit 1.
     scenario.active_by_component["weights"] = 1
@@ -446,7 +447,7 @@ def test_rollback_allows_intermediate_commit_activation() -> None:
     # Commit 2 passes after rollback and must activate against active commit 1 (not historical max 3).
     req2 = make_request("a2")
     evaluations.pending["ev2"] = FakePending("ev2", 200.0, req2)
-    assert results.end(scenario, "ev2", req2, result=passing_result(), error=None) is True  # type: ignore[arg-type]
+    assert results.end(scenario, "ev2", req2, result=passing_result()) is True  # type: ignore[arg-type]
     results.activations.activate("s", req2)
 
     assert target.activated == [("s", "a3", "weights"), ("s", "a2", "weights")]

@@ -22,7 +22,7 @@ from tests.support.harness_jobs import objects_of
 from tests.support.harness_service import job_backend
 from tests.support.serving import wait_for_serving
 
-from reef.core.evaluation import PolicyHarness, RolloutRequest
+from reef.core.evaluation.policy import PolicyHarness, RolloutRequest
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskResult

@@ -12,7 +12,7 @@ from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.evaluation import PolicyModel
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_jobs import JobStatus, SavedCheckpoint

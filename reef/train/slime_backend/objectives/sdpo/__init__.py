@@ -7,7 +7,3 @@ process that runs a part.
 
 A job selects it with the ``objective`` parameter ``sdpo``.
 """
-
-from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
-
-__all__ = ["SdpoAlgorithm", "SdpoSettings"]

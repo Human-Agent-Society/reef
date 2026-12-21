@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.artifact.files import ArtifactFiles
-from reef.core.evaluation import PolicyHarness
+from reef.core.evaluation.policy import PolicyHarness
 from reef.core.values import strict_json_object
 from reef.core.work.evaluation import (
     EvaluationRollout,

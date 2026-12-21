@@ -57,7 +57,7 @@ from reef.train.slime_backend.checkpoints import (
     published_start,
     write_published_start,
 )
-from reef.train.slime_backend.component import ROLLOUT_FILE, continued_rollout_id
+from reef.train.slime_backend.jobs import ROLLOUT_FILE, continued_rollout_id
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family

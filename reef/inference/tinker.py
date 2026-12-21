@@ -28,7 +28,7 @@ from reef.artifact.base_root import read_base_root
 from reef.artifact.sources import read_reference
 from reef.core.config import config_option
 from reef.core.errors import UpstreamStatusError
-from reef.core.evaluation import ArtifactKind, PolicyModel
+from reef.core.evaluation.policy import ArtifactKind, PolicyModel
 from reef.core.reasoning import ClosingTagWarning
 from reef.core.serving import ServedArtifact
 from reef.inference.contracts import (

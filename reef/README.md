@@ -48,7 +48,7 @@ Manages the scenarios and runs their training in the background.
   - `trainers/`: the trainers of a scenario: they turn its records into samples and samples into the data of each
     job, and each job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
-  - `operations/`: the actions that a client can ask for. The HTTP routes call them.
+  - `operations/`: client operations, evaluation settlement and retry planning. Control applies evaluation decisions under the scenario lock.
   - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, and the decision
     interface between control and a recipe.
 
@@ -65,7 +65,7 @@ The features: samples, training, evaluation, serving and agents.
 - **`train/`**: runs training. It sends the data of each job to a backend.
   - `service/`: runs training jobs and checks with the messages in `core/work/jobs.py`.
   - `jobs/`: puts samples together into the data of one training job: the jobs class that a recipe writes.
-  - `slime_backend/`: trains weights with Slime.
+  - `slime_backend/`: validates Slime jobs and runs each job in its own driver process.
   - `tinker_backend/`: trains LoRA weights on Tinker.
   - `spindle_backend/`: trains all the weights on Spindle, with Tinker's job loop.
   - `harness_backend/`: evolves a harness, with the built-in methods that make each new tree (GEPA, ACE and others).
@@ -95,7 +95,7 @@ Shared building blocks that the layers above use.
   Shared component selection, weight formats, checkpoint progress and model routes live in
   `artifact_selection.py`, `weight_layout.py`, `training_jobs.py` and `serving.py`.
   `messages.py` validates service messages. `training_request.py` adds resolved sample IDs and client context.
-  - `evaluation/`: rollout execution, evaluation requests, collection results, captured calls and candidate selection.
+  - `evaluation/`: separate modules for rollout policy, requests, scores, collection results, calls and candidate selection.
   - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
     It also provides web server setup, authentication, CORS and error responses.
   - `work/`: internal messages and queue declarations, grouped by domain. `queue.py` defines work items,
@@ -113,9 +113,9 @@ Shared building blocks that the layers above use.
   - `training/`: input selectors, requests, job data and outcomes.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: commit records, recovery and record access for one scenario.
-  - `data/`: user data items and training job directories and their batch summaries.
+  - `data/`: the data store interface, item types, read and write checks, training job directories and batch summaries.
   - `coordination/`: the shared work queues, served models and the control lease.
-  - `sql/`: the SQLite and PostgreSQL code, in one subpackage for each of the three stores.
+  - `sql/`: SQLite and PostgreSQL implementations of the three stores, including atomic work request receipts.
 - **`artifact/`**: stores each published version of the weights or the harness.
 - **`execution/`**: schedules jobs, and starts and cleans up processes.
   - `executor/`: starts the training and inference workers.

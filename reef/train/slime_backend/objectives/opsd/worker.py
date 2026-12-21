@@ -42,7 +42,7 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.objectives.distill import (
+from reef.train.slime_backend.objectives.distill.algorithm import (
     TEACHER_BATCH_KEYS,
     DistillAlgorithmSettings,
     settings_from_args,

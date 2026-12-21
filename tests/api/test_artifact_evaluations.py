@@ -36,7 +36,9 @@ from reef.control.operations.evaluation_progress import CANCELLED_ERROR, STOPPED
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe import Recipe
-from reef.core.evaluation import ArtifactEvaluationRequest, EvaluationCall, EvaluationCallSummary, PolicyModel
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.tasks import write_harbor_task
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
@@ -866,7 +868,9 @@ def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item
             # The rollouts of a task are a run of their own: the held rollouts of the later task do not make a
             # rollout of the earlier task, which waits for its template, a lost one.
             with pytest.raises(ValueError) as refusal:
-                evaluations.retry("s", evaluation_id, expected_attempts={rollout_item_id(evaluation_id, 0, 0): 1})
+                evaluations.run_again(
+                    "s", evaluation_id, "retry", expected_attempts={rollout_item_id(evaluation_id, 0, 0): 1}
+                )
             assert not isinstance(refusal.value, EvaluationStateConflictError)
             # The rollouts of the earlier task start once its template is ready and the limit lets them.
             queue.finish(EVALUATIONS_QUEUE, add_template.id, "w", {})
@@ -1381,13 +1385,13 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
         store_end = evaluations.results.end
         retries: list[threading.Thread] = []
 
-        def end_while_a_retry_arrives(current, evaluation_id, request, **ending):
+        def end_while_a_retry_arrives(current, evaluation_id, request, result):
             if not retries:
                 entered = threading.Event()
 
                 def run_retry():
                     entered.set()
-                    evaluations.retry("s", evaluation_id)
+                    evaluations.run_again("s", evaluation_id, "retry")
 
                 retry = threading.Thread(target=run_retry)
                 retry.start()
@@ -1397,7 +1401,7 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
                 # The retry waits for the scenario's lock, which the settle holds from its read of the rollouts:
                 # it cannot finish while the end is stored. An end that is stored under no lock lets it finish.
                 retry.join(timeout=5)
-            return store_end(current, evaluation_id, request, **ending)
+            return store_end(current, evaluation_id, request, result)
 
         evaluations.results.end = end_while_a_retry_arrives
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:

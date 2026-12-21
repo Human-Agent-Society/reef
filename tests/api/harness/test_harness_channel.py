@@ -26,7 +26,7 @@ from tests.support.harness_jobs import changed_rules
 from tests.support.harness_render import descriptor_data, write_descriptor
 from tests.support.harness_service import job_backend
 
-from reef.core.evaluation import EvaluationResult, UpdateCandidate
+from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.descriptor_parser import load_descriptor

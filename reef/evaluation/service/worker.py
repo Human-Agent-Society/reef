@@ -48,7 +48,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypeVar
 
-from reef.core.evaluation import RolloutRequest
+from reef.core.evaluation.policy import RolloutRequest
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,

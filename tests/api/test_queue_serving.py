@@ -13,7 +13,7 @@ from tests.support.queue_transport import headers, queue_server, remote
 from tests.support.serving import take_inference_owner
 
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.evaluation import PolicyModel
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout, candidate_work
 from reef.core.work.inference import WITHDRAWAL, ScenarioModel, ServePayload, ServeRequest
