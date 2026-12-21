@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import threading
 import time
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime
@@ -33,7 +34,7 @@ from reef.control.recipe.round_store import (
     scenario_recipe_rounds,
     scenario_recipe_runs,
 )
-from reef.control.recipe.sources import RecipeSourceError, RecipeSources, unpack_source
+from reef.control.recipe.sources import RecipeSourceError, RecipeSourceNotFoundError, RecipeSources, unpack_source
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
@@ -88,8 +89,9 @@ class RoundLoop(IntervalWorker):
     Values: ``registry`` holds the loaded scenarios; ``queue`` holds the round trials; ``sources`` holds the recipe
     directories, or is None in a deployment that keeps none; ``activation`` serves the candidates. One step of every
     loaded scenario runs each ``step_seconds``, a positive number. ``manifests`` keeps the manifest of each recipe
-    source that a step read, by digest: the bytes of a digest never change. A loop that began to stop never starts
-    again: control lost its lease, and another instance runs the rounds now.
+    source that a step read, by digest: the bytes of a digest never change. ``ended`` is set by the first
+    ``begin_stop`` or ``stop`` and never cleared, under ``lifecycle_lock`` with ``start``: a loop that began to stop
+    never starts again, since control lost its lease and another instance runs the rounds now.
 
     Purpose: the assembly of a process that runs control starts one. ``run_round`` is one step of every scenario (an
     ``IntervalWorker`` round, not a recipe round), and ``step_scenario`` the step of one scenario, which a test calls
@@ -116,11 +118,26 @@ class RoundLoop(IntervalWorker):
         self.activation = activation
         #: The manifest of each recipe source that the loop read, by its digest: a source never changes.
         self.manifests: dict[str, RecipeManifest] = {}
+        #: Serializes ``start`` with ``begin_stop`` and ``stop``, so a stop during a start is never cleared.
+        self.lifecycle_lock = threading.Lock()
+        #: Set by the first stop, and never cleared: the loop never runs again.
+        self.ended = False
 
     def start(self) -> None:
-        if self.stopped.is_set():
-            return
-        super().start()
+        with self.lifecycle_lock:
+            if self.ended:
+                return
+            super().start()
+
+    def begin_stop(self) -> None:
+        with self.lifecycle_lock:
+            self.ended = True
+            super().begin_stop()
+
+    def stop(self) -> None:
+        with self.lifecycle_lock:
+            self.ended = True
+        super().stop()
 
     def run_round(self) -> None:
         """One step of each loaded scenario; a step that fails is logged, and the next step tries again."""
@@ -137,6 +154,9 @@ class RoundLoop(IntervalWorker):
         """One step of the recipe runs of ``scenario``: close the open round of each run that ended (``close``), then
         take the next step of the running run, if it has one."""
         with self.registry.lock_for(scenario):
+            # A stop while the step waited for the lock: another control instance may run the rounds now.
+            if self.stopped.is_set():
+                return
             current = self.registry.get_optional(scenario)
             if current is None:
                 return
@@ -200,7 +220,7 @@ class RoundLoop(IntervalWorker):
             try:
                 unpack_source(self.sources.get(run.source), Path(directory))
                 manifest = read_recipe_manifest(Path(directory))
-            except (RecipeSourceError, RecipeManifestError) as exc:
+            except (RecipeSourceNotFoundError, RecipeSourceError, RecipeManifestError) as exc:
                 return f"recipe source {run.source}: {exc}"
         self.manifests[run.source] = manifest
         return manifest
@@ -256,7 +276,13 @@ class RoundLoop(IntervalWorker):
         before its round is decided: the next step closes the round (``close``), so a stop of control between the
         writes never opens another round."""
         if record.attempt < MAX_ATTEMPTS:
-            logger.info("round %d of recipe run %s failed: %s; trying again", record.round, run.run_id, error)
+            # The error can hold the scripts' output, so it stays in the round's item and the run, not in the log.
+            logger.info(
+                "attempt %d of round %d of recipe run %s failed; trying again",
+                record.attempt,
+                record.round,
+                run.run_id,
+            )
             self.open(current, run, manifest, rounds, record.round, record.attempt + 1)
             return
         ended = runs.end(run, "failed", f"round {record.round} failed {MAX_ATTEMPTS} times: {error}")

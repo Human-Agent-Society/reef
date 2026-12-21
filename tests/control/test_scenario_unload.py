@@ -217,6 +217,8 @@ def test_scenario_with_a_request_in_flight_stays_loaded(tmp_path) -> None:
 def test_scenario_stays_loaded_until_the_round_loop_closes_its_recipe_runs(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path)
     try:
+        # The test writes the runs and rounds itself: the dispatcher's loop must not step them.
+        dispatcher.round_loop.stop()
         current = dispatcher.get_or_create_scenario("math")
         assert current is not None
         with dispatcher.registry.lock_for("math"):

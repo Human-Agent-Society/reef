@@ -57,6 +57,8 @@ def recipe_source(tmp_path: Path, manifest: bytes) -> tuple[DirectorySources, st
 def open_loop(tmp_path: Path, manifest: bytes):
     """A dispatcher with the scenario ``s``, a loop over it, and the started run of the recipe of ``manifest``."""
     dispatcher = dispatcher_for(tmp_path, Recipe())
+    # The dispatcher's own loop keeps no recipe sources: stop it, so only the test's loop steps the run.
+    dispatcher.round_loop.stop()
     dispatcher.get_or_create_scenario("s")
     sources, digest = recipe_source(tmp_path, manifest)
     activation = RecordedActivation()
@@ -292,5 +294,28 @@ def test_a_loop_that_began_to_stop_never_starts_again(tmp_path: Path) -> None:
         loop.begin_stop()
         loop.start()
         assert loop.thread is None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_run_whose_recipe_source_is_gone_fails(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        loop.sources = DirectorySources(tmp_path / "empty")
+        loop.step_scenario("s")
+        ended = scenario_recipe_runs(dispatcher.registry.require("s")).read(run.run_id)
+        assert ended.state == "failed" and "no recipe source" in ended.reason
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_step_after_a_stop_changes_nothing(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        loop.begin_stop()
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current() is None
     finally:
         dispatcher.close()
