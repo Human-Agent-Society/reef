@@ -268,6 +268,8 @@ class Dispatcher(
             training_requests=TrainingRequestQueue(self.queue),
             recipes=recipes,
         )
+        #: Gives each scenario its recipe, and the environment that the samples classes read (``stage_environ``).
+        self.recipe_loader = recipes
         #: The loads of newer scenario instances, in a process that does not run control (``locked_scenario``).
         self.commit_follower = CommitFollower(self.registry)
         #: Holds each loaded scenario under its lock at its newest commit (``locked_scenario``).
@@ -528,6 +530,11 @@ class Dispatcher(
     def requests_added(self, scenario: str) -> None:
         """Another process queued a training request of ``scenario``: its local workers run it."""
         self.samples_added(scenario)
+
+    def stage_environ(self) -> Mapping[str, str]:
+        """The environment that the samples classes read when they are built (``Samples.from_config``), as the samples
+        service builds them: a recipe round's ``register_set`` builds a built-in samples class with it."""
+        return {} if self.recipe_loader is None else self.recipe_loader.stage_environ()
 
     def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
         """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``). The errors of

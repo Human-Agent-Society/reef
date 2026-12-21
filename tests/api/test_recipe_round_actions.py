@@ -15,6 +15,7 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
+from reef.control.operations.recipe_actions import BUILT_IN_REPORTS, BUILT_IN_SAMPLES
 from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe import Recipe
 from reef.control.recipe.round_store import fingerprint_of
@@ -22,6 +23,7 @@ from reef.control.recipe.round_training import round_request_id
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
+from reef.plugins import samples as samples_catalog
 from reef.storage.data.items import NewItem
 from reef.storage.data.training_job import TrainingJob
 
@@ -231,7 +233,7 @@ def test_a_repeated_set_registration_survives_the_loss_of_its_records(tmp_path: 
             same = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1", "i2"]})
             assert same.status == 200, await same.text()
             result = await same.json()
-            assert result == {"set": made.name, "records": 2, "trajectory_count": 2}
+            assert result == {"set": made.name, "records": 2, "trajectory_count": 2, "skipped": []}
             assert dispatcher.data_store.read_many("s", [first.item_id])[0].content == first.content
             # Every record is gone now: a repeat answers the result that the set keeps.
             monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
@@ -318,6 +320,66 @@ def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path:
             progress = await (await client.get(f"{ROUND}/train/t0", headers=src)).json()
             assert progress["state"] == "queued" and progress["request_id"] == (await filed.json())["request_id"]
             assert (await client.post(f"{ROUND}/train", headers=src, json=train)).status == 200
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_the_built_in_samples_classes_are_those_of_the_plugin_catalog() -> None:
+    for name, declared in {**BUILT_IN_SAMPLES, **BUILT_IN_REPORTS}.items():
+        assert name in samples_catalog.__all__ and vars(samples_catalog)[name] is declared
+
+
+@pytest.mark.integration
+def test_a_built_in_samples_class_makes_the_samples_of_the_chosen_reports(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            dispatcher.records.accept_record(call("i1", "2+2?"))
+            demonstration = {"teacher_context": "The answer is 4."}
+            dispatcher.records.accept_record(report("r1", "i1", scenario="s", score=0.0, metadata=demonstration))
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+            sdft = {
+                "class": "reef.plugins.samples:DemonstrationSamples",
+                "report": "reef.plugins.samples:TeacherContextReport",
+            }
+            made = await client.post(
+                f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["r1"], "samples": sdft}
+            )
+            assert made.status == 200, await made.text()
+            result = await made.json()
+            assert (result["trajectory_count"], result["skipped"]) == (1, [])
+            # The sample is the one that the samples class makes: the student's call, with the teacher's request,
+            # which adds the demonstration to the student's question.
+            (item,) = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=result["set"])
+            teacher = item.content["extra"]["reef"]["teacher"]
+            assert "The answer is 4." in teacher["messages"][-1]["content"]
+            assert "2+2?" in teacher["messages"][-1]["content"]
+
+            for number, (samples, record, reason) in enumerate(
+                (
+                    ({"class": "tests.support.scored_runs:PassingRuns"}, "r1", "samples.class is one of"),
+                    (
+                        {"class": "reef.plugins.samples:DemonstrationSamples", "report": "os:path"},
+                        "r1",
+                        "samples.report",
+                    ),
+                    ({"class": "reef.plugins.samples:DemonstrationSamples"}, "i1", "is no report"),
+                    ({"class": "reef.plugins.samples:SFTSamples", "config": {"nope": 1}}, "r1", "samples.config"),
+                )
+            ):
+                body = {"key": f"bad-{number}", "records": [record], "samples": samples}
+                refused = await client.post(f"{ROUND}/sets", headers=src, json=body)
+                assert refused.status == 400 and reason in await refused.text(), await refused.text()
 
     try:
         asyncio.run(run())
