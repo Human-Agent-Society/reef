@@ -1,0 +1,26 @@
+# The SAO recipe: one scored attempt per prompt, each trained as soon as it has a score, while the model keeps
+# serving. Each round takes the next job_samples scored rollouts that are not too stale, and trains Slime's built-in
+# sao objective on them (a critic beside the policy); the next round proposes the trained artifact, and a recipe
+# without tests serves it. See ../README.md.
+schema: reef.recipe/1
+name: sao
+version: "1"
+target: weights
+src:
+  entry: src/run.py
+  # A round reads each report's call, one call each, and waits for its job only as long as Reef keeps no other round
+  # open; the job runs on after it.
+  timeout_sec: 1200
+config:
+  # The rollouts of one job, from as many prompts: one optimizer step when Slime's global-batch-size is the same.
+  job_samples: 8
+  # A rollout whose version is more than max_artifact_lag versions older than the serving one does not train.
+  max_artifact_lag: 64
+  # The parameters of each training job, which the training backend checks: SAO's length-adaptive lambda, as the
+  # examples train. A deployment adds its backend's options, such as Slime's, with --config of reef recipe run.
+  job_parameters:
+    algorithm_options:
+      length-adaptive-lambda: true
+permissions:
+  actions: [register_set, train]
+  objectives: [sao]

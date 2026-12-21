@@ -70,9 +70,11 @@ class ServedReef:
         return self.batches[0]
 
 
-def run_round(tmp_path: Path, reef: ServedReef, recipe: str, config: dict) -> str:
-    """Start a run of ``recipe`` with ``config`` on the scenario ``s``, and run its round 0 as Reef runs it; return
-    the run's ID."""
+def run_round(
+    tmp_path: Path, reef: ServedReef, recipe: str, config: dict, *, serving_artifact: str | None = None
+) -> str:
+    """Start a run of ``recipe`` with ``config`` on the scenario ``s``, and run its round 0 as Reef runs it, with
+    ``serving_artifact`` as the artifact that serves when the round starts; return the run's ID."""
     dispatcher, served = reef.dispatcher, reef.served
     directory = REPO_ROOT / "recipes" / recipe / "recipe"
     manifest = read_recipe_manifest(directory)
@@ -94,7 +96,7 @@ def run_round(tmp_path: Path, reef: ServedReef, recipe: str, config: dict) -> st
         source="0" * 64,
         config={**manifest.config, **config},
         start_artifact=None,
-        serving_artifact=None,
+        serving_artifact=serving_artifact,
         history=(),
         carry=None,
         expires_at=int(time.time()) + 600,
