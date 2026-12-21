@@ -329,6 +329,11 @@ def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> No
     assert store.served_models.current_request("math").id == published.id
 
 
+def renewed_after(store: Coordination, expires_at: float):
+    """The check that the stored control lease expires after ``expires_at``: a renewal after that expiry was read."""
+    return lambda: store.control_lease.current().expires_at > expires_at
+
+
 @pytest.mark.unit
 def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_start_again() -> None:
     store = coordination()
@@ -346,8 +351,9 @@ def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_s
     # The other workers of the process drain after begin_stop: the publisher still renews the lease.
     publisher.begin_stop()
     assert not publisher.stopped.is_set()
-    expires_at = store.control_lease.current().expires_at
-    assert became_true(lambda: store.control_lease.current().expires_at > expires_at, timeout_seconds=5.0)
+    # Two renewals in a row: a round that ran before begin_stop can give only the first.
+    for _ in range(2):
+        assert became_true(renewed_after(store, store.control_lease.current().expires_at), timeout_seconds=5.0)
     publisher.stop()
     assert not publisher.held and publisher.thread is None
     assert store.control_lease.current().expires_at <= time.time()
