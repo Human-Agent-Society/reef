@@ -10,5 +10,9 @@ if __name__ == "__main__":
         raise SystemExit("Use run.sh to load the service credentials.")
     with redirect_stdout(sys.stderr):
         settings = load_service_settings(sys.argv[1])
+    if settings.port == 0:
+        raise SystemExit(
+            "For Guidance-TTT, set a fixed reef.port so the launcher knows the service URL before startup."
+        )
     token = settings.tokens[0] if settings.tokens else ""
     sys.stdout.write(f"http://127.0.0.1:{settings.port}\0{token}\0")

@@ -254,6 +254,24 @@ def test_launcher_resolves_service_references_and_credentials(tmp_path, monkeypa
     assert connection == b"http://127.0.0.1:3600\0" + expected + b"\0"
 
 
+def test_launcher_sets_the_required_inference_host_before_checking_the_port(tmp_path, monkeypatch):
+    hostname = tmp_path / "hostname"
+    hostname.write_text("#!/bin/sh\necho 127.0.0.1\n")
+    hostname.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    monkeypatch.delenv("REEF_INFERENCE_HOST", raising=False)
+    config = yaml.safe_load((EXAMPLE_DIR / "serve.yaml").read_text())
+    config["reef"].update(port=0, tokens=["${REEF_INFERENCE_HOST:?}"])
+    path = tmp_path / "serve.yaml"
+    path.write_text(yaml.safe_dump(config))
+    monkeypatch.setenv("GUIDANCE_CONFIG", str(path))
+    monkeypatch.setenv("GUIDANCE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GUIDANCE_RECIPE", str(tmp_path / "unused.yaml"))
+    result = subprocess.run(["bash", EXAMPLE_DIR / "run.sh"], capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0
+    assert "set a fixed reef.port" in result.stderr
+
+
 def test_configuration_rejects_grid_mismatch_before_startup(tmp_path, monkeypatch):
     recipe = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text())
     recipe["recipe"]["config"]["job-parameters"]["options"]["global-batch-size"] = 999
