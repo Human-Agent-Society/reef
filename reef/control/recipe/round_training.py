@@ -13,7 +13,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from reef.control.recipe.round_store import ScenarioRounds
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.http.records import RECIPE_CALL_PREFIX
@@ -104,24 +103,10 @@ def training_progress(current: Scenario, queue: WorkQueue, request_id: str) -> T
     return TrainingProgress(request_id, "queued")
 
 
-def train_action_progress(
-    current: Scenario, queue: WorkQueue, rounds: ScenarioRounds, key: str
-) -> TrainingProgress | None:
-    """The progress of the ``train`` action ``key`` of the run of ``rounds``, or None when the run took no such
-    action. A reserved action whose request is not filed yet is queued; a filed request of which Reef keeps nothing
-    any more failed. The caller holds the scenario's lock."""
-    action = rounds.action(key)
-    if action is None or action.kind != "train":
-        return None
-    # The request's ID follows from the run and the key, also while the action is reserved and has no result yet.
-    request_id = round_request_id(rounds.run_id, key)
-    progress = training_progress(current, queue, request_id)
-    if progress is not None:
-        return progress
-    if action.result is None:
-        # The key is reserved, and the call that reserved it has not filed the request yet.
-        return TrainingProgress(request_id, "queued")
-    return TrainingProgress(request_id, "failed", error="Reef keeps nothing of this training request any more")
+def train_action_progress(current: Scenario, queue: WorkQueue, run_id: str, key: str) -> TrainingProgress | None:
+    """The progress of the ``train`` action ``key`` of the run ``run_id``, or None when the run filed no such request,
+    or Reef keeps nothing of it any more. The caller holds the scenario's lock."""
+    return training_progress(current, queue, round_request_id(run_id, key))
 
 
 __all__ = ["TrainingProgress", "round_request_id", "train_action_progress", "training_progress"]

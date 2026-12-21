@@ -112,11 +112,11 @@ the token's script may not make gets 403 ``round_forbidden``; the service token 
 Both scripts read the scenario's records and where a training stands, and set when the next round opens. ``src``
 alone registers trajectory sets and trains, and only when ``permissions.actions`` of ``recipe.yml`` lists the action
 (else 403 ``round_forbidden``). Each of these two actions takes a ``key``, 1 to 128 letters, digits, ``.``, ``_`` or
-``-`` that starts with a letter or a digit. The first result of an action stays under its key for the whole run: the
-same key with the same request answers that result and acts no more, also in a later attempt or round, so a script
-that runs again after a failure can repeat its calls. The same key with another action or another request returns 409
-``action_conflict``, also while the first call with the key still runs. An action refused before it wrote anything
-keeps no result.
+``-`` that starts with a letter or a digit. The key names what the action writes for the whole run: the trajectory
+set, or the training request. The same key with the same request finds it and writes the same again, also in a later
+attempt or round, so a script that runs again after a failure can repeat its calls, and a call that stopped half way
+is finished. The same key with another request of the same action returns 409 ``action_conflict`` and writes nothing.
+A refused action writes nothing.
 
 Read the round
 --------------

@@ -222,7 +222,7 @@ class RoundLoop(IntervalWorker):
             removed = records.loss(current.name).record_count - resume.lost_before
             kept = records.count(current.name, after_sequence=resume.after_sequence)
             return kept + max(0, removed - resume.retained_before) >= resume.new_records
-        progress = train_action_progress(current, self.queue, rounds, str(resume.done))
+        progress = train_action_progress(current, self.queue, rounds.run_id, str(resume.done))
         # The resume route checked the key, so a missing action holds back no round.
         return progress is None or progress.ended
 

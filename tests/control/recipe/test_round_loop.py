@@ -14,7 +14,7 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.control.operations import recipe_actions
 from reef.control.recipe import Recipe
 from reef.control.recipe.round_loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
-from reef.control.recipe.round_store import RoundAction, RoundResume, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.round_store import RoundResume, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.http.auth import RoundCredential
@@ -382,7 +382,6 @@ def test_the_next_round_waits_for_its_time_or_the_training_it_names(tmp_path: Pa
         # A training of which Reef keeps nothing ended: the round that waits on it opens.
         with dispatcher.registry.lock_for("s"):
             rounds = rounds_of(dispatcher, run)
-            rounds.write_action("t", RoundAction("train", "0" * 64, {"request_id": "recipe:round:gone"}))
             rounds.resume_when(rounds.current(), RoundResume(done="t"))
         loop.step_scenario("s")
         assert rounds_of(dispatcher, run).current().round == 1

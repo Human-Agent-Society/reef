@@ -3,8 +3,8 @@
 A scenario runs at most one recipe at a time: a recipe run (``RecipeRun``) holds the recipe directory's source, the
 config of the run, and its state. ``ScenarioRecipeRuns`` keeps the runs in the scenario's task store
 ``recipe-runs``; ``ScenarioRounds`` keeps the rounds of one run there, the state of each of its scripts (``state``
-for ``src``, ``tests_state`` for ``tests``), the first result of each action of the run under its key
-(``RoundAction``), the summary of each decided round and the files that the last decided round carried. The round loop (``reef.control.recipe.round_loop``) opens, moves and decides the rounds; the round
+for ``src``, ``tests_state`` for ``tests``), the summary of each decided round and the files that the last decided
+round carried. The round loop (``reef.control.recipe.round_loop``) opens, moves and decides the rounds; the round
 routes (``reef.control.api.routes.recipe_rounds``) serve the scripts.
 """
 
@@ -36,8 +36,6 @@ MAX_STATE_VALUE_BYTES = 1 << 20
 #: The most candidates that the src of one round proposes.
 MAX_CANDIDATES = 64
 RUN_KEY_PREFIX = "run/"
-#: The actions of a run that keep their first result under their key (``RoundAction``).
-ActionKind = Literal["register_set", "train"]
 #: The most characters of the reason of a ``finish``.
 MAX_REASON_CHARACTERS = 1000
 
@@ -126,47 +124,9 @@ class RoundResume:
         )
 
 
-@dataclass(frozen=True)
-class RoundAction:
-    """The first result of one action of a recipe run under its key (RFC #2370 §5).
-
-    Values: ``kind`` is an ``ActionKind``. ``fingerprint`` is the SHA-256, as 64 lowercase hexadecimal digits, of the
-    canonical JSON of the action's request (``fingerprint_of``). ``result`` is the JSON object that the action
-    answered the first time, or None while the key is reserved: the action may have begun to write, and has not
-    answered. Purpose: the action routes reserve the key before the action writes anything, and store the result
-    after it. A repeat of the key with the same kind and request runs a reserved action again or answers ``result``;
-    one with another kind or request is refused, also while the key is reserved.
-    """
-
-    kind: ActionKind
-    fingerprint: str
-    result: dict[str, JsonValue] | None
-
-    def __post_init__(self) -> None:
-        if self.kind not in get_args(ActionKind):
-            raise RoundStoreError(f"an action is one of {list(get_args(ActionKind))}")
-        if not re.fullmatch(r"[0-9a-f]{64}", self.fingerprint):
-            raise RoundStoreError("an action's fingerprint is 64 lowercase hexadecimal digits")
-
-    def document(self) -> dict[str, JsonValue]:
-        """The action as the JSON object that the store keeps."""
-        return {
-            "kind": self.kind,
-            "fingerprint": self.fingerprint,
-            "result": None if self.result is None else object_copy(self.result),
-        }
-
-    @classmethod
-    def from_document(cls, document: dict[str, JsonValue]) -> RoundAction:
-        """The action of ``document``, an object that ``document`` made."""
-        kind, result = document["kind"], document["result"]
-        if kind not in get_args(ActionKind) or (result is not None and not isinstance(result, dict)):
-            raise RoundStoreError("a stored action has a known kind, and an object result or none")
-        return cls("train" if kind == "train" else "register_set", str(document["fingerprint"]), result)
-
-
 def fingerprint_of(request: Mapping[str, JsonValue]) -> str:
-    """The SHA-256 hex of the canonical JSON of ``request``: two requests with the same JSON have the same one."""
+    """The SHA-256 hex of the canonical JSON of ``request``: two requests with the same JSON have the same one. An
+    action stores it with what it writes, so a repeat of its key can tell the same request from another."""
     return hashlib.sha256(canonical_json(dict(request)).encode()).hexdigest()
 
 
@@ -449,19 +409,6 @@ class ScenarioRounds:
         reason."""
         return self.write(replace(record, finish_reason=check_reason(reason)))
 
-    def action(self, key: str) -> RoundAction | None:
-        """The action of the run under ``key``, or None when no action used the key."""
-        document = self.store.state_document(self.prefix + action_key(key))
-        return None if document is None else RoundAction.from_document(json.loads(document))
-
-    def write_action(self, key: str, action: RoundAction) -> None:
-        """Store ``action`` under ``key``."""
-        self.store.write_state_document(key=self.prefix + action_key(key), document=json.dumps(action.document()))
-
-    def release_action(self, key: str) -> None:
-        """Remove the action under ``key``, so the key is new again."""
-        self.store.delete_state_document(key=self.prefix + action_key(key))
-
     def write(self, record: RoundRecord) -> RoundRecord:
         """Store ``record`` as the record of its round, and return it."""
         key = f"{self.prefix}round/{record.round:09d}"
@@ -521,15 +468,6 @@ def state_key(namespace: StateNamespace, key: str) -> str:
     if not STATE_KEY_PATTERN.fullmatch(key):
         raise ValueError("a state key is 1 to 128 letters, digits, '.', '_' or '-', and starts with a letter or digit")
     return f"{namespace}/{key}"
-
-
-def action_key(key: str) -> str:
-    """The store key of the action key ``key``; ``ValueError`` for a key outside ``STATE_KEY_PATTERN``."""
-    if not STATE_KEY_PATTERN.fullmatch(key):
-        raise ValueError(
-            "an action key is 1 to 128 letters, digits, '.', '_' or '-', and starts with a letter or digit"
-        )
-    return f"action/{key}"
 
 
 def text_tuple(value: JsonValue) -> tuple[str, ...]:
