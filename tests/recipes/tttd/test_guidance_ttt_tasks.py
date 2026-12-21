@@ -235,9 +235,19 @@ def test_rejected_bootstrap_never_creates_an_archive(judge_endpoint, monkeypatch
     assert not (tmp_path / "verified-bootstrap-library.json").exists()
 
 
-@pytest.mark.parametrize(("tokens", "expected"), [(None, ""), ([], ""), (["", " first ", "next"], "first")])
+@pytest.mark.parametrize(
+    ("tokens", "expected"),
+    [
+        (None, ""),
+        ([], ""),
+        (["", " first ", "next"], "first"),
+        (["${EMPTY_TOKEN}", "${TEST_TOKEN}", "backup"], "expanded"),
+    ],
+)
 def test_client_uses_the_first_nonempty_service_token(tmp_path, monkeypatch, tokens, expected):
     config = yaml.safe_load((EXAMPLE_DIR / "serve.yaml").read_text())
+    monkeypatch.delenv("EMPTY_TOKEN", raising=False)
+    monkeypatch.setenv("TEST_TOKEN", " expanded ")
     if tokens is None:
         config["reef"].pop("tokens")
     else:

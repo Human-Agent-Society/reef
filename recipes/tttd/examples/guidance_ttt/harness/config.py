@@ -10,6 +10,9 @@ from pathlib import Path
 
 import yaml
 
+from reef.config.loading import load_config
+from reef.config.parsing import service_config_from_mapping
+
 from .contract import TaskContract
 from .execution import ExecutionBackend, gpt_oss_120b_backend, openrouter_glm_5_2_backend
 
@@ -76,7 +79,7 @@ class RunConfig:
         if task not in TASKS:
             raise ValueError(f"unknown GUIDANCE_TASK {task!r}; choose {', '.join(TASKS)}")
         config_path = Path(os.environ.get("GUIDANCE_CONFIG", EXAMPLE_DIR / "serve.yaml")).resolve()
-        stack = yaml.safe_load(config_path.read_text())
+        stack = load_config(config_path)
         recipe_path = Path(os.environ.get("GUIDANCE_RECIPE", EXAMPLE_DIR / "recipe.yaml")).resolve()
         recipe = yaml.safe_load(recipe_path.read_text())["recipe"]
         grid = recipe["samples"]
@@ -103,17 +106,14 @@ class RunConfig:
             backend = replace(backend, max_tokens=int(os.environ["GUIDANCE_EXECUTOR_MAX_TOKENS"]))
         default_timeout = {"polyomino_packing": 340, "lasso_path": 660, "ahc058": 530, "trimul": 1160}[task]
         state_dir = Path(os.environ.get("GUIDANCE_STATE_DIR", EXAMPLE_DIR / "work" / task)).resolve()
-        port = int(stack["reef"]["port"])
-        tokens = stack["reef"].get("tokens", [])
-        if not isinstance(tokens, list) or not all(isinstance(token, str) for token in tokens):
-            raise ValueError("reef.tokens must be a list of strings")
+        service = service_config_from_mapping(stack)
         return cls(
             task=task,
             state_dir=state_dir,
             config_path=config_path,
             model=os.environ.get("GUIDANCE_MODEL", "Qwen/Qwen3-8B"),
-            service_url=f"http://127.0.0.1:{port}",
-            token=next((token.strip() for token in tokens if token.strip()), ""),
+            service_url=f"http://127.0.0.1:{service.port}",
+            token=service.tokens[0] if service.tokens else "",
             judge_url=os.environ.get("GUIDANCE_JUDGE_URL", f"http://127.0.0.1:{8081 if task == TASKS[0] else 8082}"),
             verifier_timeout_s=float(os.environ.get("GUIDANCE_VERIFIER_TIMEOUT", default_timeout)),
             groups=groups,
