@@ -106,7 +106,18 @@ class DataClient:
         params: Mapping[str, str | int] | None = None,
         missing_ok: bool = False,
     ) -> dict[str, object] | None:
-        """Read one JSON response, retrying transient failures with an unchanged idempotency key."""
+        """Send an HTTP method and a path relative to the Data API root. Return the successful JSON object.
+
+        Use an uppercase method and a path starting with a slash. ``body`` is an optional JSON object.
+        ``params`` maps query names to strings or integers. Only a 404 with error code ``not_found``
+        and ``missing_ok`` set returns None. Non-GET attempts share one idempotency key.
+
+        Retry transport errors and HTTP 429, 502, 503 and 504. Exhausted retries, invalid JSON objects
+        and unrecognized failures raise ``RemoteQueueUnavailableError``. A 413 raises ``RemoteQueueSizeError``.
+        The error code ``lease_lost`` raises ``WorkLeaseLostError``. A 409 raises ``ControlLeaseConflictError``
+        for ``control_lease_lost``, ``RevisionConflictError`` for ``revision_conflict`` and ``WorkConflictError``
+        otherwise. Other 400 and 422 errors raise ``ValueError``. Other 401 and 403 errors raise ``PermissionError``.
+        """
         headers = {"Idempotency-Key": uuid.uuid4().hex} if method != "GET" else {}
         for retry in range(self.retries + 1):
             try:
