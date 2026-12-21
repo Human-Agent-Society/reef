@@ -47,7 +47,7 @@ class DeploymentPolicyHost(ABC):
     The controller supplies the routing and service settings, working directory, policy store
     and management client for one deployment. The client is absent before preparation.
     ``snapshot_version`` starts empty and tracks the selected snapshot. ``policy_count`` counts
-    staged policy directories from zero. ``ready_deadline`` is a monotonic deadline in seconds,
+    staging attempts from zero, including failures before directory creation. ``ready_deadline`` is a monotonic deadline in seconds,
     initially zero. Stop and reload requests are flags. The controller that closes admission
     also checks readiness before reopening it at the returned revision.
     """
@@ -99,7 +99,10 @@ class DeploymentPolicy:
 
     The controller supplies one host for the lifetime of the deployment. It closes
     admission and reports the revision that the update must use to reopen routing.
-    If an update fails or times out, the policy handler restores the committed policy.
+    If the router rejects or fails to activate a candidate before the deadline, the handler
+    attempts to restore the committed policy. A publication or persistence error raises
+    ``RoutingDeploymentError`` and leaves admission closed. A stop interrupts the update
+    and leaves any pending journal entry for the next startup.
     """
 
     def __init__(self, host: DeploymentPolicyHost) -> None:

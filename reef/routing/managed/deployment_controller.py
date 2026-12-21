@@ -109,6 +109,16 @@ class RoutingDeploymentController(DeploymentPolicyHost):
     true. ``closed`` means shutdown has begun and makes it run once. ``failed`` means some step failed.
     ``restart_count`` (≥ 0) never resets and is bounded by ``policy.max_restarts``. ``reload_requested`` is
     intent that ``tick`` consumes.
+
+    ``runtime`` operates on the containers owned by the deployment in ``registry``. The set
+    ``container_ids`` starts empty and tracks the observed containers. The private socket
+    directory exists from allocation until the owner releases it after child exit.
+    ``start_pool`` and ``start_future`` track the initial start until joined, otherwise both
+    are None. ``ready_deadline``, ``next_probe`` and ``next_inspect`` are monotonic times in
+    seconds, initially zero. ``probe_failures`` counts consecutive failed readiness probes.
+    ``policy_updates`` uses this controller and its registry's ``policy_store`` for changes.
+    ``policy_count`` counts staging attempts. ``cleanup_complete`` starts false and becomes
+    true only after container removal succeeds during shutdown.
     """
 
     def __init__(
@@ -692,6 +702,13 @@ class RoutingDeploymentController(DeploymentPolicyHost):
         return source
 
     def recover(self, reason: str) -> None:
+        """Mark the prepared deployment unready for ``reason``. Fail immediately under fail-stop policy.
+
+        Bounded recovery drains before each removal and charges one restart before removing
+        containers. Retry known start failures and readiness timeouts until ready or stopped.
+        Exhaustion, an unknown mutation outcome or loss of lifecycle control raises a deployment
+        error. A stop request ends recovery without opening another generation.
+        """
         ownership, control = self.require_clients()
         self.event("unready", reason=reason)
         if self.policy.restart_policy != "bounded":
@@ -775,6 +792,12 @@ class RoutingDeploymentController(DeploymentPolicyHost):
         self.control_directory = None
 
     def shutdown(self) -> None:
+        """Stop once and release the registry lock even if cleanup fails.
+
+        Join startup first. With ownership, drain the child when present, close observation,
+        remove containers and request child stop. Record each failure and continue cleanup.
+        The owner releases the socket directory separately after the child exits.
+        """
         if self.closed:
             return
         self.closed = True
