@@ -345,6 +345,7 @@ def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_s
     publisher.start()
     # The other workers of the process drain after begin_stop: the publisher still renews the lease.
     publisher.begin_stop()
+    assert not publisher.stopped.is_set()
     expires_at = store.control_lease.current().expires_at
     assert became_true(lambda: store.control_lease.current().expires_at > expires_at, timeout_seconds=5.0)
     publisher.stop()
