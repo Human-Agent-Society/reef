@@ -79,7 +79,7 @@ def test_command_line_startup_reports_environment_and_flag_sources(monkeypatch):
     lines = startup_report(base, resolved, overrides, environ=environ, from_file=False)
     assert "  inference.upstream-url = http://localhost:8000  (environment)" in lines
     assert "  reef.port = 9001  (command line)" in lines
-    assert "  reef.token = ****  (environment)" in lines
+    assert '  reef.tokens = ["****"]  (environment)' in lines
     assert "env-secret" not in "\n".join(lines)
 
 
@@ -157,7 +157,7 @@ def test_print_config_lists_every_setting_and_starts_nothing(tmp_path, monkeypat
     monkeypatch.setattr(orchestrator, "_Stack", must_not_run)
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "stack.yaml"
-    path.write_text(yaml.safe_dump({"reef": {"token": "file-secret"}, "inference": {"backend": "sglang"}}))
+    path.write_text(yaml.safe_dump({"reef": {"tokens": ["file-secret"]}, "inference": {"backend": "sglang"}}))
     with pytest.raises(SystemExit) as result:
         cli_main(["serve", "-c", str(path), "--print-config", "--reef.port", "9000"])
     assert result.value.code == 0
@@ -166,7 +166,7 @@ def test_print_config_lists_every_setting_and_starts_nothing(tmp_path, monkeypat
     assert lines[0] == f"config: {path}"
     assert "  reef.port = 9000  (command line)" in lines
     assert "  inference.backend = sglang  (file)" in lines
-    assert "  reef.token = ****  (file)" in lines
+    assert '  reef.tokens = ["****"]  (file)' in lines
     assert "  reef.ready-timeout = 30  (default)" in lines
     assert "  inference.timeout-s = 300.0  (default)" in lines
     assert "file-secret" not in output.out + output.err

@@ -16,7 +16,7 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: reef-local
+  tokens: ["reef-local"]
   run-dir: work/stack
   ready-timeout: 3600
 

@@ -289,6 +289,11 @@ def load_deployment(config_path: str | None, overrides: dict[str, str] | None) -
     given = load_config(path, interpolate_env=False) if config_path else command_line_config(os.environ)
     source = _config_source(path if config_path else None)
     resolved = resolve_config(given, overrides, path)
+    if not config_path and overrides and "reef.tokens" in overrides:
+        # Keep the no-file environment credential during rotation, including an empty CLI list.
+        tokens = given.get("reef", {}).get("tokens", ())
+        supplied = resolved.config["reef"]["tokens"]
+        resolved.config["reef"]["tokens"] = tuple(dict.fromkeys((*tokens, *supplied)))
     try:
         listener = bind_reef_port(resolved)
     except ValueError as exc:

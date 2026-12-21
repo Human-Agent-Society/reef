@@ -944,12 +944,6 @@ class ServiceSettings:
         )
 
 
-#: ``reef.*`` keys the Reef server consumes under a different field name. The
-#: server's vocabulary is ``ServiceSettings``' fields plus these, so the
-#: recipe-owned remainder of the section never includes them.
-SERVICE_CONFIG_ALIASES: Mapping[str, str] = {"token": "tokens"}
-
-
 def service_owned_keys() -> frozenset[str]:
     """Every ``reef.*`` key the Reef server consumes."""
     non_reef_fields = {"generator_settings", "harness_settings", "tracing_config", "training_settings", "wandb_config"}
@@ -957,7 +951,7 @@ def service_owned_keys() -> frozenset[str]:
         settings_field.name
         for settings_field in dataclasses.fields(ServiceSettings)
         if settings_field.name not in non_reef_fields
-    ) | frozenset(SERVICE_CONFIG_ALIASES)
+    )
 
 
 def recipe_owned_config(section: Mapping[str, Any]) -> dict[str, Any]:
@@ -981,14 +975,5 @@ def service_config_arguments() -> tuple[ConfigArgument, ...]:
             "Semantic Router settings as a JSON/YAML object; reef serve owns the router unless the lifecycle is "
             "external.",
             public_path=("reef", "routing_deployment"),
-        ),
-        ConfigArgument(
-            "token",
-            ("reef", "token"),
-            "str",
-            True,
-            None,
-            "One accepted bearer token. The Reef server also accepts each token of reef.tokens.",
-            public_path=("reef", "token"),
         ),
     )

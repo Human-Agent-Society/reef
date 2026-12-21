@@ -75,9 +75,6 @@ The Reef server: its address, authentication and scenario limits.
    ``reef.routing-deployment`` : object : {}
        Semantic Router settings as a JSON/YAML object; reef serve owns the router unless the lifecycle is external.
 
-   ``reef.token`` : string : unset
-       One accepted bearer token. The Reef server also accepts each token of reef.tokens.
-
    ``reef.run-dir`` : string : .reef/run
        Log directory of the processes that reef serve starts.
 

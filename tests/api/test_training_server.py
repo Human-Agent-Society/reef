@@ -598,18 +598,22 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
         dispatcher.close()
 
 
-def test_service_tokens_merge_token_and_tokens_and_drop_empties() -> None:
-    config = {"reef": {"token": "alice", "tokens": ["bob", "", "alice", "  carol  "]}}
+def test_service_tokens_keep_rotation_order_and_drop_empties() -> None:
+    config = {"reef": {"tokens": ["alice", "bob", "", "alice", "  carol  "]}}
     assert service_config_from_mapping(config).tokens == ("alice", "bob", "carol")
     with pytest.raises(ValueError, match=r"reef\.tokens must be a list"):
         service_config_from_mapping({"reef": {"tokens": "alice,bob"}})
 
 
-def test_reef_token_is_service_owned_and_never_reaches_the_recipe() -> None:
-    """``reef.token`` feeds ``ServiceSettings.tokens`` under another name; the
-    recipe-owned remainder of the section must still exclude it, or every
-    training recipe would reject the cookbook configs as unconsumed settings."""
-    config = {"reef": {"recipe": "openclawrl", "token": "secret", "tokens": ["next"], "batch_size": 2}}
+@pytest.mark.parametrize("parse", [service_config_from_mapping, recipe_settings_from_mapping])
+def test_retired_service_token_is_never_ignored_or_passed_to_a_recipe(parse) -> None:
+    with pytest.raises(ValueError, match=r"reef\.tokens") as error:
+        parse({"reef": {"token": "secret", "tokens": ["next"]}})
+    assert "secret" not in str(error.value)
+
+
+def test_service_tokens_never_reach_the_recipe() -> None:
+    config = {"reef": {"recipe": "openclawrl", "tokens": ["next"], "batch_size": 2}}
     owned = recipe_settings_from_mapping(config).recipe_config
     assert set(owned) == {"batch_size"}
 

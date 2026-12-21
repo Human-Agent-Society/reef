@@ -163,10 +163,15 @@ class SQLScenarioDatabase(Closeable):
 
     def read_settings(self) -> ScenarioSettings:
         """The scenario's settings; defaults when none are stored."""
-        table = self._settings.table
         with self._transaction(write=False) as connection:
-            rows = connection.execute(select(table.c.name, table.c.value_json).where(self._settings.condition()))
-            values = {name: json.loads(value_json) for name, value_json in rows}
+            return self.read_settings_in(connection, self._settings)
+
+    @staticmethod
+    def read_settings_in(connection: Connection, settings: ScopedTable) -> ScenarioSettings:
+        """Read a store's settings from the same snapshot that selected its generation."""
+        table = settings.table
+        rows = connection.execute(select(table.c.name, table.c.value_json).where(settings.condition()))
+        values = {name: json.loads(value_json) for name, value_json in rows}
         return ScenarioSettings(
             owner_change_step=values.get("owner_change_step"),
             artifact_evaluation=values.get("artifact_evaluation"),

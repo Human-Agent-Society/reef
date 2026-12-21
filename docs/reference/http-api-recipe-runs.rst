@@ -263,7 +263,7 @@ Register a trajectory set
 
 **Request:** ``{"key": "...", "records": [...], "title": "...", "samples": {...}}``. ``records`` lists 1 to 1000
 distinct records of the scenario, each its ID or ``{"record": "<ID>", "group": "...", "teacher": {...}, "weight":
-...}``; ``title`` is optional, and is the key without one. Only ``src`` registers a set.
+..., "reward": ...}``; ``title`` is optional, and is the key without one. Only ``src`` registers a set.
 
 Without ``samples``, an inference record gives the trajectory that it ends, and a report gives the trajectory of each
 inference record that it references, with the report's ``score`` as the reward.
@@ -296,9 +296,12 @@ decides of it, in place of what a samples class gives:
   it, and goes without ``samples``.
 - ``weight``: a finite number from 0, the sample's weight in a distillation loss. A sample of weight 0 adds nothing
   to the loss.
+- ``reward``: a finite number, the trajectory's reward, in place of a report's score: for a record that no report
+  scores, such as a call that the script judged itself. It goes without ``samples``: a samples class takes each
+  reward from its report.
 
-Each trajectory is in the scenario's train split, with its group when it has one. The groups, teachers and weights
-are part of the request: another one with the key returns 409.
+Each trajectory is in the scenario's train split, with its group when it has one. The groups, teachers, weights and
+rewards are part of the request: another one with the key returns 409.
 
 **Response:** 200 with ``{"set": ..., "records": ..., "trajectory_count": ..., "skipped": [...]}``: the name of the
 new trajectory set of the scenario's owner, which `Train`_ takes, the counts, and ``skipped``, the records that give

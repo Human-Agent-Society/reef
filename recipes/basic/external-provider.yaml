@@ -13,7 +13,7 @@ reef:
   host: 0.0.0.0
   port: 8900
   # Use tokens: [...] to accept several credentials during rotation.
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
 # The OpenAI-compatible provider (no /v1 suffix) and its credential. Each scenario
 # names its model: here run.py's MODEL, which the harness sends when it creates the scenario.
 inference:

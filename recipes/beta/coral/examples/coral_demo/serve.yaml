@@ -8,7 +8,7 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: reef-local
+  tokens: ["reef-local"]
   run-dir: ${CORAL_TTT_STATE_DIR}/stack
   ready-timeout: 120
 

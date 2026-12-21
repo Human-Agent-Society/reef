@@ -4,7 +4,7 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
 training:
   # The training backend: a TrainingDeployment class.
   backend: tests.support.training_deployment:LocalDeployment

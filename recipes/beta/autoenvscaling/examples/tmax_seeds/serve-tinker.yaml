@@ -8,7 +8,7 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
   run-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/stack
   # The Tinker runtime downloads tokenizer files and saves the initial checkpoint before /healthz answers.
   ready-timeout: 600

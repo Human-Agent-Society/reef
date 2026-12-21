@@ -760,6 +760,8 @@ class _Environment:
 def test_harbor_agent_runs_one_committed_step_and_submits_the_best_candidate(
     tmp_path, monkeypatch, interrupted
 ) -> None:
+    monkeypatch.setenv("GUIDANCE_SERVICE_URL", "http://127.0.0.1:8900")
+    monkeypatch.setenv("GUIDANCE_SERVICE_TOKEN", "reef-local")
     agent_module = _harbor_agent_module(monkeypatch)
     from dataclasses import replace
 
@@ -815,8 +817,13 @@ def test_harbor_agent_runs_one_committed_step_and_submits_the_best_candidate(
         monkeypatch.setattr(agent_module, name, value)
 
     monkeypatch.setattr(agent_module, "prepare_seed", lambda config, scorer: SEED)
-    agent = object.__new__(agent_module.HarborAgent)
-    agent._client = _ReefClient()
+
+    def _client(url, *, token, timeout_s):
+        assert (url, token) == ("http://127.0.0.1:8900", "reef-local")
+        return _ReefClient()
+
+    monkeypatch.setattr(agent_module, "ReefClient", _client)
+    agent = agent_module.HarborAgent()
     agent.model_name = "Qwen/Qwen3-8B"
     agent.logger = logging.getLogger("guidance-test")
     environment = _Environment()

@@ -15,7 +15,7 @@
 reef:
   host: 0.0.0.0
   port: 8900
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
 inference:
   backend: sglang
   tensor-parallel-size: 1

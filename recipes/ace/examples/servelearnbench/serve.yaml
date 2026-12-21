@@ -3,7 +3,7 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
   run-dir: ${REEF_WORK}/run
 
 harness:

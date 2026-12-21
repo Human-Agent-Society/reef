@@ -497,7 +497,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             assert "call" not in await (await client.get(f"{ROUND}/records/r0", headers=src)).json()
 
             teacher = {"messages": [{"role": "user", "content": "2+2? Correct solution: 4"}], "max_tokens": 64}
-            records = [{"record": "r0", "teacher": teacher, "weight": 1}, {"record": "r1", "weight": 0}]
+            records = [{"record": "r0", "teacher": teacher, "weight": 1}, {"record": "r1", "weight": 0, "reward": -1}]
             made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": records})
             assert made.status == 200, await made.text()
             items = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
@@ -508,6 +508,8 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 {"distill_sample_weight": 0.0},
             )
             assert "teacher" not in by_name["r1.0"]
+            # A record's reward replaces its report's score; the others keep theirs.
+            assert (by_name["r0.0"]["reward"], by_name["r1.0"]["reward"]) == (1.0, -1.0)
 
             for refused in (
                 [{"record": "r0"}],
@@ -518,6 +520,9 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 [{"record": "r0", "teacher": {"messages": [], "max_tokens": -1}}],
                 [{"record": "r0", "teacher": {"messages": [], "other": 1}}],
                 [{"record": "r0", "weight": 10**400}],
+                [{"record": "r0", "reward": "high"}],
+                [{"record": "r0", "reward": False}],
+                [{"record": "r0", "reward": 10**400}],
             ):
                 answer = await client.post(f"{ROUND}/sets", headers=src, json={"key": "bad", "records": refused})
                 assert answer.status == 400, (refused, await answer.text())
@@ -540,6 +545,14 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 replies = [step for step in steps if step["source"] == "agent" and not step.get("is_copied_context")]
                 assert len(replies) == (2 if key == "whole" else 1), key
 
+            # A reward goes without a samples class too, which takes each reward from its report.
+            body = {
+                "key": "bad",
+                "records": [{"record": "r0", "reward": 0.5}],
+                "samples": {"class": "reef.plugins.samples:ScoredRolloutSamples"},
+            }
+            answer = await client.post(f"{ROUND}/sets", headers=src, json=body)
+            assert answer.status == 400 and "reward goes without samples" in await answer.text()
             # A teacher request describes one call: it goes without a samples class.
             samples = {"class": "reef.plugins.samples:ScoredRolloutSamples"}
             body = {"key": "bad", "records": [{"record": "r0", "teacher": teacher}], "samples": samples}

@@ -44,7 +44,7 @@ from reef.execution.executor.arguments import native_arguments
 def test_public_layout_and_cli_preserve_values_and_opaque_options():
     config = translate_layout(
         {
-            "reef": {"port": 8000, "token": "001"},
+            "reef": {"port": 8000, "tokens": ["001"]},
             "inference": {
                 "options": {"mem_fraction_static": 0.8, "trust-remote-code": True},
             },
@@ -505,14 +505,14 @@ def test_provider_without_local_model_rejects_gpu_request(tmp_path):
 
 
 def test_the_evaluation_section_sets_the_agent_host_of_a_task_container() -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"agent_host": "10.0.0.5"}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"agent_host": "10.0.0.5"}})
 
     assert service_config_from_mapping(resolved).evaluation_agent_host == "10.0.0.5"
 
 
 @pytest.mark.parametrize(("sandboxes", "valid"), [(32, True), (0, False), (True, False)])
 def test_the_evaluation_section_sets_the_sandboxes_that_one_process_holds_at_once(sandboxes, valid) -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"max_sandboxes": sandboxes}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"max_sandboxes": sandboxes}})
 
     if not valid:
         with pytest.raises(ValueError, match=r"evaluation\.max_sandboxes"):
@@ -523,7 +523,7 @@ def test_the_evaluation_section_sets_the_sandboxes_that_one_process_holds_at_onc
 
 @pytest.mark.parametrize(("limit", "valid"), [(None, True), (64, True), (0, False), (True, False)])
 def test_the_inference_section_sets_the_most_provider_connections_of_a_service(limit, valid) -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "inference": {"connection_limit": limit}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "inference": {"connection_limit": limit}})
 
     if not valid:
         with pytest.raises(ValueError, match=r"inference\.connection_limit"):
@@ -535,7 +535,7 @@ def test_the_inference_section_sets_the_most_provider_connections_of_a_service(l
 @pytest.mark.parametrize(("on_stop", "valid"), [(None, True), ("requeue", True), ("finish", True), ("drain", False)])
 def test_the_evaluation_section_sets_what_a_stopping_process_does_with_its_rollouts(on_stop, valid) -> None:
     evaluation = {} if on_stop is None else {"on_stop": on_stop}
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": evaluation})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": evaluation})
 
     if not valid:
         with pytest.raises(ValueError, match=r"evaluation\.on_stop must be one of requeue, finish"):
@@ -553,7 +553,7 @@ def test_the_evaluation_section_sets_what_a_stopping_process_does_with_its_rollo
     ],
 )
 def test_the_evaluation_section_limits_how_long_a_stopping_process_finishes_rollouts(evaluation, error) -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": evaluation})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": evaluation})
 
     if error is not None:
         with pytest.raises(ValueError, match=error):
@@ -561,52 +561,52 @@ def test_the_evaluation_section_limits_how_long_a_stopping_process_finishes_roll
         return
     assert service_config_from_mapping(resolved).evaluation_finish_timeout_s == 600.0
     overrides = _parse_overrides(["--evaluation.on-stop", "finish", "--evaluation.finish-timeout-s", "600"])
-    from_cli = normalize_service_config(_apply_overrides(translate_layout({"reef": {"token": "t"}}), overrides))
+    from_cli = normalize_service_config(_apply_overrides(translate_layout({"reef": {"tokens": ["t"]}}), overrides))
     assert service_config_from_mapping(from_cli).evaluation_finish_timeout_s == 600.0
-    default = service_config_from_mapping(translate_layout({"reef": {"token": "t"}}))
+    default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
     assert default.evaluation_finish_timeout_s is None
 
 
 @pytest.mark.parametrize(("archive_bytes", "valid"), [(2 * 1024**3, True), (0, False), (True, False)])
 def test_the_data_section_sets_the_largest_task_archive_body(archive_bytes, valid) -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "data": {"max-task-archive-bytes": archive_bytes}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "data": {"max-task-archive-bytes": archive_bytes}})
 
     if not valid:
         with pytest.raises(ValueError, match=r"data\.max_task_archive_bytes"):
             service_config_from_mapping(resolved)
         return
     assert service_config_from_mapping(resolved).max_task_archive_bytes == archive_bytes
-    default = service_config_from_mapping(translate_layout({"reef": {"token": "t"}}))
+    default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
     assert default.max_task_archive_bytes == 512 * 1024**2
 
 
 @pytest.mark.parametrize(("jobs", "valid"), [(4, True), (0, False), (True, False)])
 def test_the_training_section_sets_the_jobs_that_one_process_runs_at_once(jobs, valid) -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "training": {"max_jobs": jobs}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "training": {"max_jobs": jobs}})
 
     if not valid:
         with pytest.raises(ValueError, match=r"training\.max_jobs"):
             service_config_from_mapping(resolved)
         return
     assert service_config_from_mapping(resolved).training_max_jobs == jobs
-    assert service_config_from_mapping(translate_layout({"reef": {"token": "t"}})).training_max_jobs == 1
+    assert service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}})).training_max_jobs == 1
 
 
 def test_the_training_section_names_a_training_manager_plugin() -> None:
     reference = "tests.train.test_manager:TrainThenFail"
-    resolved = translate_layout({"reef": {"token": "t"}, "training": {"manager": reference}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "training": {"manager": reference}})
     assert service_config_from_mapping(resolved).training_manager == reference
-    assert service_config_from_mapping(translate_layout({"reef": {"token": "t"}})).training_manager is None
+    assert service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}})).training_manager is None
     with pytest.raises(ValueError, match=r"training\.manager"):
-        service_config_from_mapping(translate_layout({"reef": {"token": "t"}, "training": {"manager": 3}}))
+        service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}, "training": {"manager": 3}}))
 
 
 def test_the_evaluation_section_names_a_trial_observer_plugin() -> None:
     observer = "tests.support.rollout_worker:ReadingObserver"
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"trial_observer": observer}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"trial_observer": observer}})
     assert service_config_from_mapping(resolved).evaluation_trial_observer == observer
 
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"trial_observer": "json:loads"}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"trial_observer": "json:loads"}})
     with pytest.raises(
         ValueError, match=r"evaluation\.trial_observer .* must name a class that inherits TrialObserver"
     ):
@@ -615,14 +615,14 @@ def test_the_evaluation_section_names_a_trial_observer_plugin() -> None:
 
 def test_the_evaluation_section_names_a_task_template_builder_plugin() -> None:
     assert (
-        service_config_from_mapping(translate_layout({"reef": {"token": "t"}})).evaluation_task_template_builder
+        service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}})).evaluation_task_template_builder
         is None
     )
     builder = "reef.evaluation.service.task_templates:DockerfileTemplateBuilder"
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"task_template_builder": builder}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"task_template_builder": builder}})
     assert service_config_from_mapping(resolved).evaluation_task_template_builder == builder
 
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"task_template_builder": "json:loads"}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"task_template_builder": "json:loads"}})
     with pytest.raises(
         ValueError,
         match=r"evaluation\.task_template_builder .* must name a class that inherits TaskTemplateBuilder",
@@ -631,7 +631,7 @@ def test_the_evaluation_section_names_a_task_template_builder_plugin() -> None:
 
 
 def test_task_file_pinning_requires_a_boolean_in_service_settings() -> None:
-    default = service_config_from_mapping(translate_layout({"reef": {"token": "t"}}))
+    default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
     assert default.evaluation_pin_task_files is False
     assert dataclasses.replace(default, evaluation_pin_task_files=True).evaluation_pin_task_files is True
     with pytest.raises(ValueError, match=r"evaluation\.pin_task_files must be true or false"):
@@ -639,11 +639,11 @@ def test_task_file_pinning_requires_a_boolean_in_service_settings() -> None:
 
 
 def test_the_evaluation_section_requires_prepared_templates_only_when_it_says_so() -> None:
-    default = service_config_from_mapping(translate_layout({"reef": {"token": "t"}}))
+    default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
     assert default.evaluation_require_prepared_templates is False
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"require_prepared_templates": True}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"require_prepared_templates": True}})
     assert service_config_from_mapping(resolved).evaluation_require_prepared_templates is True
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"require_prepared_templates": "sometimes"}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"require_prepared_templates": "sometimes"}})
     with pytest.raises(ValueError, match=r"evaluation\.require_prepared_templates"):
         service_config_from_mapping(resolved)
     with pytest.raises(ValueError, match=r"evaluation\.require_prepared_templates must be true or false"):
