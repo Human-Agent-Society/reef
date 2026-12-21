@@ -604,20 +604,10 @@ def test_the_e2b_program_executor_loads_without_the_harbor_trial() -> None:
     _assert_isolated_import(
         "import sys\n"
         "from reef.execution.sandbox.config import REMOTE_EXECUTORS, remote_executor_class\n"
-        "from reef.execution.sandbox.e2b import E2BExecutor\n"
+        "from reef.execution.sandbox.e2b.executor import E2BExecutor\n"
         "assert REMOTE_EXECUTORS['e2b'] is E2BExecutor is remote_executor_class('e2b', setting='sandbox')\n"
         "assert 'reef.execution.sandbox.e2b.trial' not in sys.modules\n"
     )
-
-
-def test_e2b_keeps_its_package_exports_and_module_aliases() -> None:
-    from importlib import import_module
-
-    from reef.execution.sandbox import e2b
-
-    for alias in ("executor", "trial"):
-        assert getattr(e2b, alias) is import_module(f"reef.execution.sandbox.e2b.{alias}")
-    assert e2b.E2BTrialEnvironment is e2b.trial.E2BTrialEnvironment
 
 
 def test_executor_config_and_the_e2b_module_do_not_require_the_e2b_package() -> None:
@@ -626,7 +616,8 @@ def test_executor_config_and_the_e2b_module_do_not_require_the_e2b_package() -> 
         "import sys\n"
         "sys.modules['e2b'] = None\n"
         "from reef.execution.sandbox.config import REMOTE_EXECUTORS, build_executor, remote_executor\n"
-        "from reef.execution.sandbox.e2b import E2BExecutor, E2BTrialEnvironment\n"
+        "from reef.execution.sandbox.e2b.executor import E2BExecutor\n"
+        "from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment\n"
         "from reef.execution.sandbox.process import LocalExecutor, SandboxUnavailableError\n"
         "assert REMOTE_EXECUTORS['e2b'] is E2BExecutor and E2BTrialEnvironment.type() == 'e2b'\n"
         "assert isinstance(build_executor({'provider': 'none'}), LocalExecutor)\n"

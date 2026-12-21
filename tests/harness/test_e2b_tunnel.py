@@ -22,7 +22,7 @@ from unittest.mock import Mock
 import pytest
 
 from reef.execution.sandbox import relay as relay_module
-from reef.execution.sandbox.e2b import TRAFFIC_ACCESS_TOKEN_HEADER, E2BExecutor, E2BSession, template_alias
+from reef.execution.sandbox.e2b.executor import TRAFFIC_ACCESS_TOKEN_HEADER, E2BExecutor, E2BSession, template_alias
 from reef.execution.sandbox.process import (
     ProcessOutcome,
     ProgramLaunchError,
@@ -769,7 +769,7 @@ def test_a_run_longer_than_e2bs_ceiling_opens_within_it_and_keeps_its_sandbox_al
     e2b = pytest.importorskip("e2b")
 
     import reef.execution.sandbox.remote as remote_executor
-    from reef.execution.sandbox.e2b import SANDBOX_MAX_TIMEOUT_S, E2BExecutor, E2BSession
+    from reef.execution.sandbox.e2b.executor import SANDBOX_MAX_TIMEOUT_S, E2BExecutor, E2BSession
 
     asked: list[int] = []
     extended: list[int] = []
