@@ -214,9 +214,10 @@ def initialize_local_repository(repository: Path, git: GitClient) -> None:
 class GitWorkspace:
     """The working tree that scenario backends share for checkout and publication.
 
-    Values: ``repository`` names a remote or local repository. A missing local Path starts as a bare
-    repository. ``refs`` gives its ref layout. For a local directory or file URL, ``local_repository``
-    names that directory and ``local_objects`` its lfs/objects directory. Otherwise both are None.
+    Values: ``repository`` names a remote or local repository. ``refs`` gives its ref layout.
+    Construction initializes a missing ``Path`` as a bare repository. After initialization, if a path
+    or file URL names an existing directory, ``local_repository`` is that directory and ``local_objects``
+    is its lfs/objects path. Otherwise both are None.
 
     ``encoded_scenario`` is the unpadded base64url encoding of the nonempty scenario name.
     ``cache_dir`` holds checkouts by commit for both snapshots and content.

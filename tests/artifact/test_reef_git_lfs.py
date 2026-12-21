@@ -1234,10 +1234,26 @@ def object_bytes(repository: Path) -> int:
 
 
 @pytest.mark.unit
+def test_forgetting_an_empty_scenario_preserves_the_work_directory(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    clone = work / "existing" / "repository"
+    clone.mkdir(parents=True)
+    backend = GitLFSArtifactBackend(
+        GitLFSRepositoryBackend, tmp_path / "remote", work_dir=work, cache_dir=tmp_path / "cache"
+    )
+
+    with pytest.raises(ValueError, match="scenario must be non-empty"):
+        backend.forget_local_state("")
+
+    assert clone.is_dir()
+
+
+@pytest.mark.unit
 def test_a_repository_is_local_when_a_path_or_a_file_url_names_its_directory(tmp_path: Path) -> None:
     assert local_directory(str(tmp_path)) == tmp_path
     assert local_directory(tmp_path.as_uri()) == tmp_path
     assert local_directory(str(tmp_path / "missing")) is None
+    assert local_directory((tmp_path / "missing").as_uri()) is None
     assert local_directory("https://huggingface.co/org/reef-artifacts") is None
 
 
