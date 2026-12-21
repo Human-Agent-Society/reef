@@ -100,8 +100,12 @@ MAX_SET_RECORDS = 1000
 #: The longest group that ``register_set`` names for a record, in characters.
 MAX_GROUP_CHARACTERS = 200
 #: The keys of a record object of ``register_set``, and of its teacher request.
-RECORD_KEYS = frozenset({"record", "group", "teacher", "weight", "reward"})
+RECORD_KEYS = frozenset({"record", "group", "teacher", "teachers", "weight", "reward"})
 TEACHER_KEYS = frozenset({"messages", "tools", "max_prompt_tokens", "max_tokens"})
+#: The most teacher candidates of one record.
+MAX_TEACHERS = 16
+#: The answer to a ``records`` value that is not a list of record IDs and record objects.
+RECORDS_REFUSAL = "records lists record IDs, or {record, group?, teacher?, teachers?, weight?, reward?} objects"
 #: The kind of the stored set that ``register_set`` writes.
 TRAJECTORY_SET = "trajectory_set"
 
@@ -303,17 +307,18 @@ def register_set(
     """Write the trajectories of the records that ``body`` names as a trajectory set of the scenario's owner.
 
     ``body`` is ``{key, records, title?, samples?}``: ``records`` lists 1 to ``MAX_SET_RECORDS`` distinct records of
-    the scenario, each its ID or ``{record, group?, teacher?, weight?, reward?}`` (``set_records``), and ``title`` is
-    the set's title, the key without one. Without ``samples``, an inference record gives the trajectory that it ends
-    (``RecordStore.trajectory``), and a report gives the trajectory of each inference record that it references, with
-    its ``score`` as the reward. With ``samples`` (``BuiltInSamples``), every record is a report, and a built-in
-    samples class makes the samples of each report, as the samples service makes them for a recipe class: the report's
-    set holds the calls of the trajectories that it references, in reference order, then the report. A record's choice
-    (``RecordChoice``) then applies to each of its trajectories: its group, its teacher request, its weight and its
-    reward. Each trajectory is in the scenario's train split, with its group when it has one. The result is ``{set,
-    records, trajectory_count, skipped}``: the set's name, to pass to ``train``, the counts, and the records that give
-    no trajectory: a record or a call that the scenario no longer keeps, as retention removes the oldest records, and,
-    with ``samples``, a report that the report type or the samples class refuses. A set may have no trajectory.
+    the scenario, each its ID or ``{record, group?, teacher?, teachers?, weight?, reward?}`` (``set_records``), and
+    ``title`` is the set's title, the key without one. Without ``samples``, an inference record gives the trajectory
+    that it ends (``RecordStore.trajectory``), and a report gives the trajectory of each inference record that it
+    references, with its ``score`` as the reward. With ``samples`` (``BuiltInSamples``), every record is a report, and
+    a built-in samples class makes the samples of each report, as the samples service makes them for a recipe class:
+    the report's set holds the calls of the trajectories that it references, in reference order, then the report. A
+    record's choice (``RecordChoice``) then applies to each of its trajectories: its group, its teacher request, its
+    weight and its reward. Each trajectory is in the scenario's train split, with its group when it has one. The result
+    is ``{set, records, trajectory_count, skipped}``: the set's name, to pass to ``train``, the counts, and the records
+    that give no trajectory: a record or a call that the scenario no longer keeps, as retention removes the oldest
+    records, and, with ``samples``, a report that the report type or the samples class refuses. A set may have no
+    trajectory.
 
     The set is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``, whose ``source.request``
     is the fingerprint of the request (``fingerprint_of``). A request goes through three writes, each safe to send
@@ -336,7 +341,9 @@ def register_set(
     key = action_key(body.get("key"))
     title = key if body.get("title") is None else require_text(body.get("title"), "title")
     built_in = None if body.get("samples") is None else BuiltInSamples.of(body["samples"])
-    if built_in is not None and any(choice.teacher is not None for choice in chosen.values()):
+    if built_in is not None and any(
+        choice.teacher is not None or choice.teachers is not None for choice in chosen.values()
+    ):
         # A samples class makes its own samples, and a teacher request describes one call: the two do not go together.
         raise ValueError("a record's teacher goes without samples")
     if built_in is not None and any(choice.reward is not None for choice in chosen.values()):
@@ -439,17 +446,21 @@ class RecordChoice:
     comparison set of a grouped algorithm, in place of the group that a samples class gives. ``teacher`` is None or the
     request that a distillation teacher reads before the student's reply (``TeacherRequest``), in place of the one that
     a samples class gives; a record with a teacher gives each call that it ends alone, without the calls before it, and
-    goes without a samples class. ``weight`` is None or a finite number from 0: the sample's weight in a distillation
-    loss (the training field ``distill_sample_weight``). ``reward`` is None or a finite number: the trajectory's reward
-    (``extra.reef.reward``), in place of a report's score, for a record that no report scores; it goes without a
-    samples class. At least one is not None.
-    Purpose: ``set_records`` reads it from a record ``{record, group?, teacher?, weight?, reward?}``, and
+    goes without a samples class. ``teachers`` is None or 1 to ``MAX_TEACHERS`` teacher candidates, each a hint and a
+    teacher request whose messages may be None (the student's own sequence), which a teacher that reads one of several
+    prompts scores (``extra.reef.teacher_candidates``); a record names a teacher or teachers, not both, and with
+    teachers too it gives each call alone and goes without a samples class. ``weight`` is None or a finite number from
+    0: the sample's weight in a distillation loss (the training field ``distill_sample_weight``). ``reward`` is None or
+    a finite number: the trajectory's reward (``extra.reef.reward``), in place of a report's score, for a record that
+    no report scores; it goes without a samples class. At least one is not None.
+    Purpose: ``set_records`` reads it from a record ``{record, group?, teacher?, teachers?, weight?, reward?}``, and
     ``set_trajectories`` applies it to the record's trajectories (``applied``). Its ``document`` is part of the
     request's fingerprint.
     """
 
     group: str | None = None
     teacher: TeacherRequest | None = None
+    teachers: tuple[tuple[str, TeacherRequest], ...] | None = None
     weight: float | None = None
     reward: float | None = None
 
@@ -464,9 +475,12 @@ class RecordChoice:
             raise ValueError("a record's weight is a finite number from 0")
         reward = finite_number(entry.get("reward"), "a record's reward is a finite number")
         request = None if teacher is None else teacher_request(teacher)
-        if group is None and request is None and weight is None and reward is None:
-            raise ValueError("a record object names a group, a teacher, a weight or a reward")
-        return cls(group, request, weight, reward)
+        candidates = None if entry.get("teachers") is None else teacher_candidates(entry["teachers"])
+        if request is not None and candidates is not None:
+            raise ValueError("a record names a teacher or teachers, not both")
+        if group is None and request is None and candidates is None and weight is None and reward is None:
+            raise ValueError("a record object names a group, a teacher, teachers, a weight or a reward")
+        return cls(group=group, teacher=request, teachers=candidates, weight=weight, reward=reward)
 
     def document(self) -> dict[str, JsonValue]:
         """The choice as a JSON object, for the request's fingerprint."""
@@ -475,6 +489,8 @@ class RecordChoice:
             document["group"] = self.group
         if self.teacher is not None:
             document["teacher"] = self.teacher.as_json()
+        if self.teachers is not None:
+            document["teachers"] = candidate_documents(self.teachers)
         if self.weight is not None:
             document["weight"] = self.weight
         if self.reward is not None:
@@ -482,11 +498,13 @@ class RecordChoice:
         return document
 
     def applied(self, trajectory: Mapping[str, Any], group: str | None) -> tuple[Mapping[str, Any], str | None]:
-        """``trajectory`` of group ``group`` with the choice: its teacher request, weight and reward in its Reef
-        metadata, and the choice's group in place of ``group``."""
+        """``trajectory`` of group ``group`` with the choice: its teacher request or teacher candidates, weight and
+        reward in its Reef metadata, and the choice's group in place of ``group``."""
         sample = TrajectorySample(dict(trajectory))
         if self.teacher is not None:
             sample = sample.with_metadata(teacher=self.teacher.as_json())
+        if self.teachers is not None:
+            sample = sample.with_metadata(teacher_candidates=candidate_documents(self.teachers))
         if self.weight is not None:
             sample = sample.with_training(distill_sample_weight=self.weight)
         if self.reward is not None:
@@ -510,14 +528,19 @@ def finite_number(value: JsonValue, refusal: str) -> float | None:
     return number
 
 
-def teacher_request(value: JsonValue) -> TeacherRequest:
-    """The teacher request of a record object, ``{messages, tools?, max_prompt_tokens?, max_tokens?}``: ``messages``
-    and ``tools`` are lists of objects, and the limits non-negative ints, 0 for none; ``ValueError`` for another
+def teacher_request(
+    value: JsonValue, *, keys: frozenset[str] = TEACHER_KEYS, own_sequence: bool = False
+) -> TeacherRequest:
+    """The teacher request of a record object, ``{messages, tools?, max_prompt_tokens?, max_tokens?}`` (``keys``):
+    ``messages`` is a list of objects, or null with ``own_sequence``, for a teacher that reads the student's own
+    sequence; ``tools`` a list of objects; the limits non-negative ints, 0 for none. ``ValueError`` for another
     value."""
-    if not isinstance(value, dict) or not set(value) <= TEACHER_KEYS:
+    if not isinstance(value, dict) or not set(value) <= keys:
         raise ValueError("a record's teacher is {messages, tools?, max_prompt_tokens?, max_tokens?}")
     messages, tools = value.get("messages"), value.get("tools")
-    if not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages):
+    if messages is None and own_sequence:
+        messages = None
+    elif not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages):
         raise ValueError("a record's teacher messages are a list of objects")
     if tools is not None and (not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools)):
         raise ValueError("a record's teacher tools are a list of objects")
@@ -526,20 +549,44 @@ def teacher_request(value: JsonValue) -> TeacherRequest:
     if len(counts) != len(limits):
         raise ValueError("a record's teacher token limits are non-negative ints")
     return TeacherRequest(
-        [dict(message) for message in messages if isinstance(message, dict)],
+        None if messages is None else [dict(message) for message in messages if isinstance(message, dict)],
         None if tools is None else [dict(tool) for tool in tools if isinstance(tool, dict)],
         counts[0],
         counts[1],
     )
 
 
+def teacher_candidates(value: JsonValue) -> tuple[tuple[str, TeacherRequest], ...]:
+    """The teacher candidates of a record object: a list of 1 to ``MAX_TEACHERS`` objects ``{hint, messages,
+    tools?, max_prompt_tokens?, max_tokens?}``, each a teacher request (``teacher_request``) whose ``messages`` may be
+    null, for a teacher that reads the student's own sequence, and a ``hint`` text, the text that the request adds;
+    ``ValueError`` for another value."""
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_TEACHERS:
+        raise ValueError(f"a record's teachers are a list of 1 to {MAX_TEACHERS} teacher requests")
+    candidates = []
+    for candidate in value:
+        if not isinstance(candidate, dict) or not isinstance(candidate.get("hint", ""), str):
+            raise ValueError(
+                "a record's teacher candidate is {hint, messages, tools?, max_prompt_tokens?, max_tokens?}"
+            )
+        request = {key: item for key, item in candidate.items() if key != "hint"}
+        candidates.append((str(candidate.get("hint", "")), teacher_request(request, own_sequence=True)))
+    return tuple(candidates)
+
+
+def candidate_documents(candidates: tuple[tuple[str, TeacherRequest], ...]) -> list[JsonValue]:
+    """The teacher candidates as ``extra.reef.teacher_candidates`` holds them: ``{hint, **TeacherRequest.as_json()}``
+    (``reef.core.trajectory.rendering.teacher_candidates``)."""
+    return [{"hint": hint, **request.as_json()} for hint, request in candidates]
+
+
 def set_records(listed: JsonValue) -> tuple[list[str], dict[str, RecordChoice]]:
     """The record IDs of a ``register_set`` request's ``records``, in order, and the choice that the request names
-    for each record that it gives as ``{record, group?, teacher?, weight?, reward?}`` (``RecordChoice``).
+    for each record that it gives as ``{record, group?, teacher?, teachers?, weight?, reward?}`` (``RecordChoice``).
     ``records`` lists 1 to ``MAX_SET_RECORDS`` distinct records, each a record ID or such an object; ``ValueError``
     for another value."""
     if not isinstance(listed, list):
-        raise ValueError("records lists record IDs, or {record, group?, teacher?, weight?, reward?} objects")
+        raise ValueError(RECORDS_REFUSAL)
     record_ids: list[str] = []
     chosen: dict[str, RecordChoice] = {}
     for entry in listed:
@@ -547,7 +594,7 @@ def set_records(listed: JsonValue) -> tuple[list[str], dict[str, RecordChoice]]:
             record_ids.append(entry)
             continue
         if not isinstance(entry, dict) or "record" not in entry or not set(entry) <= RECORD_KEYS:
-            raise ValueError("records lists record IDs, or {record, group?, teacher?, weight?, reward?} objects")
+            raise ValueError(RECORDS_REFUSAL)
         record_id = entry["record"]
         if not isinstance(record_id, str) or not record_id:
             raise ValueError("a record's record is a record ID")
@@ -590,7 +637,8 @@ def set_trajectories(
             ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
             # A teacher request describes the call that the record ends: the record then gives that call alone, as a
             # distillation sample of it, so the teacher scores only that call's reply.
-            alone = chosen.get(record_id) is not None and chosen[record_id].teacher is not None
+            choice = chosen.get(record_id)
+            alone = choice is not None and (choice.teacher is not None or choice.teachers is not None)
             ended = [[end] if alone else records.trajectory(scenario, end) for end in ends]
             read = records.read_many(scenario, [call for calls in ended for call in calls])
             # A call of the record that is gone leaves the record without a trajectory, rather than with a part of one.

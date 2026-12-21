@@ -262,8 +262,9 @@ Register a trajectory set
    **Served by:** `control <services.rst#control>`__
 
 **Request:** ``{"key": "...", "records": [...], "title": "...", "samples": {...}}``. ``records`` lists 1 to 1000
-distinct records of the scenario, each its ID or ``{"record": "<ID>", "group": "...", "teacher": {...}, "weight":
-..., "reward": ...}``; ``title`` is optional, and is the key without one. Only ``src`` registers a set.
+distinct records of the scenario, each its ID or ``{"record": "<ID>", "group": "...", "teacher": {...},
+"teachers": [...], "weight": ..., "reward": ...}``; ``title`` is optional, and is the key without one. Only ``src``
+registers a set.
 
 Without ``samples``, an inference record gives the trajectory that it ends, and a report gives the trajectory of each
 inference record that it references, with the report's ``score`` as the reward.
@@ -294,6 +295,10 @@ decides of it, in place of what a samples class gives:
   the call (`Read one record`_), such as SDPO's question with a correct sibling's reply. The request describes one
   call, so a record with a teacher gives the trajectory of each call that it ends alone, without the calls before
   it, and goes without ``samples``.
+- ``teachers``: 1 to 16 teacher candidates, for a teacher that reads one of several prompts, such as OpenClaw-RL's
+  hints: each ``{"hint": "...", "messages": [...], ...}``, a ``teacher`` request with the text that it adds. A
+  candidate's ``messages`` may be null: its teacher reads the student's own sequence. A record names ``teacher`` or
+  ``teachers``, not both; with ``teachers`` too, it gives each call alone and goes without ``samples``.
 - ``weight``: a finite number from 0, the sample's weight in a distillation loss. A sample of weight 0 adds nothing
   to the loss.
 - ``reward``: a finite number, the trajectory's reward, in place of a report's score: for a record that no report
