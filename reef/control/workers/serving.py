@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
@@ -152,16 +151,32 @@ class ServingLease(LeaseExtender):
             logger.exception("cleanup of the superseded inference owner failed")
 
     def release(self) -> None:
-        """After draining, renew through shutdown and finish the claim only after cleanup succeeds."""
+        """Renew through shutdown and finish only after cleanup succeeds.
+
+        A failed stop leaves no background renewal thread. On retry, renew the original claim
+        before starting a temporary extender. A lost claim still needs local cleanup.
+        """
+        renewal: LeaseExtender = self
+        if self.done.is_set() and self.needs_shutdown and not self.lease_lost.is_set():
+            try:
+                self.queue.extend_lease(self.item.queue, self.item.id, self.worker_id, claim=self.item)
+            except WorkLeaseLostError:
+                self.lease_lost.set()
+            else:
+                renewal = LeaseExtender(self.queue, self.item, self.worker_id)
+                renewal.__enter__()
         try:
             self.shutdown_runtime()
         finally:
-            self.stop()
+            renewal.stop()
         self.lease_lost.set()
-        with contextlib.suppress(WorkLeaseLostError):
+        try:
             self.queue.finish(
                 INFERENCE_OWNER_QUEUE, self.item.id, self.worker_id, EmptyMessage().to_json(), claim=self.item
             )
+        except WorkLeaseLostError:
+            logger.info("inference worker %s no longer holds the claim after cleanup", self.worker_id)
+            return
         logger.info("inference worker %s released runtime ownership", self.worker_id)
 
     def run(self) -> None:

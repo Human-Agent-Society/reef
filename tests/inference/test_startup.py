@@ -671,13 +671,13 @@ def test_shutdown_renews_the_claim_and_retries_failed_cleanup(startup, monkeypat
 
     def shutdown():
         shutdowns.append(time.monotonic())
+        claim = worker.queue.read(owner.item.queue, owner.item.id)
+        wait_until(
+            lambda: worker.queue.read(owner.item.queue, owner.item.id).lease_expires_at > claim.lease_expires_at,
+            timeout_seconds=2.5,
+            message="the owner stopped renewing during shutdown",
+        )
         if len(shutdowns) == 1:
-            claim = worker.queue.read(owner.item.queue, owner.item.id)
-            wait_until(
-                lambda: worker.queue.read(owner.item.queue, owner.item.id).lease_expires_at > claim.lease_expires_at,
-                timeout_seconds=2.5,
-                message="the owner stopped renewing during shutdown",
-            )
             raise OSError("cleanup interrupted")
 
     monkeypatch.setattr(runtime, "shutdown", shutdown)

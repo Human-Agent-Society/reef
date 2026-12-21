@@ -244,14 +244,12 @@ class LaunchedGroupsRuntime(InferenceRuntime):
         """Close admission and shut every group down; the groups' engines keep running for the next owner to stop.
 
         The call waits for an ``open``, a load or a release that runs. Each group's shutdown runs, also after
-        another one raised. The first failure is raised after the last group, and each later failure is logged. A
-        second call does nothing.
+        another one raised. The first failure is raised after the last group, and each later failure is logged.
+        A retry visits every group. Each group closes only engines whose close has not succeeded.
         """
         self.close_admission()
         failure: Exception | None = None
         with self.lock:
-            if self.stopped:
-                return
             self.stopped = True
             for name, group in self.named_groups():
                 try:
