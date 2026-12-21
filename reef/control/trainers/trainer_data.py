@@ -208,13 +208,17 @@ class TrainerData:
         """Give the pipeline ``state``'s last job end unless it has read that end. The caller holds the lock."""
         if state.finished_jobs > self.trainer.job_ends_read and state.last_job is not None:
             self.trainer._pipeline.decisions.retry_task_writes()
-            self.trainer.job_ends_read = state.finished_jobs
             job = self.trainer.committed_jobs.get(state.last_job.job_id, CommittedJob())
             outcome = state.last_job
             # A job can fail before the sampler reports rewards. Its submission still identifies its tasks.
-            if job.generated_tasks and not outcome.metrics.get("rollout_rewards"):
-                rewards: dict[str, list[float]] = {name: [] for name in sorted(job.generated_tasks)}
-                outcome = replace(outcome, metrics={**outcome.metrics, "rollout_rewards": rewards})
+            if job.generated_tasks:
+                reported = outcome.metrics.get("rollout_rewards", {})
+                if not isinstance(reported, Mapping):
+                    raise TypeError("a task job's rollout_rewards metric must map task names to rewards")
+                if not reported:
+                    rewards: dict[str, list[float]] = {name: [] for name in sorted(job.generated_tasks)}
+                    outcome = replace(outcome, metrics={**outcome.metrics, "rollout_rewards": rewards})
+            self.trainer.job_ends_read = state.finished_jobs
             self.trainer._pipeline.job_ended(outcome, job.request_id, job.artifact_id)
 
     def read_new_records(self) -> None:

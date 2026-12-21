@@ -249,7 +249,11 @@ def test_a_rewardless_end_uses_only_its_own_committed_tasks(tmp_path: Path, capa
     first, second = session.history()
     jobs = committed_jobs([replace(first, training_job_id="a"), replace(second, training_job_id="b")])
     trainer.data.read_commits([], jobs)
-    failed = JobOutcome("a", "tinker", "failed", error="sampler stopped")
+    invalid = JobOutcome("a", "tinker", "failed", {"rollout_rewards": []}, error="invalid rewards")
+    with pytest.raises(TypeError, match="rollout_rewards"):
+        trainer.data.read_job_end(JobLoopState("base", (), 1, invalid))
+    assert not rollout_results(task_store(stages))
+    failed = JobOutcome("a", "tinker", "failed", {"rollout_rewards": {}}, error="sampler stopped")
     reads.failing[0] = True
     trainer.data.read_job_end(JobLoopState("base", (), 1, failed))
     reads.failing[0] = False
