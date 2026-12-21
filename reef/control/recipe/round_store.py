@@ -132,31 +132,57 @@ def fingerprint_of(request: Mapping[str, JsonValue]) -> str:
 
 @dataclass(frozen=True)
 class SetPlan:
-    """What a ``register_set`` request writes into its trajectory set, kept before the first item is written.
+    """What a ``register_set`` request writes, kept once its records are read and before its first item is written.
 
-    Values: ``items`` holds the distinct names of the set's items, each ``<record>.<index>``: the record that the
-    trajectory comes from and its place among that record's trajectories. ``skipped`` holds the distinct records of
-    the request that give no trajectory. Purpose: the first call of a request stores it in the run
-    (``ScenarioRounds.write_set_plan``); a call that finishes a stopped one writes the items that the set does not
-    hold, from their records alone, and answers its counts.
+    Values: ``request`` is the fingerprint of the request (``fingerprint_of``). ``set_name`` is the non-empty name of
+    its trajectory set, which each of its items names. ``records`` is the number of records of the request, from 1;
+    ``trajectory_count`` the number of the set's items, from 0; ``skipped`` the distinct reports of which a samples
+    class made no sample. Purpose: the first call of a request stores it in the run
+    (``ScenarioRounds.write_set_plan``); a later call with the key compares its fingerprint, writes the items or the
+    set that a stopped call left unwritten, and answers ``result``.
     """
 
-    items: tuple[str, ...]
+    request: str
+    set_name: str
+    records: int
+    trajectory_count: int
     skipped: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        for label, names in (("items", self.items), ("skipped", self.skipped)):
-            if len(set(names)) != len(names) or not all(isinstance(name, str) and name for name in names):
-                raise RoundStoreError(f"a set plan's {label} are distinct non-empty names")
+        if not re.fullmatch(r"[0-9a-f]{64}", self.request):
+            raise RoundStoreError("a set plan's request is a fingerprint of 64 lowercase hexadecimal digits")
+        if not isinstance(self.set_name, str) or not self.set_name:
+            raise RoundStoreError("a set plan names its set")
+        if not is_whole(self.records, 1) or not is_whole(self.trajectory_count, 0):
+            raise RoundStoreError("a set plan counts its records from 1 and its trajectories from 0")
+        if len(set(self.skipped)) != len(self.skipped) or not all(
+            isinstance(name, str) and name for name in self.skipped
+        ):
+            raise RoundStoreError("a set plan's skipped are distinct record IDs")
+
+    def result(self) -> dict[str, JsonValue]:
+        """What ``register_set`` answers: ``{set, records, trajectory_count, skipped}``."""
+        return {
+            "set": self.set_name,
+            "records": self.records,
+            "trajectory_count": self.trajectory_count,
+            "skipped": list(self.skipped),
+        }
 
     def document(self) -> dict[str, JsonValue]:
         """The plan as the JSON object that the store keeps."""
-        return {"items": list(self.items), "skipped": list(self.skipped)}
+        return {"request": self.request, **self.result()}
 
     @classmethod
     def from_document(cls, document: dict[str, JsonValue]) -> SetPlan:
         """The plan of ``document``, an object that ``document`` made."""
-        return cls(text_tuple(document["items"]), text_tuple(document["skipped"]))
+        return cls(
+            str(document["request"]),
+            str(document["set"]),
+            require_int(document["records"]),
+            require_int(document["trajectory_count"]),
+            text_tuple(document["skipped"]),
+        )
 
 
 @dataclass(frozen=True)
@@ -456,7 +482,7 @@ class ScenarioRounds:
         """Keep ``plan`` as the plan of the ``register_set`` action ``key``."""
         document = json.dumps(plan.document())
         if len(document.encode()) > MAX_STATE_VALUE_BYTES:
-            raise ValueError("the request makes more trajectories than one set plan holds: register fewer records")
+            raise ValueError("the request skips more reports than one set plan holds: register fewer records")
         self.store.write_state_document(key=f"{self.prefix}set/{key}", document=document)
 
     def write(self, record: RoundRecord) -> RoundRecord:

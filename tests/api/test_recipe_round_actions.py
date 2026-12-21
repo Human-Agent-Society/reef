@@ -18,13 +18,11 @@ from reef.control.api.app import create_app
 from reef.control.operations.recipe_actions import BUILT_IN_REPORTS, BUILT_IN_SAMPLES
 from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe import Recipe
-from reef.control.recipe.round_store import SetPlan, fingerprint_of
+from reef.control.recipe.round_store import fingerprint_of
 from reef.control.recipe.round_training import round_request_id
 from reef.core.http.auth import RoundCredential, round_token_for
-from reef.core.trajectory.atif import make_trajectory
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.plugins import samples as samples_catalog
-from reef.storage.data.items import NewItem
 from reef.storage.data.training_job import TrainingJob
 
 TOKEN = "service-token"
@@ -195,61 +193,6 @@ def test_an_action_or_objective_that_the_recipe_does_not_permit_is_refused(tmp_p
 
 
 @pytest.mark.integration
-def test_a_repeated_set_registration_survives_the_loss_of_its_records(tmp_path: Path, monkeypatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
-
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
-            for record_id in ("i1", "i2", "i3"):
-                dispatcher.records.accept_record(call(record_id, record_id))
-            with dispatcher.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
-            src = bearer(started.run_id, "src")
-            records = dispatcher.registry.require("s").records
-            kept = records.read_for_audit
-
-            # A first call kept its plan, made the set and wrote the item of i1, then stopped.
-            body = {"key": "k", "records": ["i1", "i2"], "title": "k"}
-            with dispatcher.registry.lock_for("s"):
-                plan = SetPlan(("i1.0", "i2.0"), ())
-                scenario_rounds(dispatcher, "s", started.run_id).write_set_plan("k", plan)
-            source = {"kind": "recipe_round", "scenario": "s", "run_id": started.run_id, "key": "k"}
-            made, _ = dispatcher.data_store.stored_sets.create(
-                "s",
-                "trajectory_set",
-                source_key=f"recipe-round:s:{started.run_id}:k",
-                attributes={"title": "k", "source": {**source, "request": fingerprint_of(body)}},
-            )
-            metadata = {"kind": "trajectory", "scenarios": {"s": "train"}, "trajectory_sets": [made.name]}
-            # Its content is that of another record, so a rewrite would show.
-            before = make_trajectory(records.read_many("s", ["i3"]).values()).trajectory
-            first = NewItem(f"recipe-round/{made.name}/i1.0", before, metadata)
-            dispatcher.data_store.create("s", [first])
-            # Another request may not use the key, and writes nothing.
-            other = await client.post(f"{ROUND}/sets", headers=src, json={**body, "records": ["i3"]})
-            assert other.status == 409
-            # Retention removed i1 since: the same request writes the item of i2 alone and keeps the one of i1.
-            monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "i1" else kept(s, r))
-            same = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1", "i2"]})
-            assert same.status == 200, await same.text()
-            result = await same.json()
-            assert result == {"set": made.name, "records": 2, "trajectory_count": 2, "skipped": []}
-            assert dispatcher.data_store.read_many("s", [first.item_id])[0].content == first.content
-            # Every record is gone now: a repeat answers the result that the set keeps.
-            monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
-            again = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1", "i2"]})
-            assert again.status == 200 and await again.json() == result
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.integration
 def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_gone(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
     dispatcher.round_loop.stop()
@@ -391,48 +334,63 @@ def test_a_built_in_samples_class_makes_the_samples_of_the_chosen_reports(tmp_pa
 
 
 @pytest.mark.integration
-def test_a_stopped_set_is_finished_from_its_plan_alone(tmp_path: Path, monkeypatch) -> None:
+def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp_path: Path, monkeypatch) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
     dispatcher.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
-            # The record "r" is a prefix of the record "r.extra"; "gone" gave no trajectory.
-            for record_id in ("r", "r.extra", "gone"):
+            for record_id in ("i1", "i2", "i3"):
                 dispatcher.records.accept_record(call(record_id, record_id))
             with dispatcher.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
                 rounds = scenario_rounds(dispatcher, "s", started.run_id)
                 rounds.open(0, 1, None, None)
-                rounds.write_set_plan("k", SetPlan(("r.extra.0", "r.0"), ("gone",)))
-            # The first call made the set and wrote the item of "r.extra" alone, then stopped.
-            body = {"key": "k", "records": ["r", "r.extra", "gone"], "title": "k"}
-            source = {"kind": "recipe_round", "scenario": "s", "run_id": started.run_id, "key": "k"}
-            made, _ = dispatcher.data_store.stored_sets.create(
-                "s",
-                "trajectory_set",
-                source_key=f"recipe-round:s:{started.run_id}:k",
-                attributes={"title": "k", "source": {**source, "request": fingerprint_of(body)}},
-            )
+            src = bearer(started.run_id, "src")
             records = dispatcher.registry.require("s").records
             kept = records.read_for_audit
-            written = make_trajectory(records.read_many("s", ["r.extra"]).values()).trajectory
-            metadata = {"kind": "trajectory", "scenarios": {"s": "train"}, "trajectory_sets": [made.name]}
-            dispatcher.data_store.create("s", [NewItem(f"recipe-round/{made.name}/r.extra.0", written, metadata)])
-            # Retention removed the record that gave no trajectory: the plan says it is done.
-            monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "gone" else kept(s, r))
-            src = bearer(started.run_id, "src")
-            finished = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": body["records"]})
-            assert finished.status == 200, await finished.text()
-            assert await finished.json() == {
-                "set": made.name,
-                "records": 3,
-                "trajectory_count": 2,
-                "skipped": ["gone"],
-            }
-            held = {item.item_id for item in dispatcher.data_store.query("s", kind="trajectory", content=False)}
-            assert held == {f"recipe-round/{made.name}/r.0", f"recipe-round/{made.name}/r.extra.0"}
+
+            # A completed set answers again after retention removed its records.
+            done = await (
+                await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1", "i2"]})
+            ).json()
+            monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
+            again = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1", "i2"]})
+            assert again.status == 200 and await again.json() == done == {**done, "trajectory_count": 2, "skipped": []}
+            monkeypatch.setattr(records, "read_for_audit", kept)
+
+            # A call stopped after its items, before its set: a later call makes the set without a record.
+            sets = dispatcher.data_store.stored_sets
+            create = sets.create
+
+            def stopped(*args, **kwargs):
+                raise ConnectionError("control stopped")
+
+            monkeypatch.setattr(sets, "create", stopped)
+            interrupted = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
+            assert interrupted.status == 500
+            monkeypatch.setattr(sets, "create", create)
+            with dispatcher.registry.lock_for("s"):
+                plan = rounds.set_plan("k2")
+            assert plan is not None and dispatcher.data_store.query(
+                "s", kind="trajectory", trajectory_set=plan.set_name
+            )
+            # Another request may not take the key, although its set does not exist yet.
+            other = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i1"]})
+            assert other.status == 409
+            monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
+            finished = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
+            assert finished.status == 200 and (await finished.json())["set"] == plan.set_name
+            monkeypatch.setattr(records, "read_for_audit", kept)
+
+            # A title that the set refuses writes neither a plan nor an item.
+            refused = await client.post(
+                f"{ROUND}/sets", headers=src, json={"key": "k3", "records": ["i1"], "title": "t" * 17000}
+            )
+            assert refused.status == 400
+            with dispatcher.registry.lock_for("s"):
+                assert rounds.set_plan("k3") is None
 
     try:
         asyncio.run(run())
