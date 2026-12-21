@@ -56,8 +56,16 @@ from reef.core.snapshot import SnapshotRef
 class GitLFSRepositoryBackend(RepositoryBackend):
     """The snapshots of one scenario in a Git LFS repository.
 
-    The scenario's ref names its head. ``register`` pushes the scenario's root snapshot, a commit with no parent, to
-    that ref; each later snapshot is a descendant of the root. Scenarios of one repository share no snapshot.
+    The ref layout ``refs`` maps the nonempty scenario name, encoded as unpadded URL-safe base64,
+    to its head ``ref_name`` and separate artifact and content refs. ``repository`` names the local
+    or remote Git repository. The Git client uses the checkout under ``work_dir``. Construction
+    opens ``_workspace`` for that repository and binds the manifest reader ``_manifest`` and content
+    store ``contents`` to that same workspace before publication.
+
+    ``cache_dir`` is the writable local directory for materialized snapshots. A temporary cache
+    failure after a push leaves the published snapshot available for a later checkout.
+    ``register`` pushes a root commit with no parent to ``ref_name``. Each later snapshot descends
+    from that root. Scenarios in one repository share no snapshot.
     """
 
     contents: GitLFSContents
