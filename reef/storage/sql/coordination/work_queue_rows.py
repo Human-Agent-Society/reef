@@ -102,9 +102,17 @@ class SQLWorkPart:
 class SQLWorkQueueBase(WorkQueue, SQLWorkPart):
     """Read work items and update individual rows in one coordination database.
 
-    The concrete queue supplies the database and its work item table at construction.
-    Reads use the current transaction. Maintenance and lease operations share the
-    same row lookup, locking and update rules.
+    The concrete queue binds ``database`` to its coordination database and ``table`` to
+    ``database.tables.work_item`` for the queue's lifetime. Each (queue, item ID) pair
+    identifies at most one row. The row helpers use a connection from that database
+    and leave the transaction to the caller.
+
+    ``key`` returns both equality predicates for the pair. ``row`` returns the matching
+    item or None and requests a row lock only when the caller asks and the database
+    supports it. ``locked_item`` holds the write transaction open across the caller's
+    block. ``write_item`` applies changes to an existing item with the transaction's
+    next sequence and the supplied timestamp. It returns the stored item or raises
+    ``ReefError`` if the row disappeared.
     """
 
     table: Table
