@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Sequence
 
 from reef.control.recipe.interface import (
@@ -108,20 +109,21 @@ class PipelineDecisions:
 
     Values: ``pipeline`` is the owning pipeline (``PipelineDecisionsHost``). ``pending_tasks`` is empty
     until a task document write fails with an I/O error. It then holds that decision and its
-    dependent task operations in order. The next event retries them before the recipe reads the store.
+    unfinished task operations in order. ``refresh_pending`` records that samples were written but
+    the pipeline has yet to read them. The next event finishes both before the recipe reads the store.
 
     Purpose: ``TrainingPipeline`` owns one as ``decisions`` to pass events to the recipe and carry out decisions.
     """
 
     def __init__(self, pipeline: PipelineDecisionsHost) -> None:
         self.pipeline = pipeline
-        self.pending_tasks: tuple[RecipeDecision, ...] = ()
+        self.pending_tasks: deque[RecipeDecision] = deque()
+        self.refresh_pending = False
 
     def retry_task_writes(self) -> None:
         """Finish interrupted task writes before the trainer takes or acknowledges another event."""
-        if self.pending_tasks:
-            self.carry_out(self.pending_tasks)
-            self.pending_tasks = ()
+        if self.pending_tasks or self.refresh_pending:
+            self.carry_out(tuple(self.pending_tasks))
 
     def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
         """Give ``event`` to the recipe, carry out its decisions about samples and records (``carry_out``), and return
@@ -155,7 +157,6 @@ class PipelineDecisions:
         After new samples, the pipeline reads the store again (``read_store``).
         """
         prefix = self.pipeline.sample_id_prefix
-        stored = made = False
         for position, decision in enumerate(decisions):
             if isinstance(decision, MakeSamples):
                 samples = tuple(
@@ -164,15 +165,14 @@ class PipelineDecisions:
                     for index, sample in enumerate(sample_set.samples)
                 )
                 group = f"{prefix}{decision.sets[0].set_id}" if len(samples) > 1 else None
-                stored = (
-                    self.pipeline.write_record_samples(group, decision.record_ids, samples, stale=decision.stale)
-                    or stored
-                )
-                made = True
+                if self.pipeline.write_record_samples(group, decision.record_ids, samples, stale=decision.stale):
+                    self.pipeline.received_input = True
+                self.refresh_pending = True
             elif isinstance(decision, MakeNamedSample):
                 named = ((f"{prefix}{decision.name}", decision.sample),)
-                stored = self.pipeline.write_record_samples(None, (), named, stale=decision.stale) or stored
-                made = True
+                if self.pipeline.write_record_samples(None, (), named, stale=decision.stale):
+                    self.pipeline.received_input = True
+                self.refresh_pending = True
             elif isinstance(decision, StorePublishedTasks):
                 task_store = self.pipeline.task_runner().task_store
                 if task_store is None:
@@ -189,8 +189,9 @@ class PipelineDecisions:
                     )
                     if task is not None:
                         named = ((f"{prefix}{sample_name(task)}", task),)
-                        stored = self.pipeline.write_record_samples(None, (), named, stale=False) or stored
-                        made = True
+                        if self.pipeline.write_record_samples(None, (), named, stale=False):
+                            self.pipeline.received_input = True
+                        self.refresh_pending = True
             elif isinstance(decision, (SkipRecords, MarkStale, WithdrawSamples)):
                 self.change_stored_samples(decision)
             elif isinstance(
@@ -204,7 +205,7 @@ class PipelineDecisions:
                     self.write_task_store(decision)
                 except OSError:
                     # A document can be written again. Keep the task operations that depend on it.
-                    self.pending_tasks = tuple(
+                    self.pending_tasks = deque(
                         task
                         for task in decisions[position:]
                         if isinstance(
@@ -217,9 +218,11 @@ class PipelineDecisions:
                 self.write_state(decision.key, decision.value)
             elif isinstance(decision, LogMetrics):
                 self.pipeline.context.experiment_logger.log(dict(decision.values), namespace=decision.namespace)
-        if made:
+            if self.pending_tasks:
+                self.pending_tasks.popleft()
+        if self.refresh_pending:
             self.pipeline.sample_reads.read_store()
-        self.pipeline.received_input = self.pipeline.received_input or stored
+            self.refresh_pending = False
 
     def change_stored_samples(self, decision: SkipRecords | MarkStale | WithdrawSamples) -> None:
         """Carry out a decision that changes the trainer's stored records or samples, and makes no sample.

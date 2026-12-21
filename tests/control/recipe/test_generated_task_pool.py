@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from tests.control.recipe.support import (
@@ -221,8 +222,9 @@ def test_a_failed_job_returns_its_tasks_with_uses_that_have_no_rewards(tmp_path:
 def test_invalid_rollout_rewards_do_not_block_the_next_job(tmp_path: Path) -> None:
     stages = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]))
     assert submit(stages) == [TASK_A, TASK_B]
-    with pytest.raises(TypeError, match="rollout_rewards"):
-        stages.job_ended(JobOutcome("invalid", "tinker", "finished", {"rollout_rewards": []}))
+    for invalid in ([], {TASK_A: 1}):
+        with pytest.raises(TypeError, match="rollout_rewards"):
+            stages.job_ended(JobOutcome("invalid", "tinker", "finished", {"rollout_rewards": invalid}))
     stages.job_ended(finished_job("valid", {TASK_A: (1.0,), TASK_B: (0.0,)}))
     assert rollout_results(task_store(stages))[TASK_A].rollout_rewards == (1.0,)
     stages.close()
@@ -230,9 +232,9 @@ def test_invalid_rollout_rewards_do_not_block_the_next_job(tmp_path: Path) -> No
 
 @pytest.mark.unit
 @pytest.mark.parametrize("capacity", [0, 2])
-@pytest.mark.parametrize("first_failed", [False, True])
+@pytest.mark.parametrize(("first_failed", "early_recovery"), [(False, False), (True, False), (True, True)])
 def test_queued_job_ends_count_each_use_once_after_the_store_recovers(
-    tmp_path: Path, capacity: int, first_failed: bool, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, capacity: int, first_failed: bool, early_recovery: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     reads = FailingTaskReads(scenario_session(tmp_path)[0].tasks)
     reads.failing[0] = False
@@ -249,9 +251,11 @@ def test_queued_job_ends_count_each_use_once_after_the_store_recovers(
         stages.job_ended(JobOutcome("first", "tinker", "failed", error="sampler stopped"))
     else:
         stages.job_ended(finished_job("first", {TASK_A: (1.0,)}))
+    if early_recovery:
+        reads.failing[0] = False
     stages.job_ended(finished_job("second", {TASK_B: (0.0,)}))
     reads.failing[0] = False
-    if capacity:
+    if capacity and not early_recovery:
         store = pool_store(stages)
         write = store.write_document
 
@@ -340,6 +344,39 @@ def test_two_job_ends_read_together_save_each_use_once(tmp_path: Path) -> None:
         TASK_B: [("job-2", (0.0, 1.0))],
     }
     assert waiting(stages) == [TASK_C, TASK_A, TASK_B]
+
+
+@pytest.mark.unit
+def test_retry_after_a_sample_refresh_failure_submits_the_next_round_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    generator = ScriptedGenerator([generated(0, 0), generated(1, 0)])
+    stages = pool_pipeline(tmp_path, generator, rounds=2, jobs_per_round=1, job_samples=1, pool_capacity=2)
+    assert submit(stages) == [TASK_A]
+
+    def unavailable(*, key: str, document: str) -> None:
+        raise OSError("write interrupted")
+
+    generations = stages.task_generations()
+    submissions = Mock(wraps=generations.submit)
+    monkeypatch.setattr(generations, "submit", submissions)
+
+    def failed_refresh() -> None:
+        raise OSError("refresh interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool_store(stages), "write_document", unavailable)
+        with pytest.raises(OSError, match="write interrupted"):
+            stages.job_ended(finished_job("first", {TASK_A: (1.0,)}))
+    with monkeypatch.context() as patch:
+        patch.setattr(stages.sample_reads, "read_store", failed_refresh)
+        with pytest.raises(OSError, match="refresh interrupted"):
+            stages.produce()
+    stages.produce()
+    receipts = [call.args[0].receipt for call in submissions.call_args_list]
+    assert receipts and len(receipts) == len(set(receipts))
+    assert len(generator.requests) == 2
+    stages.close()
 
 
 @pytest.mark.unit

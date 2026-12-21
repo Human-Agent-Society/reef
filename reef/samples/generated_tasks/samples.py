@@ -68,7 +68,7 @@ from reef.samples.generated_tasks.generation import (
     next_generation,
     task_counts,
 )
-from reef.samples.generated_tasks.generator import TaskGenerator
+from reef.samples.generated_tasks.generator import TaskGenerator, check_rewards
 from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
 from reef.samples.generated_tasks.settings import (
     GeneratedTaskSettings,
@@ -781,8 +781,14 @@ class GeneratedTaskStage(ReportStage):
 
     def job_ended(self, outcome: JobOutcome) -> None:
         """Process job ends in order. Retry a failed store read on the next advance."""
-        if not isinstance(outcome.metrics.get("rollout_rewards", {}), Mapping):
+        rewards = outcome.metrics.get("rollout_rewards", {})
+        if not isinstance(rewards, Mapping):
             raise TypeError("a task job's rollout_rewards metric must map task names to rewards")
+        for values in rewards.values():
+            if not isinstance(values, (list, tuple)):
+                raise TypeError("each task in rollout_rewards must have a sequence of numbers")
+            if values:
+                check_rewards(tuple(values))
         self.waiting_job_ends.append(outcome)
         if not self.started and not self.start():
             return
