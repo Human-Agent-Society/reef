@@ -70,8 +70,9 @@ class ServingLease(LeaseExtender):
     The opening event covers each startup attempt under the lock. The worker stops renewal when it
     starts draining during an open, so a stalled opener cannot extend its claim past the lease interval.
     The opener cleans up on return. Otherwise renewal continues through normal runtime shutdown.
-    Only inference-owner work is accepted. A lost lease prevents further opens. A runtime can admit
-    requests before its first open, so needs_shutdown stays true from acquisition until cleanup succeeds.
+    Only inference-owner work is accepted. A lost lease prevents further opens and closes admission
+    even before the first open. The service owns an untouched runtime. The lease sets needs_shutdown
+    before calling open and clears it only when shutdown succeeds, including after a partial open.
     """
 
     def __init__(
@@ -82,7 +83,7 @@ class ServingLease(LeaseExtender):
         super().__init__(queue, item, worker_id)
         self.runtime = runtime
         self.stopped = stopped
-        self.needs_shutdown = True
+        self.needs_shutdown = False
         self.opening = threading.Event()
         self.opened = False
         self.runtime_lock = threading.RLock()
@@ -118,6 +119,7 @@ class ServingLease(LeaseExtender):
                     raise WorkLeaseLostError("the serving worker stopped before startup")
                 started = time.monotonic()
                 self.runtime.set_owner_sequence(self.item.changed_sequence)
+                self.needs_shutdown = True
                 self.runtime.open()
             finally:
                 self.opening.clear()
@@ -129,7 +131,9 @@ class ServingLease(LeaseExtender):
             logger.info("opened the inference runtime in %.1f s", time.monotonic() - started)
 
     def shutdown_runtime(self) -> None:
-        """Close admission and engines once. A failed shutdown remains retryable."""
+        """Fence admission on loss and close engines started by this lease. A failed shutdown can retry."""
+        if self.lease_lost.is_set():
+            self.runtime.close_admission()
         with self.runtime_lock:
             if self.needs_shutdown:
                 self.runtime.shutdown()

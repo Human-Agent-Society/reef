@@ -654,7 +654,8 @@ def test_idle_lease_loss_closes_admission_before_the_first_open(startup):
     worker.queue.cancel(owner.item.queue, owner.item.id, "test takeover")
     assert owner.lease_lost.wait(10)
     owner.stop()
-    assert runtime.opens == 0 and runtime.shutdowns == 1
+    assert runtime.inference_admission_status["open"] is False
+    assert runtime.opens == 0 and runtime.shutdowns == 0
 
 
 @pytest.mark.unit
