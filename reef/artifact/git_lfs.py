@@ -58,15 +58,19 @@ from reef.core.snapshot import SnapshotRef
 class GitLFSRepositoryBackend(RepositoryBackend):
     """The snapshots of one scenario in a Git LFS repository.
 
-    The ref layout ``refs`` maps the nonempty scenario name, encoded as unpadded URL-safe base64,
-    to its head ``ref_name`` and separate artifact and content refs. ``repository`` names the local
-    or remote Git repository. The Git client uses the checkout under ``work_dir``. Construction
-    opens ``_workspace`` for that repository and binds the content store ``contents`` to it.
+    The factory builds a backend for the scenario requested by a Repository. Its GitWorkspace
+    (``_workspace``) opens the configured repository under the work directory. The GitLFSContents
+    store (``contents``) shares that workspace, its lock and its checkout cache. Construction rejects
+    a repository that contains refs from the other supported layout.
 
-    ``cache_dir`` is the writable local directory for materialized snapshots. A temporary cache
+    Let ``encoded`` be the unpadded base64url encoding of the nonempty scenario name. In the
+    workspace's ref layout ``refs``, the head ``ref_name`` is ``refs.scenario(encoded)``.
+    The prefix ``artifact_ref_prefix`` is ``refs.fixed`` followed by ``artifacts/{encoded}/``.
+    Each artifact binding appends the hexadecimal SHA-256 of the artifact ID's UTF-8 bytes.
+
+    Registration returns the existing head if present. Otherwise it attempts to publish a parentless
+    root and returns the winning head. Later publications descend from that root. A temporary cache
     failure after a push leaves the published snapshot available for a later checkout.
-    ``register`` pushes a root commit with no parent to ``ref_name``. Each later snapshot descends
-    from that root. Scenarios in one repository share no snapshot.
     """
 
     contents: GitLFSContents
@@ -220,11 +224,12 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             return {artifact_id: snapshots[commit] for artifact_id, commit in commits.items()}
 
     def register(self, root: Artifact, *, metadata: Mapping[str, object]) -> SnapshotRef:
-        """Commit the files of ``root`` with no parent and push the commit to the scenario's ref.
+        """Register a local root directory and return the scenario head.
 
-        A ref that exists already refuses the unrelated commit, so the first registration wins and a later one
-        returns the winner's head. The registration also fills the root's cache entry, so the first
-        ``materialize`` links the files and pulls nothing.
+        Require an existing directory even when the scenario already has a head. In that case,
+        bind the head's artifact IDs and return it without replacing its files or metadata.
+        Otherwise push a parentless commit and cache its files. If a concurrent registration wins,
+        return the head read after the rejected push.
         """
         if root.local_path is None or not root.local_path.is_dir():
             raise ArtifactPublicationError("a root snapshot needs an existing local artifact directory")

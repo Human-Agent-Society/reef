@@ -452,6 +452,10 @@ def test_git_lfs_repository_registers_publishes_and_materializes(
         copies = tuple(executor.map(fresh.materialize, (published,) * 8))
     assert all(copy.local_path.joinpath("adapter.safetensors").read_text() == "trained" for copy in copies)
 
+    # Re-registering after publication returns the advanced head, including its parent.
+    assert fresh.register(materialized, metadata={}) == published
+    assert backend.current() == published
+
     with pytest.raises(ArtifactConflictError):
         backend.publish(Artifact.local(candidate), expected_parent=math)
 
