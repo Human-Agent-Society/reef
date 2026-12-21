@@ -182,6 +182,10 @@ function terminologySource(path, source) {
       (_, prefix, examples) => prefix + examples.replace(/[^\n]/g, " "),
     );
   }
+  // Harbor calls this exact ACP method. Check all other names and prose in the adapter.
+  if (path === "reef/harness/harbor/release_agent.py") {
+    source = source.replace(/^(    def )_source_provenance(?=\(self\))/m, "$1_source_metadata");
+  }
   // Preserve SR's JSON field spelling only at its wire boundary and in its tests.
   // Surrounding text and identifiers still follow the repository's terminology.
   if ([

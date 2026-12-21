@@ -8,12 +8,15 @@ tree's ``env`` and the task's ``task.toml``.
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from reef.artifact.files import ArtifactFiles
 from reef.core.evaluation import PolicyHarness
+from reef.core.values import strict_json_object
 from reef.core.work.evaluation import (
     EvaluationRollout,
     TreeHarnessSpec,
@@ -21,6 +24,15 @@ from reef.core.work.evaluation import (
     agent_timeout_seconds,
 )
 from reef.harness.adapters import get_adapter
+from reef.harness.harbor.releases import (
+    COMPOSE,
+    PACKAGE,
+    catalog,
+    check_layout,
+    package_digest,
+    release_root,
+    scope_of,
+)
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
 from reef.harness.harbor.runner import tree_agent
 from reef.harness.tree import HarnessTree, render_tree
@@ -39,9 +51,92 @@ def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
     """
     if harness is None:
         raise ValueError("a model artifact's evaluation needs a harness")
+    # Harbor also accepts a class path as the agent name. Only the worker may bind a release.
+    for selector in (harness.get("name"), harness.get("import_path")):
+        if selector in (PACKAGE, RELEASE_AGENT):
+            raise ValueError("a Harbor release requires a harness item")
+        if isinstance(selector, str) and ("{" in selector or "}" in selector):
+            raise ValueError("a Harbor agent selector must be a literal")
     if dict(harness) == {"name": DEFAULT_AGENT["name"]}:
         return DEFAULT_AGENT
     return harness
+
+
+def artifact_agent(data: bytes) -> Mapping[str, object]:
+    """Resolve an uploaded Harbor AgentConfig to a runnable agent with Reef's model binding.
+
+    An item can select a built-in agent and its supported options. The deployment supplies all model,
+    credential and execution settings. Check the input keys before Harbor can discard unknown fields.
+    """
+    from harbor.models.trial.config import AgentConfig
+
+    if len(data) > 16384:
+        raise ValueError("agent.json exceeds 16 KiB")
+    raw = strict_json_object(data)
+    if raw.keys() - {"name", "kwargs"} or raw.get("name") != DEFAULT_AGENT["name"]:
+        raise ValueError("agent.json requires name terminus-2 and accepts only optional kwargs")
+    options = raw.get("kwargs", {})
+    if not isinstance(options, dict) or options.keys() - {"max_turns", "temperature", "enable_summarize"}:
+        raise ValueError("agent.json kwargs accepts only max_turns, temperature and enable_summarize")
+    turns = options.get("max_turns", 1)
+    if isinstance(turns, bool) or not isinstance(turns, int) or not 1 <= turns <= 1000:
+        raise ValueError("max_turns must be an integer from 1 to 1000")
+    temperature = options.get("temperature", 0)
+    if isinstance(temperature, bool) or not isinstance(temperature, (float, int)) or not 0 <= temperature <= 2:
+        raise ValueError("temperature must be a number from 0 to 2")
+    if not isinstance(options.get("enable_summarize", True), bool):
+        raise ValueError("enable_summarize must be a boolean")
+    agent = AgentConfig.model_validate(raw)
+    defaults = AgentConfig.model_validate(DEFAULT_AGENT)
+    return {**DEFAULT_AGENT, "kwargs": {**defaults.kwargs, **agent.kwargs}}
+
+
+RELEASE_AGENT = "reef.harness.harbor.release_agent:ReleaseAgent"
+
+
+def package_agent(files: ArtifactFiles, owner: str) -> Mapping[str, object]:
+    """Pin a workspace-approved agent in rollout work, without carrying user settings or paths."""
+    scope, digest = scope_of(owner), package_digest(files)
+    root = release_root(scope, digest)
+    check_layout(root)
+    profile = root / "agent.json"
+    if profile.is_file():
+        artifact_agent(profile.read_bytes())
+    return {"name": PACKAGE, "kwargs": {"scope": scope, "release": digest}}
+
+
+def resolve_package(
+    agent: Mapping[str, object], owner: str | None, sandbox: str, task: Path
+) -> tuple[Mapping[str, object], dict[str, Any]]:
+    """Recheck the workspace grant and task before starting a Docker trial or serving the candidate."""
+    from harbor.models.task.config import TaskConfig
+
+    params = agent.get("kwargs")
+    if not owner or not isinstance(params, dict) or params.get("scope") != scope_of(owner):
+        raise ValueError("Harbor package does not belong to this workspace")
+    digest = params.get("release")
+    if not isinstance(digest, str) or sandbox != "docker":
+        raise ValueError("a Harbor release requires Docker and a pinned digest")
+    root = release_root(scope_of(owner), digest)
+    compose = check_layout(root)
+    config = TaskConfig.model_validate_toml((task / "task.toml").read_text(encoding="utf-8"))
+    if config.verifier.environment_mode != "separate":
+        raise ValueError("Harbor packages require a separate verifier")
+    if any((task / "environment" / filename).exists() for filename in COMPOSE):
+        raise ValueError("a task with its own Compose file cannot add application services")
+    if (root / "agent.json").is_file():
+        return artifact_agent((root / "agent.json").read_bytes()), compose
+    if not (catalog() / "runner").is_dir():
+        raise ValueError("the offline Harbor ACP runner is unavailable")
+    return {
+        "import_path": RELEASE_AGENT,
+        "kwargs": {
+            "scope": scope_of(owner),
+            "release": digest,
+            "evaluated_model": "{model}",
+            "capture_url": "{base_url}",
+        },
+    }, compose
 
 
 def agent_harness(agent: Mapping[str, object]) -> PolicyHarness:
@@ -50,6 +145,9 @@ def agent_harness(agent: Mapping[str, object]) -> PolicyHarness:
     name = agent.get("name") or agent.get("import_path")
     if not isinstance(name, str) or not name:
         raise ValueError("a Harbor agent has a name or an import_path")
+    params = agent.get("kwargs")
+    if name == PACKAGE and isinstance(params, dict):
+        return PolicyHarness(name, {"release.json": json.dumps({"release": params["release"]})})
     return PolicyHarness(name)
 
 
@@ -127,4 +225,4 @@ def rollout_harness(rollout: EvaluationRollout) -> PolicyHarness:
     return agent_harness(rollout.agent)
 
 
-__all__ = ["TreeHarness", "agent_harness", "harbor_agent", "rollout_harness"]
+__all__ = ["TreeHarness", "agent_harness", "artifact_agent", "harbor_agent", "rollout_harness"]

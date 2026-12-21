@@ -31,11 +31,12 @@ from reef.core.evaluation import (
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, EvaluationRollout, candidate_work
-from reef.evaluation.service.harnesses import TreeHarness, harbor_agent
+from reef.evaluation.service.harnesses import TreeHarness, artifact_agent, harbor_agent, package_agent
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
 from reef.harness.harbor.agent import can_run_in_task_container
+from reef.harness.harbor.releases import catalog
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.data.task_collections import CollectionNotFoundError
@@ -139,22 +140,20 @@ class EvaluationAdmission:
             raise ValueError(f"the eval split of the imported tasks holds no task of the collection {name!r}")
         return EvaluationCollection(name, stored.average, benchmarks)
 
-    def tree_harness(
+    def item_harness(
         self,
         scenario: str,
         item_id: str,
         api: str,
         env: Mapping[str, str],
         config: Mapping[str, Mapping[str, Any]],
-    ) -> TreeHarness:
-        """The harness tree of the artifact item ``item_id`` of the owner of ``scenario``, for model calls of the
-        dialect ``api``, whose agent's commands get the variables ``env``. Each object of ``config`` merges into the
-        tree's ``config/<target>.json`` of its config target, as a tree's own config would.
+        sandbox: str,
+    ) -> TreeHarness | Mapping[str, object]:
+        """Resolve the owner's harness item once, before queuing the first rollout.
 
-        Raise ``ValueError`` when the item is not a tree that a task's container can run, when the tree with
-        ``config`` fails the adapter's validation, such as for a key that Reef's model binding writes, or when
-        ``env`` sets a token limit that is not a positive integer. The tasks are not read
-        here: each rollout checks its own task against the tree's agent (``EvaluationRolloutWorker.score``).
+        A Harbor item supplies a built-in agent config. A tree item supplies an adapter and its files,
+        with optional environment variables and config overlays. Reject unsupported settings before
+        starting the model. Each worker still checks its own task against the selected harness.
         """
         owner = self.dispatcher.scenario_owner(scenario)
         if owner is None:
@@ -172,8 +171,22 @@ class EvaluationAdmission:
             raise ValueError(
                 f"artifact item {item_id!r} has no source_uri: only a published artifact can be evaluated"
             )
+        if "harbor_package" in item.metadata:
+            if adapter not in (None, "harbor") or env or config or api != "openai" or sandbox != "docker":
+                raise ValueError("a Harbor package requires Docker, openai and no overrides")
+            catalog()
+            return package_agent(self.sources.open(uri), owner)
         if not isinstance(adapter, str):
             raise ValueError(f"artifact item {item_id!r} names no adapter in its metadata")
+        if adapter == "harbor":
+            if env or config:
+                raise ValueError("a Harbor agent item takes no env or config overrides")
+            if api != "openai":
+                raise ValueError("a Harbor agent item requires the openai API")
+            files = self.sources.open(uri)
+            if files.paths() != ("agent.json",):
+                raise ValueError("a Harbor agent item requires exactly one file, agent.json")
+            return artifact_agent(files.read_bytes("agent.json"))
         try:
             descriptor = get_adapter(adapter)
         except DescriptorError as exc:
@@ -246,14 +259,20 @@ class EvaluationAdmission:
         # Plan the rollouts in task and repeat order.
         evaluation_id = uuid.uuid4().hex
         item = harness_item(request.harness)
-        tree = (
-            None
+        harness = (
+            harbor_agent(request.harness)
             if item is None
-            else self.tree_harness(
-                scenario, item, api, harness_item_env(request.harness), harness_item_config(request.harness)
+            else self.item_harness(
+                scenario,
+                item,
+                api,
+                harness_item_env(request.harness),
+                harness_item_config(request.harness),
+                request.sandbox,
             )
         )
-        agent = None if tree is not None else harbor_agent(request.harness)
+        tree = harness if isinstance(harness, TreeHarness) else None
+        agent = None if isinstance(harness, TreeHarness) else harness
         # Deferred rollouts use the task names and, when pinned, the digests recorded here.
         request = replace(
             request,
