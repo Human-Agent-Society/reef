@@ -29,8 +29,12 @@ def unpack_archive(archive: Path, directory: Path) -> None:
 class RemoteInferenceWeights:
     """Handle version changes, weight uploads and adapter removal for one server.
 
-    Engine and weight routes share the same control state. Uploaded files go under work_dir.
-    Only a server with a shared filesystem accepts a full-weight directory from the control plane.
+    The server passes its own ``EngineControl`` as ``control`` so both sets of routes use the same
+    groups, locks and owner sequence throughout the server's lifetime. ``work_dir`` is a writable
+    local path for uploaded files. Full weights stay until the load finishes, and adapter files
+    stay until removal or replacement. The boolean ``shared_filesystem`` is true when control and
+    this server see the same paths. Only then may control supply a full-weight directory directly.
+    Control owns those directories and the server leaves them in place.
     """
 
     def __init__(self, control: EngineControl, work_dir: Path, shared_filesystem: bool) -> None:
