@@ -11,7 +11,9 @@ import shutil
 import socket
 import subprocess
 import tarfile
+import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +29,7 @@ from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import RenderError
 from reef.harness.deps import DEP_BUILDS, DependencyBuild, artifact_deps
+from reef.harness.harbor import uv_runtime
 from reef.harness.harbor.agent import (
     CONTAINER_INSTRUCTION,
     CONTAINER_ROOT,
@@ -170,8 +173,6 @@ class RecordingEnvironment:
             return SimpleNamespace(return_code=0, stdout=self.manager, stderr="")
         if command == PLATFORM_COMMAND:
             return SimpleNamespace(return_code=0, stdout=self.platform, stderr="")
-        if "python find" in command:
-            return SimpleNamespace(return_code=0, stdout="/home/agent/uv/cpython-3.12/bin/python3.12\n", stderr="")
         if command == "uname -m":
             return SimpleNamespace(return_code=0, stdout=self.platform.splitlines()[0] + "\n", stderr="")
         absent = any(command.startswith(f"command -v {name} >/dev/null") for name in self.missing)
@@ -226,20 +227,31 @@ def test_the_python_adapter_uploads_uv_and_runs_its_program_with_the_instruction
     assert f"REEF_PROGRAM_SESSION_DIR={CONTAINER_ROOT}/program/sessions" in run
 
 
-def test_the_relay_runs_on_the_python_of_the_image_or_on_a_python_from_an_uploaded_uv(
-    tmp_path: Path, uv_builds: list[str]
+@pytest.mark.parametrize(("machine", "musl"), [("x86_64", False), ("aarch64", True)])
+def test_the_relay_runs_without_downloading_python_in_the_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, machine: str, musl: bool
 ) -> None:
     pi = get_adapter("pi")
     agent = AdapterAgent(tmp_path, **adapter_agent_kwargs(pi, pi.install, tmp_path / "files", 60.0))
-    assert asyncio.run(agent.relay_python(RecordingEnvironment())) == "python3" and uv_builds == []
+    builds = []
 
-    # An image with no python3, or with one before 3.7, cannot run the relay: Reef uploads uv for a Python.
-    old = RecordingEnvironment(missing=("python3", "curl"))
-    assert asyncio.run(agent.relay_python(old)) == "/home/agent/uv/cpython-3.12/bin/python3.12"
-    assert uv_builds == ["x86_64"] and "/tmp/reef-uv.tar.gz" in old.uploads
-    # uv installs the Python once, without a certificate directory that does not exist.
-    install = old.commands[-1]
-    assert '{ [ -d "${SSL_CERT_DIR:-/}" ] || unset SSL_CERT_DIR; }; "$HOME/.local/bin/uv" python install' in install
+    def archive(machine: str, musl: bool, cache: Path) -> Path:
+        builds.append((machine, musl))
+        packed = tmp_path / "python.tar.gz"
+        packed.write_text("standalone Python")
+        return packed
+
+    monkeypatch.setattr("reef.harness.harbor.agent.relay_python_archive", archive)
+    image = RecordingEnvironment()
+    assert asyncio.run(agent.relay_python(image)) == "python3 -I"
+    assert not builds and not image.uploads
+
+    old = RecordingEnvironment(missing=("python3", "curl"), musl=musl, platform=machine)
+    assert asyncio.run(agent.relay_python(old)) == "/tmp/reef-relay/python/bin/python3 -I"
+    assert builds == [(machine, musl)]
+    assert old.uploads == {"/tmp/reef-relay/python.tar.gz": "standalone Python"}
+    assert "tar -xzf /tmp/reef-relay/python.tar.gz -C /tmp/reef-relay" in old.commands[-1]
+    assert not any("uv" in command or "curl" in command for command in old.commands)
 
 
 def test_an_instruction_that_starts_with_a_dash_reaches_the_agent_after_the_end_of_its_options(
@@ -366,7 +378,9 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
     }
     assert "tar -xzf /tmp/reef-node.tar.gz -C /opt/reef/node --strip-components=1" in install
     assert "tar -xzf /tmp/reef-agent.tar.gz -C /opt/reef && " in install
-    assert "npm rebuild --global --prefix=/opt/reef/npm --no-audit --no-fund && rm -f /tmp/reef-node" in install
+    # A task can set NPM_CONFIG_IGNORE_SCRIPTS and point npm at its own cache and configuration.
+    assert 'env -i HOME=/opt/reef PATH="$PATH" npm rebuild --global --prefix=/opt/reef/npm' in install
+    assert "--ignore-scripts=false" in install and "env -i" not in run
     assert not any("curl" in command or "apt-get" in command or "npm install" in command for command in glibc.commands)
     assert f"{NPM_AGENT_PATH} && " in install and f"{NPM_AGENT_PATH} && " in run
 
@@ -641,6 +655,54 @@ def test_a_node_archive_is_the_checked_download_as_gzip_and_is_downloaded_once(
     monkeypatch.setitem(NODE_BUILDS, "arm64", NodeBuild((tmp_path / "missing.tar.xz").as_uri(), build.sha256))
     with pytest.raises(NodeRuntimeError, match="cannot download"):
         node_archive("arm64", tmp_path / "cache")
+
+
+def test_relay_python_checks_the_cached_build_for_the_container_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tmp_path / "python.tar.gz"
+    archive.write_bytes(b"CPython")
+    monkeypatch.setitem(uv_runtime.PYTHON_DIGESTS, ("aarch64", "musl"), hashlib.sha256(b"CPython").hexdigest())
+    urls = []
+
+    def download(url: str, timeout: float):
+        urls.append(url)
+        return archive.open("rb")
+
+    monkeypatch.setattr("urllib.request.urlopen", download)
+    cached = uv_runtime.relay_python_archive("arm64", True, tmp_path / "cache")
+    assert cached.read_bytes() == b"CPython"
+    assert len(urls) == 1 and urls[0].endswith("aarch64-unknown-linux-musl-install_only_stripped.tar.gz")
+    cached.write_bytes(b"damaged")
+    assert uv_runtime.relay_python_archive("arm64", True, tmp_path / "cache").read_bytes() == b"CPython"
+    with pytest.raises(UvRuntimeError, match="does not have the SHA-256"):
+        uv_runtime.relay_python_archive("amd64", False, tmp_path / "cache")
+    with pytest.raises(UvRuntimeError, match="riscv64"):
+        uv_runtime.relay_python_archive("riscv64", False, tmp_path / "cache")
+
+
+def test_a_relay_download_does_not_block_a_cached_uv_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started, resume = threading.Event(), threading.Event()
+    published = tmp_path / "uv.tar.gz"
+    published.write_bytes(b"uv")
+    monkeypatch.setitem(UV_BUILDS, "x86_64", UvBuild(published.as_uri(), hashlib.sha256(b"uv").hexdigest()))
+    cached = uv_archive("x86_64", tmp_path)
+    monkeypatch.setitem(uv_runtime.PYTHON_DIGESTS, ("x86_64", "gnu"), hashlib.sha256(b"python").hexdigest())
+
+    def download(url: str, timeout: float) -> io.BytesIO:
+        started.set()
+        assert resume.wait(10)
+        return io.BytesIO(b"python")
+
+    monkeypatch.setattr("urllib.request.urlopen", download)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        relay = pool.submit(uv_runtime.relay_python_archive, "x86_64", False, tmp_path)
+        try:
+            assert started.wait(5)
+            assert pool.submit(uv_archive, "x86_64", tmp_path).result(timeout=3) == cached
+        finally:
+            resume.set()
+        assert relay.result().read_bytes() == b"python"
 
 
 def test_a_uv_archive_is_the_checked_download_of_the_pinned_version_and_is_downloaded_once(
