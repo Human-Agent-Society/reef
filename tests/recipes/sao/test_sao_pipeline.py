@@ -158,7 +158,7 @@ def test_sao_recipe_defaults_are_reef_side_only() -> None:
 def test_sao_recipe_reads_reef_side_config() -> None:
     recipe = sao_recipe({"jobs": {"config": {"job_samples": 2, "buffer_size": 16}}})
 
-    jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).jobs
+    jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).classic_recipe.jobs
     assert (jobs.job_samples, jobs.buffer_size) == (2, 16)
 
 
@@ -173,11 +173,12 @@ def test_example_pipeline_section_builds_the_sao_stages(example: str) -> None:
     assert int(deployment["recipe"]["config"]["job-parameters"]["options"]["global-batch-size"]) == global_batch_size
 
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
-    assert pipeline.jobs.job_samples == global_batch_size
+    assert pipeline.facts.job_samples == global_batch_size
 
-    assert isinstance(pipeline.samples, ScoredRolloutSamples)
-    assert pipeline.samples.exclusive_sources, "every rollout owns its inference records"
-    assert isinstance(pipeline.jobs, DistillJobData)
+    classic = pipeline.classic_recipe
+    assert isinstance(classic.samples, ScoredRolloutSamples)
+    assert classic.samples.exclusive_sources, "every rollout owns its inference records"
+    assert isinstance(classic.jobs, DistillJobData)
     assert pipeline.facts.buffer_size is not None and pipeline.facts.buffer_size >= global_batch_size
 
 

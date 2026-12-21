@@ -108,7 +108,7 @@ def test_next_state_binds_by_trace_matching_and_verdicts_batch() -> None:
     processor.job_data.acknowledge(batch.data_id)
     processor.produce()
     assert not processor.ready(1)
-    decision = processor.stage.releasable_record_ids()
+    decision = processor.classic_recipe.stage.releasable_record_ids()
     assert "t1" in decision
     assert "t2" not in decision  # still the session's open turn
 
@@ -143,7 +143,7 @@ def test_side_calls_are_terminal_and_an_untagged_retry_takes_the_turns_place() -
     processor.push(_turn("t1", Q1))
     processor.push(_turn("t1-retry", Q1))  # identical request: retried logical turn
 
-    assert "side" in processor.stage.releasable_record_ids()
+    assert "side" in processor.classic_recipe.stage.releasable_record_ids()
     assert not judge.jobs, "a retry is no next state"
     # Without a tag, the retry takes the turn's place: the next turn resends the newest answer, so the retry is judged,
     # and the turn that it replaced never trains twice.
@@ -158,7 +158,7 @@ def test_session_ttl_flushes_the_final_turn_terminal() -> None:
     time.sleep(0.001)
     processor.produce()
     assert not processor.ready(1)  # catches up: the TTL pass runs
-    decision = processor.stage.releasable_record_ids()
+    decision = processor.classic_recipe.stage.releasable_record_ids()
     assert "t1" in decision
     assert not processor.background_jobs_running()
 
@@ -172,7 +172,8 @@ def test_untrainable_verdicts_are_terminal() -> None:
     processor.push(_turn("cont1", _successor(Q1, "meh")))
     processor.produce()
     assert not processor.ready(1)
-    assert "declined" in processor.stage.releasable_record_ids()
+    stage = processor.classic_recipe.stage
+    assert "declined" in stage.releasable_record_ids()
 
     # A scored judgment without a teacher candidate: candidate construction failed, so the turn never trains.
     judge.answer(TurnJudgment("no-candidates", score=-1.0))
@@ -180,7 +181,7 @@ def test_untrainable_verdicts_are_terminal() -> None:
     processor.push(_turn("cont2", _successor(Q2, "ok")))
     processor.produce()
     assert not processor.ready(1)
-    assert "no-candidates" in processor.stage.releasable_record_ids()
+    assert "no-candidates" in stage.releasable_record_ids()
 
 
 @pytest.mark.unit
@@ -197,7 +198,7 @@ def test_candidates_behind_the_served_artifact_leave_the_buffer() -> None:
     # Control judges the stored candidates against the served artifacts, and marks the old one stale.
     processor.mark_stale(ServedArtifacts(("v1", "v2")))
     assert not processor.ready(2)  # the stale candidate is not in the buffer, 1 < 2
-    assert {"old", "new"} <= processor.stage.releasable_record_ids()
+    assert {"old", "new"} <= processor.classic_recipe.stage.releasable_record_ids()
     assert [source_record_id(sample) for sample in processor.build_job_data(1).samples] == ["new"]
 
 
@@ -208,7 +209,7 @@ def test_correlate_only_mode_never_trains_and_releases_everything() -> None:
     processor.push(_turn("t2", _successor(Q1, "ok")))
     processor.produce()
     assert not processor.ready(1)
-    assert "t1" in processor.stage.releasable_record_ids()
+    assert "t1" in processor.classic_recipe.stage.releasable_record_ids()
 
 
 @pytest.mark.unit
@@ -350,18 +351,19 @@ def test_the_pipeline_section_configures_the_stages() -> None:
     )
     built = TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
     try:
-        assert isinstance(built.samples, OpenClawRLSamples)
-        assert isinstance(built.jobs, OpenClawRLJobData)
-        judging = built.samples.openclawrl_judging
+        classic = built.classic_recipe
+        assert isinstance(classic.samples, OpenClawRLSamples)
+        assert isinstance(classic.jobs, OpenClawRLJobData)
+        judging = classic.samples.openclawrl_judging
         assert isinstance(judging.prm, PRMJudge)
         assert judging.prm.generate_url == "http://prm:23001/generate"
         assert judging.prm.timeout_s == 3600.0
         assert judging.max_hint_candidates == 2
         assert judging.tags.ttl_s == 60.0 and judging.tags.max_sessions == 16
-        assert built.samples.model_call_concurrency == 2, "the samples service judges prm_concurrency turns at once"
-        assert (built.jobs.job_samples, built.facts.buffer_size) == (2, 8)
-        assert built.jobs.openclawrl_judging is judging, "the job data reports what the sample stage judged"
-        assert str(built.jobs.record_path) == "/tmp/prm-records.jsonl"
+        assert classic.samples.model_call_concurrency == 2, "the samples service judges prm_concurrency turns at once"
+        assert (built.facts.job_samples, built.facts.buffer_size) == (2, 8)
+        assert classic.jobs.openclawrl_judging is judging, "the job data reports what the sample stage judged"
+        assert str(classic.jobs.record_path) == "/tmp/prm-records.jsonl"
     finally:
         built.close()
 
@@ -371,10 +373,11 @@ def test_the_default_stages_are_correlate_only_and_buffer_one_job() -> None:
     built = TrainingPipeline.of(
         openclawrl_recipe({"jobs": {"config": {"job_samples": 16}}}).stages(), PipelineContext("s")
     )
-    assert isinstance(built.samples, OpenClawRLSamples)
-    assert built.samples.openclawrl_judging.prm is None and built.samples.model_call_concurrency == 0
+    classic = built.classic_recipe
+    assert isinstance(classic.samples, OpenClawRLSamples)
+    assert classic.samples.openclawrl_judging.prm is None and classic.samples.model_call_concurrency == 0
     assert built.facts.buffer_size == 16
-    assert isinstance(built.jobs, OpenClawRLJobData) and built.jobs.record_path is None
+    assert isinstance(classic.jobs, OpenClawRLJobData) and classic.jobs.record_path is None
     built.close()
 
 
@@ -448,7 +451,7 @@ def test_sequential_sessions_with_identical_openers_stay_separate() -> None:
 def test_reports_are_terminal_on_sight() -> None:
     processor = _processor(judge=ScriptedJudge())
     processor.push(AgentRecord.create(scenario="s", request_type=RequestType.REPORT, payload={}, agent_record_id="r1"))
-    releasable = processor.stage.releasable_record_ids()
+    releasable = processor.classic_recipe.stage.releasable_record_ids()
     assert "r1" in set(releasable)
 
 
@@ -560,7 +563,7 @@ def test_session_tag_treats_a_repeated_request_as_a_retry() -> None:
     processor.push(_turn("first", messages, session="hw-1"))
     processor.push(_turn("second", messages, session="hw-1"))
     assert not judge.jobs
-    assert "second" in processor.stage.releasable_record_ids()
+    assert "second" in processor.classic_recipe.stage.releasable_record_ids()
     processor.push(_turn("third", _successor(messages, "next"), session="hw-1"))
     assert [job.receipt for job in judge.jobs] == ["first"]
 
@@ -607,8 +610,8 @@ def test_sessions_that_never_bind_are_counted_apart_from_ordinary_final_turns() 
     processor.push(_turn("t1", Q1))
     processor.push(_turn("t2", _successor(Q1, "ok")))  # binds t1
     processor.push(_turn("lonely", Q2))  # never gets a successor
-    processor.stage.advance(time.monotonic() + 10_000.0)
-    stats = processor.samples.openclawrl_judging.stats
+    processor.classic_recipe.stage.advance(time.monotonic() + 10_000.0)
+    stats = processor.classic_recipe.samples.openclawrl_judging.stats
     assert stats.bound == 1
     assert stats.dropped_unbound == 1  # only "lonely"; t2 is an ordinary tail
     assert (stats.tagged, stats.untagged) == (0, 3)
@@ -628,7 +631,7 @@ def test_traffic_without_a_session_tag_says_so_instead_of_training_on_nothing(ca
             processor.push(_turn(f"t{i}", [{"role": "user", "content": f"homework {i}"}]))
         assert "x-reef-tag-session" in caplog.text  # the content fallback announced itself
         caplog.clear()
-        processor.stage.advance(time.monotonic() + 10_000.0)  # every turn times out unbound
+        processor.classic_recipe.stage.advance(time.monotonic() + 10_000.0)  # every turn times out unbound
     assert "without a next state" in caplog.text
     assert "x-reef-tag-session" in caplog.text
 
@@ -639,7 +642,7 @@ def test_a_tagged_run_stays_quiet(caplog) -> None:
     with caplog.at_level("WARNING"):
         processor.push(_turn("t1", Q1, session="hw-1"))
         processor.push(_turn("t2", Q2, session="hw-1"))
-        processor.stage.advance(time.monotonic() + 10_000.0)
+        processor.classic_recipe.stage.advance(time.monotonic() + 10_000.0)
     assert caplog.text == ""
 
 

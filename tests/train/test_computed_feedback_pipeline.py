@@ -111,7 +111,7 @@ def test_track_complete_judge_batch_acknowledge() -> None:
     batch = processor.build_job_data(1)
     assert source_record_id(batch.samples[0]) == "r1"
     processor.job_data.acknowledge(batch.data_id)
-    decision = processor.stage.releasable_record_ids()
+    decision = processor.classic_recipe.stage.releasable_record_ids()
     assert "r1" in decision
     assert "r2" not in decision  # still tracked
 
@@ -119,7 +119,7 @@ def test_track_complete_judge_batch_acknowledge() -> None:
 def test_untracked_records_are_terminal_on_sight() -> None:
     processor, judge = _engine()
     processor.push(_record("noise"))
-    assert "noise" in processor.stage.releasable_record_ids()
+    assert "noise" in processor.classic_recipe.stage.releasable_record_ids()
     assert not judge.asked
 
 
@@ -132,7 +132,7 @@ def test_declined_judgments_retire_the_record() -> None:
     processor.push(_record("done2", completes="b"))
     processor.produce()
     assert not processor.ready(1)
-    releasable = processor.stage.releasable_record_ids()
+    releasable = processor.classic_recipe.stage.releasable_record_ids()
     assert {"a", "b"} <= set(releasable)
 
 
@@ -148,7 +148,7 @@ def test_judged_samples_behind_the_serving_version_leave_the_buffer_before_a_bat
     # A judging stage is on-policy: control marks the sample of v1 stale once v2 serves.
     processor.mark_stale(ServedArtifacts(("v1", "v2")))
     assert not processor.ready(2)  # the stale sample is not in the buffer
-    assert {"old", "new"} <= processor.stage.releasable_record_ids()
+    assert {"old", "new"} <= processor.classic_recipe.stage.releasable_record_ids()
     assert [source_record_id(sample) for sample in processor.build_job_data(1).samples] == ["new"]
 
 
@@ -156,7 +156,7 @@ def test_correlate_only_mode_without_a_judge() -> None:
     processor = _ToyProcessor(PipelineContext("s"), judge=None)
     processor.push(_record("r1", track=True))
     processor.push(_record("r2", completes="r1"))
-    assert "r1" in processor.stage.releasable_record_ids()
+    assert "r1" in processor.classic_recipe.stage.releasable_record_ids()
     processor.close()
 
 

@@ -147,7 +147,7 @@ def test_the_recipe_file_names_the_sdpo_algorithm_and_the_grid_stages(monkeypatc
     pipeline = offline_pipeline(EXAMPLE / "serve.yaml")
 
     assert pipeline.recipe.report_type is GridRolloutReport
-    samples, jobs = pipeline.pipeline.samples, pipeline.pipeline.jobs
+    samples, jobs = pipeline.pipeline.classic_recipe.samples, pipeline.pipeline.classic_recipe.jobs
     assert isinstance(samples, GridSamples) and isinstance(jobs, SiblingDemonstrationJobData)
     assert (samples.settings.groups_per_step, samples.settings.rollouts_per_group) == (32, 8)
     assert (jobs.job_samples, jobs.max_job_samples) == (256, 256)

@@ -335,8 +335,9 @@ def test_a_stage_reads_its_settings_without_a_constructor_of_its_own() -> None:
         }
     }
     pipeline = OfflinePipeline(load_recipe(DeclaredRecipe, config, {}), backend="slime")
-    assert pipeline.pipeline.samples.settings == KeptRunsSettings(min_score=0.8)
-    assert pipeline.pipeline.jobs.settings == NewestFirstSettings(job_samples=2)
+    classic = pipeline.pipeline.classic_recipe
+    assert classic.samples.settings == KeptRunsSettings(min_score=0.8)
+    assert classic.jobs.settings == NewestFirstSettings(job_samples=2)
     for question, score in (("a", 0.9), ("b", 0.7), ("c", 1.0)):
         receipt = pipeline.call([{"role": "user", "content": question}], "answer")
         pipeline.report([receipt], score=score)
@@ -354,7 +355,7 @@ def test_a_grouping_reads_the_settings_of_a_stage_without_a_constructor_of_its_o
     deployment = {"recipe": {"samples": {"group-size": 3}, "jobs": {"job-samples": 3}}}
     recipe = load_recipe(GroupedRecipe, {"pipeline": stage_config_in_pipeline(deployment)["pipeline"]}, {})
     pipeline = OfflinePipeline(recipe, backend="slime")
-    stage = pipeline.pipeline.samples
+    stage = pipeline.pipeline.classic_recipe.samples
     assert isinstance(stage, GroupedRuns) and stage.settings == GroupedRunsSettings(group_size=3)
     assert isinstance(stage.grouping, RunGroups) and stage.grouping.group_size == 3
 

@@ -26,6 +26,7 @@ from tests.control.recipe.support import (
     scenario_session,
     stage_settings,
     submit_job,
+    task_stage,
     train_job,
 )
 from tests.support.conversations import conversation
@@ -69,7 +70,7 @@ from reef.samples.generated_tasks.generator import (
     TaskValidationResult,
 )
 from reef.samples.generated_tasks.results import TaskRolloutResult, delivered_generations, rollout_results
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generated_tasks.settings import StoredGeneratorState
 from reef.samples.generated_tasks.training import train_task_names
 from reef.samples.sets import RecordSet
@@ -179,7 +180,7 @@ def test_in_manual_mode_a_client_chooses_the_generated_tasks_that_train(tmp_path
     p.queue_requests([TrainingRequest.from_json(payload, request_id="train-1")])
     assert p.ready(BATCH_SIZE) and handed_out_names(p) == ["harbor-00000-001"]
     assert train_job(p) == ["harbor-00000-001"]
-    assert set(rollout_results(p.stage.task_store)) == {"harbor-00000-001"}
+    assert set(rollout_results(task_stage(p).task_store)) == {"harbor-00000-001"}
 
 
 def test_a_rollout_result_reads_back_from_its_document_as_the_generators_result() -> None:
@@ -245,8 +246,7 @@ class DeferredGenerations(InlineGenerations):
 def advance_stage(p: TrainingPipeline, now: float) -> None:
     """Advance the stage of ``p`` to the monotonic time ``now`` as control drives it: the stage first takes how the
     jobs before ended, then control runs the jobs that the stage submits (``TrainingPipeline.task_generations``)."""
-    stage = p.stage
-    assert isinstance(stage, GeneratedTaskStage)
+    stage = task_stage(p)
     generations = p.task_generations()
     stage.generations_ended(tuple(generations.poll()))
     stage.advance(now)
@@ -268,8 +268,7 @@ def looked(p: TrainingPipeline) -> bool:
 
 def unfinished(p: TrainingPipeline) -> int:
     """The train tasks without a result."""
-    stage = p.stage
-    assert isinstance(stage, GeneratedTaskStage)
+    stage = task_stage(p)
     if not stage.started:
         stage.start()
     return len(stage.unfinished)
@@ -310,7 +309,7 @@ def test_the_first_look_for_a_batch_runs_round_zero_end_to_end(
     assert task_generator.result_generations == [0]
     assert [result.task.name for result in results] == names
     assert all(isinstance(result, RolledOutTask) and result.rollout_rewards == (0.25, 0.25) for result in results)
-    store = p.stage.task_store
+    store = task_stage(p).task_store
     saved = rollout_results(store)
     assert 0 in delivered_generations(store) and sorted(saved) == sorted(names)
     assert saved[names[0]].rollout_rewards == (0.25, 0.25)
@@ -331,8 +330,8 @@ def test_eval_tasks_are_saved_without_rollouts(tmp_path: Path) -> None:
         "rejected": 0,
         "pending": 0,
     }
-    assert 0 in delivered_generations(pipeline.stage.task_store), "no train task waits to run"
-    assert pipeline.stage.task_store.generation(0).is_complete
+    assert 0 in delivered_generations(task_stage(pipeline).task_store), "no train task waits to run"
+    assert task_stage(pipeline).task_store.generation(0).is_complete
     pipeline.close()
 
 
@@ -343,13 +342,13 @@ def test_a_check_that_cannot_run_is_retried_from_the_saved_candidates_then_skipp
     assert not looked(pipeline), "a generation whose attempts ran out hands out none of its tasks"
     assert len(task_generator.requests) == 1, "a retry continues from the saved candidates"
     assert task_generator.validated == ["harbor-00000-000", "harbor-00000-001", "harbor-00000-001"]
-    assert pipeline.stage.task_store.generation(0).pending_indices == (1,)
+    assert task_stage(pipeline).task_store.generation(0).pending_indices == (1,)
     assert "the checks could not run" in pipeline.status()["task_generation"]["last_error"]
     task_generator.failing = None
     outcome = asyncio.run(generation_runner(pipeline).run(GenerationJob(receipt="generation-00000", generation=0)))
     assert isinstance(outcome, GenerationOutcome) and len(outcome.tasks) == 2
     assert len(task_generator.requests) == 1
-    assert pipeline.stage.task_store.generation(0).is_complete
+    assert task_stage(pipeline).task_store.generation(0).is_complete
     pipeline.close()
 
 
@@ -358,7 +357,7 @@ def test_a_generation_past_its_deadline_is_skipped(tmp_path: Path) -> None:
     task_generator = SlowGenerator([generated(0, 0)])
     pipeline, _ = rounds(tmp_path, task_generator, generation_deadline_seconds=0.05)
     assert not looked(pipeline)
-    assert pipeline.stage.task_store.generation(0).candidates is None
+    assert task_stage(pipeline).task_store.generation(0).candidates is None
     assert pipeline.status()["task_generation"]["last_error"]
     pipeline.close()
 
@@ -379,7 +378,7 @@ def test_a_task_joins_the_split_of_its_sources_and_a_task_that_joins_both_splits
     pipeline, _ = rounds(tmp_path, task_generator)
     store = pipeline.task_runner().task_store
     # The stage reads its store before the earlier generation below is written, as a running stage would.
-    assert isinstance(pipeline.stage, GeneratedTaskStage) and pipeline.stage.start()
+    assert task_stage(pipeline).start()
     # The Designer's record is a source of a train task too; it must not join the follower to the train split.
     earlier = (
         sourced("train-task", "designer-1", "train-source", port=9100, designer_record_id="designer-1"),
@@ -465,11 +464,11 @@ def test_results_that_the_generator_did_not_take_are_sent_again_by_a_later_job(t
     train_job(p)
     p.ready(BATCH_SIZE)
     assert p.status()["task_generation"]["last_error"] == "the generator lost its state directory"
-    assert 0 not in delivered_generations(p.stage.task_store)
+    assert 0 not in delivered_generations(task_stage(p).task_store)
     task_generator.failing_results = False
     assert asyncio.run(generation_runner(p).deliver_results()) == ""
     assert task_generator.result_generations == [0, 0], "the second delivery reached it"
-    assert 0 in delivered_generations(p.stage.task_store)
+    assert 0 in delivered_generations(task_stage(p).task_store)
     assert asyncio.run(generation_runner(p).deliver_results()) == "" and len(task_generator.results) == 2
 
 
@@ -531,7 +530,7 @@ def test_a_task_that_an_earlier_generation_published_is_rejected_as_a_duplicate(
     train_job(p)
     worker.finish()
     p.ready(BATCH_SIZE)
-    store = p.stage.task_store
+    store = task_stage(p).task_store
     state = store.generation(1)
     assert state is not None and train_task_names(state) == ("harbor-00001-005",)
     assert state.candidates is not None and "is already published" in state.candidates[0].error
@@ -553,7 +552,7 @@ def test_a_restart_sends_results_that_the_generator_did_not_receive(tmp_path: Pa
     worker.finish()
     restarted.ready(BATCH_SIZE)
     assert task_generator.result_generations == [0]
-    assert 0 in delivered_generations(restarted.stage.task_store)
+    assert 0 in delivered_generations(task_stage(restarted).task_store)
 
 
 def test_a_generation_whose_results_fail_does_not_hold_back_later_ones(tmp_path: Path) -> None:
@@ -563,7 +562,7 @@ def test_a_generation_whose_results_fail_does_not_hold_back_later_ones(tmp_path:
     train_job(p)
     looked(p)
     train_job(p)
-    store = p.stage.task_store
+    store = task_stage(p).task_store
     assert 0 not in delivered_generations(store) and 1 in delivered_generations(store)
 
 
@@ -581,7 +580,7 @@ def test_a_generator_that_always_fails_stops_at_the_round_limit(tmp_path: Path) 
     for _ in range(20):
         p.ready(BATCH_SIZE)
     assert len(task_generator.requests) == 6, "three rounds, two attempts each"
-    assert p.stage.rounds_stopped
+    assert task_stage(p).rounds_stopped
 
 
 class FirstResultsFail(ScriptedGenerator):
@@ -621,7 +620,7 @@ def test_a_job_end_saves_each_tasks_first_result_from_its_rewards_and_sends_the_
     p, _ = rounds(tmp_path, task_generator, rounds=1)
     looked(p)
     ran, none_ran = train_job(p, {"harbor-00000-001": ()})
-    store = p.stage.task_store
+    store = task_stage(p).task_store
     saved = rollout_results(store)
     assert saved[ran] == TaskRolloutResult(ran, (1.0, 0.0))
     assert saved[none_ran] == TaskRolloutResult(
@@ -690,7 +689,7 @@ def test_each_round_gives_the_generator_at_most_its_share_of_tagged_sessions(tmp
         [],
     ]
     assert all(request.description == DESCRIPTION for request in task_generator.requests)
-    store = p.stage.task_store
+    store = task_stage(p).task_store
     assert store.generation(0).source_record_ids == ("rec-a", "rep-a", "rec-b", "rep-b")
     assert store.generation(2).source_record_ids == ()
 
@@ -713,8 +712,7 @@ def test_a_collection_round_starts_without_a_share_of_sessions(tmp_path: Path) -
     task_generator = ScriptedGenerator()
     p, _ = rounds(tmp_path, task_generator, min_source_records_per_round=2, collect_interval_seconds=60, **SOURCES)
     sessions(p, "a")
-    stage = p.stage
-    assert isinstance(stage, GeneratedTaskStage)
+    stage = task_stage(p)
     stage.advance(1000.0)
     stage.advance(1059.0)
     # One session waits, fewer than the share: no round starts before the interval.
@@ -733,22 +731,22 @@ def test_a_source_sessions_records_stay_until_the_round_that_uses_it_finishes(tm
     assert {
         "rec-untagged",
         "rep-untagged",
-    } <= p.stage.releasable_record_ids(), "an untagged session is released"
-    assert not {"rec-a", "rep-a"} & p.stage.releasable_record_ids()
+    } <= task_stage(p).releasable_record_ids(), "an untagged session is released"
+    assert not {"rec-a", "rep-a"} & task_stage(p).releasable_record_ids()
     assert p.operational_metrics()["waiting_source_sessions"] == 1
     p.ready(BATCH_SIZE)
     assert [record.agent_record_id for record in worker.submitted[0].source_records] == ["rec-a", "rep-a"]
-    assert not {"rec-a", "rep-a"} & p.stage.releasable_record_ids(), "the round runs"
+    assert not {"rec-a", "rep-a"} & task_stage(p).releasable_record_ids(), "the round runs"
     worker.finish()
     p.ready(BATCH_SIZE)
-    assert {"rec-a", "rep-a"} <= p.stage.releasable_record_ids()
+    assert {"rec-a", "rep-a"} <= task_stage(p).releasable_record_ids()
 
 
 def test_without_a_share_of_sessions_the_rounds_read_only_the_description(tmp_path: Path) -> None:
     task_generator = ScriptedGenerator()
     p, _ = rounds(tmp_path, task_generator, rounds=1, source_tag="source=session")
     sessions(p, "a")
-    assert {"rec-a", "rep-a"} <= p.stage.releasable_record_ids()
+    assert {"rec-a", "rep-a"} <= task_stage(p).releasable_record_ids()
     looked(p)
     assert task_generator.requests == [TaskGenerationRequest((), DESCRIPTION)]
 
@@ -759,7 +757,7 @@ def test_no_session_waits_once_the_rounds_are_over(tmp_path: Path) -> None:
     for _ in range(3):
         looked(p)
     sessions(p, "late")
-    assert {"rec-late", "rep-late"} <= p.stage.releasable_record_ids()
+    assert {"rec-late", "rep-late"} <= task_stage(p).releasable_record_ids()
     assert len(task_generator.requests) == 1
 
 
@@ -887,12 +885,6 @@ def replaying_trainer(
     return trainer, scenario_store
 
 
-def generated_task_stage(trainer: Trainer) -> GeneratedTaskStage:
-    stage = trainer.pipeline.stage
-    assert isinstance(stage, GeneratedTaskStage)
-    return stage
-
-
 def replayed_records(scenario_store: ScenarioStore, record_ids: Sequence[str]) -> tuple[AgentRecord, ...]:
     """The records ``record_ids`` as a replay of the scenario's records reads them."""
     by_id = {record.agent_record_id: record for record in scenario_store.records.replay("tasks")}
@@ -911,7 +903,7 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
     # The report of session c comes later.
     scenario_store.records.append_many(session_calls["c"])
     trainer.data.produce_samples()
-    stage = generated_task_stage(trainer)
+    stage = task_stage(trainer.pipeline)
     assert set(stage.inferences) == {call.agent_record_id for calls in session_calls.values() for call in calls}
     assert not any(call.payload for call in stage.inferences.values()), "the stage keeps no body of a stored call"
     # The first round reads the calls of its two sessions again, as a replay reads them.
@@ -938,7 +930,7 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
     restarted_worker = DeferredGenerations()
     restarted, _ = replaying_trainer(tmp_path, ScriptedGenerator(), restarted_worker, **config)
     restarted.data.produce_samples()
-    restarted_stage = generated_task_stage(restarted)
+    restarted_stage = task_stage(restarted.pipeline)
     (resumed,) = restarted_worker.waiting
     assert isinstance(resumed, GenerationJob)
     assert (resumed.generation, resumed.source_records) == (0, first.source_records)
@@ -1105,7 +1097,7 @@ def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(
         retained, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    stage = generated_task_stage(trainer)
+    stage = task_stage(trainer.pipeline)
     assert produced.records_read == session_count * (call_count + 1)
     assert len(worker.waiting) == 1 and len(stage.waiting_sources) == session_count - 2, "the first round runs"
     # A stage that kept every body would keep all_bodies after the replay, and hold more at its peak.
@@ -1138,10 +1130,13 @@ def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     assert recipe.report_type is ScoredRolloutReport
     check_recipe_objects(recipe, training_live())
     assert recipe.parameters_by_kind("slime")["task"]["rollout"] == ROLLOUT, "every job is a task job"
-    built = TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
-    assert isinstance(built.samples, GeneratedTaskSamples) and built.stage.generations is None, "no round runs"
-    assert isinstance(built.jobs, GeneratedTaskJobData)
-    assert (built.jobs.job_samples, built.facts.buffer_size) == (1, 4), "a job takes one to four tasks"
+    stages = recipe.stages().with_max_artifact_lag(0)
+    built = TrainingPipeline.of(stages, PipelineContext("one"))
+    classic = built.classic_recipe
+    assert classic.max_artifact_lag is None, "tasks roll out with the weights that train them"
+    assert isinstance(classic.samples, GeneratedTaskSamples) and task_stage(built).generations is None, "no round runs"
+    assert isinstance(classic.jobs, GeneratedTaskJobData)
+    assert (built.facts.job_samples, built.facts.buffer_size) == (1, 4), "a job takes one to four tasks"
     built.close()
 
 
@@ -1205,9 +1200,9 @@ def test_the_pipeline_section_configures_the_stages_and_the_runner_builds_the_ge
         PipelineContext("one", task_reads=session.tasks, sample_listing=trainer_samples.store),
         stores=PipelineStores(session.tasks, trainer_samples),
     )
-    assert isinstance(built.samples, GeneratedTaskSamples)
+    assert isinstance(built.classic_recipe.samples, GeneratedTaskSamples)
     # Control builds no generator: the runner that runs the generations builds it, once.
-    assert built.samples.generator_name == "ScriptedGenerator" and ScriptedGenerator.built == []
+    assert built.classic_recipe.samples.generator_name == "ScriptedGenerator" and ScriptedGenerator.built == []
     built.task_runner()
     assert ScriptedGenerator.built == [], "control's runner saves results and has no generator"
     runner = generation_runner(built)
@@ -1217,7 +1212,7 @@ def test_the_pipeline_section_configures_the_stages_and_the_runner_builds_the_ge
     assert generator_arguments == {"config": {"count": 3}, "scenario": "one", "environ": environ}
     store = runner.task_store
     assert store is not None
-    batches = built.jobs
+    batches = built.classic_recipe.jobs
     assert isinstance(batches, GeneratedTaskJobData) and batches.buffer_size == 2
 
     # The generator's state is in the stage's task store, apart from the stage's own documents.
@@ -1414,7 +1409,7 @@ def test_a_generation_past_its_deadline_stops_the_checks_that_run(tmp_path: Path
     asyncio.run(generation_then_wait())
     assert task_generator.validated == [], "no check ran past the deadline"
     assert task_generator.in_flight == 0
-    assert p.stage.task_store.generation(0).pending_indices == (0, 1, 2, 3)
+    assert task_stage(p).task_store.generation(0).pending_indices == (0, 1, 2, 3)
     p.close()
 
 
@@ -1428,7 +1423,7 @@ def test_after_a_check_that_raises_no_further_check_starts(
     assert not looked(p)
     assert "the checks could not run" in p.status()["task_generation"]["last_error"]
     assert task_generator.validated == ["harbor-00000-000"]
-    assert p.stage.task_store.generation(0).pending_indices == (0, 1, 2)
+    assert task_stage(p).task_store.generation(0).pending_indices == (0, 1, 2)
 
 
 @pytest.mark.unit
@@ -1450,7 +1445,7 @@ def test_a_check_that_raises_ends_the_attempt_when_the_checks_that_run_with_it_e
     assert not looked(p), "a generation whose attempts ran out hands out none of its tasks"
     assert "the checks could not run" in p.status()["task_generation"]["last_error"]
     assert sorted(task_generator.validated) == ["harbor-00000-000", "harbor-00000-001"]
-    assert p.stage.task_store.generation(0).pending_indices == (
+    assert task_stage(p).task_store.generation(0).pending_indices == (
         0,
         2,
         3,
@@ -1473,7 +1468,7 @@ def test_a_skipped_generation_is_finished_by_the_next_round(tmp_path: Path) -> N
     p, _ = rounds(tmp_path, task_generator, rounds=3, generation_attempts=1)
     p.ready(BATCH_SIZE)
     p.ready(BATCH_SIZE)
-    store = p.stage.task_store
+    store = task_stage(p).task_store
     assert not store.generation(0).is_complete
     assert p.status()["task_store"]["train"] == 1 and p.status()["task_store"]["available"] == 0
     task_generator.failing = None
@@ -1490,10 +1485,10 @@ def test_a_task_job_that_ran_across_a_restart_saves_its_rewards_when_it_ends(tmp
     first.close()
     task_generator = ScriptedGenerator()
     again, _ = rounds(tmp_path, task_generator, rounds=1)
-    assert rollout_results(again.stage.task_store) == {}, "the running job's tasks wait for its end"
+    assert rollout_results(task_stage(again).task_store) == {}, "the running job's tasks wait for its end"
     rewards = {"harbor-00000-000": [1.0, 1.0], "harbor-00000-001": [0.0, 1.0]}
     again.job_ended(JobOutcome("job", "tinker", "finished", {"rollout_rewards": rewards}))
-    saved = rollout_results(again.stage.task_store)
+    saved = rollout_results(task_stage(again).task_store)
     assert {name: result.rollout_rewards for name, result in saved.items()} == {
         "harbor-00000-000": (1.0, 1.0),
         "harbor-00000-001": (0.0, 1.0),
@@ -1507,7 +1502,7 @@ def test_the_end_of_the_next_job_gives_a_cancelled_jobs_tasks_a_failure(tmp_path
     p.acknowledge(p.build_job_data(BATCH_SIZE).data_id)
     assert p.ready(BATCH_SIZE) and handed_out_names(p) == ["harbor-00000-001"]
     train_job(p)
-    saved = rollout_results(p.stage.task_store)
+    saved = rollout_results(task_stage(p).task_store)
     assert saved["harbor-00000-001"].rollout_rewards == (1.0, 0.0)
     assert saved["harbor-00000-000"].infrastructure_failure and unfinished(p) == 0
 
@@ -1523,7 +1518,7 @@ def test_a_job_whose_rewards_name_only_other_tasks_leaves_a_cancelled_jobs_task_
     p.acknowledge(p.build_job_data(BATCH_SIZE).data_id)
     status = "finished" if error is None else "failed"
     p.job_ended(JobOutcome("job-2", "tinker", status, {"rollout_rewards": {"imported": []}}, error=error))
-    assert "harbor-00000-000" not in rollout_results(p.stage.task_store), "the task waits for a later job's end"
+    assert "harbor-00000-000" not in rollout_results(task_stage(p).task_store), "the task waits for a later job's end"
     assert unfinished(p) == 2
 
 
@@ -1536,7 +1531,7 @@ def test_a_job_end_saves_the_results_of_its_own_tasks_and_leaves_the_tasks_of_th
     # The trainer submits the next job before the samples service reads the first job's end.
     assert p.ready(BATCH_SIZE) and submit_job(p) == ["harbor-00000-002", "harbor-00000-003"]
     p.job_ended(finished_job("job-1", {"harbor-00000-000": (1.0, 0.0), "harbor-00000-001": ()}))
-    store = p.stage.task_store
+    store = task_stage(p).task_store
     assert rollout_results(store) == {
         "harbor-00000-000": TaskRolloutResult("harbor-00000-000", (1.0, 0.0)),
         "harbor-00000-001": TaskRolloutResult(
@@ -1564,7 +1559,7 @@ def test_a_task_that_trained_before_its_result_was_saved_gets_it_when_the_restar
     # The trainer starts with no running job, so it gives the stage the last job's end again.
     rewards = {"harbor-00000-000": [1.0, 0.0], "harbor-00000-001": [1.0, 0.0]}
     again.job_ended(JobOutcome("job", "tinker", "finished", {"rollout_rewards": rewards}))
-    assert rollout_results(again.stage.task_store)["harbor-00000-000"].rollout_rewards == (1.0, 0.0)
+    assert rollout_results(task_stage(again).task_store)["harbor-00000-000"].rollout_rewards == (1.0, 0.0)
     assert asyncio.run(generation_runner(again).deliver_results()) == "" and task_generator.result_generations == [0]
 
 
@@ -1577,7 +1572,7 @@ def test_a_round_that_ran_out_of_attempts_is_retried_with_the_same_sessions(tmp_
     task_generator.failing = None
     for _ in range(3):
         looked(p)
-    store = p.stage.task_store
+    store = task_stage(p).task_store
     state = store.generation(0)
     assert state is not None and state.is_complete, "the next round finished the same generation"
     assert state.source_record_ids == ("rec-a", "rep-a", "rec-b", "rep-b")
@@ -1593,7 +1588,7 @@ def test_an_identical_candidate_in_the_same_generation_is_rejected_as_a_duplicat
     task_generator = OverlapGenerator([task + task])
     p, _ = rounds(tmp_path, task_generator, rounds=1, validation_concurrency=concurrency)
     looked(p)
-    state = p.stage.task_store.generation(0)
+    state = task_stage(p).task_store.generation(0)
     assert state is not None and train_task_names(state) == ("harbor-00000-000",)
     assert state.candidates is not None and "is already published" in state.candidates[1].error
     assert task_generator.validated == ["harbor-00000-000"], "the copy is refused without a check"
@@ -1658,13 +1653,15 @@ def test_a_generation_whose_checks_never_ran_is_finished_after_a_restart_with_ot
     stop_after_one_attempt(tmp_path, ScriptedGenerator([generated(0, 0)], failing="harbor-00000-000"))
     task_generator = ScriptedGenerator([generated(1, 0)])
     restarted = restart_with_a_and_b(tmp_path, task_generator)
-    store = restarted.stage.task_store
+    store = task_stage(restarted).task_store
     state = store.generation(0)
     assert state is not None and state.is_complete, "the restart finished generation 0 from its saved candidates"
     assert [source_ids(request) for request in task_generator.requests] == [["rec-b", "rep-b"]]
     assert [task.name for task in store.tasks()] == ["harbor-00000-000", "harbor-00001-000"]
     assert handed_out_names(restarted) == ["harbor-00001-000"], "each task is handed out once"
-    assert {"rec-a", "rep-a"} <= restarted.stage.releasable_record_ids(), "generation 0 no longer holds session a"
+    assert {"rec-a", "rep-a"} <= task_stage(
+        restarted
+    ).releasable_record_ids(), "generation 0 no longer holds session a"
     assert task_generator.result_generations == [0]
     restarted.close()
 
@@ -1684,7 +1681,7 @@ def test_a_generation_whose_candidates_were_not_saved_is_generated_again_before_
         ["rec-a", "rep-a"],
         ["rec-b", "rep-b"],
     ]
-    assert [task.name for task in restarted.stage.task_store.tasks()] == ["harbor-00000-000", "harbor-00001-000"]
+    assert [task.name for task in task_stage(restarted).task_store.tasks()] == ["harbor-00000-000", "harbor-00001-000"]
     restarted.close()
 
 
@@ -1715,7 +1712,7 @@ def test_a_generation_keeps_its_number_when_retention_deleted_one_of_its_session
     first, retried = worker.submitted
     assert isinstance(first, GenerationJob) and isinstance(retried, GenerationJob)
     assert (first.generation, retried.generation) == (0, 0)
-    store = generated_task_stage(trainer).task_store
+    store = task_stage(trainer.pipeline).task_store
     state = store.generation(0)
     assert state is not None and len(state.source_record_ids) == 6, "the generation keeps the sources it began with"
     if candidates_saved:
@@ -1760,19 +1757,19 @@ def test_a_generation_whose_checks_always_fail_ends_at_its_failure_limit_across_
         worker.finish()
     p.ready(BATCH_SIZE)
     p.close()
-    assert failed_attempt_errors(p.stage.task_store, 0) == ("the checks could not run",) * 2
+    assert failed_attempt_errors(task_stage(p).task_store, 0) == ("the checks could not run",) * 2
     task_generator = ScriptedGenerator([generated(1, 0)], failing="harbor-00000-000")
     restarted, _ = rounds(tmp_path, task_generator, **config)
     sessions(restarted, "a", "b")
     looked(restarted)
-    store = restarted.stage.task_store
+    store = task_stage(restarted).task_store
     reason = "generation 0 ended after 3 failed attempts: the checks could not run"
     state = store.generation(0)
     assert state is not None and state.is_complete and state.candidates is not None
     assert [candidate.error for candidate in state.candidates] == [reason], "the pending candidate is rejected"
     assert restarted.status()["task_generation"]["ended"] == {0: reason}
     # Generation 0 released session a, and the next round started generation 1 on session b alone.
-    assert {"rec-a", "rep-a"} <= restarted.stage.releasable_record_ids()
+    assert {"rec-a", "rep-a"} <= task_stage(restarted).releasable_record_ids()
     assert [source_ids(request) for request in task_generator.requests] == [["rec-b", "rep-b"]]
     assert [task.name for task in store.tasks()] == ["harbor-00001-000"], "generation 0 published nothing"
     assert task_generator.result_generations == [0] and isinstance(task_generator.results[0][0], RejectedTask)
@@ -1788,7 +1785,7 @@ def test_a_generation_at_its_failure_limit_ends_without_an_attempt_and_without_c
     task_generator = ScriptedGenerator([generated(1, 0)])
     restarted, _ = rounds(tmp_path, task_generator, rounds=3, generation_failure_limit=2)
     looked(restarted)
-    state = restarted.stage.task_store.generation(0)
+    state = task_stage(restarted).task_store.generation(0)
     assert state is not None and state.is_complete and state.candidates == ()
     assert task_generator.result_generations[0] == 0 and task_generator.results[0] == (), "no candidate, no result"
     assert [request.generation for request in task_generator.requests] == [1]
@@ -1798,8 +1795,7 @@ def test_a_generation_at_its_failure_limit_ends_without_an_attempt_and_without_c
 def test_a_round_waits_the_retry_time_before_it_tries_an_incomplete_generation_again(tmp_path: Path) -> None:
     task_generator = FailingGenerator()
     p, _ = rounds(tmp_path, task_generator, generation_attempts=1, generation_retry_seconds=60)
-    stage = p.stage
-    assert isinstance(stage, GeneratedTaskStage)
+    stage = task_stage(p)
     advance_stage(p, 1000.0)
     advance_stage(p, 1001.0)
     assert len(task_generator.requests) == 1 and stage.next_due() == 1061.0
@@ -1818,8 +1814,7 @@ def test_a_round_waits_the_retry_time_before_it_tries_an_incomplete_generation_a
 def test_a_retry_wait_that_passed_is_no_longer_due(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config = {**SOURCES, "min_source_records_per_round": 1, "collect_interval_seconds": 600}
     p, _ = rounds(tmp_path, ScriptedGenerator(), generation_attempts=1, generation_retry_seconds=60, **config)
-    stage = p.stage
-    assert isinstance(stage, GeneratedTaskStage)
+    stage = task_stage(p)
 
     def failing_begin_generation(*, generation: int, source_record_ids: tuple[str, ...]) -> GenerationState:
         raise OSError(28, "No space left on device")

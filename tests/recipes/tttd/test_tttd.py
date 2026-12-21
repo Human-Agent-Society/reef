@@ -143,28 +143,30 @@ def test_tttd_pipeline_section_sets_the_grid_once_for_every_stage() -> None:
 
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("discovery", report_type=recipe.report_type))
 
-    assert isinstance(pipeline.samples, TTTDSamples)
-    assert isinstance(pipeline.jobs, TTTDJobData)
-    grouping = pipeline.samples.grouping
+    classic = pipeline.classic_recipe
+    assert isinstance(classic.samples, TTTDSamples)
+    assert isinstance(classic.jobs, TTTDJobData)
+    grouping = classic.samples.grouping
     assert isinstance(grouping, TTTDGrouping)
     assert (grouping.groups_per_step, grouping.rollouts_per_group) == (2, 3)
-    assert (pipeline.jobs.groups_per_step, pipeline.jobs.rollouts_per_group) == (2, 3)
-    assert pipeline.samples.exclusive_sources, "each report owns its inference record"
-    assert pipeline.samples.settings.accept_multi_turn_policy_samples
-    assert pipeline.jobs.max_job_samples == 6
+    assert (classic.jobs.groups_per_step, classic.jobs.rollouts_per_group) == (2, 3)
+    assert classic.samples.exclusive_sources, "each report owns its inference record"
+    assert classic.samples.settings.accept_multi_turn_policy_samples
+    assert pipeline.facts.max_job_samples == 6
     # Each stage keeps its parsed settings.
-    assert pipeline.samples.settings == TTTDSettings(
+    assert classic.samples.settings == TTTDSettings(
         groups_per_step=2, rollouts_per_group=3, accept_multi_turn_policy_samples=True
     )
-    assert pipeline.jobs.settings == JobsSettings()
+    assert classic.jobs.settings == JobsSettings()
 
 
 @pytest.mark.unit
 def test_tttd_default_grid_is_the_paper_grid() -> None:
     pipeline = TrainingPipeline.of(_recipe({"data": {}}).stages(), PipelineContext("discovery"))
 
-    assert isinstance(pipeline.jobs, TTTDJobData)
-    assert (pipeline.jobs.groups_per_step, pipeline.jobs.rollouts_per_group) == (8, 64)
+    classic = pipeline.classic_recipe
+    assert isinstance(classic.jobs, TTTDJobData)
+    assert (classic.jobs.groups_per_step, classic.jobs.rollouts_per_group) == (8, 64)
 
 
 @pytest.mark.unit
@@ -299,7 +301,7 @@ def test_tttd_rejects_and_releases_a_step_spanning_artifact_ids(caplog) -> None:
             "artifact_ids": ["checkpoint-1", "checkpoint-2"],
         }
     ]
-    retention = processor.stage.releasable_record_ids()
+    retention = processor.classic_recipe.stage.releasable_record_ids()
     expected_ids = {
         f"{prefix}-0-{group}-{rollout}" for prefix in ("i", "r") for group in range(2) for rollout in range(3)
     }
@@ -355,7 +357,7 @@ def test_tttd_refuses_reports_before_their_inferences() -> None:
 def test_tttd_invalid_single_report_does_not_wait_for_missing_inference() -> None:
     processor = _processor()
     with pytest.raises(ReportValidationError):
-        processor.push(_report(0, processor.samples.settings.groups_per_step, 0, 1.0))
+        processor.push(_report(0, processor.classic_recipe.samples.settings.groups_per_step, 0, 1.0))
     assert not processor.ready(6)
 
 

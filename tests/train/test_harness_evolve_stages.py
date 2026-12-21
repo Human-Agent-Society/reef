@@ -62,10 +62,13 @@ def _processor() -> TrainingPipeline:
 
 def test_the_default_stages_train_reports_and_the_inference_stages_train_records() -> None:
     reported = TrainingPipeline.of(harness_stages(buffer_size=6, job_samples=2), PipelineContext("s"))
-    assert (type(reported.samples), type(reported.jobs)) == (ReportSamples, TraceJobData)
+    assert (type(reported.classic_recipe.samples), type(reported.classic_recipe.jobs)) == (ReportSamples, TraceJobData)
     assert reported.facts.buffer_size == 6
     recorded = TrainingPipeline.of(harness_stages(inference=True, job_samples=2), PipelineContext("s"))
-    assert (type(recorded.samples), type(recorded.jobs)) == (InferenceSamples, TraceJobData)
+    assert (type(recorded.classic_recipe.samples), type(recorded.classic_recipe.jobs)) == (
+        InferenceSamples,
+        TraceJobData,
+    )
     assert recorded.facts.buffer_size == 2, "the buffer takes one job's data"
 
 
@@ -91,7 +94,7 @@ def test_trace_processor_batches_a_failed_trace() -> None:
     assert sample.metadata.get("reward") == 0.0
     assert recorded_payload(sample)["messages"][0]["content"] == "skill"
     processor.job_data.acknowledge(batch.data_id)
-    retention = processor.stage.releasable_record_ids()
+    retention = processor.classic_recipe.stage.releasable_record_ids()
     assert "rep-1" in retention
 
 
@@ -201,7 +204,7 @@ def test_record_driven_processor_batches_every_n_inferences_unscored() -> None:
     assert {s.metadata.get("reward") for s in batch.samples} == {None}
 
     # The stored samples consume their records; the job data consumes the samples.
-    retention = processor.stage.releasable_record_ids()
+    retention = processor.classic_recipe.stage.releasable_record_ids()
     assert retention == frozenset({"inf-1", "inf-2"})
 
     consumed = processor.job_data.acknowledge(batch.data_id)
@@ -213,7 +216,7 @@ def test_record_driven_processor_releases_reports_untouched() -> None:
     processor = _record_processor()
     processor.push(_report("rep-1", 0.0, ["inf-0"], feedback="ignored"))
     assert not processor.ready(1)
-    retention = processor.stage.releasable_record_ids()
+    retention = processor.classic_recipe.stage.releasable_record_ids()
     assert retention == frozenset({"rep-1"})
 
     processor.push(_inference("inf-1", {"messages": []}))

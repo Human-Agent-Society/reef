@@ -56,7 +56,7 @@ def test_processor_emits_one_independently_scheduled_sample_per_rollout() -> Non
     # The producing artifact and timestamp support the staleness check and queue-age reporting.
     assert sample.artifact_id == "artifact-3"
     assert sample.training["rollout_created_at"] == 123.0
-    assert processor.samples.exclusive_sources, "every rollout owns its inference records"
+    assert processor.classic_recipe.samples.exclusive_sources, "every rollout owns its inference records"
 
 
 @pytest.mark.unit
@@ -87,7 +87,7 @@ def test_processor_rejects_non_finite_report_scores() -> None:
     with pytest.raises(ReportValidationError, match="finite"):
         processor.push(report("r1", "i1", score=float("nan")))
     assert not processor.ready(1)
-    assert processor.stage.releasable_record_ids().isdisjoint({"i1"})
+    assert processor.classic_recipe.stage.releasable_record_ids().isdisjoint({"i1"})
 
 
 @pytest.mark.unit
@@ -111,9 +111,9 @@ def test_invalid_eligibility_report_does_not_block_valid_feedback(dead_report_fi
                 processor.push(item)
         else:
             processor.push(item)
-        processor.stage.releasable_record_ids()  # a read between arrivals must not latch the release
+        processor.classic_recipe.stage.releasable_record_ids()  # a read between arrivals must not latch the release
 
     batch = processor.build_job_data(1)
     assert [source_record_id(sample) for sample in batch.samples] == ["i1"]
     processor.job_data.acknowledge(batch.data_id)
-    assert processor.stage.releasable_record_ids() == frozenset({"retry", "i1"})
+    assert processor.classic_recipe.stage.releasable_record_ids() == frozenset({"retry", "i1"})

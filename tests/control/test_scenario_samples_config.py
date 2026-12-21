@@ -66,7 +66,7 @@ def dispatcher(tmp_path):
 
 
 def window(dispatcher) -> int:
-    stage = dispatcher.registry.require("s").trainer.pipeline.samples
+    stage = dispatcher.registry.require("s").trainer.pipeline.classic_recipe.samples
     assert isinstance(stage, WindowSamples)
     return stage.window
 

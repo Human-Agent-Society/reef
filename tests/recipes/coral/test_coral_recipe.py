@@ -74,21 +74,22 @@ def test_example_pipeline_section_builds_the_coral_stages():
     stages = stage_config_in_pipeline(deployment)["pipeline"]
     pipeline = TrainingPipeline.of(coral_recipe({"pipeline": stages}).stages(), PipelineContext("coral-demo"))
 
-    assert isinstance(pipeline.samples, CoralSamples)
-    assert isinstance(pipeline.samples.grouping, CoralGrouping)
-    assert pipeline.samples.grouping.group_size == 2
-    assert pipeline.samples.exclusive_sources, "each attempt owns its inference records"
-    assert pipeline.samples.settings.accept_multi_turn_policy_samples
-    assert isinstance(pipeline.jobs, CoralJobData)
+    classic = pipeline.classic_recipe
+    assert isinstance(classic.samples, CoralSamples)
+    assert isinstance(classic.samples.grouping, CoralGrouping)
+    assert classic.samples.grouping.group_size == 2
+    assert classic.samples.exclusive_sources, "each attempt owns its inference records"
+    assert classic.samples.settings.accept_multi_turn_policy_samples
+    assert isinstance(classic.jobs, CoralJobData)
     # Each stage keeps its parsed settings.
-    assert pipeline.samples.settings.group_size == 2
-    assert pipeline.jobs.settings.job_samples == pipeline.jobs.job_samples == 4
+    assert classic.samples.settings.group_size == 2
+    assert classic.jobs.settings.job_samples == pipeline.facts.job_samples == 4
 
 
 def test_default_group_size_is_four():
     pipeline = TrainingPipeline.of(coral_recipe({}).stages(), PipelineContext("coral-demo"))
 
-    assert pipeline.samples.grouping.group_size == 4
+    assert pipeline.classic_recipe.samples.grouping.group_size == 4
 
 
 @pytest.mark.parametrize("key", ["group_size", "group-size"])

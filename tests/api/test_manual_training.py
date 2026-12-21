@@ -1601,8 +1601,8 @@ def test_every_mode_keeps_the_samples_beyond_the_next_job_for_later_jobs(caplog,
             for index in range(20):
                 fail(index)
         # Every ready unit is saved as items, which consumes its records; nothing is released untrained.
-        assert processor.stage.ready_units == {}
-        retention = processor.stage.releasable_record_ids()
+        assert processor.classic_recipe.stage.ready_units == {}
+        retention = processor.classic_recipe.stage.releasable_record_ids()
         assert {f"inf-{i}" for i in range(20)} | {f"rep-{i}" for i in range(20)} <= retention
         assert not [record for record in caplog.records if record.name == "reef.control.trainers.pipeline"]
         if mode == "manual":

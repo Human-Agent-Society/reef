@@ -156,9 +156,10 @@ def test_recipe_file_resolves_and_rejects_multiple_epochs() -> None:
     assert recipe.max_artifact_lag == 0
     assert OpdAlgorithm.loss_family == "opd"
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math", TeacherContextReport))
-    assert isinstance(pipeline.samples, StudentSequenceSamples)
-    assert pipeline.samples.exclusive_sources, "each report owns its inference records"
-    assert isinstance(pipeline.jobs, DistillJobData)
+    classic = pipeline.classic_recipe
+    assert isinstance(classic.samples, StudentSequenceSamples)
+    assert classic.samples.exclusive_sources, "each report owns its inference records"
+    assert isinstance(classic.jobs, DistillJobData)
     assert OpdAlgorithm.rollout_unit == "sample"
     # A job's ``objective`` parameter, the built-in name, resolves to the algorithm class.
     algorithm = resolve_objective(OPD)
