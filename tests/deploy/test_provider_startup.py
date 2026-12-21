@@ -62,6 +62,15 @@ def captured_stack(monkeypatch):
 
 
 @pytest.mark.usefixtures("provider_environment")
+def test_rotation_normalizes_the_environment_credential_before_merging_flags(monkeypatch, captured_stack):
+    monkeypatch.setenv("REEF_TOKEN", " current ")
+    with pytest.raises(SystemExit) as result:
+        main(["serve", "--inference.upstream-url", "http://localhost:8000", "--reef.tokens", '["current", "next"]'])
+    assert result.value.code == 0
+    assert tuple(captured_stack["config"]["reef"]["tokens"]) == ("current", "next")
+
+
+@pytest.mark.usefixtures("provider_environment")
 @pytest.mark.parametrize("spelling", ["--inference.upstream-url", "--inference.upstream_url"])
 def test_provider_settings_use_shared_types_and_reach_the_child(tmp_path, monkeypatch, captured_stack, spelling):
     monkeypatch.setenv("REEF_UPSTREAM_API_KEY", "test-provider-secret")

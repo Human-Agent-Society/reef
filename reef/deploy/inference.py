@@ -278,7 +278,7 @@ def command_line_config(environ: Mapping[str, str]) -> dict[str, Any]:
     for (section, name), variable in _ENVIRONMENT_FIELDS.items():
         if environ.get(variable, "").strip():
             config.setdefault(section, {})[name] = (
-                [environ[variable]] if variable == "REEF_TOKEN" else environ[variable]
+                [environ[variable].strip()] if variable == "REEF_TOKEN" else environ[variable]
             )
     return config
 

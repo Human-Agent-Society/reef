@@ -235,6 +235,19 @@ def test_rejected_bootstrap_never_creates_an_archive(judge_endpoint, monkeypatch
     assert not (tmp_path / "verified-bootstrap-library.json").exists()
 
 
+@pytest.mark.parametrize(("tokens", "expected"), [(None, ""), ([], ""), (["", " first ", "next"], "first")])
+def test_client_uses_the_first_nonempty_service_token(tmp_path, monkeypatch, tokens, expected):
+    config = yaml.safe_load((EXAMPLE_DIR / "serve.yaml").read_text())
+    if tokens is None:
+        config["reef"].pop("tokens")
+    else:
+        config["reef"]["tokens"] = tokens
+    path = tmp_path / "serve.yaml"
+    path.write_text(yaml.safe_dump(config))
+    monkeypatch.setenv("GUIDANCE_CONFIG", str(path))
+    assert RunConfig.load().token == expected
+
+
 def test_configuration_rejects_grid_mismatch_before_startup(tmp_path, monkeypatch):
     recipe = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text())
     recipe["recipe"]["config"]["job-parameters"]["options"]["global-batch-size"] = 999
