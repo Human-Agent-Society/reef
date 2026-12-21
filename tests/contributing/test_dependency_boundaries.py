@@ -5,6 +5,7 @@ import importlib
 import inspect
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 
@@ -823,7 +824,8 @@ def test_only_the_training_service_builds_a_training_component() -> None:
         if path == REPO_ROOT / "reef/train/component.py":
             continue
         source = path.read_text(encoding="utf-8")
-        if not any(name in source for name in builders):
+        normalized = unicodedata.normalize("NFKC", source)
+        if not any(name in normalized for name in builders):
             continue
         for node in ast.walk(ast.parse(source)):
             if not isinstance(node, ast.Call):
@@ -1180,7 +1182,7 @@ def test_only_configuration_writes_a_default_start() -> None:
     for path in sorted((REPO_ROOT / "reef").rglob("*.py")):
         relative = str(path.relative_to(REPO_ROOT))
         source = path.read_text(encoding="utf-8")
-        if "default_start" not in source:
+        if "default_start" not in unicodedata.normalize("NFKC", source):
             continue
         for node in ast.walk(ast.parse(source)):
             if not isinstance(node, ast.ClassDef):
