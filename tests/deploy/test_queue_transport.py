@@ -182,9 +182,9 @@ def test_dispatcher_captures_remote_queue_before_building_workers(
         assert isinstance(dispatcher.queue, RemoteWorkQueue)
         assert isinstance(resources, QueueTransportResources)
         assert dispatcher.queue is resources.queue
-        assert dispatcher.queue.base_url == "https://data.example.test/reef/internal/v1"
-        assert dispatcher.queue.client.headers["X-Reef-Deployment"] == CLIENT_ENV["REEF_QUEUE_DEPLOYMENT"]
-        assert dispatcher.queue.client.headers["Authorization"] == "Bearer private-queue-token"
+        assert dispatcher.queue.http.base_url == "https://data.example.test/reef/internal/v1"
+        assert dispatcher.queue.http.client.headers["X-Reef-Deployment"] == CLIENT_ENV["REEF_QUEUE_DEPLOYMENT"]
+        assert dispatcher.queue.http.client.headers["Authorization"] == "Bearer private-queue-token"
         assert dispatcher.queue.default_attempts == 7
         assert dispatcher.queue.lock_queue is not None
         assert dispatcher.queue.lease_seconds == dispatcher.queue.lock_queue.lease_seconds
@@ -198,7 +198,7 @@ def test_dispatcher_captures_remote_queue_before_building_workers(
     finally:
         dispatcher.close()
     assert resources.closed
-    assert resources.queue.client.is_closed
+    assert resources.queue.http.client.is_closed
 
 
 @pytest.mark.parametrize("service", ["inference", "training"])
@@ -231,7 +231,7 @@ def test_standalone_workers_receive_remote_queue_and_app_cleanup_closes_it(
     asyncio.run(run())
     assert isinstance(coordination.database, QueueTransportResources)
     assert coordination.database.closed
-    assert coordination.database.queue.client.is_closed
+    assert coordination.database.queue.http.client.is_closed
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -397,7 +397,7 @@ def test_dispatcher_setup_failure_closes_both_queue_resources(tmp_path: Path, mo
         server.build_dispatcher(service_settings(tmp_path), environ=CLIENT_ENV, components=frozenset({"samples"}))
     assert isinstance(coordination.database, QueueTransportResources)
     assert coordination.database.closed
-    assert coordination.database.queue.client.is_closed
+    assert coordination.database.queue.http.client.is_closed
     with pytest.raises(ReefError, match="closed"):
         local_queue.items("samples")
 

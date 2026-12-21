@@ -66,7 +66,7 @@ from reef.core.work.training import (
     check_kind,
 )
 from reef.data.assignments import checked_metadata
-from reef.data.client import RevisionConflictError, check_path_identifier
+from reef.data.wire import RevisionConflictError, check_path_identifier
 from reef.protocol.base import JsonValue, ReefError, require_text
 from reef.storage.coordination.work_queue import WorkConflictError, WorkQueue, check_states
 from reef.storage.data.artifact_items import artifact_copy_key

@@ -367,7 +367,7 @@ def build_dispatcher(
             training_config=settings.training_settings,
         )
         record_access = (
-            RemoteRecords(coordination.work_queue)
+            RemoteRecords(coordination.work_queue.http)
             if services.runs_control and isinstance(coordination.work_queue, RemoteWorkQueue)
             else None
         )

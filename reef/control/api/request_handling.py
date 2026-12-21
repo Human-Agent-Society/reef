@@ -111,7 +111,7 @@ class RequestHandling:
         A stable client ID makes uploads retryable. The scenario comes from
         the headers, and importing never invokes an inference handler.
         """
-        return self._dispatcher.records.accept_record(self.prepare_import_record(headers, body))
+        return self._dispatcher.records.accept_record(import_record(headers, body))
 
     def import_records(self, headers: Mapping[str, str], body: Mapping[str, object]) -> tuple[AgentRecord, ...]:
         """Import a bounded, atomic batch using the existing record contract."""
@@ -122,11 +122,8 @@ class RequestHandling:
         for record in records:
             if not isinstance(record, Mapping):
                 raise ValueError("each record must be an object")
-            items.append(self.prepare_import_record(headers, record))
+            items.append(import_record(headers, record))
         return self._dispatcher.records.accept_records(items)
-
-    def prepare_import_record(self, headers: Mapping[str, str], body: Mapping[str, object]) -> AgentRecord:
-        return import_record(headers, body)
 
     def _accept(
         self,

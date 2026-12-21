@@ -38,7 +38,9 @@ class RemoteServedModels(ServedModelsWriter):
         return {"owner_id": owner.id, "claim": credential}
 
     def current_request(self, scenario: str) -> WorkItem | None:
-        response = self.queue.request_json("POST", data_path("serving", "current-request"), {"scenario": scenario})
+        response = self.queue.http.request_json(
+            "POST", data_path("serving", "current-request"), {"scenario": scenario}
+        )
         if response is None or "current" not in response:
             raise ValueError("serving response must contain current")
         current = response["current"]
@@ -55,7 +57,7 @@ class RemoteServedModels(ServedModelsWriter):
         automatic_retries: int = 0,
         now: float | None = None,
     ) -> WorkItem:
-        response = self.queue.request_json(
+        response = self.queue.http.request_json(
             "POST",
             data_path("serving", "request"),
             {
@@ -81,7 +83,7 @@ class RemoteServedModels(ServedModelsWriter):
         now: float | None = None,
     ) -> WorkItem:
         _item, credential = self.queue.held_claim(item.queue, item.id, worker_id, item)
-        response = self.queue.request_json(
+        response = self.queue.http.request_json(
             "POST",
             data_path("serving", "publish"),
             {
@@ -105,7 +107,7 @@ class RemoteServedModels(ServedModelsWriter):
         now: float | None = None,
     ) -> WorkItem:
         _item, credential = self.queue.held_claim(item.queue, item.id, worker_id, item)
-        response = self.queue.request_json(
+        response = self.queue.http.request_json(
             "POST",
             data_path("serving", "complete-stop"),
             {
@@ -126,7 +128,7 @@ class RemoteServedModels(ServedModelsWriter):
         kept: Collection[ServedArtifact],
         now: float | None = None,
     ) -> None:
-        self.queue.request_json(
+        self.queue.http.request_json(
             "POST",
             data_path("serving", "recover"),
             {
