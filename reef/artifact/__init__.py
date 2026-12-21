@@ -7,7 +7,7 @@ level up. Boundaries this package holds:
 - Repository backends are scenario-agnostic. A backend stores one
   repository; the factory owns the scenario-name-to-backend mapping. Nothing
   here knows what a scenario, trainer, or commit history is;
-  ``ArtifactSnapshotChain``'s caller decides transaction ordering.
+  ``Repository``'s caller decides transaction ordering.
 - Snapshots are immutable and heads move only by compare-and-swap
   (``activate`` takes ``expected``; ``publish`` takes
   ``expected_parent``), so concurrent publication conflicts loudly

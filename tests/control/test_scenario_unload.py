@@ -15,9 +15,11 @@ from tests.support.runtime_stubs import StubTrainingComponent, harness_live_obje
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control import dispatcher_lifecycle
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import FixedRecipe
@@ -207,6 +209,53 @@ def test_scenario_with_a_request_in_flight_stays_loaded(tmp_path) -> None:
         assert not dispatcher.lifecycle.unload_if_idle("math")
         measurement.finish(succeeded=True)
         assert dispatcher.lifecycle.unload_if_idle("math")
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_scenario_stays_loaded_until_the_round_loop_closes_its_recipe_runs(tmp_path) -> None:
+    dispatcher = make_dispatcher(tmp_path)
+    try:
+        # The test writes the runs and rounds itself: the dispatcher's loop must not step them.
+        dispatcher.round_loop.stop()
+        current = dispatcher.get_or_create_scenario("math")
+        assert current is not None
+        with dispatcher.registry.lock_for("math"):
+            runs = scenario_recipe_runs(current)
+            run = runs.start("0" * 64, "weights", {})
+            rounds = scenario_recipe_rounds(current, run.run_id)
+            record = rounds.open(0, 1, None, None)
+        assert not dispatcher.lifecycle.unload_if_idle("math")
+        # The run ended, and its round is still open: the loop must cancel its trial first.
+        with dispatcher.registry.lock_for("math"):
+            runs.end(run, "stopped", "a person stopped the run")
+        assert not dispatcher.lifecycle.unload_if_idle("math")
+        with dispatcher.registry.lock_for("math"):
+            rounds.advance(record, "decided")
+        assert dispatcher.lifecycle.unload_if_idle("math")
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_preload_loads_a_scenario_once_a_load_slot_frees(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(dispatcher_lifecycle, "PRELOAD_RETRY_SECONDS", 0.05)
+    dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_loaded_scenarios=1))
+    try:
+        dispatcher.get_or_create_scenario("b")
+        assert dispatcher.lifecycle.unload_if_idle("b")
+        busy = dispatcher.get_or_create_scenario("a")
+        assert busy is not None
+        measurement = busy.operations.start("ingest/write")
+        preload = Thread(target=dispatcher.lifecycle.preload_scenarios, args=(("b",),), daemon=True)
+        preload.start()
+        time.sleep(0.2)
+        assert loaded_names(dispatcher) == ["a"]
+
+        measurement.finish(succeeded=True)
+        preload.join(10)
+        assert not preload.is_alive() and loaded_names(dispatcher) == ["b"]
     finally:
         dispatcher.close()
 

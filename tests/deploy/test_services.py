@@ -45,6 +45,8 @@ from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.round_loop import RoundLoop
+from reef.control.recipe.round_worker import RoundTrialWorker
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import (
     LiveObjects,
@@ -118,12 +120,13 @@ def worker_types(tmp_path: Path, components: frozenset[str]) -> set[type]:
 
 @pytest.mark.unit
 def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> None:
-    control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker}
+    control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker, RoundLoop}
     assert worker_types(tmp_path / "all", frozenset(SERVICE_NAMES)) == control | {
         SamplesWorker,
         DataWorker,
         EvaluationRolloutWorker,
         TaskTemplateWorker,
+        RoundTrialWorker,
     }
     # Control runs the record selections; the samples service makes the samples of the sets that they form.
     assert worker_types(tmp_path / "control", frozenset({"control"})) == control | {SamplesWorker}
@@ -133,6 +136,7 @@ def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> 
     assert worker_types(tmp_path / "evaluation", frozenset({"evaluation"})) == {
         EvaluationRolloutWorker,
         TaskTemplateWorker,
+        RoundTrialWorker,
         DeletedScenarioFollower,
     }
     with pytest.raises(ValueError, match="unknown services"):
@@ -435,33 +439,33 @@ def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(ini
     changes = Changes()
     watcher = StoreChangesWatcher(registry, queue, changes)
 
-    watcher.run_once()
+    watcher.run_round()
     first_records = [] if initial_sequence == 0 else ["math"]
     assert changes.records == first_records and changes.samples == []
     sequence["math"] = 5
     request_selection(queue, "math", "weights", trigger="records")
     item = queue.take(SAMPLES_QUEUE, "samples-1", [RECORD_SELECTION_KIND])
     queue.finish(SAMPLES_QUEUE, item.id, "samples-1", {"changed": True, "background": False})
-    watcher.run_once()
+    watcher.run_round()
     assert changes.records == [*first_records, "math"] and changes.samples == ["math"]
-    watcher.run_once()
+    watcher.run_round()
     assert changes.records == [*first_records, "math"] and changes.samples == ["math"]
     # A training request that another process queued wakes control once.
     TrainingRequestQueue(queue).of("math").file(TrainingRequest("train", "", "", id="one"))
-    watcher.run_once()
-    watcher.run_once()
+    watcher.run_round()
+    watcher.run_round()
     assert changes.training_requests == ["math"]
 
     # A job that a worker takes changes nothing to commit; its checkpoint and its end each wake control.
     queue.append(NewWork(JOBS_QUEUE, "job-1", "math", "job:stub"))
     job = queue.take(JOBS_QUEUE, "training-1", ["job:stub"])
-    watcher.run_once()
+    watcher.run_round()
     assert changes.jobs == []
     queue.append_progress(JOBS_QUEUE, job.id, "training-1", {"step": 0}, number=0)
-    watcher.run_once()
+    watcher.run_round()
     assert changes.jobs == ["math"]
     queue.finish(JOBS_QUEUE, job.id, "training-1", {"state": "finished", "metrics": {}})
-    watcher.run_once()
+    watcher.run_round()
     assert changes.jobs == ["math", "math"]
 
 

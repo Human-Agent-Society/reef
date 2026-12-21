@@ -12,7 +12,7 @@ from dataclasses import replace
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.core.work.inference import CACHE_SECONDS, WITHDRAWAL, ServePayload, ServeRequest, automatic_retry_count
-from reef.execution.workers import ServiceWorker
+from reef.execution.workers import IntervalWorker
 from reef.protocol.base import ReefError
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
@@ -81,7 +81,7 @@ class ControlInstance(ABC):
         """Another instance took the lease: stop the work that only the active instance does."""
 
 
-class ServedModelsPublisher(ServiceWorker):
+class ServedModelsPublisher(IntervalWorker):
     """Queue each loaded scenario's selection while this instance holds the control lease.
 
     ``registry`` owns the scenarios; ``coordination`` stores requests and the lease.
@@ -110,39 +110,42 @@ class ServedModelsPublisher(ServiceWorker):
             raise ValueError("interval_seconds must be positive and shorter than the control lease")
         if lease.instance_id != instance_id:
             raise ValueError("the control lease belongs to another instance")
+        super().__init__(
+            thread_name="reef-serving-requests",
+            interval_seconds=interval_seconds,
+            round_error="could not queue serving requests",
+        )
         self.registry = registry
         self.coordination = coordination
         self.instance = instance
         self.instance_id = instance_id
         self.lease_number = lease.number
         self.stop_delay_seconds = stop_delay_seconds
-        self.interval_seconds = interval_seconds
         self.held = True
         self.lock = threading.Lock()
-        self.stopped = threading.Event()
-        self.thread: threading.Thread | None = None
 
     def start(self) -> None:
-        if self.thread is None:
-            self.thread = threading.Thread(target=self.run, name="reef-serving-requests", daemon=True)
-            self.thread.start()
+        """Start the thread. Raise ``RuntimeError`` after ``stop``, which released the control lease: a new lease
+        needs a new publisher."""
+        if not self.held:
+            raise RuntimeError("the publisher released the control lease, so it does not start again")
+        super().start()
+
+    def begin_stop(self) -> None:
+        """Do nothing: the publisher renews the control lease until ``stop``, while the other workers of the
+        process drain."""
+        return
 
     def stop(self) -> None:
-        self.stopped.set()
-        if self.thread is not None:
-            self.thread.join()
-            self.thread = None
+        """End the thread, then release the control lease that this instance holds."""
+        super().stop()
         if self.held:
             self.coordination.control_lease.release(self.instance_id)
             self.held = False
 
-    def run(self) -> None:
-        while not self.stopped.is_set():
-            try:
-                self.run_once()
-            except Exception:
-                logger.exception("could not queue serving requests")
-            self.stopped.wait(self.interval_seconds)
+    def run_round(self) -> None:
+        """One round of the thread: ``run_once`` at the current time."""
+        self.run_once()
 
     def desired(self, scenario: str) -> ServePayload | None:
         """The selected snapshot, the route names and the serving config of the served component, without opening

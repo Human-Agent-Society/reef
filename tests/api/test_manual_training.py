@@ -232,11 +232,6 @@ def open_dispatcher(tmp_path):
         dispatcher.close()
 
 
-def artifact_texts(dispatcher, scenario="s"):
-    rows = catalog(dispatcher.get_or_create_scenario(scenario))
-    return [row.get("metrics", {}).get("training_request", {}).get("text") for row in rows]
-
-
 def recipe_in(mode, tmp_path, method, **fields) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
     """A pi harness recipe over ``method`` in training mode ``mode``, and its live objects; ``fields`` go to
     ``harness_recipe``."""
@@ -771,15 +766,6 @@ def committed_skip(dispatcher, text):
     return None if row is None else row.get("skipped")
 
 
-def automatic_traces(dispatcher):
-    """The trace count of every committed step that ran without a request."""
-    return [
-        metrics["traces"]
-        for row in catalog(dispatcher.get_or_create_scenario("s"))
-        if (metrics := row.get("metrics")) and "training_request" not in metrics
-    ]
-
-
 def asked(workspace):
     """The request a step answers, ``None`` for an automatic step, and the records of the step's traces."""
     request = workspace.request()
@@ -1075,8 +1061,8 @@ def test_a_job_trainer_runs_each_request_as_a_job_and_a_failed_job_does_not_stop
     wait_for_serving(dispatcher, "s")
     scenario = dispatcher.get_or_create_scenario("s")
     assert runtime.served == "w2"
-    assert scenario.served_artifact_id() == scenario.repository.resolve(scenario.current_snapshot()).artifact_id
-    assert (scenario.repository.resolve(scenario.current_snapshot()).local_path / "model.txt").read_text() == "w2"
+    assert scenario.served_artifact_id() == scenario.repository.materialize(scenario.current_snapshot()).artifact_id
+    assert (scenario.repository.materialize(scenario.current_snapshot()).local_path / "model.txt").read_text() == "w2"
     assert scenario.trainer.pipeline.training_mode == "manual"
     assert scenario.pending_requests() == 0
 

@@ -59,7 +59,7 @@ def test_the_head_is_the_latest_publish_and_a_step_that_published_nothing_keeps_
     created = scenario.artifact_status()[COMPONENT]["active"]
     try:
         # The snapshot the scenario was created on is its root snapshot.
-        assert scenario.repository.resolve(scenario.repository.start_artifact).artifact_id == created
+        assert scenario.repository.materialize(scenario.repository.start_artifact).artifact_id == created
         # Before a publish the head is the snapshot the scenario was created on, the one the catalog lists.
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(created, dict(PI_SEED.files))
         assert snapshots.artifact(created, COMPONENT).files == PI_SEED.files

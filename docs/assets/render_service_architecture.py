@@ -88,8 +88,8 @@ CONTROL = (
         "candidates → evaluations",
         "the activation rule → serving",
         "takes data_sync, harness_sync,",
-        "training_requests, scenario_deletes",
-        "and recipe_commands",
+        "training_requests and scenario_deletes",
+        "the round loop → recipe_rounds",
     ],
     268,
 )
@@ -130,9 +130,9 @@ STORE_ROWS = [
     ("artifact repository", "Git LFS · S3 · Hugging Face"),
     ("serving · inference-owner", "control, evaluation, inference → inference"),
     ("samples", "control, samples → control, samples"),
-    ("jobs · training_checks · evaluations", "control → training, evaluation"),
+    ("jobs · training_checks · evaluations · recipe_rounds", "control → training, evaluation"),
     ("data", "control, data → data"),
-    ("data_sync · recipe_commands · harness_sync", "data, harness → control"),
+    ("data_sync · harness_sync", "data, harness → control"),
     ("training_requests · scenario_deletes", "control → control"),
 ]
 ROW_HEIGHT, ROW_GAP, ROWS_TOP = 54, 8, 174
@@ -206,7 +206,7 @@ def render(theme: str, fonts: list[tuple[str, int, bytes]]) -> str:
             "served_models, forwards each request to the engine and appends its record; one inference worker owns "
             "the engines and takes the serving queue. Control, one active instance with standbys, runs the trainers, "
             "commits and queues work for the other services, and takes record_selection, data_sync, harness_sync, "
-            "training_requests, recipe_commands and scenario_deletes. The samples service takes make_samples "
+            "training_requests and scenario_deletes; its round loop queues recipe_rounds, which evaluation takes. The samples service takes make_samples "
             "and generate_tasks: it makes the samples of the record sets that control formed, and runs task generation rounds. Data, "
             "harness, samples, training and evaluation take work from their queues and write their results back "
             'to the store. No service calls another.">'

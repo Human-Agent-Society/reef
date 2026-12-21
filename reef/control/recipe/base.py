@@ -374,7 +374,7 @@ class WeightTrainingRecipe(Recipe):
         ``pipeline`` section's class or else the recipe's :attr:`jobs`. False for a jobs class of a recipe source
         (``NamedStage``), which control does not import: the recipe reports it (``RecipeFacts.task_jobs_only``),
         applies its staleness rule itself (``ClassicRecipe.from_stages``), and the mount check checks it
-        (``reef.control.scenario.live_objects.check_source_recipe``)."""
+        (``reef.control.scenario.live_objects.check_source_recipes``)."""
         if self.pipeline_stages is None:
             return type(self).jobs.task_jobs_only
         if isinstance(self.pipeline_stages.jobs, NamedStage):

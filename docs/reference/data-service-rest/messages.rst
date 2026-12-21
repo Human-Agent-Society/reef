@@ -76,14 +76,14 @@ listed service to submit or consume every kind.
      - data
      - control
      - Data asks Control to refresh a scenario after an owner's data changes.
-   * - ``recipe_commands``
-     - data
-     - control
-     - Data queues a recipe command with the snapshot version and mount digest that Control must check.
    * - ``harness_sync``
      - harness
      - control
      - Harness asks Control to merge and commit a client's file changes.
+   * - ``recipe_rounds``
+     - control
+     - evaluation
+     - Control's round loop asks the evaluation service to run one round of a recipe run as a Harbor trial.
    * - ``scenario_deletes``
      - control
      - control
@@ -208,6 +208,11 @@ empty progress entries.
      - ``harness_sync``
      - `HarnessSyncRequest`_
      - `HarnessSyncResult`_
+     - `EmptyMessage`_
+   * - ``recipe_rounds``
+     - ``recipe_round``
+     - `RoundWork`_
+     - `RoundTrialResult`_
      - `EmptyMessage`_
    * - ``scenario_deletes``
      - ``scenario_delete``
@@ -756,6 +761,8 @@ examples above are copied from those validated fragments.
 .. _GeneratedTasks: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L364
 .. _HarnessSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/harness.py#L110
 .. _HarnessSyncResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/harness.py#L209
+.. _RoundWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/recipe_rounds.py#L52
+.. _RoundTrialResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/recipe_rounds.py#L138
 .. _ItemCount: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L73
 .. _JobPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L125
 .. _JobResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L301

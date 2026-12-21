@@ -44,7 +44,7 @@ vllm = ["requests", "ray[default]", "psutil>=5.9"]
 tinker = [
     "tinker==0.43.0",
     # Converts Tinker checkpoints into PEFT adapters for a local engine (pulls torch).
-    "tinker-cookbook==0.8.1",
+    "tinker-cookbook==0.8.2",
     "jinja2>=3.1.0",
 ]
 postgres = ["psycopg[binary]>=3.1,<4"]
@@ -55,7 +55,7 @@ s3 = ["boto3"]
 # 0.25 because Reef's E2B trial environment uses its sandbox timeout. Harbor 0.26 removes that attribute and the
 # template methods that the environment overrides (_create_template, _does_template_exist). e2b 2.61 adds the
 # idempotency key of a sandbox create call, which the environment sends.
-e2b = ["harbor[e2b]>=0.25,<0.30", "e2b>=2.61", "connectrpc>=0.11.1,<0.14"]
+e2b = ["harbor[e2b]>=0.25,<0.30", "e2b>=2.61", "connectrpc>=0.11.1,<0.15"]
 modal = ["harbor[modal]", "modal>=1.6"]
 # Provider-neutral experiment tracking. Non-Slime training backends can opt in
 # without installing the Slime/GPU dependency stack.
@@ -98,8 +98,8 @@ dev = [
     # CI measures coverage against the [tool.coverage.report] floor below.
     "pytest-cov",
     # Runs the suite in parallel, as CI does (-n 8; addopts selects --dist worksteal).
-    "pytest-xdist==3.8.0",
-    "ruff==0.17.7",
+    "pytest-xdist==3.9.0",
+    "ruff==0.17.8",
 ]
 
 [dependency-groups]

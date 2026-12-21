@@ -281,21 +281,6 @@ class SamplesHold:
             self.condition.notify_all()
 
 
-def _wait_for_error(dispatcher: Dispatcher) -> str:
-    found: list[str] = []
-
-    def has_error() -> bool:
-        error = dispatcher.build_training_status()["error"]
-        if isinstance(error, str):
-            found.append(error)
-            return True
-        return False
-
-    if not became_true(has_error, timeout_seconds=_ASYNC_WAIT_TIMEOUT_S, interval_seconds=_ASYNC_WAIT_POLL_S):
-        pytest.fail(f"training error was not reported: {dispatcher.build_training_status()}")
-    return found[0]
-
-
 @pytest.mark.unit
 def test_report_returns_and_inference_resolves_while_training_job_is_blocked(start_dispatcher) -> None:
     component, dispatcher = start_dispatcher(block=True)
@@ -489,11 +474,11 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
         "job_parameters": {kind: {"objective": "sft"} for kind in ("trajectory", "task")},
     }
     assert event.context.source_artifacts.components == {
-        "weights": scenario.repository.resolve(
+        "weights": scenario.repository.materialize(
             scenario.repository.backend.resolve_snapshot(produced.parent_revision)
         ).artifact_id
     }
-    assert event.produced_artifacts.components == {"weights": scenario.repository.resolve(produced).artifact_id}
+    assert event.produced_artifacts.components == {"weights": scenario.repository.materialize(produced).artifact_id}
     assert event.metrics["train/loss"] == pytest.approx(0.25)
     assert event.training_job_id == tracker.events[0].training_job_id
     assert scenario.trainer.pipeline.experiment_logger is tracker.loggers["math"]

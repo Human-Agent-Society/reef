@@ -5,10 +5,31 @@ A scenario runs a recipe directory (RFC #2370): a person starts a run with the s
 runs two scripts: ``src``, which makes the round's candidates, and the tests, which decide whether a candidate
 serves.
 
-The round loop that opens a run's rounds and runs their scripts is not in Reef yet. Until it is, a run that starts
-stays ``running``, with no round, until a person stops it.
- A scenario runs at most one recipe at a time. Its rounds, and the state of its two
-scripts, belong to the run: a new run starts from empty states.
+A scenario runs at most one recipe at a time. Its rounds, and the state of its two scripts, belong to the run: a new
+run starts from empty states.
+
+How a run runs
+--------------
+
+Control's round loop runs each running run, one round at a time:
+
+#. It opens the next round and queues its trial. The evaluation service runs the trial with Harbor
+   (``reef.recipe-harbor``) in the sandbox provider of the task sandboxes (``sandbox.tasks.provider``). The scripts
+   reach these routes at ``reef.recipe-api-url``, which the deployment must set.
+#. ``src`` runs and proposes candidates (`Propose a candidate`_). Then the tests run in a container of their own and
+   write ``decision.json``.
+#. Control decides the round. The candidate that the tests activate serves, when ``src`` proposed it. A recipe
+   without tests serves the last candidate of the round.
+#. The next round reads each decided round in ``round.json`` (its outcome, candidates and feedback; the tests also
+   see its metrics and reason), and gets the files that the last round carried (``carry`` in ``recipe.yml``). The
+   carried files travel as a gzip tar in base64 text of at most 1 MiB (1,048,576 characters), so the compressed tar
+   holds at most 768 KiB.
+
+A round that fails (``src`` exits with an error, Harbor runs no trial, or the scenario cannot serve the chosen
+artifact) runs again as its next attempt, up to three attempts; then the run fails. A run also ends when its budget's
+deadline passes. A scenario stays loaded while a run runs or a round of an ended run is not closed. After a restart
+of control, the loop goes on from what the store keeps. When the service holds its limit of loaded scenarios
+(``reef.max_loaded_scenarios``), the scenario loads again as soon as a load slot frees.
 
 Start a recipe run
 ------------------
@@ -71,7 +92,7 @@ Stop a recipe run
 **Request:** No body. Only the service token stops a run.
 
 **Response:** 200 with the run, now ``stopped``. A run that does not run returns 409 ``run_conflict``. The tokens of
-its rounds open nothing from then on.
+its rounds open nothing from then on. Within a few seconds, control cancels the trial of its current round.
 
 The round routes
 ----------------

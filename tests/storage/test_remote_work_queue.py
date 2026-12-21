@@ -444,6 +444,7 @@ def test_a_response_without_has_more_is_one_final_page():
         ),
         ("data_sync", ["data_sync"], "/data/syncs", "operations", ["sync"]),
         ("harness_sync", ["harness_sync"], "/harness/imports", "operations", ["import"]),
+        ("recipe_rounds", ["recipe_round"], "/recipes/rounds", "operations", ["run"]),
         ("scenario_deletes", ["scenario_delete"], "/scenarios/deletions", "operations", ["delete"]),
     ],
 )

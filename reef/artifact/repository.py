@@ -39,6 +39,12 @@ class Repository(ArtifactRepository):
     """Scenario-scoped snapshot chain and persistence facade.
 
     ``start_artifact`` is the scenario's root snapshot, the snapshot that the scenario was created with.
+    ``current_artifact`` is the active artifact, the one that serves. ``checkpoint_artifact`` is the tip of the
+    published chain: the parent of the next publication. Publication of an activated artifact moves both; an
+    activation moves only ``current_artifact``.
+
+    The repository knows nothing about scenarios, trainers, or commit histories. Its caller, the scenario
+    committer, decides transaction ordering and records the outcome after each artifact operation.
     """
 
     def __init__(
@@ -183,7 +189,7 @@ class Repository(ArtifactRepository):
         return self.backend.materialize(ref).with_repository(self)
 
     def resolve(self, ref: SnapshotRef) -> Artifact:
-        """Resolve an artifact reference to an Artifact materialized at a local path."""
+        """Keep the original plugin spelling for materialize(ref)."""
         return self.materialize(ref)
 
     def materialize_stored(self, staged: Artifact) -> Artifact:

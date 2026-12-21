@@ -21,7 +21,7 @@ This page is generated from ``reef/deploy/server/service_contracts.py`` and ``re
    * - `control`_
      - Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides which version serves, and queues work for the other services. Each trainer reads the new records, groups them into record sets, and turns the samples of the sets into training jobs.
      - `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
-     - `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
+     - `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `recipe_rounds`_, `scenario_deletes`_
    * - `inference`_
      - Starts the engines for the versions that each scenario serves, answers model requests, and appends a record for each request.
      - `serving`_, `inference-owner`_
@@ -36,7 +36,7 @@ This page is generated from ``reef/deploy/server/service_contracts.py`` and ``re
      - none
    * - `evaluation`_
      - Runs the evaluation rollouts of candidate versions in sandboxes and scores them. It asks inference to serve each candidate.
-     - `evaluations`_
+     - `evaluations`_, `recipe_rounds`_
      - `serving`_
    * - `data`_
      - Stores the data items of each user: uploads, imports and exports, sets and collections. It also answers the read routes of each scenario.
@@ -57,7 +57,7 @@ Owns the scenarios: it accepts records and reports, runs the trainers, commits n
 
 - **HTTP:** The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference), and the harness routes. In one process with other services, it also answers their routes.
 - **Takes work from:** `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
-- **Adds work to:** `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `scenario_deletes`_
+- **Adds work to:** `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `recipe_rounds`_, `scenario_deletes`_
 - **Stores:**
 
   - scenario storage: records, commits and settings
@@ -130,7 +130,7 @@ evaluation
 Runs the evaluation rollouts of candidate versions in sandboxes and scores them. It asks inference to serve each candidate.
 
 - **HTTP:** None besides ``GET /healthz``.
-- **Takes work from:** `evaluations`_
+- **Takes work from:** `evaluations`_, `recipe_rounds`_
 - **Adds work to:** `serving`_
 - **Stores:**
 
@@ -832,6 +832,55 @@ Commit a sync of a person's harness files onto the active harness of the item's 
        present when control committed the sync; the answer of the sync.
    ``refused`` : object, an ``ImportRefusal``
        present when control refused the sync; why it refused.
+
+``recipe_rounds``
+~~~~~~~~~~~~~~~~~
+
+The rounds of the scenarios' recipe runs, which control's round loop queues and the evaluation service runs.
+
+- **Added by:** `control`_
+- **Run by:** `evaluation`_
+
+``recipe_round`` items
+^^^^^^^^^^^^^^^^^^^^^^
+
+Run one attempt of one round of a recipe run as a Harbor trial: src, then the tests, and answer what they left.
+
+**Payload**
+
+.. container:: config
+
+   ``run_id`` : string
+       the ID of the recipe run, 32 lowercase hexadecimal digits.
+   ``round`` : integer
+       the round, from 0.
+   ``attempt`` : integer
+       the attempt of the round, from 1.
+   ``source`` : string
+       the SHA-256 of the recipe source that holds the recipe directory, as 64 lowercase hexadecimal digits.
+   ``config`` : object
+       the recipe's config with the run's config merged in.
+   ``start_artifact`` : string or null
+       the artifact that the round starts from.
+   ``serving_artifact`` : string or null
+       the artifact that serves when the round starts.
+   ``history`` : list of object
+       a summary of each earlier decided round, in increasing order of ``round`` (``RoundSummary``, with its metrics and reason).
+   ``carry`` : string or null
+       the base64 of the gzip tar of the files that the previous round carried, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carried none.
+   ``expires_at`` : integer
+       the Unix time in whole seconds after which the round's tokens open nothing.
+
+**Result**
+
+.. container:: config
+
+   ``error`` : string or null
+       why the round failed: ``src`` exited with an error, or Harbor ran no trial; null when ``src`` ran to its end.
+   ``check`` : object or null
+       the decision of the tests (``RoundCheckResult``), or null for a recipe without tests or a failed round.
+   ``carry`` : string or null
+       the base64 of the gzip tar of the files that the round carries to the next, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carries none.
 
 ``scenario_deletes``
 ~~~~~~~~~~~~~~~~~~~~

@@ -45,6 +45,9 @@ shows complete requests and responses from a running server.
    * - `Harness imports <runtime/harness-imports.yaml>`__ and `scenario deletions <runtime/scenario-deletions.yaml>`__
      - ``/harness/imports`` and ``/scenarios/deletions``
      - Look up a harness import or a scenario cleanup by ID.
+   * - `Recipe rounds <runtime/recipe-rounds.yaml>`__
+     - ``/recipes/rounds``
+     - Control queues each attempt of each round of a recipe run; Evaluation claims it and runs it as a Harbor trial.
 
 Where the code lives
 --------------------

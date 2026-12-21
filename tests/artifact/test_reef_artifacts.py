@@ -9,7 +9,6 @@ from reef.artifact.artifact import Artifact, ArtifactConflictError
 from reef.artifact.backend import RepositoryBackend, RepositoryBackendContext
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain
 from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, parse_huggingface_source
 from reef.core.snapshot import SnapshotRef
 
@@ -44,7 +43,7 @@ def test_artifact_is_the_process_local_artifact_coordinator(tmp_path: Path) -> N
 
 
 @pytest.mark.unit
-def test_snapshot_chain_owns_heads_staging_and_publication(tmp_path: Path) -> None:
+def test_repository_owns_heads_staging_and_publication(tmp_path: Path) -> None:
     backend = InMemoryRepositoryBackend("math")
     root = backend.register(root_tree(tmp_path / "root"), metadata={})
     repository = Repository(
@@ -54,17 +53,16 @@ def test_snapshot_chain_owns_heads_staging_and_publication(tmp_path: Path) -> No
         checkpoint_artifact=root,
         local_dir=tmp_path / "local",
     )
-    chain = ArtifactSnapshotChain(repository)
-    assert chain.current == chain.checkpoint == chain.start == root
+    assert repository.current_artifact == repository.checkpoint_artifact == repository.start_artifact == root
 
     candidate = tmp_path / "candidate"
     candidate.mkdir()
     (candidate / "model.txt").write_text("trained")
-    staged = chain.stage(2, Artifact.local(candidate))
-    published = chain.publish(staged)
+    staged = repository.stage(2, Artifact.local(candidate), parent=root)
+    published = repository.publish(staged, expected_parent=root)
 
-    assert chain.current == published
-    assert chain.checkpoint == published
+    assert repository.current_artifact == published
+    assert repository.checkpoint_artifact == published
     assert published.parent_revision == root.revision
 
 
@@ -198,7 +196,7 @@ def test_repository_keeps_older_local_versions_addressable(tmp_path: Path) -> No
 
     first_path = repository.resolve(first.ref).local_path
     assert first_path.joinpath("SKILL.md").read_text() == "v1"
-    assert repository.resolve(second.ref).local_path.joinpath("SKILL.md").read_text() == "v2"
+    assert repository.materialize(second.ref).local_path.joinpath("SKILL.md").read_text() == "v2"
 
 
 @pytest.mark.unit

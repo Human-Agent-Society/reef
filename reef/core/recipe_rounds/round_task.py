@@ -17,14 +17,14 @@ import math
 import shlex
 import shutil
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Literal, get_args
 from urllib.parse import urlsplit
 
 import tomli_w
 
 from reef.core.recipe_rounds.manifest import DOCKERFILE, RecipeBudget, RecipeManifest
+from reef.core.recipe_rounds.round_values import RoundSummary
 from reef.protocol.base import JsonValue, ReefError, object_copy
 
 #: The variables of the trial process that hold the round's two tokens.
@@ -34,61 +34,10 @@ HARBOR_SCHEMA_VERSION = "1.4"
 #: Where a round task puts the recipe's files, below Harbor's /solution and /tests.
 RECIPE_FOLDER = "recipe"
 CARRY_FOLDER = "carry"
-RoundOutcome = Literal["served", "kept", "failed"]
 
 
 class RoundTaskError(ReefError, ValueError):
     """A round task that cannot be written: its context breaks a rule, or the destination is not empty."""
-
-
-@dataclass(frozen=True)
-class RoundSummary:
-    """What happened in one earlier round, for the context of a later round.
-
-    Values: ``round`` is an integer from 0. ``outcome`` is ``served`` (a candidate went live), ``kept`` (none did)
-    or ``failed`` (the round ended with an error). ``candidates`` holds the distinct non-empty IDs of the artifacts
-    that ``src`` proposed. ``served_artifact`` is one of them when the outcome is ``served``, and None otherwise.
-    ``feedback`` is the JSON object that the tests gave to later rounds, ``metrics`` maps names to finite numbers,
-    and ``reason`` is the tests' explanation; the last two are empty when the round had no tests.
-    Purpose: control makes one for each decided round; ``RoundContext`` holds them.
-    """
-
-    round: int
-    outcome: RoundOutcome
-    candidates: tuple[str, ...] = ()
-    served_artifact: str | None = None
-    feedback: dict[str, JsonValue] = field(default_factory=dict)
-    metrics: dict[str, float] = field(default_factory=dict)
-    reason: str = ""
-
-    def __post_init__(self) -> None:
-        if isinstance(self.round, bool) or not isinstance(self.round, int) or self.round < 0:
-            raise RoundTaskError("a round summary's round is an integer from 0")
-        if self.outcome not in get_args(RoundOutcome):
-            raise RoundTaskError(f"a round summary's outcome is one of {list(get_args(RoundOutcome))}")
-        if len(set(self.candidates)) != len(self.candidates) or not all(self.candidates):
-            raise RoundTaskError("a round summary's candidates are distinct artifact IDs")
-        if (self.outcome == "served") != (self.served_artifact is not None):
-            raise RoundTaskError("a round summary names a served artifact exactly when its outcome is served")
-        if self.served_artifact is not None and self.served_artifact not in self.candidates:
-            raise RoundTaskError("the served artifact of a round is one of its candidates")
-        if not all(isinstance(value, float | int) and math.isfinite(value) for value in self.metrics.values()):
-            raise RoundTaskError("a round summary's metrics are finite numbers")
-
-    def document(self, *, for_tests: bool) -> dict[str, JsonValue]:
-        """The summary as JSON. Without ``for_tests``, ``metrics`` and ``reason`` are left out: ``src`` sees only
-        the outcome, the candidates and the feedback."""
-        summary: dict[str, JsonValue] = {
-            "round": self.round,
-            "outcome": self.outcome,
-            "candidates": list(self.candidates),
-            "served_artifact": self.served_artifact,
-            "feedback": object_copy(self.feedback),
-        }
-        if for_tests:
-            summary["metrics"] = dict(sorted(self.metrics.items()))
-            summary["reason"] = self.reason
-        return summary
 
 
 @dataclass(frozen=True)

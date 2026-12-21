@@ -36,12 +36,6 @@ class _Group:
         return self.result
 
 
-class _Teacher:
-    def score(self, tokens, response_lengths):
-        del tokens, response_lengths
-        return [[-0.5, -0.6]]
-
-
 def _resolve(value):
     return value
 

@@ -221,6 +221,23 @@
       ]
     },
     {
+      "queue": "recipe_rounds",
+      "producers": [
+        "control"
+      ],
+      "consumers": [
+        "evaluation"
+      ],
+      "kinds": [
+        {
+          "kind": "recipe_round",
+          "payload": "RoundWork",
+          "result": "RoundTrialResult",
+          "progress": "EmptyMessage"
+        }
+      ]
+    },
+    {
       "queue": "scenario_deletes",
       "producers": [
         "control"
@@ -2738,6 +2755,26 @@
           "x-message-type": "HarnessSyncRequest"
         },
         {
+          "title": "recipe_round",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "recipe_round"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/RoundWork"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "recipe_rounds",
+          "x-message-type": "RoundWork"
+        },
+        {
           "title": "scenario_delete",
           "type": "object",
           "properties": {
@@ -2979,6 +3016,39 @@
               "rules.md": "Use concise answers."
             },
             "base_artifact_id": "artifact-h1"
+          }
+        },
+        {
+          "kind": "recipe_round",
+          "payload": {
+            "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "round": 1,
+            "attempt": 1,
+            "source": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "config": {
+              "lr": 1e-05
+            },
+            "start_artifact": "M0",
+            "serving_artifact": "M0",
+            "history": [
+              {
+                "round": 0,
+                "outcome": "kept",
+                "candidates": [
+                  "M1"
+                ],
+                "served_artifact": null,
+                "feedback": {
+                  "hint": "lower the learning rate"
+                },
+                "metrics": {
+                  "score": 0.4
+                },
+                "reason": "not better on the held-out tasks"
+              }
+            ],
+            "carry": null,
+            "expires_at": 2000000000
           }
         },
         {
@@ -3361,6 +3431,26 @@
           "x-message-type": "HarnessSyncResult"
         },
         {
+          "title": "recipe_round",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "recipe_round"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/RoundTrialResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "recipe_rounds",
+          "x-message-type": "RoundTrialResult"
+        },
+        {
           "title": "scenario_delete",
           "type": "object",
           "properties": {
@@ -3555,6 +3645,23 @@
               "artifact_id": "artifact-h2",
               "changed": true
             }
+          }
+        },
+        {
+          "kind": "recipe_round",
+          "result": {
+            "error": null,
+            "check": {
+              "activate": "M2",
+              "reason": "better on the held-out tasks",
+              "error": null,
+              "reward": 0.7,
+              "metrics": {
+                "score": 0.7
+              },
+              "feedback": {}
+            },
+            "carry": null
           }
         },
         {
@@ -3972,6 +4079,26 @@
           "x-message-type": "EmptyMessage"
         },
         {
+          "title": "recipe_round",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "recipe_round"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "recipe_rounds",
+          "x-message-type": "EmptyMessage"
+        },
+        {
           "title": "scenario_delete",
           "type": "object",
           "properties": {
@@ -4087,6 +4214,255 @@
         }
       ],
       "unevaluatedProperties": false
+    },
+    "RoundSummary": {
+      "type": "object",
+      "properties": {
+        "round": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outcome": {
+          "enum": [
+            "served",
+            "kept",
+            "failed"
+          ]
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "served_artifact": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "feedback": {
+          "$ref": "#/$defs/JsonObject"
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "round",
+        "outcome",
+        "candidates",
+        "served_artifact",
+        "feedback",
+        "metrics",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "description": "What happened in one earlier round of a recipe run, as the tests see it.",
+      "x-source": "reef/core/recipe_rounds/round_values.py#L101"
+    },
+    "RoundWork": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "config": {
+          "$ref": "#/$defs/JsonObject"
+        },
+        "start_artifact": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "serving_artifact": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoundSummary"
+          }
+        },
+        "carry": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 1048576,
+              "contentEncoding": "base64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "run_id",
+        "round",
+        "attempt",
+        "source",
+        "config",
+        "start_artifact",
+        "serving_artifact",
+        "history",
+        "carry",
+        "expires_at"
+      ],
+      "additionalProperties": false,
+      "description": "One attempt of one round of a recipe run of the item's scenario. The item ID is <run_id>:<round>:<attempt>.",
+      "x-source": "reef/core/work/recipe_rounds.py#L52"
+    },
+    "RoundCheckResult": {
+      "type": "object",
+      "properties": {
+        "activate": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reward": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "feedback": {
+          "$ref": "#/$defs/JsonObject"
+        }
+      },
+      "required": [
+        "activate",
+        "reason",
+        "error",
+        "reward",
+        "metrics",
+        "feedback"
+      ],
+      "additionalProperties": false,
+      "description": "What the tests of one round decided.",
+      "x-source": "reef/core/recipe_rounds/round_values.py#L28"
+    },
+    "RoundTrialResult": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "check": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoundCheckResult"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "carry": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 1048576,
+              "contentEncoding": "base64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "error",
+        "check",
+        "carry"
+      ],
+      "additionalProperties": false,
+      "description": "What a round's Harbor trial left: an error, the decision of the tests, and the carried files.",
+      "x-source": "reef/core/work/recipe_rounds.py#L138"
     }
   },
   "oneOf": [

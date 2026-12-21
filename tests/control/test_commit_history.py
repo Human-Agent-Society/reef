@@ -944,31 +944,20 @@ def test_artifact_commit_failure_keeps_the_pending_job_data_retryable(tmp_path, 
     scenario.commit(submitted)
     submitted_state = dict(scenario.trainer.state)
     result = checkpoint_commit(scenario)
-    committer = scenario._committer
 
-    if failure_point == "commit_history":
-        assert isinstance(scenario.store, CommitHistoryScenarioStore)
-        target = scenario.store.commit_history
-        method_name = "append"
-        assert target is not None
-    else:
-        target = committer._artifacts
-        method_name = failure_point
-    original = getattr(target, method_name)
-    calls_before_failure = 1
+    def fail(*args, **kwargs):
+        raise RuntimeError(f"injected {failure_point} failure")
 
-    def fail_once(*args, **kwargs):
-        nonlocal calls_before_failure
-        calls_before_failure -= 1
-        if calls_before_failure == 0:
-            raise RuntimeError(f"injected {failure_point} failure")
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(target, method_name, fail_once)
     active = scenario.current_snapshot()
-
-    with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
-        scenario.commit(result)
+    with monkeypatch.context() as patch:
+        if failure_point == "commit_history":
+            assert isinstance(scenario.store, CommitHistoryScenarioStore)
+            assert scenario.store.commit_history is not None
+            patch.setattr(scenario.store.commit_history, "append", fail)
+        else:
+            patch.setattr(scenario.repository, failure_point, fail)
+        with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
+            scenario.commit(result)
 
     # The active selection moves only after the runtime serves the new one and its record lands.
     assert scenario.current_snapshot() == active
@@ -1114,7 +1103,7 @@ def test_durable_local_backend_recovers_after_post_commit_notification_failure(t
     original = dispatcher.get_or_create_scenario("skills")
     assert original is not None
     # The creation's artifact is the scenario's root snapshot.
-    activation_target = original.repository.resolve(original.repository.start_artifact).artifact_id
+    activation_target = original.repository.materialize(original.repository.start_artifact).artifact_id
     release_failed = Event()
     reload_started = Event()
     allow_reload = Event()
