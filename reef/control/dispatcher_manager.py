@@ -34,7 +34,10 @@ def managed_request(request: JobRequestSummary | None) -> bool:
 class DispatcherManager(ManagedTraining):
     """Build views of loaded jobs and apply manager actions within one deployment.
 
-    Records and artifact operations share the work queue and scenario registry.
+    Dispatcher constructs this service for TrainingManagerWorker. The worker reads manager views
+    and applies the resulting actions. The records field is a DispatcherRecords and artifacts is
+    an ArtifactOperations. Both must use the same ScenarioWork instance, stored as work.
+    Thus ``work is records.work is artifacts.work``.
     """
 
     def __init__(self, records: DispatcherRecords, artifacts: ArtifactOperations) -> None:

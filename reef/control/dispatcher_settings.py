@@ -21,8 +21,9 @@ from reef.storage.data.sync import ScenarioUses
 class DispatcherSettings(ItemSync, ScenarioUses):
     """Read and update settings and item ownership for the scenarios served by this deployment.
 
-    Work scheduling and serving use the same registry for locks and stored settings.
-    The data sync worker calls sync_items after a write.
+    Dispatcher pairs its ScenarioWork (work) with its ScenarioServing (serving).
+    Both must use one registry, so ``work.access.registry is serving.registry``.
+    Scenario routes use this service for settings. The data sync worker calls sync_items after a write.
     """
 
     def __init__(self, work: ScenarioWork, serving: ScenarioServing) -> None:

@@ -50,9 +50,10 @@ class StoreChanges(ABC):
 class ScenarioWork(StoreChanges):
     """Schedule work for scenarios in one deployment.
 
-    Access and local training workers must share a registry. The queue carries sample selections
-    and, when the deployment has a data store, artifact copies. Store notifications only wake
-    workers for scenarios already loaded in that registry.
+    DispatcherLifecycle supplies ScenarioAccess (access) and LocalTrainingWorkers (local_workers).
+    They must share a registry, so ``access.registry is local_workers.registry``.
+    The deployment's WorkQueue (queue) carries sample selections and, when data_store is a DataStore
+    instead of None, artifact copies. Store notifications only wake workers for loaded scenarios.
     """
 
     def __init__(

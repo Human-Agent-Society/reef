@@ -23,8 +23,10 @@ from reef.train.service.job_queue import cancel_request_jobs
 class DispatcherRecords:
     """Read records and samples, accept records and requests, and cancel queued requests.
 
-    The work registry supplies scenario locks and sample storage. A separate record store, when
-    configured, handles reads and appends. Weight training deployments reject image content.
+    Dispatcher builds this service for record routes and training requests. Its work is the deployment's
+    ScenarioWork. Its registry is work.access.registry, which supplies scenario locks and sample storage.
+    The optional RecordAccess in record_access handles record reads and appends when present.
+    The boolean refuses_images selects whether to reject image content.
     """
 
     def __init__(self, work: ScenarioWork, record_access: RecordAccess | None, *, refuses_images: bool) -> None:

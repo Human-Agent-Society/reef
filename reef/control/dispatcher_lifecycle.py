@@ -35,10 +35,15 @@ PRELOAD_RETRY_SECONDS = 30.0
 class DispatcherLifecycle(ScenarioLifecycle):
     """Own scenario loading, replacement, deletion and training workers for one process.
 
-    The factory supplies scenario storage. Admission and implicit creation govern loads in this
-    registry. Access, candidates and training workers all use this registry. The queue carries work
-    for this deployment, whose optional data store holds record archives. The retention lock also
-    protects deletion. Control attaches its publisher and sweeper when it assembles the workers.
+    Dispatcher builds this service as the lifecycle listener of its ScenarioRegistry (registry).
+    The registry uses the supplied scenario factory, admission policy and implicit creation setting.
+    ScenarioAccess (access) and LocalTrainingWorkers (local_workers) use this registry. The workers
+    report to TrainingErrors (errors). ScenarioCandidates (candidates) and ScenarioWork (work) share
+    access and the optional data store. Work also uses local_workers and the deployment queue.
+
+    The record_retention_lock serializes archive pruning with deletion. The ServedModelsPublisher
+    (publisher) and EndedWorkSweeper (sweeper) start as None. Dispatcher assigns each available
+    service when assembling control.
     """
 
     def __init__(
