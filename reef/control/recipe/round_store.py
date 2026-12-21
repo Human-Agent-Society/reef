@@ -3,8 +3,8 @@
 A scenario runs at most one recipe at a time: a recipe run (``RecipeRun``) holds the recipe directory's source, the
 config of the run, and its state. ``ScenarioRecipeRuns`` keeps the runs in the scenario's task store
 ``recipe-runs``; ``ScenarioRounds`` keeps the rounds of one run there, the state of each of its scripts (``state``
-for ``src``, ``tests_state`` for ``tests``), the summary of each decided round and the files that the last decided
-round carried. The round loop (``reef.control.recipe.round_loop``) opens, moves and decides the rounds; the round
+for ``src``, ``tests_state`` for ``tests``), the fingerprint of the training request of each ``train`` key, the
+summary of each decided round and the files that the last decided round carried. The round loop (``reef.control.recipe.round_loop``) opens, moves and decides the rounds; the round
 routes (``reef.control.api.routes.recipe_rounds``) serve the scripts.
 """
 
@@ -408,6 +408,15 @@ class ScenarioRounds:
         """Finish the run with ``reason`` once ``record``, the current record, is decided; a later call replaces the
         reason."""
         return self.write(replace(record, finish_reason=check_reason(reason)))
+
+    def filed_request(self, key: str) -> str | None:
+        """The fingerprint (``fingerprint_of``) of the training request that the ``train`` action ``key`` of the run
+        filed, or None when it filed none."""
+        return self.store.state_document(f"{self.prefix}train/{key}")
+
+    def write_filed_request(self, key: str, fingerprint: str) -> None:
+        """Keep ``fingerprint`` as that of the training request of the ``train`` action ``key``."""
+        self.store.write_state_document(key=f"{self.prefix}train/{key}", document=fingerprint)
 
     def write(self, record: RoundRecord) -> RoundRecord:
         """Store ``record`` as the record of its round, and return it."""

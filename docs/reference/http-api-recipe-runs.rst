@@ -115,8 +115,9 @@ alone registers trajectory sets and trains, and only when ``permissions.actions`
 ``-`` that starts with a letter or a digit. The key names what the action writes for the whole run: the trajectory
 set, or the training request. The same key with the same request finds it and writes the same again, also in a later
 attempt or round, so a script that runs again after a failure can repeat its calls, and a call that stopped half way
-is finished. The same key with another request of the same action returns 409 ``action_conflict`` and writes nothing.
-A refused action writes nothing.
+is finished. A repeat answers also after the records of a set or the queue item of a training request are gone. The
+same key with another request of the same action returns 409 ``action_conflict`` and writes nothing. A refused action
+writes nothing.
 
 Read the round
 --------------

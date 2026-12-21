@@ -13,8 +13,10 @@ Each action calls the code that Reef uses for the same work outside a recipe:
 the key: the trajectory set's source key, and the training request's ID (``round_request_id``). The store of that
 object makes the action safe to repeat: the same key with the same request finds the same object and writes the
 same again, also from a later attempt or round, and the same key with another request finds an object of another
-request and answers ``ActionConflictError`` before it writes anything. No second record of the action exists, so
-none can disagree with the object. Each call checks that its round token opens the current round
+request and answers ``ActionConflictError`` before it writes anything. A trajectory set keeps the fingerprint of
+its request and its result in its attributes. A training request's queue item goes after the work retention, so the
+run also keeps the fingerprint of the request of each ``train`` key, written in the same hold of the scenario's lock
+as the filing. Each call checks that its round token opens the current round
 (``open_round``), and that the recipe permits the action.
 """
 
@@ -31,6 +33,7 @@ from reef.control.operations.recipe_rounds import (
     RoundPermissionError,
     open_round,
     require_phase,
+    scenario_rounds,
     scenario_runs,
 )
 from reef.control.recipe.round_store import STATE_KEY_PATTERN, RecipeRun, RoundResume, check_reason, fingerprint_of
@@ -42,6 +45,8 @@ from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.base import JsonValue, require_text
 from reef.protocol.records import RequestType
 from reef.storage.data.items import NewItem
+from reef.storage.data.sets import StoredSet
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.records import RecordConflictError
 
 logger = logging.getLogger(__name__)
@@ -112,15 +117,21 @@ def register_set(
     ``body`` is ``{key, records, title?}``: ``records`` lists 1 to ``MAX_SET_RECORDS`` distinct record IDs of the
     scenario, and ``title`` is the set's title, the key without one. An inference record gives the trajectory that it
     ends (``RecordStore.trajectory``); a report gives the trajectory of each inference record that it references,
-    with its ``score`` as the reward. Each trajectory is in the scenario's train split.
+    with its ``score`` as the reward. Each trajectory is in the scenario's train split. The result is ``{set,
+    records, trajectory_count}``: the set's name, to pass to ``train``, and the counts.
 
-    The records are read and checked before anything is written, so a refused request writes nothing. The set is the
-    stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``, whose ``source.request`` is the
-    fingerprint of the request (``fingerprint_of``); each item's ID comes from the set and the record. So the same
-    request finds the set and writes the same items again, which finishes a call that stopped half way, and another
-    request finds a set of another fingerprint and is refused before it writes an item. The result is ``{set,
-    records, trajectory_count}``: the set's name, to pass to ``train``, and the counts. The scenario's lock is not held
-    while the records are read and the items written, so records keep coming in meanwhile.
+    The set is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``. Its ``source.request``
+    is the fingerprint of the request (``fingerprint_of``), and its ``source.result`` the result, once every item is
+    written. Each item's ID comes from the set, the record and the trajectory's place in it. So a call with a key
+    whose set exists:
+
+    - with another fingerprint, is refused before it writes anything (``ActionConflictError``);
+    - with a result, answers it, and reads no record: the records may be gone by then;
+    - without one, finishes the call that stopped: it writes the items that the set does not hold yet, and reads only
+      the records whose items are missing.
+
+    A new key reads and checks every record before it writes anything, so a refused request writes nothing. The
+    scenario's lock is not held while records are read and items written, so records keep coming in meanwhile.
     """
     unknown = sorted(set(body) - {"key", "records", "title"})
     if unknown:
@@ -140,41 +151,83 @@ def register_set(
     owner = dispatcher.scenario_owner(scenario)
     if data is None or owner is None:
         raise ValueError("this deployment has no data store to write a trajectory set to")
+    source_key = f"recipe-round:{scenario}:{run_id}:{key}"
+
+    def request_of(stored: StoredSet) -> Mapping[str, Any]:
+        """The ``source`` of ``stored``, which another request's key may not use."""
+        source = stored.attributes.get("source")
+        if not isinstance(source, Mapping) or source.get("request") != fingerprint:
+            raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
+        return source
+
+    found = data.stored_sets.read(owner, TRAJECTORY_SET, source_key=source_key)
+    written: StoredSet | None = found[0] if found else None
+    held: set[str] = set()
+    if written is not None:
+        source = request_of(written)
+        result = source.get("result")
+        if isinstance(result, dict):
+            return result
+        held = set_item_ids(data, owner, written.name)
 
     records = dispatcher.registry.require(scenario).records
     trajectories: list[tuple[str, Mapping[str, Any]]] = []
     for record_id in record_ids:
         stored = records.read_for_audit(scenario, record_id)
         if stored is None:
+            # A stopped call wrote this record's items already when the set holds one: the record may be gone since.
+            if written is not None and any(
+                item.startswith(f"recipe-round/{written.name}/{record_id}.") for item in held
+            ):
+                continue
             raise ValueError(f"scenario {scenario!r} keeps no record {record_id!r}")
         record = stored.item
         score = record.payload.get("score") if record.request_type is RequestType.REPORT else None
         reward = float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else None
         ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
         for index, end in enumerate(ends):
+            name = f"{record_id}.{index}"
+            if written is not None and f"recipe-round/{written.name}/{name}" in held:
+                continue
             calls = records.trajectory(scenario, end)
             if not calls:
                 raise ValueError(f"scenario {scenario!r} keeps no record {end!r}, which {record_id!r} references")
             read = records.read_many(scenario, calls)
-            trajectory = make_trajectory((read[call] for call in calls if call in read), reward).trajectory
-            trajectories.append((f"{record_id}.{index}", trajectory))
+            trajectories.append(
+                (name, make_trajectory((read[call] for call in calls if call in read), reward).trajectory)
+            )
 
     source = {"kind": "recipe_round", "scenario": scenario, "run_id": run_id, "key": key, "request": fingerprint}
-    written, _ = data.stored_sets.create(
-        owner,
-        TRAJECTORY_SET,
-        source_key=f"recipe-round:{scenario}:{run_id}:{key}",
-        attributes={"title": title, "source": source},
-    )
-    found = written.attributes.get("source")
-    if not isinstance(found, Mapping) or found.get("request") != fingerprint:
-        raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
+    if written is None:
+        written, _ = data.stored_sets.create(
+            owner, TRAJECTORY_SET, source_key=source_key, attributes={"title": title, "source": source}
+        )
+        # Another call made the set first: it must be of the same request.
+        request_of(written)
     # The scenario trains on the items: its train split holds them.
     metadata = {"kind": "trajectory", "scenarios": {scenario: "train"}, "trajectory_sets": [written.name]}
     items = [NewItem(f"recipe-round/{written.name}/{name}", trajectory, metadata) for name, trajectory in trajectories]
     for chunk in batched(items, MAX_QUERY_LIMIT):
         data.create(owner, list(chunk))
-    return {"set": written.name, "records": len(record_ids), "trajectory_count": len(items)}
+    result = {
+        "set": written.name,
+        "records": len(record_ids),
+        "trajectory_count": len(held | {item.item_id for item in items}),
+    }
+    data.stored_sets.update(
+        owner, TRAJECTORY_SET, written.name, {"title": title, "source": {**source, "result": result}}
+    )
+    return result
+
+
+def set_item_ids(data: DataStore, owner: str, name: str) -> set[str]:
+    """The IDs of the trajectory items of ``owner`` that the set ``name`` holds."""
+    held: set[str] = set()
+    after = 0
+    while page := data.query(owner, kind="trajectory", trajectory_set=name, after=after, content=False):
+        held.update(item.item_id for item in page)
+        after = page[-1].sequence
+    return held
 
 
 def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
@@ -186,9 +239,12 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
     ``artifact_id`` are empty: the request comes from no person's session. The text defaults to one of the run and
     the key, the same in every round, so a later round can repeat the call.
 
-    The request's ID follows from the run and the key (``round_request_id``). The training request queue keeps one
-    request for each ID: the same request finds it, and another request is refused (``ActionConflictError``). The
-    queue write is the last step of the filing, so a refused filing queued nothing. The trainer is woken after it; a
+    The request's ID follows from the run and the key (``round_request_id``). The run keeps the fingerprint of the
+    request of each key (``ScenarioRounds.filed_request``), written after the filing: a repeat with the same
+    fingerprint answers at once and files nothing, also after the queue dropped the request's item, and one with
+    another fingerprint is refused (``ActionConflictError``). The queue keeps one request for each ID too, so a call
+    that stopped between the filing and the fingerprint is answered the same way. The queue write is the last step of
+    the filing, so a refused filing queued nothing. The trainer is woken after it; a
     failed wake is only logged, and the trainer takes the request at its next wake. The check of the round, the run
     and its permissions, the filing and the wake hold the scenario's lock once: a run that ended files no request. ``training`` reads where the
     request stands.
@@ -216,15 +272,24 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
     request_id = round_request_id(credential.run_id, key)
     # One hold of the lock: the run cannot end, and the scenario cannot unload as idle, between the check, the filing
     # and the wake.
+    fingerprint = fingerprint_of({"key": key, **request})
     with dispatcher.registry.lock_for(credential.scenario):
         run = permitted_run(dispatcher, credential, "train")
         named = parameters.get("objective")
         if named is not None and named not in run.objectives:
             raise RoundPermissionError(f"the recipe's permissions.objectives do not list {named!r}")
+        rounds = scenario_rounds(dispatcher, credential.scenario, credential.run_id)
+        filed = rounds.filed_request(key)
+        if filed is not None:
+            if filed != fingerprint:
+                raise ActionConflictError(f"the run used the key {key!r} for another train request")
+            # Filed before: the queue may have dropped the request since, and filing it again would queue it again.
+            return {"request_id": request_id}
         try:
             dispatcher.records.file_request(credential.scenario, request, request_id=request_id)
         except RecordConflictError as exc:
             raise ActionConflictError(f"the run used the key {key!r} for another train request") from exc
+        rounds.write_filed_request(key, fingerprint)
         try:
             dispatcher.records.wake_trainers(credential.scenario)
         except Exception:
