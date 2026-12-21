@@ -4,8 +4,8 @@
 Each round does two things, in this order:
 
 1. When the round before started a training job, propose its artifact once the job finished. A recipe without tests
-   serves the last candidate of a round, so each new version serves, and the script adds it to the versions that it
-   keeps in its state.
+   serves the last candidate of a round, so each new version serves once Reef decides the round; the next round finds
+   it as its serving artifact, and the script adds it to the versions that it keeps in its state.
 2. Read the reports after the cursor, the last report that a job took. Each report is one rollout with its score. A
    rollout trains when the version of its last call is one of the versions that served, at most ``max_artifact_lag``
    versions before the serving one; an older rollout, or one of an unknown version, is left. Take the next
@@ -86,9 +86,9 @@ def make_plan() -> dict:
             # The next round opens when the job ends; this one only waits on.
             return {**plan, "wait": training_key}
         if training.state == "finished" and training.artifact_id is not None:
+            # The candidate serves only once Reef decides the round: the rollouts of this round are chosen against
+            # the versions that serve now, and the candidate joins them in the next round, as its serving artifact.
             plan["propose"] = training.artifact_id
-            # The proposed version serves now: a recipe without tests serves each candidate.
-            versions = [*versions, training.artifact_id][-(max_artifact_lag + 1) :]
     plan["versions"] = versions
     rollouts: list[str] = []
     # The last report read: a round without a job waits for reports after it.
