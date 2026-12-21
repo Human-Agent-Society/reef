@@ -105,7 +105,7 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     assert config["run_dir"].startswith("recipes/beta/reefine/examples/work/")
     # The step workspaces and the history stay with the run's state.
     assert config["harness"]["state_dir"].startswith("recipes/beta/reefine/examples/work/")
-    assert config["reef"]["port"] == 8901 and config["reef"]["token"] == "reef-local"
+    assert config["reef"]["port"] == 8901 and config["reef"]["tokens"] == ("reef-local",)
 
     # run.sh mounts recipe-demo.yaml on the demo's scenario; the scenario loads it with the deployment's settings.
     service = service_config_from_mapping(load_deployment(path))
