@@ -451,7 +451,7 @@ count.
 
 The default ``DistillJobData`` keeps samples in arrival order. To reorder or group them, implement
 `Jobs.make_job_data <../user-guide/recipes/recipe-classes.rst#jobs>`__. For example,
-`TTT-Discover <../../recipes/tttd/jobs.py>`__ groups related rollouts.
+`TTT-Discover <../../reef/train/jobs/tttd.py>`__ groups related rollouts.
 Keep the supplied data ID when you return `JobData <../reference/python-protocols.rst#training>`__.
 
 Reef passes backend options separately as `job parameters <../user-guide/recipes/recipe-file.rst#the-recipe-section>`__.
