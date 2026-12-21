@@ -11,10 +11,10 @@ from dataclasses import asdict, replace
 from typing import Any, Literal, cast
 
 from reef.artifact.sources import ArtifactSources
-from reef.control.dispatcher import Dispatcher
+from reef.control.candidates import ScenarioCandidates
 from reef.control.operations import evaluation_scheduling
 from reef.control.operations.collections import collection_tasks
-from reef.control.operations.data import DataAccess, DataStoreUnavailableError
+from reef.control.operations.data import DataStoreUnavailableError
 from reef.control.operations.evaluation_progress import rollout_work, template_work
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.scenario.scenario import Scenario
@@ -60,7 +60,7 @@ class EvaluationAdmission:
     Purpose: ``accept`` is the one entry point. ``ArtifactEvaluations.start`` and
     ``AutomaticEvaluations.evaluate_new`` call it, and ``ArtifactEvaluations.configure`` calls ``checked``.
 
-    Values: ``dispatcher`` holds the scenarios, and ``queue`` is its work queue. ``results`` settles each accepted
+    Values: ``candidates`` reads task owners. ``access`` locks scenarios. ``results`` settles each accepted
     evaluation. ``sources`` reads the harness tree of an artifact item. ``task_sandbox_provider`` is the deployment's
     ``sandbox.tasks.provider``: the sandbox of each evaluation whose settings name none.
     ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
@@ -70,7 +70,7 @@ class EvaluationAdmission:
 
     def __init__(
         self,
-        dispatcher: Dispatcher,
+        candidates: ScenarioCandidates,
         results: EvaluationResults,
         *,
         task_sandbox_provider: str,
@@ -78,8 +78,9 @@ class EvaluationAdmission:
         requires_prepared_templates: bool,
         pin_task_files: bool,
     ) -> None:
-        self.dispatcher = dispatcher
-        self.queue = dispatcher.queue
+        self.candidates = candidates
+        self.access = results.access
+        self.queue = results.queue
         self.results = results
         self.task_sandbox_provider = task_sandbox_provider
         self.sources = sources
@@ -135,11 +136,11 @@ class EvaluationAdmission:
 
         Raise ``ValueError`` when the owner stores no such collection, or when no task of it is in ``held``.
         """
-        owner = self.dispatcher.scenario_owner(scenario)
+        owner = self.results.data.scenarios.scenario_owner(scenario)
         if owner is None:
             raise ValueError(f"scenario {scenario!r} has no owner, so it can use no collection")
         try:
-            stored, tasks = collection_tasks(DataAccess.of(self.dispatcher).require_store(), owner, name)
+            stored, tasks = collection_tasks(self.results.data.require_store(), owner, name)
         except (DataStoreUnavailableError, CollectionNotFoundError) as exc:
             raise ValueError(str(exc)) from exc
         benchmarks = tuple(
@@ -166,11 +167,11 @@ class EvaluationAdmission:
         with optional environment variables and config overlays. Reject unsupported settings before
         starting the model. Each worker still checks its own task against the selected harness.
         """
-        owner = self.dispatcher.scenario_owner(scenario)
+        owner = self.results.data.scenarios.scenario_owner(scenario)
         if owner is None:
             raise ValueError(f"scenario {scenario!r} has no owner, so it can use no artifact item")
         try:
-            item = DataAccess.of(self.dispatcher).require_store().read(owner, item_id)
+            item = self.results.data.require_store().read(owner, item_id)
         except DataStoreUnavailableError as exc:
             raise ValueError(str(exc)) from exc
         if item is None:
@@ -261,11 +262,11 @@ class EvaluationAdmission:
         rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
         """
         # Read the request, the serving settings and the eval split's tasks under the scenario's lock.
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             request, model, api, serving_config = self.checked(current, artifact_id, settings, override)
-            owner = self.dispatcher.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
+            owner = self.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
             selection = {**current.artifact_selection().to_dict(), request.component: request.artifact_id}
-            samples = self.dispatcher.storage.sample_store(scenario, current.store)
+            samples = self.access.registry.storage.sample_store(scenario, current.store)
             # The listing reads no task files: the eval split can hold many more tasks than the evaluation runs.
             # A scenario can use a task more than once (RFC #1420): an evaluation runs it once.
             held: dict[str, str] = {}
@@ -292,7 +293,7 @@ class EvaluationAdmission:
         tree = harness if isinstance(harness, TreeHarness) else None
         agent = None if isinstance(harness, TreeHarness) else harness
         if agent is not None and agent.get("name") == PACKAGE and owner is None:
-            owner = self.dispatcher.candidates.task_owner(scenario)
+            owner = self.candidates.task_owner(scenario)
         # Deferred rollouts use the task names and, when pinned, the digests recorded here.
         request = replace(
             request,
@@ -413,7 +414,7 @@ class EvaluationAdmission:
             first_work = candidate_work(first)
         else:
             first_work = template_work(first) if request.sandbox == "e2b" else rollout_work(first)
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             evaluations = current.store.evaluations
             if start is None:
                 stored = evaluations.create(
@@ -481,7 +482,7 @@ class EvaluationAdmission:
         added = [work.id for work in initial_work]
         try:
             self.queue.append_many(initial_work)
-            with self.dispatcher.locked_scenario(scenario) as current:
+            with self.access.locked(scenario) as current:
                 stored = current.store.evaluations.create(
                     evaluation_id=evaluation_id,
                     owner=QUEUE_OWNER,

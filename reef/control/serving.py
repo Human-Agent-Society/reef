@@ -7,20 +7,20 @@ from dataclasses import replace
 from typing import Any
 
 from reef.control.scenario.committer_artifacts import ComponentArtifact
-from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
+from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.protocol.base import ReefError
-from reef.storage.coordination.store import Coordination
+from reef.storage.coordination.served_models import ServedModels
 
 
 class ScenarioServing:
     """Read and change what the loaded scenarios of a process serve.
 
-    Values: ``registry`` holds the loaded scenarios and their locks. ``coordination`` keeps the traffic weights of
+    Values: ``registry`` holds the loaded scenarios and their locks. ``routes`` supplies the traffic weights of
     each scenario. ``publisher`` writes what a scenario serves to ``served_models``; it is None exactly in a process
-    that does not run control, which can read what a scenario serves but not change it. ``lifecycle`` is the
-    registry's owner, whose ``scenario_committed`` each change calls after its commit.
+    that does not run control, which can read what a scenario serves but not change it. Each commit
+    notifies the registry's lifecycle owner.
 
     Purpose: the dispatcher makes one. The scenario API routes, and the activation of an evaluated candidate, call it.
     """
@@ -28,14 +28,12 @@ class ScenarioServing:
     def __init__(
         self,
         registry: ScenarioRegistry,
-        coordination: Coordination,
+        routes: ServedModels,
         publisher: ServedModelsPublisher | None,
-        lifecycle: ScenarioLifecycle,
     ) -> None:
         self.registry = registry
-        self.coordination = coordination
+        self.routes = routes
         self.publisher = publisher
-        self.lifecycle = lifecycle
 
     def activate(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
         """Make ``artifact_id`` the active artifact of ``component`` in ``scenario``; no training start moves."""
@@ -44,7 +42,7 @@ class ScenarioServing:
             changed = current.activate(artifact_id, component)
             if self.publisher is not None:
                 self.publisher.publish(current, retry_failed=True)
-            self.lifecycle.scenario_committed(current)
+            self.registry.lifecycle.scenario_committed(current)
             return changed
 
     def redeploy(self, scenario: str) -> None:
@@ -101,7 +99,7 @@ class ScenarioServing:
                 self.set_serves(current, False)
                 self.publisher.publish(current)
                 self.publisher.write_traffic_weights(scenario, {})
-                self.lifecycle.scenario_committed(current)
+                self.registry.lifecycle.scenario_committed(current)
                 return {"served": {}}
         active_id = min(served, key=lambda artifact_id: (-served[artifact_id], artifact_id))
         with self.registry.lock_for(scenario):
@@ -122,7 +120,7 @@ class ScenarioServing:
             self.set_serves(current, True)
             self.publisher.publish(current, retry_failed=True)
             self.publisher.write_traffic_weights(scenario, split)
-            self.lifecycle.scenario_committed(current)
+            self.registry.lifecycle.scenario_committed(current)
             return {"served": self.served_mapping(current)[name]}
 
     def require_served_capacity(self, current: Scenario, component: str, artifact_ids: Sequence[str]) -> None:
@@ -165,7 +163,7 @@ class ScenarioServing:
         """
         if not self.registry.storage.read_settings(current.name).serves:
             return {name: {} for name, status in current.artifact_status().items() if status["active"] is not None}
-        weights = dict(self.coordination.served_models.read_traffic_weights(current.name))
+        weights = dict(self.routes.read_traffic_weights(current.name))
         beside = current.served_beside()
         mapping: dict[str, dict[str, int]] = {}
         for name, status in current.artifact_status().items():
@@ -188,7 +186,7 @@ class ScenarioServing:
             selection = current.restore(commit_number)
             if self.publisher is not None:
                 self.publisher.publish(current, retry_failed=True)
-            self.lifecycle.scenario_committed(current)
+            self.registry.lifecycle.scenario_committed(current)
             return selection
 
 

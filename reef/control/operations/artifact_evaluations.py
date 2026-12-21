@@ -103,7 +103,7 @@ class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
 class ArtifactEvaluations:
     """Accepts and queues the artifact evaluations of a service's scenarios, and changes them.
 
-    Values: ``dispatcher`` holds the scenarios. ``queue`` is the dispatcher's work queue, which carries the rollouts
+    Values: ``access`` locks scenarios and ``settings`` applies evaluation settings. ``queue`` is the dispatcher's work queue, which carries the rollouts
     to the evaluation service's workers. ``new_artifacts`` reports the new artifacts that Reef evaluates with each
     scenario's settings, or is None for no automatic evaluation.
     ``admission`` checks and queues each new evaluation. It holds the deployment's settings for them:
@@ -132,13 +132,14 @@ class ArtifactEvaluations:
             raise TypeError("requires_prepared_templates is a bool")
         if not isinstance(pin_task_files, bool):
             raise TypeError("pin_task_files is a bool")
-        self.dispatcher = dispatcher
+        self.access = dispatcher.access
+        self.settings = dispatcher.settings
         self.new_artifacts = new_artifacts
         self.queue = dispatcher.queue
         self.results = EvaluationResults(dispatcher)
         self.reader: threading.Thread | None = None
         self.admission = EvaluationAdmission(
-            dispatcher,
+            dispatcher.candidates,
             self.results,
             task_sandbox_provider=task_sandbox_provider,
             sources=ArtifactSources.from_setting(()) if sources is None else sources,
@@ -169,7 +170,7 @@ class ArtifactEvaluations:
 
     def supports_keyed_start(self, scenario: str) -> bool:
         """Return whether the scenario store can reserve evaluation start IDs."""
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             return isinstance(current.store.evaluations, KeyedEvaluationStore)
 
     def capabilities(self, scenario: str, *, harbor_packages: bool) -> dict[str, object]:
@@ -215,7 +216,7 @@ class ArtifactEvaluations:
         identity = payload if override is None else {**payload, "serving_config": override}
         canonical = json.dumps(identity, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
         fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             evaluations = current.store.evaluations
             if not isinstance(evaluations, KeyedEvaluationStore):
                 raise NotImplementedError("the scenario store does not support evaluation start IDs")
@@ -256,7 +257,7 @@ class ArtifactEvaluations:
         fails with the same error. A worker that runs one of them stops its trial at its next lease extension. No
         rollout that waits for ``max_concurrent_rollouts`` starts. An evaluation that ended stays as it is.
         """
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state in ("finished", "failed"):
                 return stored
@@ -364,7 +365,7 @@ class ArtifactEvaluations:
         ):
             raise ValueError("expected_attempts must name failed rollout attempts for a retry")
         lost_error = f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts"
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             # Read the evaluation and its queue items.
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None:
@@ -652,8 +653,8 @@ class ArtifactEvaluations:
         stores both or neither (``DispatcherSettings.set_evaluation_and_activation``). Raise ``ValueError`` or
         ``ReefError`` for settings that the scenario cannot run.
         """
-        with self.dispatcher.locked_scenario(scenario) as current:
-            stored = self.dispatcher.storage.read_settings(scenario)
+        with self.access.locked(scenario) as current:
+            stored = self.access.registry.storage.read_settings(scenario)
             artifact_evaluation = stored.artifact_evaluation
             value = changes.get("artifact_evaluation")
             if value is not None:
@@ -665,7 +666,7 @@ class ArtifactEvaluations:
                 artifact_evaluation = settings.to_json()
             elif "artifact_evaluation" in changes:
                 artifact_evaluation = None
-            activation = self.dispatcher.settings.set_evaluation_and_activation(
+            activation = self.settings.set_evaluation_and_activation(
                 scenario,
                 artifact_evaluation=artifact_evaluation,
                 activation=changes.get("activation", stored.activation),

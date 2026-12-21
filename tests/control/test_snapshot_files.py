@@ -110,7 +110,7 @@ def test_a_training_start_moves_the_head_and_an_activation_does_not(tmp_path: Pa
         run_step(scenario, "1")
         made = snapshots.head(COMPONENT).artifact_id
         assert seed_artifact_id is not None
-        dispatcher.settings.train_from("demo", seed_artifact_id)
+        dispatcher.artifacts.train_from("demo", seed_artifact_id)
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(created, dict(PI_SEED.files))
         dispatcher.serving.activate("demo", made)
         assert scenario.artifact_status()[COMPONENT]["active"] == made
@@ -127,14 +127,14 @@ def test_a_sync_moves_the_head_to_the_persons_tree(tmp_path: Path) -> None:
     try:
         run_step(scenario, "1")
         active = scenario.artifact_selection()
-        synced = dispatcher.manager.sync_artifact(
+        synced = dispatcher.artifacts.sync_artifact(
             "demo", Artifact.local(tmp_path / "person"), component=COMPONENT, expected_selection=active, metrics={}
         )
         # The synced artifact serves and is the training start, so the next step builds on the person's tree.
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(synced.artifact_id, dict(person.files))
         history = scenario.store.history()
         with pytest.raises(ArtifactConflictError, match="changed its active artifacts"):
-            dispatcher.manager.sync_artifact(
+            dispatcher.artifacts.sync_artifact(
                 "demo", Artifact.local(tmp_path / "person"), component=COMPONENT, expected_selection=active, metrics={}
             )
         assert scenario.store.history() == history

@@ -310,7 +310,7 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
         assert trained != root
         control.serving.activate("math", root)
         control.serving.activate("math", trained)
-        control.settings.train_from("math", root)
+        control.artifacts.train_from("math", root)
         _, snapshot = scenario.resolve_artifact(trained)
         # The serving runtime of this process made the weights local, as the reader of the weights; a snapshot
         # that the committer resolved has no file.
@@ -391,7 +391,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         (given / MODEL).write_bytes(SENTINEL + b"given")
         for work in ("import-work", "refused-import-work"):
             (control_directory / work).mkdir()
-        imported = control.manager.import_artifact(
+        imported = control.artifacts.import_artifact(
             "math",
             PinnedWeights(given, "org/weights"),
             None,
@@ -402,7 +402,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         assert check.directories[-1] == control_directory / "import-work"
         checked("an import")
         with pytest.raises(ValueError, match="the check refused the weights"):
-            control.manager.import_artifact(
+            control.artifacts.import_artifact(
                 "math",
                 PinnedWeights(given, "org/refused-weights"),
                 None,
@@ -421,7 +421,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         # A selection checks nothing: each artifact was admitted when it was stored.
         assert len(check.directories) == checks
         # The facts' start check of a train-from reads only the files that the facts name, and the stub's none.
-        control.settings.train_from("math", trained)
+        control.artifacts.train_from("math", trained)
         checked("train from an earlier commit")
 
         # A scenario whose root is an artifact item: its new trainer's start check reads only those files too. The
@@ -693,7 +693,7 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         given = tmp_path / "given"
         given.mkdir()
         (given / "rules.md").write_text("imported rules\n")
-        imported = control.manager.import_artifact(
+        imported = control.artifacts.import_artifact(
             "agent",
             DirectorySource(given, source_version="v1", link=False),
             "harness",
@@ -710,9 +710,9 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         checked("restore")
         control.serving.set_served("agent", {active["weights"]: 50, root["weights"]: 50}, "weights")
         checked("serve two weights")
-        control.settings.train_from("agent", root["weights"], "weights")
-        control.settings.train_from("agent", active["weights"], "weights")
-        control.settings.train_from("agent", active["harness"], "harness")
+        control.artifacts.train_from("agent", root["weights"], "weights")
+        control.artifacts.train_from("agent", active["weights"], "weights")
+        control.artifacts.train_from("agent", active["harness"], "harness")
         checked("train from")
         EndedWorkSweeper(control.queue, control.backend_factory, retention_seconds=1e-6).sweep()
         checked("sweep")

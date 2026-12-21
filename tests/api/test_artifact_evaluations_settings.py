@@ -898,7 +898,7 @@ def test_partial_append_many_failure_cancels_already_queued_rollouts(tmp_path: P
         raise RuntimeError("second append failed")
 
     async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             monkeypatch.setattr(queue, "append_many", fail_after_first)

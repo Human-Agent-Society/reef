@@ -210,7 +210,7 @@ def test_an_explicitly_mounted_record_only_recipe_keeps_its_own_trainer(tmp_path
     with dispatcher.registry.lock_for("s"):
         dispatcher.get_or_create_scenario("s")
     settings = dispatcher.storage.read_settings("s")
-    factory = dispatcher.registry._scenario_factory
+    factory = dispatcher.registry.factory
     assert factory.request_component("s", settings) == "weights"
     explicit = replace(settings, recipe={"implementation": "recipe", "pipeline": {}})
     assert factory.request_component("s", explicit) is None

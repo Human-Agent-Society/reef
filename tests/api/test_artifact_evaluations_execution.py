@@ -55,7 +55,7 @@ def test_an_evaluation_with_a_harbor_agent_starts_without_reading_a_task_file(tm
 
     async def run() -> None:
         # No worker runs, so only the start can read a task file.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             monkeypatch.setattr(DataAccess.of(dispatcher).require_store(), "task_path", refuse)
@@ -107,7 +107,7 @@ def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_ro
 
     async def run() -> None:
         # No worker runs: the test takes the one rollout in the queue, and three rollouts wait.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {
@@ -316,7 +316,7 @@ def test_a_retry_runs_the_rollouts_without_a_score_again_and_ends_the_evaluation
 
     async def run() -> None:
         # No worker runs: the test takes each rollout and ends it.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "rollouts_per_task": 2}
@@ -376,7 +376,7 @@ def test_a_retry_with_timed_out_runs_the_timed_out_rollouts_again_and_replaces_t
     queue = dispatcher.queue
 
     async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
@@ -928,7 +928,7 @@ def test_a_retry_keeps_max_concurrent_rollouts_and_queues_the_others_as_rollouts
 
     async def run() -> None:
         # No worker runs: the test takes each rollout and ends it.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {

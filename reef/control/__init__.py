@@ -7,11 +7,12 @@ hold the dispatcher, the process-wide owner of every scenario:
   deletion and idle unload, inline consumption, and the lifecycle of the
   background threads. It delegates scenario table management (creation, resolution,
   per-scenario locking) to :class:`reef.control.scenario.registry.ScenarioRegistry`, then layers
-  record acceptance and the training workers on top. It holds four collaborators, one in each module:
-  ``lifecycle`` in ``dispatcher_lifecycle`` (scenario lifecycle, deletion, idle unload, archive pruning and
-  preload), ``records`` in ``dispatcher_records`` (record reads, record and request acceptance, sample listing),
-  ``settings`` in ``dispatcher_settings`` (scenario settings, ownership, sync and contracts) and ``manager`` in
-  ``dispatcher_manager`` (training manager actions, artifact import and sync).
+  record acceptance and the training workers on top.
+- ``dispatcher_lifecycle`` manages deletion, idle unload, archive pruning and preload.
+- ``dispatcher_records`` reads records, accepts records and requests, and lists samples.
+- ``dispatcher_settings`` manages scenario settings, ownership, item sync and contracts.
+- ``dispatcher_manager`` builds training manager views and applies actions.
+- ``artifacts`` imports and syncs artifacts and selects the starting artifact for training.
 - ``assembly`` builds the service workers of each service role for the dispatcher.
 - ``candidates`` answers the evaluation service's reads of a scenario: the candidate artifact and the tasks of a
   rollout. It also keeps the model calls and verifier trajectories of the rollouts.

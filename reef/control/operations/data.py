@@ -75,7 +75,7 @@ class DataAccess:
 
     @classmethod
     def of(cls, dispatcher: Dispatcher) -> DataAccess:
-        return cls(dispatcher.data_store, dispatcher.queue, dispatcher, refuses_images(dispatcher.live))
+        return cls(dispatcher.data_store, dispatcher.queue, dispatcher.settings, refuses_images(dispatcher.live))
 
     def require_store(self) -> DataStore:
         """The data store; ``DataStoreUnavailableError`` for a deployment without one."""

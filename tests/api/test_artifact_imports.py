@@ -72,7 +72,7 @@ def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
     with closing(value):
         scenario = value.get_or_create_scenario("math")
         files = weights(tmp_path / "qwen")
-        imported = value.manager.import_artifact(
+        imported = value.artifacts.import_artifact(
             "math",
             opened(files),
             None,
@@ -80,10 +80,10 @@ def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
             directory=store(tmp_path),
             item=ItemIdentity("qwen-base"),
         )
-        value.settings.train_from("math", imported.artifact_id)
+        value.artifacts.train_from("math", imported.artifact_id)
         train(value, 1)
         first = value.list_artifacts("math")[0]["artifact_id"]
-        value.settings.train_from("math", first)
+        value.artifacts.train_from("math", first)
         train(value, 2)
         second = value.list_artifacts("math")[0]["artifact_id"]
 
@@ -103,7 +103,7 @@ def test_a_base_root_is_imported_only_into_the_deployment_whose_default_start_it
         for name, model in (("same", "stub"), ("other", "qwen")):
             (tmp_path / name).mkdir()
             (tmp_path / name / BASE_FILE).write_text(BaseRoot({"model": model}).to_text())
-        imported = value.manager.import_artifact(
+        imported = value.artifacts.import_artifact(
             "math", opened(tmp_path / "same"), None, source=source(tmp_path / "same"), directory=store(tmp_path)
         )
         row = value.list_artifacts("math")[0]
@@ -111,7 +111,7 @@ def test_a_base_root_is_imported_only_into_the_deployment_whose_default_start_it
         _, stored_artifact = scenario.resolve_artifact(imported.artifact_id)
         assert read_base_root(stored_artifact.materialize().local_path) == BaseRoot({"model": "stub"})
         with pytest.raises(ValueError, match="model: 'qwen', not 'stub'"):
-            value.manager.import_artifact(
+            value.artifacts.import_artifact(
                 "math", opened(tmp_path / "other"), None, source=source(tmp_path / "other"), directory=store(tmp_path)
             )
         assert len(value.list_artifacts("math")) == 2
@@ -129,7 +129,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     status = value.build_training_status()["scenarios"]["math"]["artifacts"]
     served_before = len(runtime.activated)
     runtime.restore_order.clear()
-    imported = value.manager.import_artifact(
+    imported = value.artifacts.import_artifact(
         "math", opened(weights(tmp_path / "w9")), None, source=source(tmp_path / "w9"), directory=store(tmp_path)
     )
 
@@ -157,7 +157,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     assert (row["source"], row["active"], row["activated"]) == (source(tmp_path / "w9"), False, False)
 
     # Importing the same bytes again creates another artifact identity.
-    again = value.manager.import_artifact(
+    again = value.artifacts.import_artifact(
         "math", opened(weights(tmp_path / "again")), None, source=source(tmp_path / "again"), directory=store(tmp_path)
     )
     assert again.artifact_id != imported.artifact_id
@@ -169,7 +169,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     # The artifact is then an ordinary row: it serves and trains as any other.
     activated = value.serving.activate("math", imported.artifact_id)
     assert scenario.serving_artifact_id() == imported.artifact_id == activated.artifact_id
-    value.settings.train_from("math", imported.artifact_id)
+    value.artifacts.train_from("math", imported.artifact_id)
     # The training start names the imported artifact's snapshot; the training service imports it for a job.
     assert SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start) is not None
     value.close()
@@ -214,11 +214,11 @@ def test_a_refused_import_changes_nothing(tmp_path, monkeypatch) -> None:
     (missing_config / "config.json").unlink()
     try:
         with pytest.raises(ValueError, match=r"config\.json and weight files"):
-            value.manager.import_artifact(
+            value.artifacts.import_artifact(
                 "math", opened(missing_config), None, source=source(missing_config), directory=store(tmp_path)
             )
         with pytest.raises(ValueError, match="has no component 'other'"):
-            value.manager.import_artifact(
+            value.artifacts.import_artifact(
                 "math",
                 opened(weights(tmp_path / "good")),
                 "other",
@@ -227,7 +227,7 @@ def test_a_refused_import_changes_nothing(tmp_path, monkeypatch) -> None:
             )
         monkeypatch.setattr(Trainer, "has_pending_commit", property(lambda self: True))
         with pytest.raises(CommitPendingError, match="cannot import an artifact"):
-            value.manager.import_artifact(
+            value.artifacts.import_artifact(
                 "math", opened(tmp_path / "good"), None, source=source(tmp_path / "good"), directory=store(tmp_path)
             )
         assert len(scenario.store.history()) == steps

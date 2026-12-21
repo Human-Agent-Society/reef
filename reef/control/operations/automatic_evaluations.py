@@ -80,7 +80,7 @@ class AutomaticEvaluations:
 
     def __init__(self, admission: EvaluationAdmission) -> None:
         self.admission = admission
-        self.dispatcher = admission.dispatcher
+        self.access = admission.access
         self.automatic_lock = threading.Lock()
         self.automatic_evaluations: dict[tuple[str, str], set[str]] = {}
         self.pending_cancel_cleanup: dict[tuple[str, str], set[str]] = {}
@@ -100,10 +100,10 @@ class AutomaticEvaluations:
         Return None when the scenario has no settings, or when the artifact catalog lists ``new`` at an earlier
         snapshot: the commit carried that component, and it was evaluated when it was made.
         """
-        stored = self.dispatcher.storage.read_settings(new.scenario).artifact_evaluation
+        stored = self.access.registry.storage.read_settings(new.scenario).artifact_evaluation
         if stored is None:
             return None
-        with self.dispatcher.locked_scenario(new.scenario) as current:
+        with self.access.locked(new.scenario) as current:
             made = any(
                 row["artifact_id"] == new.artifact_id and row["snapshot"].revision == new.revision
                 for row in current.artifact_catalog.artifact_rows()
@@ -145,7 +145,7 @@ class AutomaticEvaluations:
             return
         tracked_ids = list(tracked)
         active_ids: set[str] = set()
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             for start in range(0, len(tracked_ids), 500):
                 for item in current.store.evaluations.read_for_list(tracked_ids[start : start + 500]):
                     if item.state in ("queued", "running"):
@@ -161,7 +161,7 @@ class AutomaticEvaluations:
 
         Never calls ``cancel`` on a running evaluation so a resumed run cannot be revoked by a stale cleanup entry.
         """
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state != "failed" or evaluation_stop_reason(stored) != "cancelled":
                 return
@@ -178,7 +178,7 @@ class AutomaticEvaluations:
         promoted_cleanup: set[str] = set()
         for evaluation_id in unresolved:
             try:
-                with self.dispatcher.locked_scenario(scenario) as current:
+                with self.access.locked(scenario) as current:
                     stored = current.store.evaluations.read(evaluation_id)
             except Exception:
                 logger.exception(
@@ -241,7 +241,7 @@ class AutomaticEvaluations:
         with self.automatic_lock:
             tracked = set(self.automatic_evaluations.get(key, ()))
         pending_cleanup, cleaned_up = self.retry_pending_cancel_cleanup(scenario, accepted.request.component)
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             active = current.store.evaluations.active()
         active_tracked: set[str] = {accepted.evaluation_id}
         to_cancel: list[str] = []
@@ -267,7 +267,7 @@ class AutomaticEvaluations:
         uninspected_cancels: set[str] = set()
         for evaluation_id in to_cancel:
             try:
-                with self.dispatcher.locked_scenario(scenario) as current:
+                with self.access.locked(scenario) as current:
                     with self.automatic_lock:
                         still_tracked = evaluation_id in self.automatic_evaluations.get(key, ())
                         still_pending_cleanup = evaluation_id in self.pending_cancel_cleanup.get(key, ())
@@ -291,7 +291,7 @@ class AutomaticEvaluations:
                     scenario,
                 )
                 try:
-                    with self.dispatcher.locked_scenario(scenario) as current:
+                    with self.access.locked(scenario) as current:
                         after = current.store.evaluations.read(evaluation_id)
                     if after is not None and after.state == "failed" and evaluation_stop_reason(after) == "cancelled":
                         needs_cleanup.add(evaluation_id)

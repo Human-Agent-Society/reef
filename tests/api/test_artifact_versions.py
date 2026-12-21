@@ -113,7 +113,7 @@ def test_the_status_names_each_components_active_artifact_and_training_start(tmp
         assert artifacts() == {"active": trained, "training_start": trained}
         value.serving.activate("math", base)
         assert artifacts() == {"active": base, "training_start": trained}
-        value.settings.train_from("math", base)
+        value.artifacts.train_from("math", base)
         assert artifacts() == {"active": base, "training_start": base}
 
 
@@ -188,7 +188,7 @@ def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -
         runtime.restore_order.clear()
         served_before = len(runtime.activated)
 
-        start = value.settings.train_from("math", target["artifact_id"])
+        start = value.artifacts.train_from("math", target["artifact_id"])
 
         assert start.artifact_id == target["artifact_id"]
         assert scenario.current_snapshot() == served
@@ -269,7 +269,7 @@ def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
         train(value, 2)
         first = value.list_artifacts("math")[-2]
         activated = value.serving.activate("math", first["artifact_id"])
-        value.settings.train_from("math", created["artifact_id"])
+        value.artifacts.train_from("math", created["artifact_id"])
 
     restarted, component = restart(tmp_path, backend_factory)
     with closing(restarted):
@@ -322,7 +322,7 @@ def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tm
         created, target_version = creation["artifact_id"], target["artifact_id"]
 
         value.serving.activate("math", target_version)
-        value.settings.train_from("math", created)
+        value.artifacts.train_from("math", created)
         train(value, 3)
         value.registry.experiment_reports.flush()
 
@@ -488,7 +488,7 @@ def test_a_failed_start_preserves_training_and_reports_inference_failure(tmp_pat
 
     if component == "training":
         monkeypatch.setattr(training, "check_import_start", fail_restore)
-        operation = value.settings.train_from
+        operation = value.artifacts.train_from
     else:
         monkeypatch.setattr(training.inference, "activate_checkpoint", fail_restore)
         operation = value.serving.activate
@@ -601,7 +601,7 @@ def test_experiment_events_follow_durable_commits_and_a_new_training_start(
         assert observed[-1] == (3, 3)
         observed.clear()
         # The creation's artifact is the scenario's root snapshot.
-        value.settings.train_from(
+        value.artifacts.train_from(
             "math", scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
         )
         value.registry.experiment_reports.flush()
@@ -631,7 +631,7 @@ def test_a_slow_tracker_holds_up_neither_the_training_start_nor_scenario_resolut
     try:
         train(value, 1)
         monkeypatch.setattr(tracker, "record_train_from", record)
-        start = value.settings.train_from(
+        start = value.artifacts.train_from(
             "math", scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
         )
         assert entered.wait(5), "the tracker was not called"

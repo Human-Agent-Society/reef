@@ -87,7 +87,7 @@ def rollout_call_metadata(
 class EvaluationCallReads:
     """Read one evaluation and export the calls and trajectories of its rollouts.
 
-    ``dispatcher`` resolves scenarios, owners and the data store. ``queue`` is its work queue.
+    ``access`` locks scenarios. Results supply the owner and data store. ``queue`` is its work queue.
     ``results`` lists the rollouts in that queue. The scored rollout processor uses these
     reads directly. ``EvaluationReads`` adds status and list operations for the HTTP routes.
 
@@ -99,20 +99,20 @@ class EvaluationCallReads:
     """
 
     def __init__(self, results: EvaluationResults) -> None:
-        self.dispatcher = results.dispatcher
+        self.access = results.access
         self.queue = results.queue
         self.results = results
 
     def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
         """The evaluation ``evaluation_id`` of ``scenario``, or None."""
-        with self.dispatcher.locked_scenario(scenario, wait_for_newest_commit=False) as current:
+        with self.access.locked(scenario, wait_for_newest_commit=False) as current:
             return current.store.evaluations.read(evaluation_id)
 
     def call_store(self, scenario: str) -> tuple[DataStore, str] | None:
         """The data store that keeps the evaluation calls of ``scenario``, and the scenario's owner; None for a
         deployment without a data store, or for an unknown scenario."""
-        owner = self.dispatcher.scenario_owner(scenario)
-        data = self.dispatcher.data_store
+        owner = self.results.data.scenarios.scenario_owner(scenario)
+        data = self.results.data.store
         return None if data is None or owner is None else (data, owner)
 
     def rollout_calls_kept(self, scenario: str, evaluation_id: str, item: WorkItem, now: float) -> bool:

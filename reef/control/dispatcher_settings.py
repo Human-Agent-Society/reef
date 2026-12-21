@@ -2,74 +2,41 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from typing import Any
 
 from reef.control import ingest
-from reef.control.scenario.access import ScenarioAccess
-from reef.control.scenario.committer_artifacts import ComponentArtifact
-from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.control.workers.data_sync import ItemSync
-from reef.control.workers.served_models import ServedModelsPublisher
-from reef.control.workers.training import LocalTrainingWorkers
+from reef.control.workers.store_changes import ScenarioWork
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.core.work.data import check_owner
 from reef.evaluation.activation import activation_setting, scenario_activation_reference
 from reef.protocol.samples import SAMPLE_KINDS
-from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
 
 
-class DispatcherSettingsHost(ABC):
-    """Supply the services that read and change one deployment's scenario settings.
-
-    ``access`` owns the registry reference for both scenario locks and stored settings.
-    Serving and local workers use those same instances. The data store and publisher are
-    optional. Copy and sample requests apply to the named scenario in this deployment.
-    """
-
-    access: ScenarioAccess
-    serving: ScenarioServing
-    data_store: DataStore | None
-    publisher: ServedModelsPublisher | None
-    local_workers: LocalTrainingWorkers
-
-    @abstractmethod
-    def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
-        raise NotImplementedError
-
-    @abstractmethod
-    def request_samples(self, current: Scenario, trigger: str) -> None:
-        raise NotImplementedError
-
-
 class DispatcherSettings(ItemSync, ScenarioUses):
-    """Apply scenario settings within one deployment.
+    """Read and update settings and item ownership for the scenarios served by this deployment.
 
-    Values: ``dispatcher`` is the host that supplies scenario access and schedules work. The registry
-    behind that access provides both the scenario lock and the storage used under it. This object
-    keeps no separate registry, storage or settings. Construction rejects local workers whose
-    registry differs from the one that supplies the loaded scenarios.
-
-    Purpose: the dispatcher uses this object to report and change scenario settings. Data writes use
-    ``ScenarioUses`` to check ownership and item use. The sync worker calls ``sync_items`` after a write.
+    Work scheduling and serving use the same registry for locks and stored settings.
+    The data sync worker calls sync_items after a write.
     """
 
-    def __init__(self, dispatcher: DispatcherSettingsHost) -> None:
-        if dispatcher.access.registry is not dispatcher.local_workers.registry:
-            raise ValueError("settings and local training workers must use the same scenario registry")
-        self.dispatcher = dispatcher
+    def __init__(self, work: ScenarioWork, serving: ScenarioServing) -> None:
+        if work.access.registry is not serving.registry:
+            raise ValueError("settings and serving must use the same scenario registry")
+        self.work = work
+        self.serving = serving
 
     def scenario_contract(self, scenario: str) -> dict[str, Any]:
         """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
         kind of its samples: only the kinds whose schema the training backend's facts declare
         (``TrainingBackendFacts.parameters_schema``). ``report_schema`` is the JSON Schema of a report body
         (``Report.json_schema``) of the scenario's report type, or ``None`` when the recipe declares none."""
-        registry = self.dispatcher.access.registry
+        registry = self.work.access.registry
         with registry.lock_for(scenario):
             current = registry.require(scenario)
             pipeline = current.trainer.pipeline
@@ -88,18 +55,12 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 "report_schema": None if current.report_type is None else current.report_type.json_schema(),
             }
 
-    def train_from(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
-        """Start ``component``'s trainer of ``scenario`` from ``artifact_id``; what serves stays."""
-        registry = self.dispatcher.access.registry
-        with registry.lock_for(scenario):
-            return registry.require(scenario).train_from(artifact_id, component)
-
     def scenario_owner(self, scenario: str) -> str | None:
         """The owner of ``scenario`` in the data store, or None when the scenario does not exist.
 
         A scenario that the data sync has not opened yet has the owner with its own name.
         """
-        registry = self.dispatcher.access.registry
+        registry = self.work.access.registry
         if not registry.has(scenario):
             return None
         return registry.storage.read_settings(scenario).owner or scenario
@@ -113,7 +74,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
         ``ScenarioNotFoundError`` for a scenario that does not exist.
         """
         check_owner(owner)
-        access = self.dispatcher.access
+        access = self.work.access
         with access.locked(scenario) as current:
             settings = access.registry.storage.read_settings(scenario)
             if settings.owner == owner:
@@ -125,11 +86,11 @@ class DispatcherSettings(ItemSync, ScenarioUses):
         access.registry.reload(scenario)
         # A copy that ran before, such as the one that the creation commit asked for, filled the default owner's
         # store; the new owner's store gets the scenario's artifacts too.
-        self.dispatcher.request_artifact_copy(scenario)
+        self.work.request_artifact_copy(scenario)
 
     def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
         """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``)."""
-        with self.dispatcher.access.locked(scenario) as current:
+        with self.work.access.locked(scenario) as current:
             ingest.check_use(current, trajectories, train_tasks)
 
     def sync_items(self, owner: str, scenarios: Iterable[str]) -> None:
@@ -137,16 +98,16 @@ class DispatcherSettings(ItemSync, ScenarioUses):
 
         A scenario that is not loaded syncs when it opens. A scenario of another owner does not use the items.
         """
-        if self.dispatcher.data_store is None:
+        if self.work.data_store is None:
             return
-        registry = self.dispatcher.access.registry
+        registry = self.work.access.registry
         for scenario in sorted(set(scenarios)):
             with registry.lock_for(scenario):
                 current = registry.get_loaded(scenario)
                 if current is None or registry.storage.read_settings(scenario).owner != owner:
                     continue
-                self.dispatcher.request_samples(current, "data")
-                self.dispatcher.local_workers.wake(current)
+                self.work.request_samples(current, "data")
+                self.work.local_workers.wake(current)
                 for component_trainer in current.trainers:
                     if not component_trainer.trainer.trains:
                         component_trainer.trainer.data.read_new_records()
@@ -170,7 +131,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
         stored_activation = (
             None if activation is None else activation_setting(scenario_activation_reference(activation))
         )
-        registry = self.dispatcher.access.registry
+        registry = self.work.access.registry
         with registry.lock_for(scenario):
             current = registry.require(scenario)
             settings = replace(
@@ -193,7 +154,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
 
         Queue a serving request so inference applies it without an activation. Return the stored
         ``serving_config`` and the ``effective_serving_config``."""
-        registry = self.dispatcher.access.registry
+        registry = self.work.access.registry
         with registry.lock_for(scenario):
             current = registry.require(scenario)
             settings = registry.storage.read_settings(scenario)
@@ -201,8 +162,8 @@ class DispatcherSettings(ItemSync, ScenarioUses):
             effective = current.effective_serving_config(config)
             registry.storage.write_settings(scenario, replace(settings, serving_config=config))
             current.set_serving_config(config)
-            if self.dispatcher.publisher is not None:
-                self.dispatcher.publisher.publish(current)
+            if self.serving.publisher is not None:
+                self.serving.publisher.publish(current)
             return {
                 "serving_config": current.serving_config.to_json(),
                 "effective_serving_config": effective,
@@ -214,7 +175,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
         ``ValueError`` for a config that is not an object of objects by component, or that the registry refuses."""
         if not isinstance(config, Mapping):
             raise ValueError("samples_config must map component names to objects")
-        current = self.dispatcher.access.registry.set_samples_config(scenario, config)
+        current = self.work.access.registry.set_samples_config(scenario, config)
         return {"samples_config": current.samples_config}
 
     def scenario_settings(self, scenario: str) -> dict[str, Any]:
@@ -236,7 +197,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
         request's ``parameters`` merge into. A kind that the recipe gives none is left out. Raise
         ``ScenarioNotFoundError`` for an unknown scenario.
         """
-        access = self.dispatcher.access
+        access = self.work.access
         with access.locked(scenario) as current:
             settings = access.registry.storage.read_settings(scenario)
             try:
@@ -256,7 +217,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 "effective_activation": access.registry.effective_activation(scenario, settings),
                 "serving_config": settings.serving_config.to_json(),
                 "effective_serving_config": effective_serving,
-                "served": self.dispatcher.serving.served_mapping(current),
+                "served": self.serving.served_mapping(current),
                 "samples_config": settings.samples_config,
                 "recipe": settings.recipe,
                 "model": current.model,

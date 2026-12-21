@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, cast
@@ -167,15 +168,18 @@ class FakeEvalStore:
         self.progress.append({"evaluation_id": evaluation_id, "finished_at": finished_at, "progress": progress})
 
 
-class FakeLockedContext:
-    def __init__(self, scenario: Any) -> None:
-        self.scenario = scenario
-
-    def __enter__(self) -> Any:
-        return self.scenario
-
-    def __exit__(self, *args: object) -> None:
-        return None
+def evaluation_control(queue: Any, scenario: SimpleNamespace) -> SimpleNamespace:
+    """Use one stored evaluation and a real work queue for settlement and retries."""
+    return SimpleNamespace(
+        queue=queue,
+        work_retention_seconds=3600,
+        access=SimpleNamespace(locked=lambda name: nullcontext(scenario)),
+        live=SimpleNamespace(training_facts=None),
+        settings=None,
+        candidates=None,
+        serving=None,
+        data_store=None,
+    )
 
 
 def make_harness_eval(
@@ -209,11 +213,7 @@ def make_harness_eval(
         activation_rule=EvaluatedActivation(min_mean_score=min_mean_score, min_scored_share=min_scored_share),
         store=SimpleNamespace(evaluations=eval_store),
     )
-    dispatcher = SimpleNamespace(
-        queue=coordination.work_queue,
-        locked_scenario=lambda name: FakeLockedContext(scenario),
-        has_scenario=lambda name: True,
-    )
+    dispatcher = evaluation_control(coordination.work_queue, scenario)
     results = EvaluationResults(cast(Dispatcher, dispatcher))
     for index, task in enumerate(request.task_names):
         rollout = EvaluationRollout(
@@ -336,11 +336,7 @@ def test_resume_bypasses_decided_stop() -> None:
         activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=0.75),
         store=SimpleNamespace(evaluations=eval_store),
     )
-    dispatcher = SimpleNamespace(
-        queue=queue,
-        locked_scenario=lambda name: FakeLockedContext(scenario),
-        has_scenario=lambda name: True,
-    )
+    dispatcher = evaluation_control(queue, scenario)
     evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
@@ -385,11 +381,7 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
         activation_rule=EvaluatedActivation(min_mean_score=0.5, min_scored_share=1.0),
         store=SimpleNamespace(evaluations=eval_store),
     )
-    dispatcher = SimpleNamespace(
-        queue=queue,
-        locked_scenario=lambda name: FakeLockedContext(scenario),
-        has_scenario=lambda name: True,
-    )
+    dispatcher = evaluation_control(queue, scenario)
     results = EvaluationResults(cast(Dispatcher, dispatcher))
     first_rollout = EvaluationRollout(
         scenario="s1",
@@ -476,11 +468,7 @@ def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row() -> None:
         activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=1.0),
         store=SimpleNamespace(evaluations=eval_store),
     )
-    dispatcher = SimpleNamespace(
-        queue=queue,
-        locked_scenario=lambda name: FakeLockedContext(scenario),
-        has_scenario=lambda name: True,
-    )
+    dispatcher = evaluation_control(queue, scenario)
     evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
@@ -638,12 +626,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
         activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=1.0),
         store=SimpleNamespace(evaluations=eval_store),
     )
-    dispatcher = SimpleNamespace(
-        queue=queue,
-        work_retention_seconds=3600,
-        locked_scenario=lambda name: FakeLockedContext(scenario),
-        has_scenario=lambda name: True,
-    )
+    dispatcher = evaluation_control(queue, scenario)
     results = EvaluationResults(cast(Dispatcher, dispatcher))
     evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
@@ -664,12 +647,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
             activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=1.0),
             store=SimpleNamespace(evaluations=fail_store),
         )
-        fail_dispatcher = SimpleNamespace(
-            queue=fail_queue,
-            work_retention_seconds=3600,
-            locked_scenario=lambda name, sc=fail_scenario: FakeLockedContext(sc),
-            has_scenario=lambda name: True,
-        )
+        fail_dispatcher = evaluation_control(fail_queue, fail_scenario)
         fail_results = EvaluationResults(cast(Dispatcher, fail_dispatcher))
         fail_evals = evaluations_over(fail_dispatcher, fail_results)
         fail_evals.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]

@@ -4,23 +4,23 @@ from __future__ import annotations
 
 import logging
 import time
-from abc import ABC, abstractmethod
-from collections.abc import Sequence
 from threading import Lock
 from typing import Any
 
 from reef.control.candidates import ScenarioCandidates
 from reef.control.recipe.round_store import scenario_recipe_runs
 from reef.control.scenario.access import ScenarioAccess
+from reef.control.scenario.admission import ScenarioAdmission
+from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_errors import TrainingErrors
 from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.served_models import ServedModelsPublisher
+from reef.control.workers.store_changes import ScenarioWork
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
-from reef.execution.workers import ServiceSet
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
@@ -32,52 +32,48 @@ logger = logging.getLogger(__name__)
 PRELOAD_RETRY_SECONDS = 30.0
 
 
-class DispatcherLifecycleHost(ABC):
-    """Supply the services that manage loaded scenarios in one dispatcher.
+class DispatcherLifecycle(ScenarioLifecycle):
+    """Own scenario loading, replacement, deletion and training workers for one process.
 
-    ``access`` locks instances in ``registry``. Candidates, training errors, local workers and
-    the work queue belong to the same deployment. The retention lock serializes pruning.
-    The data store, publisher and sweeper are absent when their services are unavailable.
-    ``idle_unload_check_seconds`` gives the interval between idle checks.
+    The factory supplies scenario storage. Admission and implicit creation govern loads in this
+    registry. Access, candidates and training workers all use this registry. The queue carries work
+    for this deployment, whose optional data store holds record archives. The retention lock also
+    protects deletion. Control attaches its publisher and sweeper when it assembles the workers.
     """
 
-    registry: ScenarioRegistry
-    access: ScenarioAccess
-    services: ServiceSet
-    queue: WorkQueue
-    data_store: DataStore | None
-    record_retention_lock: Lock
-    candidates: ScenarioCandidates
-    errors: TrainingErrors
-    local_workers: LocalTrainingWorkers
-    publisher: ServedModelsPublisher | None
-    sweeper: EndedWorkSweeper | None
-    idle_unload_check_seconds: float
-
-    @abstractmethod
-    def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
-        raise NotImplementedError
-
-    @abstractmethod
-    def request_samples(self, current: Scenario, trigger: str) -> None:
-        raise NotImplementedError
-
-
-class DispatcherLifecycle(ScenarioLifecycle):
-    """Scenario deletion, record archive pruning, lifecycle callbacks, idle unload, and preload."""
-
-    def __init__(self, dispatcher: DispatcherLifecycleHost) -> None:
-        self.dispatcher = dispatcher
+    def __init__(
+        self,
+        factory: ScenarioFactory,
+        *,
+        queue: WorkQueue,
+        data_store: DataStore | None,
+        admission: ScenarioAdmission | None,
+        allow_implicit_creation: bool,
+        runs_control: bool,
+        hold_local_cycles: bool,
+        automatic_jobs: bool,
+    ) -> None:
+        self.registry = ScenarioRegistry(
+            factory, lifecycle=self, allow_implicit_creation=allow_implicit_creation, admission=admission
+        )
+        self.access = ScenarioAccess(self.registry, runs_control=runs_control)
+        self.candidates = ScenarioCandidates(self.access, data_store)
+        self.errors = TrainingErrors()
+        self.local_workers = LocalTrainingWorkers(
+            self.registry, self.errors, held=hold_local_cycles, automatic_jobs=automatic_jobs
+        )
+        self.work = ScenarioWork(self.access, queue, self.local_workers, data_store)
+        self.record_retention_lock = Lock()
+        self.publisher: ServedModelsPublisher | None = None
+        self.sweeper: EndedWorkSweeper | None = None
 
     def prune_record_archives(self, retention: RecordRetention) -> int:
         """Apply deployment-wide retention to the record items of the data store (``RecordRetentionStore.prune``)
         without racing scenario file moves; return the number of record items that it deleted. One call is one
         sweep, and the dispatcher runs none itself."""
-        with self.dispatcher.record_retention_lock:
+        with self.record_retention_lock:
             return (
-                0
-                if self.dispatcher.data_store is None
-                else self.dispatcher.data_store.record_retention.prune(retention.max_bytes)
+                0 if self.work.data_store is None else self.work.data_store.record_retention.prune(retention.max_bytes)
             )
 
     def delete_scenario(self, scenario: str) -> dict[str, Any]:
@@ -107,33 +103,33 @@ class DispatcherLifecycle(ScenarioLifecycle):
         """
         if "/" in scenario or scenario in ("", ".", ".."):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-        with self.dispatcher.registry.lock_for(scenario):
-            if not self.dispatcher.registry.has(scenario):
+        with self.registry.lock_for(scenario):
+            if not self.registry.has(scenario):
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            self.dispatcher.registry.require_archivable()
-            request_cleanup(self.dispatcher.queue, scenario)
-            archived = self.dispatcher.registry.archive_registration(scenario)
+            self.registry.require_archivable()
+            request_cleanup(self.work.queue, scenario)
+            archived = self.registry.archive_registration(scenario)
             # A sweep of another control instance can have ended the first item, finding no mark yet: the mark
             # always gets a cleanup item that is not final.
-            request_cleanup(self.dispatcher.queue, scenario)
-            if self.dispatcher.publisher is not None:
+            request_cleanup(self.work.queue, scenario)
+            if self.publisher is not None:
                 try:
                     # The inference service answers the scenario 404 at once; the sweep withdraws it again.
-                    self.dispatcher.publisher.withdraw(scenario)
+                    self.publisher.withdraw(scenario)
                 except ControlLeaseConflictError:
                     logger.warning(
                         "scenario %r: this instance lost the control lease; the sweep withdraws it", scenario
                     )
-            dropped = self.dispatcher.registry.remove(scenario)
-            self.dispatcher.candidates.forget(scenario)
-            self.dispatcher.local_workers.remove(scenario)
-            self.dispatcher.errors.forget(scenario)
+            dropped = self.registry.remove(scenario)
+            self.candidates.forget(scenario)
+            self.local_workers.remove(scenario)
+            self.errors.forget(scenario)
             if dropped is not None:
                 dropped.close()
-            self.dispatcher.local_workers.close_replaced_instances(scenario)
-        self.dispatcher.registry.forget_lock(scenario)
-        if self.dispatcher.sweeper is not None:
-            self.dispatcher.sweeper.wake()
+            self.local_workers.close_replaced_instances(scenario)
+        self.registry.forget_lock(scenario)
+        if self.sweeper is not None:
+            self.sweeper.wake()
         return {"scenario": scenario, "archived": list(archived)}
 
     def scenario_loaded(self, instance: Scenario) -> None:
@@ -142,13 +138,13 @@ class DispatcherLifecycle(ScenarioLifecycle):
         The scenario's items can wait untrained when it opens, and no record wakes a worker for them, so the
         workers wake when a trainer holds untrained samples.
         """
-        if not self.dispatcher.services.runs_control:
+        if not self.access.runs_control:
             # Another process runs control: this one loaded the scenario only to make its samples.
             return
         self.scenario_committed(instance)
-        self.dispatcher.local_workers.resume(instance)
+        self.local_workers.resume(instance)
         if any(component_trainer.trainer.holds_untrained_records() for component_trainer in instance.trainers):
-            self.dispatcher.local_workers.wake(instance)
+            self.local_workers.wake(instance)
 
     def scenario_committed(self, instance: Scenario) -> None:
         """Write what ``instance`` serves now to ``served_models``, in the step of the commit that changed it, ask
@@ -160,15 +156,15 @@ class DispatcherLifecycle(ScenarioLifecycle):
         and a stage can act on them without a new record, such as the next round of generated tasks.
         """
         try:
-            if self.dispatcher.publisher is not None:
-                self.dispatcher.publisher.publish(instance)
-            self.dispatcher.request_artifact_copy(instance.name)
+            if self.publisher is not None:
+                self.publisher.publish(instance)
+            self.work.request_artifact_copy(instance.name)
         except Exception:
             logger.exception(
                 "scenario %r: the commit is durable, but its served models were not written", instance.name
             )
         try:
-            self.dispatcher.request_samples(instance, "commit")
+            self.work.request_samples(instance, "commit")
             instance.refresh_requests()
         except Exception:
             logger.exception(
@@ -180,20 +176,20 @@ class DispatcherLifecycle(ScenarioLifecycle):
     def at_newest_commit(self, current: Scenario) -> Scenario:
         """``current`` in a process that runs control. In any other process, the loaded instance of its scenario at
         its newest commit (``locked_scenario``), which can be a new instance. Call it without the scenario's lock."""
-        if self.dispatcher.services.runs_control:
+        if self.access.runs_control:
             return current
-        with self.dispatcher.access.locked(current.name) as newest:
+        with self.access.locked(current.name) as newest:
             return newest
 
     def scenario_reloaded(self, instance: Scenario) -> None:
         """A failure rebuilt ``instance``: queue a record selection again for the records after its progress. Its
         workers keep the failure until the samples come and the next cycle runs."""
-        if self.dispatcher.services.runs_control:
-            self.dispatcher.request_samples(instance, "reload")
+        if self.access.runs_control:
+            self.work.request_samples(instance, "reload")
 
     def close_replaced(self, instance: Scenario) -> None:
         """Close a reloaded scenario's old instance once no local cycle runs on it."""
-        self.dispatcher.local_workers.close_replaced(instance)
+        self.local_workers.close_replaced(instance)
 
     def scenario_is_idle(self, current: Scenario) -> bool:
         """Whether Reef can unload ``current`` with no loss of data and no stop of work.
@@ -216,7 +212,7 @@ class DispatcherLifecycle(ScenarioLifecycle):
             return False
         if current.operations.active_count() > 0:
             return False
-        if self.dispatcher.local_workers.instance_change_pending(current.name):
+        if self.local_workers.instance_change_pending(current.name):
             return False
         if scenario_recipe_runs(current).need_steps():
             return False
@@ -235,31 +231,29 @@ class DispatcherLifecycle(ScenarioLifecycle):
         thread holds the lock or the cycle lock of the scenario, the scenario
         is busy, so this method never waits for them.
         """
-        with self.dispatcher.registry.lock_for(scenario, blocking=False) as acquired:
+        with self.registry.lock_for(scenario, blocking=False) as acquired:
             if not acquired:
                 return False
-            cycle_lock = self.dispatcher.local_workers.cycle_lock(scenario)
+            cycle_lock = self.local_workers.cycle_lock(scenario)
             if not cycle_lock.acquire(blocking=False):
                 return False
             try:
-                current = self.dispatcher.registry.get_optional(scenario)
+                current = self.registry.get_optional(scenario)
                 if current is None or not self.scenario_is_idle(current):
                     return False
-                self.dispatcher.registry.unload(scenario)
-                self.dispatcher.local_workers.remove(scenario)
+                self.registry.unload(scenario)
+                self.local_workers.remove(scenario)
                 current.close()
             finally:
                 cycle_lock.release()
-            self.dispatcher.local_workers.close_replaced_instances(scenario)
+            self.local_workers.close_replaced_instances(scenario)
         logger.info("unloaded idle scenario %r; its next request loads it again", scenario)
         return True
 
-    def run_idle_unload(self, idle_seconds: float) -> None:
+    def run_idle_unload(self, idle_seconds: float, check_seconds: float) -> None:
         """Until the dispatcher closes, unload each scenario that has no use for ``idle_seconds`` and is idle."""
-        while not self.dispatcher.local_workers.closed.wait(
-            min(idle_seconds, self.dispatcher.idle_unload_check_seconds)
-        ):
-            for name in self.dispatcher.registry.unused_since(time.monotonic() - idle_seconds):
+        while not self.local_workers.closed.wait(min(idle_seconds, check_seconds)):
+            for name in self.registry.unused_since(time.monotonic() - idle_seconds):
                 self.unload_if_idle(name)
 
     def preload_scenarios(self, scenarios: tuple[str, ...]) -> None:
@@ -279,12 +273,10 @@ class DispatcherLifecycle(ScenarioLifecycle):
             for scenario in pending:
                 try:
                     # A retry loads a scenario that still exists; it never creates one that a person deleted since.
-                    current = self.dispatcher.registry.get_or_create(
-                        scenario, allow_implicit_creation=False if retry else None
-                    )
+                    current = self.registry.get_or_create(scenario, allow_implicit_creation=False if retry else None)
                     if current is not None:
                         # Rows that the last run did not read train now, before the next record arrives.
-                        self.dispatcher.local_workers.wake(current)
+                        self.local_workers.wake(current)
                 except ScenarioCapacityFullError:
                     if not retry:
                         logger.info(
@@ -294,8 +286,8 @@ class DispatcherLifecycle(ScenarioLifecycle):
                     deferred.append(scenario)
                 except Exception as exc:
                     logger.exception("failed to preload scenario %r", scenario)
-                    self.dispatcher.registry.record_preload_error(scenario, f"{type(exc).__name__}: {exc}")
-            if not deferred or self.dispatcher.local_workers.closed.wait(PRELOAD_RETRY_SECONDS):
+                    self.registry.record_preload_error(scenario, f"{type(exc).__name__}: {exc}")
+            if not deferred or self.local_workers.closed.wait(PRELOAD_RETRY_SECONDS):
                 return
             pending = tuple(deferred)
             retry = True

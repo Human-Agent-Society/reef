@@ -6,7 +6,8 @@ import logging
 import threading
 import time
 
-from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.access import ScenarioAccess
+from reef.control.serving import ScenarioServing
 from reef.core.errors import CommitPendingError, InternalError, ScenarioNotFoundError
 from reef.core.evaluation import ArtifactEvaluationRequest, harness_item
 from reef.protocol.base import ReefError
@@ -23,7 +24,7 @@ class EvaluationActivations:
     """Tracks pending and retried artifact activations for one ``EvaluationResults`` instance.
 
     Values:
-    - ``dispatcher``: ``Dispatcher`` used to activate artifacts, list scenarios, and open scenario locks.
+    - ``access`` locks and lists scenarios. ``serving`` activates the selected artifact.
     - ``due_settles_lock``: ``threading.Lock`` shared with ``EvaluationResults``; guards all five mutable fields below.
     - ``due_activations``: dict (may be empty) mapping ``(scenario, component, artifact_id)`` to
       ``(request, tries, due_at, order, commit_number)`` where ``request.component == component``,
@@ -52,13 +53,14 @@ class EvaluationActivations:
     Locking:
     ``pop_due`` requires the caller to hold ``due_settles_lock``. All other public methods acquire
     ``due_settles_lock`` internally around reads and updates of the five guarded fields and release it before
-    calling ``dispatcher`` or ``clear_pending_activation``. ``activate_due`` requires
+    locking a scenario or ``clear_pending_activation``. ``activate_due`` requires
     ``activation_key == (activation_key[0], retry[0].component, retry[0].artifact_id)`` and a ``retry`` tuple that
     satisfies the ``due_activations`` value domain.
     """
 
-    def __init__(self, dispatcher: Dispatcher, lock: threading.Lock) -> None:
-        self.dispatcher = dispatcher
+    def __init__(self, access: ScenarioAccess, serving: ScenarioServing, lock: threading.Lock) -> None:
+        self.access = access
+        self.serving = serving
         self.due_settles_lock = lock
         #: The activations that found a training result waiting for its commit (``activate``): the request, the
         #: tries made, the time of the next try, the request order, and the artifact's commit number (or ``None``).
@@ -109,7 +111,7 @@ class EvaluationActivations:
     def current_active_commit(self, scenario: str, component: str | None) -> int | None:
         """Return the active artifact's creation commit number for ``component``, or ``None`` if unavailable."""
         try:
-            with self.dispatcher.locked_scenario(scenario) as current:
+            with self.access.locked(scenario) as current:
                 return current.artifact_catalog.active_commit_number(component)
         except (ReefError, ScenarioNotFoundError, ValueError) as exc:
             logger.warning("could not read active commit for %s/%s: %s", scenario, component, exc)
@@ -137,7 +139,7 @@ class EvaluationActivations:
         if evaluation_id is None:
             return
         try:
-            with self.dispatcher.locked_scenario(scenario) as current:
+            with self.access.locked(scenario) as current:
                 current.store.evaluations.clear_activation_pending(evaluation_id, finished_at)
         except InternalError:
             raise
@@ -170,7 +172,7 @@ class EvaluationActivations:
             self.remember_activation_commit(scenario, retry[0], commit_number)
         validated = False
         try:
-            with self.dispatcher.locked_scenario(scenario) as current:
+            with self.access.locked(scenario) as current:
                 pending = {
                     (stored.evaluation_id, stored.finished_at)
                     for stored in current.store.evaluations.pending_activations()
@@ -255,7 +257,7 @@ class EvaluationActivations:
         # Activate, then clear the markers that the activation ends.
         try:
             if commit_number is None:
-                self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
+                self.serving.activate(scenario, request.artifact_id, request.component)
             else:
                 ended_markers = self.activate_unless_older(scenario, request, order, commit_number)
         except CommitPendingError:
@@ -289,14 +291,14 @@ class EvaluationActivations:
         activation_key = (scenario, request.component, request.artifact_id)
         # Hold the scenario lock across check, activate, and supersession cleanup so a concurrent restore cannot let
         # delayed cleanup drop a newly eligible intermediate commit.
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             active_commit = current.artifact_catalog.active_commit_number(request.component)
             if active_commit is not None and commit_number < active_commit:
                 with self.due_settles_lock:
                     self.due_activations.pop(activation_key, None)
                     self.activation_commit_numbers.pop(activation_key, None)
                     return self.pending_activation_evaluations.pop(activation_key, [])
-            self.dispatcher.serving.activate(scenario, request.artifact_id, request.component)
+            self.serving.activate(scenario, request.artifact_id, request.component)
             return self.record_activation(scenario, request, order, commit_number)
 
     def record_activation(
@@ -389,7 +391,7 @@ class EvaluationActivations:
     ) -> None:
         """Clear durable pending activations of ``component`` superseded by an activation."""
         try:
-            with self.dispatcher.locked_scenario(scenario) as current:
+            with self.access.locked(scenario) as current:
                 if commit_number is not None:
                     active_commit = current.artifact_catalog.active_commit_number(component)
                     if active_commit is not None and active_commit != commit_number:
@@ -422,11 +424,11 @@ class EvaluationActivations:
         Re-checks each pending marker and its ``finished_at`` under the scenario lock before invoking activation so
         a retried evaluation cannot be activated from a stale snapshot.
         """
-        for row in self.dispatcher.list_scenarios():
+        for row in self.access.registry.list():
             scenario = row["scenario"]
             to_activate: list[tuple[int | None, float | None, str, ArtifactEvaluationRequest]] = []
             try:
-                with self.dispatcher.locked_scenario(scenario) as current:
+                with self.access.locked(scenario) as current:
                     evaluations = current.store.evaluations
                     for stored in evaluations.pending_activations():
                         if current.artifact_catalog.isolated_artifact(stored.request.artifact_id) or (
@@ -458,7 +460,7 @@ class EvaluationActivations:
                 ordered.extend(entries)
             for commit_number, finished_at, evaluation_id, request in ordered:
                 try:
-                    with self.dispatcher.locked_scenario(scenario) as current:
+                    with self.access.locked(scenario) as current:
                         still_pending = any(
                             stored.evaluation_id == evaluation_id and stored.finished_at == finished_at
                             for stored in current.store.evaluations.pending_activations()
