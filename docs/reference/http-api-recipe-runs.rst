@@ -242,6 +242,11 @@ Read one record
 **Response:** 200 with the record and its ``payload``, as ``GET /reef/scenarios/{scenario}/records/{record_id}``
 gives it. A record that the scenario no longer keeps returns 404.
 
+An inference record also has ``call``: the call as a chat template reads it, as a distillation sample of it has it.
+``call`` is ``{"messages": [...], "tools": [...], "reply": "..."}``: the request's messages with text content and
+chat roles, its tools or null, and the text of the reply; null for a record whose response is no reply. A script
+writes a teacher request from it (`Register a trajectory set`_).
+
 Register a trajectory set
 -------------------------
 
@@ -251,13 +256,9 @@ Register a trajectory set
 
    **Served by:** `control <services.rst#control>`__
 
-**Request:** ``{"key": "...", "records": [...], "title": "...", "samples": {...}, "jobs": {...}}``. ``records``
-lists 1 to 1000 distinct records of the scenario, each its ID or ``{"record": "<ID>", "group": "..."}``; ``title``
-is optional, and is the key without one. Only ``src`` registers a set.
-
-A record's ``group``, a text of 1 to 200 characters, is the group of each trajectory that the record gives: the
-comparison set of a grouped algorithm, such as ``tttd``, which compares the rewards within a group. It replaces the
-group that a samples class gives. A record without one keeps the samples class's group, or none.
+**Request:** ``{"key": "...", "records": [...], "title": "...", "samples": {...}}``. ``records`` lists 1 to 1000
+distinct records of the scenario, each its ID or ``{"record": "<ID>", "group": "...", "teacher": {...}, "weight":
+...}``; ``title`` is optional, and is the key without one. Only ``src`` registers a set.
 
 Without ``samples``, an inference record gives the trajectory that it ends, and a report gives the trajectory of each
 inference record that it references, with the report's ``score`` as the reward.
@@ -269,32 +270,30 @@ trajectories that it references, in reference order, then the report. ``samples`
 
 - ``class``: one of ``reef.plugins.samples:ReportSamples``, ``SFTSamples``, ``DemonstrationSamples`` (SDFT: the
   teacher reads the report's demonstration), ``StudentSequenceSamples`` (on-policy distillation: the teacher reads the
-  student's own sequence), ``ScoredRolloutSamples`` and ``GridSamples`` (SDPO: the reports of one step's grid), each
-  as ``reef.plugins.samples:<Name>``.
+  student's own sequence) and ``ScoredRolloutSamples``, each as ``reef.plugins.samples:<Name>``.
 - ``config``: optional, the class's settings, as ``recipe.samples`` of a recipe file sets them, such as
   ``{"max_teacher_tokens": 2048}``.
-- ``report``: optional, the report type that parses each report: ``reef.plugins.samples:TeacherContextReport``,
-  ``ScoredRolloutReport`` or ``GridRolloutReport``. ``SFTSamples``, ``DemonstrationSamples`` and
-  ``StudentSequenceSamples`` need ``TeacherContextReport`` or ``GridRolloutReport``, and ``GridSamples`` needs
-  ``GridRolloutReport``: without it, the request returns 400.
+- ``report``: optional, the report type that parses each report: ``reef.plugins.samples:TeacherContextReport`` or
+  ``ScoredRolloutReport``. ``SFTSamples``, ``DemonstrationSamples`` and ``StudentSequenceSamples`` need
+  ``TeacherContextReport``: without it, the request returns 400.
 
-The class's grouping then decides which reports train, as for a recipe file. ``GridSamples`` groups the reports of
-one step: a step trains only when the request names a report at each place of its grid, its calls name one artifact,
-and the attempts at each question have one request. Another group, or an incomplete one, trains nothing. So a step
-fits in one request: at most 1000 reports.
+Control runs no other class. A record object then names, for each trajectory that the record gives, what a script
+decides of it, in place of what a samples class gives:
 
-With ``jobs`` too, a built-in job data class makes one job's data of the samples of each group that trains, as it
-makes it for a recipe file that names it in ``pipeline.jobs``, and the set holds the samples that it returns. So a
-set of two grid steps holds two jobs' data, and an attempt reads a demonstration of its own step only. ``jobs`` is
-``{"class": ..., "config": {...}}``:
+- ``group``: a text of 1 to 200 characters, the trajectory's group: the comparison set of a grouped algorithm, such as
+  ``tttd``, which compares the rewards within a group.
+- ``teacher``: the request that a distillation teacher reads before the student's reply, ``{"messages": [...],
+  "tools": [...], "max_prompt_tokens": ..., "max_tokens": ...}``. ``messages`` is a list of chat messages; ``tools``
+  is optional; the two limits are optional non-negative ints, 0 for none: the teacher's prompt is cut to
+  ``max_prompt_tokens``, and a teacher sequence longer than ``max_tokens`` does not train. A script writes it from
+  the call (`Read one record`_), such as SDPO's question with a correct sibling's reply. The request describes one
+  call, so a record with a teacher gives the trajectory of each call that it ends alone, without the calls before
+  it, and goes without ``samples``.
+- ``weight``: a finite number from 0, the sample's weight in a distillation loss. A sample of weight 0 adds nothing
+  to the loss.
 
-- ``class``: ``reef.plugins.samples:SiblingDemonstrationJobData`` (SDPO: each attempt's teacher reads a correct
-  sibling's response, and the sample's weight says whether it trains). It needs ``GridSamples``.
-- ``config``: optional, the class's settings, as ``recipe.jobs`` of a recipe file sets them, such as
-  ``{"success_reward_threshold": 0.5}``.
-
-Control runs no other class. Each trajectory is in the scenario's train split, with its sample's group when it has
-one.
+Each trajectory is in the scenario's train split, with its group when it has one. The groups, teachers and weights
+are part of the request: another one with the key returns 409.
 
 **Response:** 200 with ``{"set": ..., "records": ..., "trajectory_count": ..., "skipped": [...]}``: the name of the
 new trajectory set of the scenario's owner, which `Train`_ takes, the counts, and ``skipped``, the records that give
@@ -305,16 +304,12 @@ no trajectory:
   trajectory or none.
 - with ``samples``, a report that the report type refuses, or of which the samples class makes no sample, such as
   an OPD report whose ``teacher_context`` is not empty.
-- with ``samples``, a report whose group does not train, such as each report of a step whose calls name two
-  artifacts.
-- with ``jobs``, a report of which the job data class keeps no sample.
 
 A set may so have no trajectory. The set gets all its trajectories at once or none of them, so a call that stopped
 leaves no half-written set: the same request then finishes it, also when retention removed its records since. When
 the call stopped before any item was written, the request makes the set again of the records that the scenario keeps
-then, and answers with what it wrote. A
-record that is no report when ``samples`` is given, ``jobs`` without the samples class that it needs, and a class or
-config that is not one of the above, return 400.
+then, and answers with what it wrote. A record that is no report when ``samples`` is given, a record object of
+another key or value, and a class or config that is not one of the above, return 400.
 
 Train
 -----

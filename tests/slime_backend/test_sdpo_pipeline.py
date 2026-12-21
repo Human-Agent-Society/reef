@@ -19,19 +19,19 @@ from tests.support.recipe_files import SDPO_MOUNT, mounted_recipe
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT
 
+from recipes.sdpo.jobs import SiblingDemonstrationJobData, SiblingDemonstrationSettings
+from recipes.sdpo.report import GridRolloutReport
+from recipes.sdpo.samples import GridGrouping, GridSamples, GridSettings
 from reef.config.training import training_recipe_config
 from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import GridRolloutReport
 from reef.core.trajectory.rendering import rendered_job_data
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
-from reef.samples.grid import GridGrouping, GridSamples, GridSettings
-from reef.train.jobs.grid import SiblingDemonstrationJobData, SiblingDemonstrationSettings
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family

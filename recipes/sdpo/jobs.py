@@ -1,7 +1,7 @@
 """The data of one job of a sampling grid: one complete step, with the request that each teacher reads.
 
 Control calls ``SiblingDemonstrationJobData.make_job_data`` with the samples of one step, which ``GridSamples``
-made (``reef.samples.grid``). This is where the demonstration comes from. The attempts at one question are siblings,
+made (``recipes.sdpo.samples``). This is where the demonstration comes from. The attempts at one question are siblings,
 and the reply of the first correct sibling is the demonstration for the others. No client sends a demonstration.
 
 For each attempt, ``make_job_data`` writes the teacher's request into the sample's metadata: the question, then
@@ -20,6 +20,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Self
 
+from recipes.sdpo.samples import GridSamples
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import trajectory_reward
@@ -28,7 +29,6 @@ from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectories
 from reef.samples import Samples
 from reef.samples.context import PipelineContext
-from reef.samples.grid import GridSamples
 from reef.train.jobs.base import Jobs, JobsSettings
 
 #: The SDPO reference's reprompt strings (``sdpo.yaml`` at the pin), used verbatim. The teacher's final user message

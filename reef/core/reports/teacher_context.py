@@ -14,7 +14,7 @@ class TeacherContextReport(Report):
     The distillation algorithms make a teacher score the student's own sample,
     and ``teacher_context`` is what the teacher reads beyond the student's request:
     for SDFT a demonstration of the response, for SDPO the environment
-    feedback the rollout produced (``GridRolloutReport``). On-policy distillation from a separate
+    feedback the rollout produced (``recipes/sdpo``). On-policy distillation from a separate
     teacher reads no privileged text and leaves it empty. SFT trains on the
     demonstration itself, unless it is configured to train on the recorded
     response. ``score`` is optional metadata a

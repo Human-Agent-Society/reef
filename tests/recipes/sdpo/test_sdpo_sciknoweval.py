@@ -16,9 +16,9 @@ from types import SimpleNamespace
 import pytest
 from tests.support.config_helpers import offline_pipeline
 
-from reef.core.reports import GridRolloutReport
-from reef.samples.grid import GridSamples
-from reef.train.jobs.grid import SiblingDemonstrationJobData
+from recipes.sdpo.jobs import SiblingDemonstrationJobData
+from recipes.sdpo.report import GridRolloutReport
+from recipes.sdpo.samples import GridSamples
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "recipes" / "sdpo" / "examples" / "sciknoweval"

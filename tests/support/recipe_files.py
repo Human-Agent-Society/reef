@@ -57,11 +57,11 @@ OPD_MOUNT: Mapping[str, Any] = {
 #: teacher's demonstration.
 SDPO_MOUNT: Mapping[str, Any] = {
     "implementation": WEIGHT_TRAINING_RECIPE,
-    "report": "reef.core.reports:GridRolloutReport",
+    "report": "recipes.sdpo.report:GridRolloutReport",
     "config": {"job_parameters": {"objective": "sdpo"}},
     "pipeline": {
-        "samples": {"module": "reef.samples.grid:GridSamples"},
-        "jobs": {"module": "reef.train.jobs.grid:SiblingDemonstrationJobData"},
+        "samples": {"module": "recipes.sdpo.samples:GridSamples"},
+        "jobs": {"module": "recipes.sdpo.jobs:SiblingDemonstrationJobData"},
     },
 }
 

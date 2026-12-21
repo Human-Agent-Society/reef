@@ -47,8 +47,6 @@ Samples classes, each with its stage:
   teacher's request (``TeacherRequest``), which the training component renders with the chat template.
   ``DemonstrationSamples`` adds the report's demonstration to the teacher's request, and ``StudentSequenceSamples``
   gives the teacher the student's own sequence.
-* ``GridSamples`` (``grid.py``): the reports of one complete sampling grid (``GridRolloutReport``), one sample for
-  each rollout; ``reef.train.jobs.grid`` writes each teacher's request from a correct sibling.
 * ``SFTSamples`` (``sft.py``): the samples class of supervised fine-tuning: one report into the recorded request with
   its target response.
 * ``ScoredRolloutSamples`` (``scored_rollout.py``): one scored rollout into one trajectory sample that trains by

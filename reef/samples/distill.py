@@ -6,7 +6,8 @@ nothing). A sample is the student's call as an ATIF trajectory with the teacher'
 (``reef.core.trajectory.rendering.TeacherRequest``); the teacher reads its request followed by the
 student's reply tokens verbatim. When the teacher reads the student's own sequence, the training component can
 use the token IDs recorded at inference. When the teacher context comes from other samples of the same job data,
-as a correct sibling's reply does (``reef.train.jobs.grid``), the jobs class writes the request in ``make_job_data``.
+as a correct sibling's reply does in SDPO, the jobs class writes the request in ``make_job_data``, or a recipe's
+round script writes it with each record of its set (``register_set``).
 
 Two samples classes of this module make one sample of each report:
 

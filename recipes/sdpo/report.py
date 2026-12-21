@@ -2,8 +2,8 @@
 
 A client samples a grid from one policy: ``group`` counts the questions of a sampling step and ``rollout`` counts
 the attempts at one question. The coordinates let the samples class wait for the complete grid
-(``reef.samples.grid``) and let the jobs class find the attempts at the same question, of which a correct one becomes
-the demonstration for the others (``reef.train.jobs.grid``).
+(``recipes.sdpo.samples``) and let the jobs class find the attempts at the same question, of which a correct one becomes
+the demonstration for the others (``recipes.sdpo.jobs``).
 """
 
 from dataclasses import dataclass

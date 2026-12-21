@@ -1,7 +1,7 @@
 """Samples of a sampling grid: the reports of one step become one sample for each rollout, once the grid is complete.
 
 A client samples a grid from one policy: ``groups_per_step`` questions by ``rollouts_per_group`` attempts, and it
-reports each rollout with its coordinates (``reef.core.reports.GridRolloutReport``). Control gives
+reports each rollout with its coordinates (``recipes.sdpo.report.GridRolloutReport``). Control gives
 ``GridSamples`` each stored report with the model call that it references. Two classes of this module run there:
 
 - ``GridGrouping`` holds the reports of one sampling step together until the step's grid is complete. The jobs class
@@ -10,7 +10,7 @@ reports each rollout with its coordinates (``reef.core.reports.GridRolloutReport
   score, its coordinates, and the texts that the teacher's request is made of.
 
 The stage does not write the teacher's request, because one report does not know the other attempts of its step.
-Control writes it when it builds the data of the job (``reef.train.jobs.grid``). The stage renders no tokens: the
+Control writes it when it builds the data of the job (``recipes.sdpo.jobs``). The stage renders no tokens: the
 training service renders the requests with the model's chat template (``reef.core.trajectory.rendering``). The
 ``sdpo`` algorithm trains the samples.
 """
@@ -21,8 +21,8 @@ from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from recipes.sdpo.report import GridRolloutReport
 from reef.core.config import config_option
-from reef.core.reports import GridRolloutReport
 from reef.core.trajectory.atif import make_trajectory
 from reef.protocol.samples import TrajectorySample
 from reef.samples.distill import student_call, student_sample
@@ -155,7 +155,7 @@ class GridSamples(ReportSamples):
         call = student_call(sample)
         messages, tools = call.messages, call.tools
 
-        # 2. The teacher's request rewrites the final user message (``reef.train.jobs.grid``), so the request must
+        # 2. The teacher's request rewrites the final user message (``recipes.sdpo.jobs``), so the request must
         #    end with one.
         if not messages or messages[-1].get("role") != "user":
             raise ValueError("the teacher's reprompt template needs a request that ends with the user's question")

@@ -52,8 +52,6 @@ See `a working report <../../reference/python-protocols.rst#reports>`__.
 - ``ScoredRolloutReport``: a required ``score``.
 - ``TeacherContextReport``: an optional ``teacher_context``, the text that a distillation teacher reads beyond the
   student's request, and an optional ``score``.
-- ``GridRolloutReport``: the fields of ``TeacherContextReport``, and the required ``step``, ``group`` and
-  ``rollout`` of the rollout in its sampling grid, each at least 0.
 
 Samples
 -------

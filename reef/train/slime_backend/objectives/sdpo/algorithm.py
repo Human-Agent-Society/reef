@@ -2,7 +2,7 @@
 
 The training service resolves ``SdpoAlgorithm`` when it starts, and so does each GPU worker. Once for each job,
 the service calls ``prepare_job`` with the job's data, which is one complete sampling step
-(``reef.train.jobs.grid``). Every job trains, and no sample has an advantage: the signal of a sample is its teacher's
+(``recipes/sdpo``). Every job trains, and no sample has an advantage: the signal of a sample is its teacher's
 distribution, which the workers compute. For each optimizer step, the class parses the job's ``algorithm_options``,
 the ``--sdpo-*`` flags, into ``SdpoSettings``, checks the backend's arguments, and shapes each sample into the row
 that the workers get: the student's tokens, the teacher sequence, and the sample's weight. The base class
