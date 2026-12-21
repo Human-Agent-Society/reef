@@ -45,7 +45,7 @@ from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_pars
     ],
 )
 def test_yaml_and_cli_use_the_same_field_types(name, yaml_value, cli_value):
-    yaml_values = parse_service_arguments({"reef": {name: yaml_value}})
+    yaml_values = normalize_service_config({"reef": {name: yaml_value}})["reef"]
     flag = next(argument.flags[0] for argument in service_config_arguments() if argument.name == name)
     cli_values = vars(build_serve_parser().parse_args([f"{flag}={cli_value}"]))
     assert yaml_values[name] == cli_values[name]
@@ -53,12 +53,27 @@ def test_yaml_and_cli_use_the_same_field_types(name, yaml_value, cli_value):
 
 
 def test_parser_defaults_come_from_settings():
-    defaults = parse_service_arguments({})
+    defaults, supplied = parse_service_arguments({})
+    assert not supplied
     for argument in service_config_arguments():
         if argument.name in {"token", "routing_deployment"}:
             continue
         field = next(field for field in fields(ServiceSettings) if field.name == argument.name)
         assert defaults[argument.name] == getattr(ServiceSettings(), field.name)
+
+
+@pytest.mark.parametrize("retry", [None, 3.0])
+def test_child_settings_preserve_an_omitted_or_explicit_retry_timeout(retry):
+    section = {"inference_timeout_s": "${timeouts.request}"}
+    if retry is not None:
+        section["inference_retry_timeout_s"] = retry
+    config = {"reef": section, "timeouts": {"request": 12.5}}
+
+    normalized = normalize_service_config(config)
+    assert normalized["reef"] == {**section, "inference_timeout_s": 12.5}
+    assert section["inference_timeout_s"] == "${timeouts.request}"
+    settings = service_config_from_mapping(normalized)
+    assert settings.inference_retry_timeout_s == (12.5 if retry is None else retry)
 
 
 def test_recipe_setting_has_one_flag():
@@ -160,7 +175,8 @@ def test_non_reef_objects_and_generic_recipe_overrides_keep_their_ownership():
     assert settings.training_settings == {"global_batch_size": 2}
     assert settings.wandb_config == {"enabled": False}
     assert recipe_settings_from_mapping(normalized).recipe_config["batch_size"] == 4
-    assert "batch_size" not in parse_service_arguments(normalized)
+    values, _ = parse_service_arguments(normalized)
+    assert "batch_size" not in values
     assert normalized["execution"] == {"services": {"backend": "uni"}}
 
 
