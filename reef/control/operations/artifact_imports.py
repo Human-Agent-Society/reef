@@ -23,6 +23,7 @@ from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data import DataAccess
 from reef.control.scenario.factory import ItemStart
+from reef.control.scenario.live_objects import scenario_components
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
@@ -107,10 +108,13 @@ class ArtifactImports:
         the artifact item ``item_id`` of ``owner`` in ``component``, with the item's identity (``item_identity``,
         ``Dispatcher.create_scenario``), and the scenario serves it exactly when ``serves`` is true.
 
-        The item is read and its files opened first, so an item that cannot be read registers nothing. Raise as
-        ``artifact_item_of``, ``source_uri_of`` and ``ArtifactSources.open`` do, and as ``Dispatcher.create_scenario`` does for an item that
-        the component's layout or admission check refuses.
+        The component is checked first, so a scenario that cannot take the item reads neither the item nor its
+        source. The item is then read and its files opened, so an item that cannot be read registers nothing. Raise
+        ``ValueError`` for a component that cannot take the item, as ``artifact_item_of``, ``source_uri_of`` and
+        ``ArtifactSources.open`` do, and as ``Dispatcher.create_scenario`` does for an item that the component's
+        layout or admission check refuses.
         """
+        component = scenario_components(dispatcher.live).import_target(component)[0]
         item = artifact_item_of(dispatcher, owner, item_id)
         uri = source_uri_of(item)
         start = ItemStart(item_identity(dispatcher, item), uri, self.sources.open(uri), component)
