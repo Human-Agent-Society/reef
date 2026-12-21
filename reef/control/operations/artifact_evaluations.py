@@ -40,7 +40,7 @@ from reef.control.operations.automatic_evaluations import AutomaticEvaluations, 
 from reef.control.operations.evaluation_admission import EvaluationAdmission
 from reef.control.operations.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
 from reef.control.operations.evaluation_results import EvaluationResults
-from reef.control.operations.evaluation_retries import plan_admission, plan_rerun
+from reef.control.operations.evaluation_retries import RolloutAdmission, plan_rerun
 from reef.control.operations.evaluation_scheduling import apply_admission
 from reef.core.evaluation.requests import (
     ArtifactEvaluationSettings,
@@ -317,8 +317,8 @@ class ArtifactEvaluations:
             first = self.queue.read(EVALUATIONS_QUEUE, again[0].id) if again else None
             if again and first is None:
                 raise EvaluationStateConflictError(lost_error)
-            admission = plan_admission(
-                again,
+            admission = RolloutAdmission(
+                selection,
                 items,
                 templates,
                 requires_templates=first is not None and rollout_of(first).requires_prepared_templates,

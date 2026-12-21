@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, NamedTuple, cast
+from dataclasses import dataclass
+from typing import Literal, cast
 
 from reef.control.operations.evaluation_progress import (
     CANCELLED_ERROR,
@@ -12,6 +13,7 @@ from reef.control.operations.evaluation_progress import (
     FAILURE_STOP_PREFIX,
     FAILURES_ERROR,
     ROLLOUTS_LOST_ERROR,
+    check_rollout_order,
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
@@ -39,27 +41,47 @@ from reef.storage.scenario.evaluations import StoredEvaluation
 FAILURE_CHECK_ROLLOUTS = 10
 
 
-class PendingRollouts(NamedTuple):
-    """Work to consider before the next settle.
+@dataclass(frozen=True)
+class PendingRollouts:
+    """Work that plan_settlement gives EvaluationResults.settle before the next settle.
 
-    Missing holds eligible first-run offsets in task and repeat order. Retries holds final items
-    marked to run again in queue order. Both tuples can be empty while other work is active.
+    Missing holds strictly increasing nonnegative first-run offsets in task and repeat order. Retries holds final items
+    marked to run again in strict task and repeat order for one evaluation. Both tuples can be empty while other work is active.
     """
 
     missing: tuple[int, ...]
     retries: tuple[WorkItem, ...]
 
+    def __post_init__(self) -> None:
+        if any(index < 0 or (i and self.missing[i - 1] >= index) for i, index in enumerate(self.missing)):
+            raise ValueError("missing rollout offsets must be nonnegative and strictly increasing")
+        check_rollout_order(self.retries)
+        if any(not rollout_waits(item) for item in self.retries):
+            raise ValueError("pending retries must wait for admission")
 
-class EvaluationFailure(NamedTuple):
+
+@dataclass(frozen=True)
+class EvaluationFailure:
     """A terminal error and its stored reason. With an item error, cancel outstanding work first.
 
-    The error describes the evaluation. The optional item error is the reason each cancelled
-    queue item receives. Without it all held rollouts have already ended.
+    plan_settlement gives EvaluationResults.end a nonempty evaluation error and a stop reason.
+    Cancellation has no item error. Lost work requires the lost-work error. A failure or
+    decided stop uses its matching item error when work remains, and None after work ends.
     """
 
     error: str
     reason: Literal["cancelled", "failure_stop", "decided_stop", "rollouts_lost"]
     item_error: str | None = None
+
+    def __post_init__(self) -> None:
+        allowed = {
+            "cancelled": (None,),
+            "rollouts_lost": (ROLLOUTS_LOST_ERROR,),
+            "failure_stop": (None, FAILURES_ERROR),
+            "decided_stop": (None, DECIDED_ERROR),
+        }
+        if not self.error or self.item_error not in allowed.get(self.reason, ()):
+            raise ValueError("evaluation error and item error must match the stop reason")
 
 
 def plan_prefix(stored: StoredEvaluation, counts: Mapping[str, tuple[int, str, bool]]) -> tuple[bool, range] | None:

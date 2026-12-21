@@ -133,6 +133,18 @@ def rollout_cancelled(item: WorkItem) -> bool:
     )
 
 
+def check_rollout_order(items: Sequence[WorkItem]) -> None:
+    """Require distinct rollouts of one evaluation in increasing task and repeat order."""
+    previous = None
+    for item in items:
+        position = item_position(item.id)
+        if item.kind != EVALUATION_ROLLOUT_KIND or (
+            previous is not None and (position[0] != previous[0] or position <= previous)
+        ):
+            raise ValueError("expected distinct rollouts of one evaluation in task and repeat order")
+        previous = position
+
+
 def rollout_waits(item: WorkItem) -> bool:
     """Whether ``item`` is a final rollout that runs again once fewer than ``max_concurrent_rollouts`` rollouts of its
     evaluation are not final, and not before its ``available_at`` (``RETRY_WAIT_METADATA``): a retry or a resume chose

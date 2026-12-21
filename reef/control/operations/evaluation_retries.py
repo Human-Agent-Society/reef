@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, NamedTuple
+from dataclasses import dataclass
+from typing import Literal
 
 from reef.control.operations.evaluation_progress import (
     DECIDED_ERROR,
+    check_rollout_order,
     evaluation_stop_reason,
     rollout_cancelled,
     rollout_ended,
@@ -44,16 +46,38 @@ class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
     """
 
 
-class RerunSelection(NamedTuple):
-    """The rollouts to run again and the stop metadata to write before reopening an evaluation.
+@dataclass(frozen=True)
+class RerunSelection:
+    """Changes that plan_rerun selects for ArtifactEvaluations.run_again.
 
-    Rollouts follow task and repeat order. Each write holds an item ID, metadata key and value in
-    application order. A true bypass also covers a pending first item with no queue row yet.
+    Rollouts are distinct ended items of one evaluation in task and repeat order. An empty
+    selection can resume unstarted work. Each ordered metadata write names one item and key
+    once. A bypass write is valid only when the pending first item should also bypass the stop.
     """
 
     rollouts: tuple[WorkItem, ...]
     marks: tuple[tuple[str, str, str | int | bool], ...]
     bypass_decided_stop: bool
+
+    def __post_init__(self) -> None:
+        check_rollout_order(self.rollouts)
+        if any(not rollout_ended(item) for item in self.rollouts):
+            raise ValueError("only ended rollouts can run again")
+        seen = set()
+        for item_id, key, value in self.marks:
+            if not item_id or (item_id, key) in seen:
+                raise ValueError("each metadata write needs a distinct item and key")
+            seen.add((item_id, key))
+            if key == DECIDED_STOP_BYPASS_METADATA:
+                valid = self.bypass_decided_stop and value is True
+            elif key == RETRY_STOP_METADATA:
+                valid = value is False or (type(value) is int and value > 0)
+            elif key == RETRY_STOP_REASON_METADATA:
+                valid = value is False or value == "decided_stop"
+            else:
+                valid = False
+            if not valid:
+                raise ValueError("invalid retry stop metadata")
 
 
 def plan_rerun(
@@ -145,43 +169,43 @@ def plan_rerun(
     return RerunSelection(tuple(again), tuple(marks), bypass)
 
 
-class RolloutAdmission(NamedTuple):
-    """Template sources and the partition of selected rollouts into waiting and runnable work.
+class RolloutAdmission:
+    """Partition a RerunSelection for run_again and apply_admission.
 
-    Each source is the first selected rollout of a task that needs a template. Waiting lists
-    template-blocked items before overflow. Runnable items retain the selection order.
+    Each selected rollout occurs once, in waiting or runnable. The first selected rollout
+    of each task missing a finished required template is its template source. Those tasks
+    wait first, followed by ready items beyond the available slots. The remaining ready
+    items run. Each group keeps task and repeat order. A server wait leaves no slots.
     """
 
-    template_sources: tuple[WorkItem, ...]
-    waiting: tuple[WorkItem, ...]
-    runnable: tuple[WorkItem, ...]
-
-
-def plan_admission(
-    selected: Sequence[WorkItem],
-    items: Sequence[WorkItem],
-    templates: Mapping[int, WorkItem],
-    *,
-    requires_templates: bool,
-    limit: int | None,
-    waits_for_server: bool,
-) -> RolloutAdmission:
-    """Reserve slots only for tasks whose required templates finished and whose server is ready."""
-    sources: dict[int, WorkItem] = {}
-    blocked: list[WorkItem] = []
-    ready: list[WorkItem] = []
-    for item in selected:
-        index = item_position(item.id)[1]
-        template = templates.get(index)
-        if requires_templates and (template is None or template.state != "finished"):
-            sources.setdefault(index, item)
-            blocked.append(item)
-        else:
-            ready.append(item)
-    free = len(ready) if limit is None else max(limit - sum(not item.final for item in items), 0)
-    if waits_for_server:
-        free = 0
-    return RolloutAdmission(tuple(sources.values()), (*blocked, *ready[free:]), tuple(ready[:free]))
+    def __init__(
+        self,
+        selection: RerunSelection,
+        items: Sequence[WorkItem],
+        templates: Mapping[int, WorkItem],
+        *,
+        requires_templates: bool,
+        limit: int | None,
+        waits_for_server: bool,
+    ) -> None:
+        """Reserve up to limit minus the active item count, or all ready items without a limit."""
+        sources: dict[int, WorkItem] = {}
+        blocked: list[WorkItem] = []
+        ready: list[WorkItem] = []
+        for item in selection.rollouts:
+            index = item_position(item.id)[1]
+            template = templates.get(index)
+            if requires_templates and (template is None or template.state != "finished"):
+                sources.setdefault(index, item)
+                blocked.append(item)
+            else:
+                ready.append(item)
+        free = len(ready) if limit is None else max(limit - sum(not item.final for item in items), 0)
+        if waits_for_server:
+            free = 0
+        self.template_sources = tuple(sources.values())
+        self.waiting = (*blocked, *ready[free:])
+        self.runnable = tuple(ready[:free])
 
 
 def queue_keeps_rollouts(
