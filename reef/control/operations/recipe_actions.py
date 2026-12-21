@@ -153,14 +153,24 @@ def read_records(
 
 def read_record(dispatcher: Dispatcher, credential: RoundCredential, record_id: str) -> dict[str, JsonValue] | None:
     """The record ``record_id`` of the scenario with its payload, as the scenario's record detail gives it, or None.
-    An inference record also has ``call``: the call as a chat template reads it (``call_view``)."""
+    An inference record also has ``call``, the call as a chat template reads it (``call_view``), and ``trajectory``,
+    the calls of the trajectory that it ends, oldest first, each ``{record, artifact_id, kept}``: the calls that a
+    trajectory of the record holds, such as a multi-turn sample of it. ``kept`` is false, and ``artifact_id`` null,
+    for a call that the scenario no longer keeps."""
     with dispatcher.registry.lock_for(credential.scenario):
         open_round(dispatcher, credential)
     detail = dispatcher.records.read_record(credential.scenario, record_id)
     if detail is None or detail.get("request_type") != RequestType.INFERENCE.value:
         return detail
-    stored = dispatcher.registry.require(credential.scenario).records.read_for_audit(credential.scenario, record_id)
-    return {**detail, "call": None if stored is None else call_view(stored.item)}
+    records = dispatcher.registry.require(credential.scenario).records
+    stored = records.read_for_audit(credential.scenario, record_id)
+    calls = records.trajectory(credential.scenario, record_id)
+    read = records.read_many(credential.scenario, calls)
+    trajectory = [
+        {"record": call, "artifact_id": read[call].artifact_id if call in read else None, "kept": call in read}
+        for call in calls
+    ]
+    return {**detail, "call": None if stored is None else call_view(stored.item), "trajectory": trajectory}
 
 
 def call_view(record: AgentRecord) -> dict[str, Any] | None:

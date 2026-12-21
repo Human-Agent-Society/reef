@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 
-from reef.core.plugins import PluginConfigError, import_plugin_class
+from reef.core.plugins import PluginConfigError, class_reference, import_plugin_class
 from reef.core.work.samples import (
     MAKE_SAMPLES_KIND,
     MAKE_SAMPLES_KIND_CONTRACT,
@@ -221,11 +221,6 @@ def built_set(
     parsed = None if report_type is None else report_type.from_dict(report.payload)
     context = ReportContext(report, report_score(report), tuple(records[:-1]), parsed)
     return ReportCandidate(set_id=record_set.set_id, context=context)
-
-
-def class_reference(declared: type) -> str:
-    """The ``package.module:ClassName`` of the class ``declared``, as ``import_plugin_class`` reads it."""
-    return f"{declared.__module__}:{declared.__qualname__}"
 
 
 def set_to_make(record_set: RecordSet) -> SetToMake:

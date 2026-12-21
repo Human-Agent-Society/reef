@@ -400,10 +400,6 @@ class HarnessTrainingComponent(LocalJobComponent):
         self.backends[key] = (objects.settings.key(), backend)
         return backend
 
-    def check_tree(self, tree: HarnessTree) -> None:
-        """Raise ``ValueError`` for a tree that fails validation for the deployment's adapter."""
-        self.facts.check_tree(tree)
-
     def build_policy(self, evaluator: HarnessCandidateEvaluator, objects: JobObjects) -> CandidateEvaluationPlugin:
         """The publication policy of a job with ``objects``, measuring through ``evaluator``:
         ``objects.policy_class``.

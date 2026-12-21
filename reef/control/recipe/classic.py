@@ -59,7 +59,7 @@ from reef.control.recipe.interface import (
 )
 from reef.control.recipe.stages import NamedStage, PipelineSettings
 from reef.core.activation import ActivationRule
-from reef.core.plugins import PluginConfigError
+from reef.core.plugins import PluginConfigError, class_reference
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import Failed
 from reef.protocol.base import JsonValue
@@ -155,9 +155,9 @@ class ClassicRecipe(RecipeAlgorithm):
             max_job_samples=jobs.max_job_samples,
             builds_job_data_in_batches=jobs.builds_job_data_in_batches,
             model_call_concurrency=samples.model_call_concurrency,
-            samples_class=f"{type(samples).__module__}:{type(samples).__qualname__}",
+            samples_class=class_reference(type(samples)),
             generation=samples.generation_settings() if isinstance(samples, GeneratedTaskSamples) else None,
-            jobs_class=f"{type(jobs).__module__}:{type(jobs).__qualname__}",
+            jobs_class=class_reference(type(jobs)),
             task_jobs_only=jobs.task_jobs_only,
         )
         self.stage = samples.make_stage(context)

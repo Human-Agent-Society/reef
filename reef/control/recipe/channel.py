@@ -35,7 +35,7 @@ from reef.control.recipe.interface import (
 from reef.control.recipe.sources import unpack_source
 from reef.control.recipe.stages import PipelineSettings, stage_class_name
 from reef.core.errors import InternalError
-from reef.core.plugins import import_plugin_class
+from reef.core.plugins import class_reference, import_plugin_class
 from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.reports import Report
 from reef.protocol.samples import TrajectorySample, sample_to_dict
@@ -164,7 +164,7 @@ def use_source(value: str | None) -> None:
 
 
 def class_name(value: type | None) -> str | None:
-    return None if value is None else f"{value.__module__}:{value.__qualname__}"
+    return None if value is None else class_reference(value)
 
 
 def context_json(context: PipelineContext) -> dict[str, Any]:

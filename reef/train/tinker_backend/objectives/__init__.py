@@ -13,7 +13,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from types import MappingProxyType
 
-from reef.train.objectives import class_reference, resolve_algorithm
+from reef.core.plugins import class_reference
+from reef.train.objectives import resolve_algorithm
 from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
 from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm

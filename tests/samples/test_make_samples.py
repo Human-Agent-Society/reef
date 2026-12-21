@@ -13,7 +13,6 @@ from tests.support.conversations import conversation
 from tests.support.interface_control import MemoryControl
 from tests.support.scored_runs import PassingRuns, ScoreReport
 
-from reef.config.layout import class_reference
 from reef.control.recipe.channel import RecipeHostError
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.host import HostedSampleWorkers, SubprocessHost
@@ -26,6 +25,7 @@ from reef.control.recipe.interface import (
     SkipRecords,
     TimePassed,
 )
+from reef.core.plugins import class_reference
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.work.samples import (
     MAKE_SAMPLES_KIND,
