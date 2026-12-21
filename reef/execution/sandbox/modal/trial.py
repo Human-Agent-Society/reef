@@ -26,13 +26,10 @@ class ModalTrialEnvironment(ModalEnvironment):
         self,
         *,
         entrypoint: list[str] | None = None,
-        block_network: bool | None = None,
         experimental_options: dict[str, Any] | None = None,
     ) -> Sandbox:
         try:
-            return await super()._create_sandbox(
-                entrypoint=entrypoint, block_network=block_network, experimental_options=experimental_options
-            )
+            return await super()._create_sandbox(entrypoint=entrypoint, experimental_options=experimental_options)
         except ResourceExhaustedError as exc:
             raise SandboxCapacityError(f"Modal has no resources for the sandbox now: {exc}") from exc
         except InvalidError as exc:
