@@ -21,7 +21,7 @@ from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
 from reef.harness.sync import HarnessFiles, HarnessLayout
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.protocol.base import JsonValue
-from reef.protocol.training import JobDataKind
+from reef.protocol.samples import SampleKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
 from reef.train.harness_backend.methods import BUILTIN_METHODS
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
@@ -84,7 +84,7 @@ class HarnessFacts(TrainingBackendFacts):
         """The empty tree: a root with no files."""
         return DefaultStart(files={}, inputs=self.default_start_inputs)
 
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
+    def parameters_schema(self, kind: SampleKind) -> dict[str, Any] | None:
         return None
 
     def component_spec(self) -> ComponentSpec:
