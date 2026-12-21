@@ -206,6 +206,7 @@ class TrainerData:
     def read_job_end(self, state: JobLoopState) -> None:
         """Give the pipeline ``state``'s last job end unless it has read that end. The caller holds the lock."""
         if state.finished_jobs > self.trainer.job_ends_read and state.last_job is not None:
+            self.trainer._pipeline.decisions.retry_task_writes()
             self.trainer.job_ends_read = state.finished_jobs
             job = self.trainer.committed_jobs.get(state.last_job.job_id, CommittedJob())
             self.trainer._pipeline.job_ended(state.last_job, job.request_id, job.artifact_id)

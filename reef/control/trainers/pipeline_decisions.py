@@ -117,12 +117,16 @@ class PipelineDecisions:
         self.pipeline = pipeline
         self.pending_tasks: tuple[RecipeDecision, ...] = ()
 
-    def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
-        """Give ``event`` to the recipe, carry out its decisions about samples and records (``carry_out``), and return
-        every decision, so that the caller carries out the ``StartJob`` among them."""
+    def retry_task_writes(self) -> None:
+        """Finish interrupted task writes before the trainer takes or acknowledges another event."""
         if self.pending_tasks:
             self.carry_out(self.pending_tasks)
             self.pending_tasks = ()
+
+    def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
+        """Give ``event`` to the recipe, carry out its decisions about samples and records (``carry_out``), and return
+        every decision, so that the caller carries out the ``StartJob`` among them."""
+        self.retry_task_writes()
         self.pipeline.queries.forget()
         decisions = self.pipeline.recipe.handle(event, self.pipeline.queries)
         self.carry_out(decisions)

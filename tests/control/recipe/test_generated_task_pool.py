@@ -343,6 +343,31 @@ def test_two_job_ends_read_together_save_each_use_once(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_generation_completion_waits_for_repeated_pool_write_failures(tmp_path: Path, monkeypatch) -> None:
+    generator = ScriptedGenerator([generated(0, 0, 1), generated(1, 0)])
+    stages = pool_pipeline(tmp_path, generator, rounds=2, jobs_per_round=1, job_samples=1, pool_capacity=3)
+    assert submit(stages) == [TASK_A]
+    assert submit(stages) == [TASK_B]
+    stages.job_ended(finished_job("first", {TASK_A: (1.0,)}))
+    stages.produce()
+    assert len(generator.requests) == 2
+
+    def unavailable(*, key: str, document: str) -> None:
+        raise OSError("connection reset")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool_store(stages), "write_document", unavailable)
+        with pytest.raises(OSError, match="connection reset"):
+            stages.job_ended(finished_job("second", {TASK_B: (0.0,)}))
+        with pytest.raises(OSError, match="connection reset"):
+            stages.produce()
+    stages.produce()
+    assert stages.status()["task_generation"]["completed"] == 2
+    assert rollout_results(task_store(stages))[TASK_B].rollout_rewards == (0.0,)
+    stages.close()
+
+
+@pytest.mark.unit
 def test_with_a_pool_rounds_keep_the_pace_of_jobs_per_round(tmp_path: Path) -> None:
     task_generator = ScriptedGenerator([generated(0, 0), generated(1, 0)])
     stages = pool_pipeline(
