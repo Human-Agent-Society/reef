@@ -37,8 +37,9 @@ def minimal() -> OfflinePipeline:
 
 
 def sdft() -> OfflinePipeline:
-    example = REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart"
-    return OfflinePipeline.from_deployment(example / "serve.yaml", example / "recipe.yaml")
+    """Reef's built-in SDFT classes (``data/sdft.recipe.yaml``) on the deployment of the sdft quickstart."""
+    deployment = REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml"
+    return OfflinePipeline.from_deployment(deployment, Path(__file__).with_name("data") / "sdft.recipe.yaml")
 
 
 def sft() -> OfflinePipeline:

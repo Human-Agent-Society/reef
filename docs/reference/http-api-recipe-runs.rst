@@ -277,7 +277,7 @@ one.
 
 **Response:** 200 with ``{"set": ..., "records": ..., "trajectory_count": ..., "skipped": [...]}``: the name of the
 new trajectory set of the scenario's owner, which `Train`_ takes, the counts, and the reports of which the samples
-class made no sample (empty without ``samples``). The set gets all its trajectories at once or none of them, so a
+class made no sample (empty without ``samples``), such as a report that the report type refuses. The set gets all its trajectories at once or none of them, so a
 call that stopped leaves no half-written set: the same request then finishes it, also when retention removed its
 records since. A record that the scenario does not keep, a record that is no report when ``samples`` is given,
 and a class or config that is not one of the above return 400.

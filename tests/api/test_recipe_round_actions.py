@@ -396,3 +396,35 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
         asyncio.run(run())
     finally:
         dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_report_that_its_report_type_refuses_is_skipped(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            for number, context in enumerate(("Answer: 4", ["not", "text"])):
+                dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
+                metadata = {"teacher_context": context}
+                dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", metadata=metadata))
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+            samples = {
+                "class": "reef.plugins.samples:DemonstrationSamples",
+                "report": "reef.plugins.samples:TeacherContextReport",
+            }
+            body = {"key": "k", "records": ["r0", "r1"], "samples": samples}
+            made = await client.post(f"{ROUND}/sets", headers=src, json=body)
+            assert made.status == 200, await made.text()
+            result = await made.json()
+            assert (result["trajectory_count"], result["skipped"]) == (1, ["r1"])
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()

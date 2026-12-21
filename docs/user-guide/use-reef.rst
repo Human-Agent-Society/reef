@@ -298,9 +298,9 @@ lists every key.
 Your recipe
 ~~~~~~~~~~~
 
-Pick the recipe or the training algorithm that fits the feedback you have, and start from its example. ``minimal`` is
-a recipe directory: run it with ``reef recipe run``, as in step 1. The other recipes are recipe classes: start from
-the ``recipe.yaml`` of the example, and mount it with ``reef scenario mount demo recipe.yaml``
+Pick the recipe or the training algorithm that fits the feedback you have, and start from its example. ``minimal``
+and ``sdft`` are recipe directories: run them with ``reef recipe run``, as in step 1. The other recipes are recipe
+classes: start from the ``recipe.yaml`` of the example, and mount it with ``reef scenario mount demo recipe.yaml``
 (`The recipe file <recipes/recipe-file.rst>`__). A running job finishes, and the next job uses the new recipe.
 
 .. list-table::
@@ -316,7 +316,7 @@ the ``recipe.yaml`` of the example, and mount it with ``reef scenario mount demo
      - The ``sao`` algorithm (`SAO <../../recipes/sao/README.md>`__)
      - ``{"score": 0.7}``
    * - A demonstration of a good answer
-     - The ``sdft`` algorithm (`SDFT <../../recipes/sdft/README.md>`__)
+     - The recipe ``sdft`` (`SDFT <../../recipes/sdft/README.md>`__)
      - ``{"metadata": {"teacher_context": "<the demonstration>"}}``
 
 A weight recipe needs ``training.backend`` in the deployment file, and a harness recipe needs a ``harness`` section.

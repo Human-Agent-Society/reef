@@ -7,8 +7,8 @@ Choose a recipe by the feedback you have and what you want to improve.
 - An **algorithm** decides how a job changes the model weights or the harness.
 
 Start with a recipe below or `choose an algorithm <#algorithms>`__ and use its example.
-`The recipe file <recipes/recipe-file.rst>`__ selects the recipe and its settings for one scenario. ``minimal`` is a
-recipe directory instead: ``reef recipe run`` starts it on a scenario
+`The recipe file <recipes/recipe-file.rst>`__ selects the recipe and its settings for one scenario. ``minimal`` and
+the SDFT recipe are recipe directories instead: ``reef recipe run`` starts one on a scenario
 (`Write a recipe <../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
 A weight recipe can set ``recipe.config.job-parameters.objective``.
 A harness recipe can set ``recipe.config.evolution.method``. A recipe class can also select the algorithm.
@@ -167,8 +167,8 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
 - A recipe with a class of its own (TTT-Discover, OpenClaw-RL, CORAL TTT, Reefine) names it, such as
   ``recipes.tttd.recipe:TTTDRecipe``.
 - A weight algorithm without a recipe of its own names ``reef.plugins.samples:WeightTrainingRecipe``. Its recipe file
-  names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__ and the
-  SDFT, OPD, SDPO and SAO examples do.
+  names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__, SDFT's
+  skill stream, and the OPD, SDPO and SAO examples do.
 - A harness method names ``reef.plugins.recipe_host:HarnessEvolutionRecipe`` and the method in
   ``recipe.config.evolution.method``: a built-in method by its name, such as ``gepa``, with the method's own settings
   in ``recipe.config.evolution.method.config``. A harness recipe whose control is its own names its class, such as

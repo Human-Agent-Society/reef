@@ -56,7 +56,7 @@ from reef.core.trajectory.atif import make_trajectory
 from reef.core.work.samples import SetToMake
 from reef.protocol.base import JsonValue, require_text
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.reports import Report
+from reef.protocol.reports import Report, ReportValidationError
 from reef.protocol.samples import TrajectorySample
 from reef.samples.context import PipelineContext
 from reef.samples.distill import DemonstrationSamples, StudentSequenceSamples
@@ -206,7 +206,8 @@ def report_samples(
 ) -> tuple[TrajectorySample, ...]:
     """The samples that ``made`` makes of ``report``, a report of ``scenario``: its set holds the calls of the
     trajectories that it references, in reference order and each once, then the report. ``ValueError`` for a record
-    that is no report, a call that the scenario no longer keeps, or a sample that is no trajectory."""
+    that is no report, a call that the scenario no longer keeps, or a sample that is no trajectory. A report that the
+    report type refuses (``ReportValidationError``) makes no sample: ``register_set`` lists it in ``skipped``."""
     if report.request_type is not RequestType.REPORT:
         raise ValueError(
             f"record {report.agent_record_id!r} is no report: a samples class makes the samples of reports"
@@ -223,10 +224,16 @@ def report_samples(
     if len(read) != len(calls):
         raise ValueError(f"scenario {scenario!r} no longer keeps every call of report {report.agent_record_id!r}")
     ids = (*calls, report.agent_record_id)
-    candidate = built_set(
-        SetToMake(report.agent_record_id, "report", ids), [*(read[c] for c in calls), report], None, report_type
-    )
-    samples = made.make_samples(candidate).samples
+    try:
+        candidate = built_set(
+            SetToMake(report.agent_record_id, "report", ids), [*(read[c] for c in calls), report], None, report_type
+        )
+        samples = made.make_samples(candidate).samples
+    except ReportValidationError as exc:
+        # The scenario stored a report that the report type refuses: it trains nothing, as RFC #2370 has a script
+        # skip a report that its checks refuse. The request itself stays good.
+        logger.info("register_set skips report %s of %r: %s", report.agent_record_id, scenario, exc)
+        return ()
     if not all(isinstance(sample, TrajectorySample) for sample in samples):
         raise ValueError(f"{type(made).__name__} makes task samples: register_set keeps trajectories")
     return tuple(sample for sample in samples if isinstance(sample, TrajectorySample))
