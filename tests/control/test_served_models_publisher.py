@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
+from tests.support.polling import became_true
 
 from reef.control.workers.served_models import (
     ControlInstance,
@@ -330,7 +332,7 @@ def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> No
 @pytest.mark.unit
 def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_start_again() -> None:
     store = coordination()
-    lease = store.control_lease.acquire("control-1", now=99.0)
+    lease = store.control_lease.acquire("control-1")
     publisher = ServedModelsPublisher(
         Registry(Runtime()),
         store,
@@ -338,12 +340,15 @@ def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_s
         lease,
         instance_id="control-1",
         stop_delay_seconds=CACHE_SECONDS + 10,
+        interval_seconds=0.05,
     )
     publisher.start()
-    # The other workers of the process drain after begin_stop: the publisher's thread still runs its rounds.
+    # The other workers of the process drain after begin_stop: the publisher still renews the lease.
     publisher.begin_stop()
-    assert not publisher.stopped.is_set() and publisher.thread.is_alive()
+    expires_at = store.control_lease.current().expires_at
+    assert became_true(lambda: store.control_lease.current().expires_at > expires_at, timeout_seconds=5.0)
     publisher.stop()
     assert not publisher.held and publisher.thread is None
+    assert store.control_lease.current().expires_at <= time.time()
     with pytest.raises(RuntimeError, match="released the control lease"):
         publisher.start()
