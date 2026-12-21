@@ -189,7 +189,7 @@ class Repository(ArtifactRepository):
         return self.backend.materialize(ref).with_repository(self)
 
     def resolve(self, ref: SnapshotRef) -> Artifact:
-        """Resolve an artifact reference to an Artifact materialized at a local path."""
+        """Keep the original plugin spelling for materialize(ref)."""
         return self.materialize(ref)
 
     def materialize_stored(self, staged: Artifact) -> Artifact:

@@ -196,7 +196,7 @@ def test_repository_keeps_older_local_versions_addressable(tmp_path: Path) -> No
 
     first_path = repository.resolve(first.ref).local_path
     assert first_path.joinpath("SKILL.md").read_text() == "v1"
-    assert repository.resolve(second.ref).local_path.joinpath("SKILL.md").read_text() == "v2"
+    assert repository.materialize(second.ref).local_path.joinpath("SKILL.md").read_text() == "v2"
 
 
 @pytest.mark.unit

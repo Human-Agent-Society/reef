@@ -478,4 +478,4 @@ def component_id(scenario: Scenario, revision: str, component: str) -> str:
     if selection is not None:
         return selection.components[component]
     ref = scenario.repository.backend.resolve_snapshot(revision)
-    return scenario.repository.resolve(ref).component(component).artifact_id
+    return scenario.repository.materialize(ref).component(component).artifact_id
