@@ -145,7 +145,6 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
             src = bearer(started.run_id, "src")
             for path, body in (
                 ("sets", {"key": "k", "records": []}),
-                ("sets", {"key": "k", "records": ["no-such-record"]}),
                 ("sets", {"key": "k", "records": ["a"], "extra": 1}),
                 ("train", {"key": "k", "sets": [{"name": "no-such-set"}]}),
                 ("train", {"key": "k", "objective": "sft", "parameters": {"objective": "opd"}}),
@@ -444,6 +443,45 @@ def test_a_report_that_its_report_type_refuses_is_skipped(tmp_path: Path) -> Non
             assert made.status == 200, await made.text()
             result = await made.json()
             assert (result["trajectory_count"], result["skipped"]) == (1, ["r1"])
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_path: Path, monkeypatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            for number in range(2):
+                dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
+                metadata = {"teacher_context": "Answer: 4"}
+                dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", metadata=metadata))
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+            # Retention removed the call of r1 since the script read r1.
+            records = dispatcher.registry.require("s").records
+            trajectory = records.trajectory
+            monkeypatch.setattr(records, "trajectory", lambda s, end: () if end == "i1" else trajectory(s, end))
+            # A record that the scenario does not keep, and a report whose call is gone, give no trajectory.
+            made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["r0", "r1", "gone"]})
+            assert made.status == 200, await made.text()
+            assert ((result := await made.json())["trajectory_count"], result["skipped"]) == (1, ["r1", "gone"])
+            samples = {
+                "class": "reef.plugins.samples:DemonstrationSamples",
+                "report": "reef.plugins.samples:TeacherContextReport",
+            }
+            body = {"key": "k2", "records": ["r0", "r1", "gone"], "samples": samples}
+            made = await client.post(f"{ROUND}/sets", headers=src, json=body)
+            assert made.status == 200, await made.text()
+            assert ((result := await made.json())["trajectory_count"], result["skipped"]) == (1, ["r1", "gone"])
 
     try:
         asyncio.run(run())

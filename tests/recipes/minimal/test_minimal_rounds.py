@@ -157,6 +157,8 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         for number in range(5):
             dispatcher.records.accept_record(call(f"i{number}", f"{number} + 2?"))
             dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", score=float(number < 4)))
+        # Round 0 reads all five reports: its cursor is the last one.
+        cursor = dispatcher.registry.require("s").records.last_sequence("s")
         target = next(row["component"] for row in current.artifacts() if row["active"])
         with dispatcher.registry.lock_for("s"):
             run = scenario_runs(dispatcher, "s").start(
@@ -196,7 +198,8 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         # Round 2 waits for four more reports after the last that round 0 read.
         with dispatcher.registry.lock_for("s"):
             assert decided.resume is not None
-            assert (decided.resume.new_records, decided.resume.request_type) == (4, "report")
+            resume = decided.resume
+            assert (resume.new_records, resume.after_sequence, resume.request_type) == (4, cursor, "report")
     finally:
         served.close()
         dispatcher.close()

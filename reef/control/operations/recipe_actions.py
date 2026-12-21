@@ -218,8 +218,9 @@ def report_samples(
 ) -> tuple[TrajectorySample, ...]:
     """The samples that ``made`` makes of ``report``, a report of ``scenario``: its set holds the calls of the
     trajectories that it references, in reference order and each once, then the report. ``ValueError`` for a record
-    that is no report, a call that the scenario no longer keeps, or a sample that is no trajectory. A report that the
-    report type refuses (``ReportValidationError``) makes no sample: ``register_set`` lists it in ``skipped``."""
+    that is no report, or a sample that is no trajectory. A report of which the scenario no longer keeps every call,
+    and a report that the report type refuses (``ReportValidationError``), make no sample: ``register_set`` lists
+    them in ``skipped``."""
     if report.request_type is not RequestType.REPORT:
         raise ValueError(
             f"record {report.agent_record_id!r} is no report: a samples class makes the samples of reports"
@@ -228,13 +229,15 @@ def report_samples(
     for reference in report.references:
         trajectory = records.trajectory(scenario, reference)
         if not trajectory:
-            raise ValueError(
-                f"scenario {scenario!r} keeps no record {reference!r}, which report {report.agent_record_id!r} references"
+            logger.info(
+                "register_set skips report %s of %r: its call %s is gone", report.agent_record_id, scenario, reference
             )
+            return ()
         calls.update(dict.fromkeys(trajectory))
     read = records.read_many(scenario, list(calls))
     if len(read) != len(calls):
-        raise ValueError(f"scenario {scenario!r} no longer keeps every call of report {report.agent_record_id!r}")
+        logger.info("register_set skips report %s of %r: some of its calls are gone", report.agent_record_id, scenario)
+        return ()
     ids = (*calls, report.agent_record_id)
     try:
         candidate = built_set(
@@ -264,7 +267,8 @@ def register_set(
     for a recipe class: the report's set holds the calls of the trajectories that it references, in reference order,
     then the report. Each trajectory is in the scenario's train split, with the sample's group when it has one. The
     result is ``{set, records, trajectory_count, skipped}``: the set's name, to pass to ``train``, the counts, and the
-    reports of which the samples class made no sample (empty without ``samples``).
+    records that give no trajectory: a record or a call that the scenario no longer keeps, as retention removes the
+    oldest records, and, with ``samples``, a report that the report type refuses. A set may have no trajectory.
 
     The set is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``, whose ``source.request``
     is the fingerprint of the request (``fingerprint_of``). A request goes through three writes, each safe to send
@@ -377,8 +381,8 @@ def set_trajectories(
     dispatcher: Dispatcher, scenario: str, record_ids: list[str], built_in: BuiltInSamples | None
 ) -> tuple[list[tuple[str, Mapping[str, Any], str | None]], list[str]]:
     """The trajectories of a ``register_set`` request, each with the name of its item in the set,
-    ``<record>.<index>``, and its group; and the reports of which the samples class made no sample. It reads every
-    record and writes nothing, so a refusal (``ValueError``) leaves no trace."""
+    ``<record>.<index>``, and its group; and the records that give none (``register_set``'s ``skipped``). It reads
+    every record and writes nothing, so a refusal (``ValueError``) leaves no trace."""
     records = dispatcher.registry.require(scenario).records
     made = None if built_in is None else built_in.build(scenario, dispatcher.stage_environ())
     trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
@@ -386,7 +390,9 @@ def set_trajectories(
     for record_id in record_ids:
         stored = records.read_for_audit(scenario, record_id)
         if stored is None:
-            raise ValueError(f"scenario {scenario!r} keeps no record {record_id!r}")
+            # Retention removed it, or it never was: a script's records may be older than what the scenario keeps.
+            skipped.append(record_id)
+            continue
         record = stored.item
         if made is not None and built_in is not None:
             samples = report_samples(records, scenario, record, made, built_in.report_type)
@@ -399,12 +405,14 @@ def set_trajectories(
         score = record.payload.get("score") if record.request_type is RequestType.REPORT else None
         reward = float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else None
         ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
-        for index, end in enumerate(ends):
-            calls = records.trajectory(scenario, end)
-            if not calls:
-                raise ValueError(f"scenario {scenario!r} keeps no record {end!r}, which {record_id!r} references")
-            read = records.read_many(scenario, calls)
-            trajectory = make_trajectory((read[call] for call in calls if call in read), reward).trajectory
+        ended = [records.trajectory(scenario, end) for end in ends]
+        read = records.read_many(scenario, [call for calls in ended for call in calls])
+        if not all(calls and all(call in read for call in calls) for calls in ended):
+            # A call of the record is gone: the record gives no trajectory rather than a part of one.
+            skipped.append(record_id)
+            continue
+        for index, calls in enumerate(ended):
+            trajectory = make_trajectory((read[call] for call in calls), reward).trajectory
             trajectories.append((f"{record_id}.{index}", trajectory, None))
     return trajectories, skipped
 

@@ -99,22 +99,22 @@ The script reads its config like ``minimal``'s. It also names Reef's built-in sa
    number = reef.round.round
 
 ``make_plan`` decides what the round does. As in ``minimal``, a job that finished gives its artifact to propose,
-and the state keeps a cursor, ``through``, and ``pending``, the reports that wait for a job. Then SDFT takes the next
-``job_samples`` reports, oldest first: those that wait, then the ones after the cursor. It skips no report: every
-report trains by itself.
+and the state keeps a cursor, ``through``, the last report that a job took. Then SDFT takes the next ``job_samples``
+reports after the cursor, oldest first. It skips no report: every report trains by itself.
 
 .. code:: python
 
-   pending = list(plan["pending"])
+   reports = []
    for report in reef.records(after_sequence=plan["through"], request_type="report"):
-       if len(pending) >= job_samples:
+       reports.append(report)
+       if len(reports) == job_samples:
            break
-       # The cursor moves past every report read: the ones that the job of this round does not take wait.
-       pending.append(report["agent_record_id"])
-       plan["through"] = report["sequence"]
-   if len(pending) >= job_samples:
-       plan["train"], pending = pending[:job_samples], pending[job_samples:]
-   plan["pending"] = pending
+   # The last report read: a round without a job waits for reports after it.
+   plan["read"] = reports[-1]["sequence"] if reports else plan["through"]
+   if len(reports) == job_samples:
+       plan["train"], plan["through"] = [report["agent_record_id"] for report in reports], plan["read"]
+   else:
+       plan["missing"] = job_samples - len(reports)
    return plan
 
 Then the round registers the reports and trains. ``register_set`` with ``samples`` asks Reef to run the built-in
@@ -133,22 +133,24 @@ settings. ``train`` starts a job of the ``sdft`` objective on the set, with the 
            samples_config={"max_teacher_tokens": max_teacher_tokens},
            report=REPORT,
        )
-   if made is None or made.trajectory_count == 0:
-       # No job: fewer than job_samples reports came, or Reef made no sample of them, such as of reports whose
-       # teacher_context is no text (made.skipped).
-       reef.state.update(training=None, through=plan["through"], pending=plan["pending"])
-       # The next round opens once a report came after the cursor for each one that the next job is missing. Retention
-       # removes the oldest records first, so these reports are the last that it removes.
-       missing = job_samples - len(plan["pending"])
-       reef.resume_when(new_records=max(1, missing), after_sequence=plan["through"], request_type="report")
+   if made is None:
+       reef.state.update(training=None, through=plan["through"])
+       # The next round opens once a report came after the last one read for each report that is missing, and reads
+       # again from the cursor.
+       reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
+   elif made.trajectory_count == 0:
+       # Reef made no sample of the reports, such as of reports whose teacher_context is no text, or that retention
+       # removed (made.skipped). The cursor moves past them all the same.
+       reef.state.update(training=None, through=plan["through"])
+       reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
    else:
        reef.train(key=f"round-{number}-job", sets=[made], objective="sdft", parameters=job_parameters)
-       reef.state.update(training=f"round-{number}-job", through=plan["through"], pending=plan["pending"])
+       reef.state.update(training=f"round-{number}-job", through=plan["through"])
        reef.resume_when(done=f"round-{number}-job")
 
 The next round opens when the job ends, and proposes its artifact. Without a job, the next round opens when a report
-came after the cursor for each report that the next job is missing. A round that fails runs again, and repeats the
-same calls with the same keys, as in ``minimal``.
+came after the last one read for each report that is missing, and reads again from the cursor. A round that fails
+runs again, and repeats the same calls with the same keys, as in ``minimal``.
 
 The report: the demonstration
 -----------------------------

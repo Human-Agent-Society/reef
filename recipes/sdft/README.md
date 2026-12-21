@@ -67,13 +67,13 @@ Each round of `recipe/src/run.py` does two things:
 
 1. When the round before started a training job, and the job finished, it proposes the job's artifact. The recipe
    has no `tests/`, so the last candidate of a round serves.
-2. It takes the next `job_samples` reports, oldest first: those that wait from earlier rounds, then new ones. It registers them as a trajectory set with Reef's built-in
+2. It takes the next `job_samples` reports since the last job, oldest first. It registers them as a trajectory set with Reef's built-in
    samples class `DemonstrationSamples` and the report type `TeacherContextReport`. Each report becomes one sample:
    the model's own answer, and a teacher request that is the student's request with the demonstration block. Then
    it trains the built-in `sdft` algorithm on the set.
 
 The next round opens when the job ends. Without a job, it opens when a report came after the last report read for
-each report that the next job is missing. A round that fails runs again, and repeats the same calls with the same
+each report that is missing. A round that fails runs again, and repeats the same calls with the same
 keys.
 
 The served model that reads the demonstration in its prompt is the teacher. The same model without it is the
