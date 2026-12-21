@@ -491,7 +491,10 @@ def default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -
         )
     if model is not None and model != facts.default_start_inputs.get(MODEL_INPUT):
         runtime = live.runtime
-        if not facts.trains_scenario_models or (runtime is not None and not runtime.serves_scenario_models):
+        # A fixed engine may serve an explicitly selected, matching model. It never supplies a training start.
+        if not facts.trains_scenario_models or (
+            runtime is not None and not runtime.serves_scenario_models and model != runtime.model_path
+        ):
             raise ReefError(
                 f"this deployment trains and serves weights of the model {facts.default_start_inputs.get(MODEL_INPUT)!r} "
                 "only, so a scenario names no other model; create the scenario without model"

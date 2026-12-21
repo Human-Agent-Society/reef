@@ -707,6 +707,14 @@ class InferenceRuntime(ABC):
         """
         return None if self.serves_any_artifact else 1
 
+    def evaluation_model(self, artifact: Artifact, *, serving_config: Mapping[str, JsonValue]) -> PolicyModel:
+        """The model identity for the harness, resolved from the same snapshot as the evaluation engine.
+
+        Control calls this before queueing work. It holds no live engine. Runtimes whose identity depends
+        only on the artifact use the existing artifact lookup.
+        """
+        return self.artifact_model(artifact)
+
     def artifact_model(self, artifact: Artifact) -> PolicyModel:
         """The model that an evaluation rollout names to sample ``artifact`` on request, without a load.
 

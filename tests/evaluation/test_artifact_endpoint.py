@@ -97,7 +97,7 @@ class EngineHandler(InferenceHandler):
         self.session_keys: list[str | None] = []
 
     def request_payload(self, payload: Mapping[str, Any], *, serving_config: Mapping[str, Any]) -> dict[str, Any]:
-        return {**payload, "temperature": 0.2}
+        return {**payload, "temperature": 0.2, **serving_config}
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         self.bodies.append(payload)
@@ -132,6 +132,24 @@ def test_a_call_reaches_an_engine_that_another_process_started_with_the_engines_
         chat = {"model": "from-the-agent", "messages": [{"role": "user", "content": "ok"}]}
         assert call(endpoint.url, "/v1/chat/completions", chat) == (200, {"artifact_id": "artifact:r7"})
     assert runtime.engine.bodies == [{**chat, "model": "engine-model", "temperature": 0.2}]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("remote", [False, True])
+def test_evaluation_applies_the_request_policy_before_addressing_the_engine(remote: bool) -> None:
+    runtime = StartedElsewhereRuntime() if remote else Runtime(any_artifact=True)
+    if not remote:
+        runtime.handler = EngineHandler()
+    served = ServedArtifact("artifact:r7", "https://engine.invalid", "engine-model") if remote else None
+    artifact = Artifact(
+        SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
+    )
+    policy = {"top_p": 0.95, "temperature": 1, "reasoning_effort": "high"}
+    body = {"model": "agent", "top_p": 1}
+    with ArtifactEndpoint(runtime, artifact, served, serving_config=policy) as endpoint:
+        _, sent = endpoint.route(body)
+    assert sent == {"model": "engine-model" if remote else "agent", **policy}
+    assert body == {"model": "agent", "top_p": 1}
 
 
 @pytest.mark.unit
