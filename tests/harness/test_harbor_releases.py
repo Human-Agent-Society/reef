@@ -130,10 +130,12 @@ def test_isolated_upload_is_private_and_pinned(tmp_path: Path) -> None:
 def test_managed_backend_does_not_fall_back_to_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("REEF_HARBOR_RELEASES", str(tmp_path))
     monkeypatch.delenv("REEF_E2B_TRIAL_ENVIRONMENT", raising=False)
-    with pytest.raises(ValueError, match="isolated"):
-        resolve_package(
-            {"kwargs": {"scope": scope_of("test"), "release": "sha256:" + "a" * 64}}, "test", "e2b", tmp_path
-        )
+    agent = {"kwargs": {"scope": scope_of("test"), "release": "sha256:" + "a" * 64}}
+    with pytest.raises(ValueError, match="does not support isolated"):
+        resolve_package(agent, "test", "e2b", tmp_path)
+    monkeypatch.setattr("reef.evaluation.service.harnesses.require_isolation", lambda: None)
+    with pytest.raises(ValueError, match="missing isolated Harbor package"):
+        resolve_package(agent, "test", "e2b", tmp_path)
 
 
 def test_attempt_grant_expires_on_failure(tmp_path: Path) -> None:

@@ -81,7 +81,10 @@ Starts an evaluation.
        required on this path. Each attempt reads the item in the scenario owner's workspace and verifies
        the bytes against the digest pinned at admission. Deleting an item, changing its bytes or revoking
        the grant stops new attempts. Only the item ID, workspace scope and digest enter the agent settings.
-       The worker removes the private copy after the trial. Deploy workers before enabling admission.
+       The worker checks the grant before opening the candidate endpoint and removes the private copy
+       after the trial. Dedicated evaluations can reserve model capacity before rollouts start. Revocation
+       blocks the trial and its model calls but does not prevent this earlier reservation. Deploy workers
+       before enabling admission.
 
        For a tree item, the adapter installs with npm, uv or git and fits the runtime's dialect. Optional
        ``env`` holds shell variables without ``${`` (``REEF_CONTEXT_WINDOW``,

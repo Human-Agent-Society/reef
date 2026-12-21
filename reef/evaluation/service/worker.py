@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import tempfile
@@ -554,6 +555,8 @@ class EvaluationRolloutWorker(QueueWorker):
                     agent, services = resolve_package(rollout.agent, owner, rollout.sandbox, task_directory)
                     effective = replace(rollout, agent=agent)
                 except (ValueError, OSError) as exc:
+                    if isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT}:
+                        raise ItemDeferredError(f"waiting for Harbor package space: {exc}") from exc
                     raise ItemFailedError(str(exc)) from exc
             if rollout.tree is not None:
                 # A retry runs the same task with the same tree, so a task that asks for what the tree's agent cannot
