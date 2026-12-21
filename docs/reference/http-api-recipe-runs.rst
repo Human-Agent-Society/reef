@@ -247,6 +247,11 @@ An inference record also has ``call``: the call as a chat template reads it, as 
 chat roles, its tools or null, and the text of the reply; null for a record whose response is no reply. A script
 writes a teacher request from it (`Register a trajectory set`_).
 
+It also has ``trajectory``: the calls of the trajectory that it ends, oldest first, each ``{"record": "<ID>",
+"artifact_id": "...", "kept": true}``. These are the calls that a trajectory of the record holds, such as a
+multi-turn sample of it, so a script checks, for example, that one artifact served them. ``kept`` is false, and
+``artifact_id`` null, for a call that the scenario no longer keeps.
+
 Register a trajectory set
 -------------------------
 
