@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.serving import serve_payload
+from tests.support.serving import serve_payload, take_inference_owner
 
 from reef.artifact.artifact import Artifact
 from reef.core.http.wire import ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
@@ -84,7 +84,12 @@ def replica_client(tmp_path: Path, handler: InferenceHandler) -> tuple[TestClien
         ServedArtifact("artifact-1", "http://engine.invalid", "engine-model"),
         control_lease_number=number,
     )
-    replica = InferenceReplica(ServedModelsCache(coordination.served_models), storage, FixedEngineClients(handler))
+    replica = InferenceReplica(
+        ServedModelsCache(coordination.served_models),
+        coordination.serving_requests,
+        storage,
+        FixedEngineClients(handler),
+    )
     app = web.Application()
     add_inference_routes(app, replica)
     return TestClient(TestServer(app)), storage
@@ -237,14 +242,21 @@ def published_client(tmp_path: Path, handler: InferenceHandler) -> TestClient:
     coordination = memory_coordination()
     table = coordination.served_models
     lease = coordination.control_lease.acquire("control-1").number
-    table.request(SCENARIO, serve_payload("artifact-1"), control_lease_number=lease)
+    coordination.serving_requests.request(SCENARIO, serve_payload("artifact-1"), control_lease_number=lease)
     item = coordination.work_queue.take(SERVING_QUEUE, "worker", [SERVING_KIND])
     served = ServedArtifact("artifact-1", "http://engine.invalid", "engine-model")
-    table.complete_request(
-        item, "worker", {ACTIVE: served, "artifact-1": served}, serving_config=SERVING_CONFIG, stop_delay_seconds=0
+    coordination.serving_requests.complete_request(
+        item,
+        "worker",
+        {ACTIVE: served, "artifact-1": served},
+        owner=take_inference_owner(coordination.work_queue, "worker"),
+        serving_config=SERVING_CONFIG,
+        stop_delay_seconds=0,
     )
     storage = SQLiteScenarioStorage(tmp_path / "records")
-    replica = InferenceReplica(ServedModelsCache(table), storage, FixedEngineClients(handler))
+    replica = InferenceReplica(
+        ServedModelsCache(table), coordination.serving_requests, storage, FixedEngineClients(handler)
+    )
     app = web.Application()
     add_inference_routes(app, replica)
     return TestClient(TestServer(app))

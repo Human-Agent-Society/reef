@@ -294,7 +294,7 @@ class ServePayload(Message):
 
     A withdrawal has none of these keys.
 
-    Purpose: control stores it as the scenario's newest serving request (``ServedModelsWriter.request``), and the
+    Purpose: control stores it as the scenario's newest serving request (``ServingRequests.request``), and the
     inference owner adds a copy when it takes over; inference's ``ServingWorker``, its recovery and the startup status
     read it.
     """
@@ -338,7 +338,7 @@ class ServeResult(Message):
       the ID of an artifact served beside): exactly the keys ``artifact_id``, ``url`` and ``model_name`` (non-empty
       strings).
 
-    Purpose: inference stores it when it publishes the request's routes (``ServedModelsWriter.complete_request``);
+    Purpose: inference stores it when it publishes the request's routes (``ServingRequests.complete_request``);
     control's ``StoreChangesWatcher`` reads whether it published any.
     """
 

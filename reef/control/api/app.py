@@ -487,7 +487,7 @@ def create_app(
     if routing is None:
         if dispatcher.services.runs_inference:
             replica = deployment_replica(
-                dispatcher.coordination.served_models,
+                dispatcher.coordination,
                 dispatcher.record_storage,
                 dispatcher.live.runtime,
                 upstream_api_key=upstream_api_key,

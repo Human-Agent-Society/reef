@@ -907,7 +907,7 @@ async def inference_app(run: Run, runtime: FullWeightServingRuntime) -> AsyncIte
     storage = SQLiteScenarioStorage(run.layout.records)
     try:
         app = build_inference_app(
-            coordination.served_models,
+            coordination,
             storage,
             DeploymentEngineClients(runtime, provider_key=None, timeout_seconds=INFERENCE_TIMEOUT_S),
             tokens=run.credentials.service,
@@ -1946,7 +1946,7 @@ class LifecycleChecks(RequestChecks):
         active_id = active_artifact(served)
         deadline = time.monotonic() + ENGINE_START_TIMEOUT_S
         while True:
-            request = self.coordination.served_models.current_request(SCENARIO)
+            request = self.coordination.serving_requests.current_request(SCENARIO)
             if request is not None and request.state == "failed":
                 raise AssertionError(f"{label}: the serving request {request.id} failed: {request.error}")
             routes = dict(self.coordination.served_models.read_scenario(SCENARIO))
@@ -1990,7 +1990,7 @@ class LifecycleChecks(RequestChecks):
         artifacts = await self.client.control(f"{label}: artifacts", "GET", f"{path}/artifacts")
         operations = await self.client.control(f"{label}: operations", "GET", f"{path}/operations")
         store = self.coordination.served_models
-        request = store.current_request(SCENARIO)
+        request = self.coordination.serving_requests.current_request(SCENARIO)
         return ScenarioState(
             settings,
             artifacts,

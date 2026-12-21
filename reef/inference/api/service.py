@@ -106,6 +106,7 @@ from reef.inference.replicas import EngineReplicas, StartupSteps
 from reef.inference.startup import reported_steps
 from reef.protocol.base import JsonValue, MessageError, ReefError
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.coordination.served_models import ServingStatus
 from reef.storage.scenario.store import ScenarioStorage
 
 logger = logging.getLogger(__name__)
@@ -121,7 +122,8 @@ INFERENCE_PATHS = (*MODEL_CALL_ROUTES, "/v1/messages/count_tokens")
 class InferenceReplica:
     """One inference replica.
 
-    Values: ``cache`` reads ``served_models``; ``storage`` holds each scenario's records and commit history;
+    Values: ``cache`` reads local routes. ``serving_status`` reads startup work through the deployment's queue
+    transport. ``storage`` holds each scenario's records and commit history.
     ``engines`` gives the handler of each row's engine; ``timeout_seconds`` is the positive time that the replica
     waits for an engine; ``for_codex`` is whether streams are rewritten for a Codex client. ``connections`` is the
     replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request.
@@ -131,6 +133,7 @@ class InferenceReplica:
     """
 
     cache: ServedModelsCache
+    serving_status: ServingStatus
     storage: ScenarioStorage
     engines: EngineClients
     timeout_seconds: float = 300.0
@@ -210,8 +213,8 @@ class InferenceReplica:
         Unknown models answer 404; an unreadable or invalid work item answers 503.
         """
         try:
-            item = self.cache.table.current_request(scenario)
-        except (SQLAlchemyError, ReefError, OSError) as exc:
+            item = self.serving_status.current_request(scenario)
+        except (SQLAlchemyError, ReefError, OSError, ValueError) as exc:
             logger.warning("Could not read inference startup status for %s: %s", scenario, type(exc).__name__)
             raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
         if item is None:

@@ -222,7 +222,7 @@ The engine control path must also enforce the owner epoch; SQL fencing alone
 cannot stop an old process from sending external engine commands.
 
 These operations preserve
-`ServedModelsWriter <https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/served_models.py>`_
+`ServingRequests <https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/coordination/served_models.py>`_
 and the transactional checks in
 `SQLServedModels <https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/sql/coordination/served_models.py>`_.
 

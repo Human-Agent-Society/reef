@@ -1429,9 +1429,7 @@ def test_streamed_tool_turns_agree_with_the_buffered_result(
                     ServedArtifact("artifact", str(server.make_url("/")), "served-model"),
                     control_lease_number=lease.number,
                 )
-                replica = build_inference_app(
-                    coordination.served_models, storage, FixedEngineClients(backend), tokens=None
-                )
+                replica = build_inference_app(coordination, storage, FixedEngineClients(backend), tokens=None)
                 async with TestClient(TestServer(replica)) as client:
                     response = await client.post(
                         path, json={**payload, "stream": True}, headers={"x-reef-scenario": scenario}

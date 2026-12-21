@@ -118,7 +118,7 @@ def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_i
     imported.mkdir()
     (tree / "rules.md").write_text("Harness two.\n")
     handler = ArtifactEcho()
-    app = build_inference_app(coordination.served_models, storage, FixedEngineClients(handler), tokens=None)
+    app = build_inference_app(coordination, storage, FixedEngineClients(handler), tokens=None)
 
     async def answers(beside: str) -> list[tuple[int, str, str]]:
         """The status, artifact header and record ID of a request to the artifact's URL, then of a split request."""
@@ -334,7 +334,7 @@ def test_a_scenario_created_with_serves_false_serves_nothing_until_an_update_nam
             start = (await created.json())["artifact_id"]
             settings = await (await client.get("/reef/scenarios/math/settings")).json()
             assert settings["served"] == {"weights": {}}
-            assert value.coordination.served_models.current_request("math").payload == {}
+            assert value.coordination.serving_requests.current_request("math").payload == {}
             assert value.coordination.served_models.read_scenario("math") == {}
             assert (await client.post("/v1/chat/completions", json=CHAT, headers=headers)).status == 404
             # A second create changes nothing.
@@ -420,7 +420,7 @@ def test_a_runtime_with_two_checkpoint_slots_serves_two_artifacts_and_refuses_a_
             return (await (await client.get("/reef/scenarios/math/settings")).json())["served"]
 
         def state() -> tuple[object, ...]:
-            request = served_models.current_request("math")
+            request = value.coordination.serving_requests.current_request("math")
             return (
                 [record.operation for record in scenario.store.history()],
                 scenario.serving_artifact_id(),

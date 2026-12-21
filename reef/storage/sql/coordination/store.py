@@ -63,11 +63,14 @@ def coordination_on(
     """The coordination store whose tables ``database`` holds; ``lease_seconds`` is the lease of a work item, and
     ``default_attempts`` how many times a worker takes one item."""
     lease = SQLControlLease(database)
+    queue = SQLWorkQueue(database, lease_seconds=lease_seconds, default_attempts=default_attempts)
+    serving = SQLServedModels(queue, lease)
     return Coordination(
         database,
-        SQLWorkQueue(database, lease_seconds=lease_seconds, default_attempts=default_attempts),
-        SQLServedModels(database, lease),
+        queue,
+        serving,
         lease,
+        serving_requests=serving,
     )
 
 

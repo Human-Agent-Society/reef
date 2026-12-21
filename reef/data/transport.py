@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from urllib.parse import urlsplit
 
 from reef.data.client import RemoteWorkQueue
-from reef.data.serving_client import RemoteServedModels
+from reef.data.serving_client import RemoteServingRequests
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.coordination.store import Coordination, CoordinationResource
 
@@ -99,7 +99,7 @@ def configure_queue_transport(
     )
     coordination.database = QueueTransportResources(coordination.database, queue)
     coordination.work_queue = queue
-    coordination.served_models = RemoteServedModels(coordination.served_models, queue)
+    coordination.serving_requests = RemoteServingRequests(queue)
 
 
 def data_queue_settings(

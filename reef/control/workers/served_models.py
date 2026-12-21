@@ -209,12 +209,12 @@ class ServedModelsPublisher(IntervalWorker):
                 desired = ServePayload(replace(desired.request, redeploy=time.time_ns()))
             retries = 0
             if not retry_failed:
-                failed = self.coordination.served_models.current_request(current.name)
+                failed = self.coordination.serving_requests.current_request(current.name)
                 if failed is not None and failed.state == "failed" and failed.ended_at is not None:
                     count = automatic_retry_count(failed)
                     if moment >= failed.ended_at + retry_delay_seconds(count):
                         retry_failed, retries = True, count + 1
-            request = self.coordination.served_models.request(
+            request = self.coordination.serving_requests.request(
                 current.name,
                 desired,
                 control_lease_number=self.lease_number,
@@ -239,7 +239,7 @@ class ServedModelsPublisher(IntervalWorker):
                 raise ControlLeaseConflictError(
                     f"this instance does not hold the control lease to withdraw {scenario!r}"
                 )
-            self.coordination.served_models.request(
+            self.coordination.serving_requests.request(
                 scenario,
                 WITHDRAWAL,
                 control_lease_number=self.lease_number,

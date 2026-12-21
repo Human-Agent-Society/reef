@@ -1,38 +1,33 @@
-"""Serving work submitted and completed through Data, with local route reads.
-
-The explicitly listed route administration methods retain the local domain store.
-Serving request, completion and recovery never fall back to local writes after an
-HTTP failure. The accompanying remote queue owns the HTTP client and credentials.
-"""
+"""Serving requests over HTTP. The remote queue owns the client and credentials."""
 
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 
+from reef.core.http.data import work_item
 from reef.core.http.resources import data_path
 from reef.core.serving import ServedArtifact
-from reef.core.work.inference import INFERENCE_OWNER_QUEUE, ScenarioModel, ScheduledStop, ServePayload
+from reef.core.work.inference import INFERENCE_OWNER_QUEUE, SERVING_KIND, SERVING_QUEUE, ScheduledStop, ServePayload
 from reef.core.work.queue import WorkItem
 from reef.data.client import RemoteWorkQueue
 from reef.protocol.base import JsonValue
-from reef.storage.coordination.served_models import ServedModelsWriter
+from reef.storage.coordination.served_models import ServingRequests
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 
 
-class RemoteServedModels(ServedModelsWriter):
-    """Adapt serving queue operations to one Data Service and keep the existing local route view.
+class RemoteServingRequests(ServingRequests):
+    """Send serving work through one authenticated Data queue.
 
-    ``local`` is the deployment's existing serving store, and ``queue`` is its
-    authenticated HTTP queue. Neither is closed here; Coordination owns both.
+    The queue holds the credentials for the claims this client completes. An HTTP failure
+    propagates to the caller. The client has no local store to retry against.
     """
 
-    def __init__(self, local: ServedModelsWriter, queue: RemoteWorkQueue) -> None:
-        self.local = local
+    def __init__(self, queue: RemoteWorkQueue) -> None:
         self.queue = queue
 
-    def owner_claim(self, owner: WorkItem | None, worker_id: str) -> dict[str, object]:
+    def owner_claim(self, owner: WorkItem, worker_id: str) -> dict[str, object]:
         """Require the inference-owner credential acquired through this same HTTP client."""
-        if owner is None or owner.queue != INFERENCE_OWNER_QUEUE or owner.kind != INFERENCE_OWNER_QUEUE:
+        if owner.queue != INFERENCE_OWNER_QUEUE or owner.kind != INFERENCE_OWNER_QUEUE:
             raise WorkLeaseLostError("HTTP serving operations require the inference owner")
         _item, credential = self.queue.held_claim(owner.queue, owner.id, worker_id, owner)
         return {"owner_id": owner.id, "claim": credential}
@@ -44,7 +39,12 @@ class RemoteServedModels(ServedModelsWriter):
         if response is None or "current" not in response:
             raise ValueError("serving response must contain current")
         current = response["current"]
-        return None if current is None else self.queue.response_item(current)
+        if current is None:
+            return None
+        item = work_item(current)
+        if item.queue != SERVING_QUEUE or item.kind != SERVING_KIND or item.scenario != scenario:
+            raise ValueError("Data returned a different serving request")
+        return item
 
     def request(
         self,
@@ -79,7 +79,7 @@ class RemoteServedModels(ServedModelsWriter):
         *,
         serving_config: Mapping[str, JsonValue],
         stop_delay_seconds: float,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         _item, credential = self.queue.held_claim(item.queue, item.id, worker_id, item)
@@ -103,7 +103,7 @@ class RemoteServedModels(ServedModelsWriter):
         worker_id: str,
         stop: ScheduledStop,
         *,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         _item, credential = self.queue.held_claim(item.queue, item.id, worker_id, item)
@@ -137,39 +137,3 @@ class RemoteServedModels(ServedModelsWriter):
                 "stop_delay_seconds": stop_delay_seconds,
             },
         )
-
-    def read(self, key: ScenarioModel) -> ServedArtifact | None:
-        return self.local.read(key)
-
-    def read_scenario(self, scenario: str) -> Mapping[str, ServedArtifact]:
-        return self.local.read_scenario(scenario)
-
-    def read_serving_config(self, scenario: str) -> Mapping[str, JsonValue]:
-        return self.local.read_serving_config(scenario)
-
-    def read_traffic_weights(self, scenario: str) -> Mapping[str, int]:
-        return self.local.read_traffic_weights(scenario)
-
-    def changed_sequence(self) -> int:
-        return self.local.changed_sequence()
-
-    def write(self, key: ScenarioModel, served: ServedArtifact, *, control_lease_number: int) -> None:
-        self.local.write(key, served, control_lease_number=control_lease_number)
-
-    def write_traffic_weights(self, scenario: str, weights: Mapping[str, int], *, control_lease_number: int) -> None:
-        self.local.write_traffic_weights(scenario, weights, control_lease_number=control_lease_number)
-
-    def delete(self, key: ScenarioModel, *, control_lease_number: int) -> ServedArtifact | None:
-        return self.local.delete(key, control_lease_number=control_lease_number)
-
-    def schedule_stop(self, stop: ScheduledStop, *, control_lease_number: int) -> None:
-        self.local.schedule_stop(stop, control_lease_number=control_lease_number)
-
-    def due_stops(self, now: float) -> tuple[ScheduledStop, ...]:
-        return self.local.due_stops(now)
-
-    def delete_stop(self, served: ServedArtifact, *, control_lease_number: int) -> None:
-        self.local.delete_stop(served, control_lease_number=control_lease_number)
-
-    def all_served(self) -> frozenset[ServedArtifact]:
-        return self.local.all_served()

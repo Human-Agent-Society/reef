@@ -173,6 +173,7 @@ class ServingWorker(QueueWorker):
         self.live = live
         self.backends = backends
         self.routes = coordination.served_models
+        self.requests = coordination.serving_requests
         self.local_artifact_dir = local_artifact_dir
         self.stop_delay_seconds = CACHE_SECONDS + (300.0 if runtime is None else runtime.inference_timeout_s)
         self.open_attempted = False
@@ -245,11 +246,11 @@ class ServingWorker(QueueWorker):
             # Routes at another URL go before the open.
             own = tuple(served for served in previous if self.owner.runtime.handler_for(served.url) is not None)
             if len(own) < len(previous):
-                self.routes.recover_completed(
+                self.requests.recover_completed(
                     self.owner.item, self.worker_id, stop_delay_seconds=self.stop_delay_seconds, kept=own
                 )
             kept = self.adopted(own) if previous else ()
-            self.routes.recover_completed(
+            self.requests.recover_completed(
                 self.owner.item, self.worker_id, stop_delay_seconds=self.stop_delay_seconds, kept=kept
             )
             self.recovered = True
@@ -440,7 +441,7 @@ class ServingWorker(QueueWorker):
                 self.candidate_starts.pop(next(iter(self.candidate_starts), key), None)
             self.candidate_starts[key] = (began, result)
             return result.to_json()
-        selected = self.routes.current_request(item.scenario)
+        selected = self.requests.current_request(item.scenario)
         if selected is None or selected.id != item.id:
             return ServeResult({}).to_json()
         request = SERVE_KIND_CONTRACT.payload_of(item).request
@@ -476,7 +477,7 @@ class ServingWorker(QueueWorker):
                 stop.set()
                 return
             try:
-                current = self.routes.current_request(item.scenario)
+                current = self.requests.current_request(item.scenario)
             except Exception:
                 logger.warning("could not read the current serving request of %s", item.scenario, exc_info=True)
                 continue
@@ -617,7 +618,7 @@ class ServingWorker(QueueWorker):
         # Older work has no snapshot. The published config is
         # older until that request publishes its routes, and an artifact's engine must not start with it. The config
         # goes to this call only: an evaluation does not change what serves the scenario.
-        current = self.routes.current_request(scenario)
+        current = self.requests.current_request(scenario)
         request = None if current is None else SERVE_KIND_CONTRACT.payload_of(current).request
         if request is not None:
             config = dict(request.serving_config)
@@ -637,10 +638,10 @@ class ServingWorker(QueueWorker):
             return
         if item.kind == STOP_SERVING_KIND:
             stop = STOP_SERVING_KIND_CONTRACT.payload_of(item)
-            self.routes.complete_stop(item, self.worker_id, stop, owner=self.owner.item)
+            self.requests.complete_stop(item, self.worker_id, stop, owner=self.owner.item)
         else:
             request = SERVE_KIND_CONTRACT.payload_of(item).request
-            self.routes.complete_request(
+            self.requests.complete_request(
                 item,
                 self.worker_id,
                 ServeResult.from_json(result).routes,
