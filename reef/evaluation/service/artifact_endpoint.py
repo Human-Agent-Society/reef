@@ -524,7 +524,9 @@ class ArtifactEndpoint(ArtifactCallResponder):
             # The handler reads the key in this task, or in a copy of its context.
             session = REQUEST_SESSION_KEY.set(self.session_key)
             try:
-                artifact = InferenceArtifact.from_artifact(self.artifact)
+                artifact = InferenceArtifact(
+                    self.artifact.artifact_id, self.artifact.local_path, serving_config=self.serving_config
+                )
                 if not streams:
                     call = handler.inference(artifact, path, payload)
                     return await (call if bounds is None else asyncio.wait_for(call, bounds[1] - now))

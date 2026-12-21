@@ -240,8 +240,8 @@ class InferenceArtifact:
     on the weights that the name selects. ``serving_config`` maps string field
     names to JSON values: the override that ``InferenceHandler.request_payload``
     received for the same call (RFC #1097), so that a handler can apply a
-    scenario's field to the answer too. It is empty for a call that has no
-    scenario override, such as a call of ``ArtifactEndpoint``. This value
+    scenario's field to the answer too. During evaluation this is the snapshot
+    admitted for the candidate. Without an override it is empty. This value
     contains no storage locator. Serving and evaluation construct it; handlers
     read its fields without I/O.
     """
