@@ -133,7 +133,7 @@ def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits
     from harbor.environments.factory import EnvironmentFactory
     from harbor.models.trial.config import EnvironmentConfig
 
-    from reef.execution.sandbox.e2b import E2BTrialEnvironment
+    from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment
 
     environments = harbor_e2b_environments(tmp_path)
     reef, harbor = environments["reef"], environments["harbor"]
@@ -157,17 +157,16 @@ def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits
 
 
 @pytest.mark.unit
-def test_saved_e2b_trial_paths_and_executor_imports() -> None:
+def test_saved_e2b_trial_paths_still_load_in_harbor() -> None:
     from harbor.utils.import_path import import_class
 
-    from reef.execution.sandbox import e2b
-    from reef.execution.sandbox.e2b import executor, trial
-    from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
+    from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment
 
-    assert import_class(HARBOR_E2B_ENVIRONMENT) is trial.E2BTrialEnvironment
-    # A trial config that Reef saved before the class got its own name still loads it.
-    assert import_class("reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment") is trial.E2BTrialEnvironment
-    assert (e2b.E2BExecutor, e2b.SANDBOX_MAX_TIMEOUT_S) == (executor.E2BExecutor, 3600)
+    for path in (
+        "reef.execution.sandbox.e2b:E2BTrialEnvironment",
+        "reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment",
+    ):
+        assert import_class(path) is E2BTrialEnvironment
 
 
 @pytest.mark.unit
@@ -658,7 +657,7 @@ def test_reefs_e2b_start_waits_for_the_tmp_cleanup_of_systemd_after_upload(
     from harbor.environments.base import ExecResult
     from harbor.environments.e2b import E2BEnvironment
 
-    from reef.execution.sandbox import e2b as reef_e2b
+    from reef.execution.sandbox.e2b import trial as reef_e2b
 
     steps: list[tuple[object, ...]] = []
 
@@ -710,7 +709,7 @@ def test_the_systemd_tmp_cleanup_wait_waits_only_for_a_systemd_that_answers(
     tmp_path: Path, first_process: str, systemctl_answers: bool, questions: list[str]
 ) -> None:
 
-    from reef.execution.sandbox.e2b import SYSTEMD_TMP_CLEANUP_WAIT
+    from reef.execution.sandbox.e2b.trial import SYSTEMD_TMP_CLEANUP_WAIT
 
     tools = tmp_path / "bin"
     tools.mkdir()
@@ -736,7 +735,7 @@ def test_the_systemd_tmp_cleanup_wait_waits_only_for_a_systemd_that_answers(
 @pytest.mark.unit
 def test_a_dockerfile_for_e2b_sets_the_modes_of_copy_chmod_with_chmod(tmp_path: Path) -> None:
     pytest.importorskip("dockerfile_parse")
-    from reef.execution.sandbox.e2b import dockerfile_with_copy_modes
+    from reef.execution.sandbox.e2b.trial import dockerfile_with_copy_modes
 
     (tmp_path / "target" / "samples").mkdir(parents=True)
     for name in ("real", "a.bin", "b.bin", "samples/one"):
@@ -777,7 +776,7 @@ def test_reefs_e2b_template_keeps_task_resources_and_the_modes_of_copy_chmod(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     e2b = pytest.importorskip("e2b")
-    from reef.execution.sandbox.e2b import COPY_MODES_TEMPLATE_SUFFIX
+    from reef.execution.sandbox.e2b.trial import COPY_MODES_TEMPLATE_SUFFIX
 
     def recording(builds: dict[str, dict[str, object]], name: str) -> staticmethod:
         async def build(**options: object) -> None:
@@ -921,7 +920,7 @@ def test_a_trial_that_builds_no_template_starts_only_from_the_prepared_task_and_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     e2b = pytest.importorskip("e2b")
-    from reef.execution.sandbox import e2b as reef_e2b
+    from reef.execution.sandbox.e2b import trial as reef_e2b
 
     write_separate_verifier_task(tmp_path)
     aliases: set[str] = set()
@@ -970,7 +969,7 @@ def test_only_an_e2b_config_carries_prepared_images(tmp_path: Path) -> None:
     from harbor.models.task.task import Task
     from harbor.models.trial.paths import TrialPaths
 
-    from reef.execution.sandbox.e2b import E2BTrialEnvironment, TemplateNotPreparedError
+    from reef.execution.sandbox.e2b.trial import E2BTrialEnvironment, TemplateNotPreparedError
 
     harbor_e2b_environments(tmp_path)
     task_path = tmp_path / "task"

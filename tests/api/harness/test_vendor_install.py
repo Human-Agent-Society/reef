@@ -309,7 +309,7 @@ def test_an_explicit_binary_never_reaches_the_vendor_resolution(monkeypatch, tmp
 
 
 def test_e2b_backend_never_installs_the_agent_on_the_host(monkeypatch, tmp_path) -> None:
-    from reef.execution.sandbox.e2b import E2BExecutor
+    from reef.execution.sandbox.e2b.executor import E2BExecutor
 
     calls = _counting_resolver(monkeypatch, VendorInstallError("must not install locally"))
     monkeypatch.setattr(E2BExecutor, "preflight", lambda self: None)

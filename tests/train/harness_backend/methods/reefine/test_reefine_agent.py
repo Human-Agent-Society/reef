@@ -18,7 +18,7 @@ from tests.train.harness_backend.methods.reefine.support import TREE, Served, de
 
 from reef.core.training_request import TrainingRequest
 from reef.execution.sandbox.bwrap import BwrapExecutor
-from reef.execution.sandbox.e2b import E2BSession
+from reef.execution.sandbox.e2b.executor import E2BSession
 from reef.execution.sandbox.process import LocalExecutor, ProcessOutcome, ProgramTimeoutError
 from reef.execution.sandbox.remote import pack
 from reef.harness.adapters import get_adapter

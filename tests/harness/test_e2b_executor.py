@@ -12,7 +12,7 @@ import pytest
 
 from reef.execution.sandbox.bwrap import TOOL_ISOLATION
 from reef.execution.sandbox.config import build_executor
-from reef.execution.sandbox.e2b import E2BExecutor, E2BSession
+from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
 from reef.execution.sandbox.process import ProgramLaunchError, SandboxUnavailableError
 from reef.execution.sandbox.remote import probe_command, protected_command, remote_root, unpack
 from reef.harness.adapters import get_adapter

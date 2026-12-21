@@ -30,7 +30,7 @@ from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemote
 
 from reef.core.plugins import PluginConfigError
 from reef.execution.sandbox.bwrap import BwrapExecutor
-from reef.execution.sandbox.e2b import E2BExecutor
+from reef.execution.sandbox.e2b.executor import E2BExecutor
 from reef.execution.sandbox.modal.executor import ModalExecutor
 from reef.execution.sandbox.process import LocalExecutor, SandboxUnavailableError
 from reef.execution.sandbox.remote import deployment_owner

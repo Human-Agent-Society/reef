@@ -16,7 +16,7 @@ import pytest
 from reef.evaluation.harness.runner import TaskEvaluationWorker, TaskRun
 from reef.evaluation.harness.scoring import TaskScorer
 from reef.execution.sandbox.config import build_executor
-from reef.execution.sandbox.e2b import E2BExecutor
+from reef.execution.sandbox.e2b.executor import E2BExecutor
 from reef.execution.sandbox.process import ProgramTimeoutError
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings

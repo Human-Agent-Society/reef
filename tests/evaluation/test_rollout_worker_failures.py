@@ -533,7 +533,7 @@ def test_work_that_ended_before_the_stop_keeps_its_result_unless_the_lease_is_lo
 def test_a_template_item_waits_again_for_a_template_that_found_no_free_builder(monkeypatch, tmp_path):
     pytest.importorskip("e2b")
     builds = TemplateBuilds(TimeoutError("the template was waiting after 600 s"), None)
-    monkeypatch.setattr("reef.execution.sandbox.e2b.build_task_template", builds)
+    monkeypatch.setattr("reef.execution.sandbox.e2b.trial.build_task_template", builds)
     queue = memory_coordination().work_queue
     endpoints = OpenEndpoints(tmp_path / "tasks")
     value = e2b_rollout()
@@ -557,7 +557,7 @@ def test_a_template_item_builds_from_the_stored_files_not_the_trials_view(monkey
             return self.task_directory(rollout), rollout.task_digest
 
     builds = TemplateBuilds(None)
-    monkeypatch.setattr("reef.execution.sandbox.e2b.build_task_template", builds)
+    monkeypatch.setattr("reef.execution.sandbox.e2b.trial.build_task_template", builds)
     queue = memory_coordination().work_queue
     endpoints = ViewEndpoints(tmp_path / "tasks")
     value = e2b_rollout()
@@ -580,7 +580,7 @@ def test_a_template_item_builds_from_the_stored_files_not_the_trials_view(monkey
 def test_a_template_item_fails_as_retryable_when_its_template_is_not_ready(monkeypatch, tmp_path, outcome, message):
     pytest.importorskip("e2b")
     monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", 0.02)
-    monkeypatch.setattr("reef.execution.sandbox.e2b.build_task_template", TemplateBuilds(outcome))
+    monkeypatch.setattr("reef.execution.sandbox.e2b.trial.build_task_template", TemplateBuilds(outcome))
     queue = memory_coordination().work_queue
     value = e2b_rollout()
     item_id = template_item_id(value.evaluation_id, value.task_index)
@@ -633,7 +633,7 @@ def test_an_expired_task_lookup_starts_no_template_build(tmp_path, monkeypatch):
 
 @pytest.mark.unit
 def test_a_template_item_builds_with_the_deployments_builder_and_not_from_the_dockerfile(monkeypatch, tmp_path):
-    monkeypatch.setattr("reef.execution.sandbox.e2b.build_task_template", TemplateBuilds())
+    monkeypatch.setattr("reef.execution.sandbox.e2b.trial.build_task_template", TemplateBuilds())
     queue = memory_coordination().work_queue
     endpoints = OpenEndpoints(tmp_path / "tasks")
     value = e2b_rollout()

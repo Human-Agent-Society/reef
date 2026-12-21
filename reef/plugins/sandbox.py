@@ -12,7 +12,7 @@ from reef.core.errors import InternalError
 from reef.core.work.images import IMAGE_REFERENCE, PreparedImage
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.config import remote_executor
-from reef.execution.sandbox.e2b import SANDBOX_MAX_TIMEOUT_S, E2BExecutor, E2BSession
+from reef.execution.sandbox.e2b.executor import SANDBOX_MAX_TIMEOUT_S, E2BExecutor, E2BSession
 from reef.execution.sandbox.e2b.trial import (
     CAPACITY_WAIT_SHARE,
     E2BTrialEnvironment,

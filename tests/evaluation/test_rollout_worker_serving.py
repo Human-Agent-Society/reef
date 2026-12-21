@@ -112,7 +112,7 @@ def test_the_trial_of_a_rollout_that_requires_prepared_templates_builds_no_templ
     assert queue.read(EVALUATIONS_QUEUE, value.item_id()).state == "finished"
     [environment] = lab.environments
     # Only a rollout that requires prepared templates tells Reef's e2b class not to build one.
-    assert environment["import_path"] == "reef.execution.sandbox.e2b:E2BTrialEnvironment"
+    assert environment["import_path"] == "reef.execution.sandbox.e2b.trial:E2BTrialEnvironment"
     assert ("builds_templates" in environment.get("kwargs", {})) == requires
     if requires:
         assert environment["kwargs"]["builds_templates"] is False

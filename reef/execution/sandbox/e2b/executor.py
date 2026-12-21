@@ -11,8 +11,7 @@ asks for the hour again before it ends (:class:`SandboxKeeper`).
 A service can keep a sandbox's ports private and return a traffic access token for them. An :class:`E2BSession`
 then sends that token with each request to the sandbox's relays (:meth:`E2BSession.tunnel_headers`).
 
-This module loads without the optional E2B SDK; opening a sandbox requires it (``reef-infra[e2b]``). The package
-``reef.execution.sandbox.e2b`` exports its names.
+This module loads without the optional E2B SDK; opening a sandbox requires it (``reef-infra[e2b]``).
 """
 
 from __future__ import annotations

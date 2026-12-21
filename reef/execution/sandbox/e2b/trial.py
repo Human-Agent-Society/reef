@@ -654,16 +654,11 @@ def reap_trial_sandboxes(owner: str, *, client: TrialSandboxClient | None = None
     return stopped
 
 
-#: The name of ``E2BTrialEnvironment`` in the trial configs that Reef saved before the class got its own name.
-KillOnTimeoutE2BEnvironment = E2BTrialEnvironment
-
-
 __all__ = [
     "COPY_MODES_TEMPLATE_SUFFIX",
     "TRIAL_OWNER_ENV",
     "TRIAL_OWNER_METADATA_KEY",
     "E2BTrialEnvironment",
-    "KillOnTimeoutE2BEnvironment",
     "TemplateNotPreparedError",
     "TrialSandboxClient",
     "build_task_template",

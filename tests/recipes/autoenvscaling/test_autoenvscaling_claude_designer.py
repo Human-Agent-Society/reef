@@ -64,7 +64,7 @@ from recipes.beta.autoenvscaling.generator import AutoEnvScalingGenerator
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.tasks.split import TaskSplit, extend_split_by_source
-from reef.execution.sandbox.e2b import E2BSession
+from reef.execution.sandbox.e2b.executor import E2BSession
 from reef.execution.sandbox.process import ProcessOutcome
 from reef.samples.generated_tasks.generation import split_source_ids
 from reef.samples.generated_tasks.generator import RolledOutTask
