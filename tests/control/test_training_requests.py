@@ -133,6 +133,7 @@ def test_a_new_pipeline_reads_a_stored_request_failure_and_a_consumed_request_le
     requests.settle(["poison"])
     assert requests.failures() == {}
     restarted.queue_requests(requests.queued(), requests.failures())
+    restarted.requests.mark_failed("poison", "late failure")
     assert restarted.requests.failure("poison") is None
 
 

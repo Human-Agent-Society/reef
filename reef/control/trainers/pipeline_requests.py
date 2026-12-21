@@ -10,7 +10,10 @@ from reef.core.training_request import TrainingRequest
 class PipelineRequests:
     """Keep queued requests in arrival order for one trainer.
 
-    Each queued ID names one request. Selection results and errors apply only while that ID is queued.
+    ``queued`` maps each request ID to its request, oldest first. ``selected`` caches this trainer's
+    decision for a subset of those IDs. ``failures`` maps a subset of queued IDs to step errors.
+    A failed request can have a cached selection, but its failure takes precedence.
+    ``consumed`` holds IDs awaiting a durable commit and is disjoint from ``queued``.
     A consumed ID stays out of the queue until its commit is durable, even if a refresh still lists it.
     Job preparation consumes a request after acknowledgement or discard.
     """
@@ -42,8 +45,9 @@ class PipelineRequests:
         return self.failures.get(request_id)
 
     def mark_failed(self, request_id: str, error: str) -> None:
-        """Record that the request's step failed with ``error``; its next job data is consumed with a skip row."""
-        self.failures[request_id] = error
+        """Mark a queued request for a skip row. Ignore a late failure after the request left the queue."""
+        if request_id in self.queued:
+            self.failures[request_id] = error
 
     def consume(self, request_id: str) -> None:
         """Take a queued request out of the pipeline; ``refresh`` no longer holds it."""
