@@ -42,7 +42,7 @@ reef:
   ready-timeout: 3600
   host: 0.0.0.0                        # the task container reaches Reef by LAN address
   port: 28900
-  token: ${REEF_TOKEN}                 # run.sh mints one per run
+  tokens: ["${REEF_TOKEN}"]                 # run.sh mints one per run
 inference:
   timeout-s: 7200
   # A two-GPU tensor-parallel rollout engine beside the four actor GPUs.

@@ -22,7 +22,7 @@
 reef:
   host: 0.0.0.0                        # the task container reaches Reef as host.docker.internal
   port: 28902                          # run.sh's REEF_PORT
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
   ready-timeout: 3600
   run-dir: ${SDPO_RUN_DIR}/run
 inference:

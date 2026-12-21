@@ -110,7 +110,7 @@ class RunConfig:
             config_path=config_path,
             model=os.environ.get("GUIDANCE_MODEL", "Qwen/Qwen3-8B"),
             service_url=f"http://127.0.0.1:{port}",
-            token=str(stack["reef"]["token"]),
+            token=str(stack["reef"]["tokens"][0]),
             judge_url=os.environ.get("GUIDANCE_JUDGE_URL", f"http://127.0.0.1:{8081 if task == TASKS[0] else 8082}"),
             verifier_timeout_s=float(os.environ.get("GUIDANCE_VERIFIER_TIMEOUT", default_timeout)),
             groups=groups,

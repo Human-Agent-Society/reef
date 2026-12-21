@@ -70,6 +70,9 @@ def parse_settings(
     Service and recipe settings share the same lookup and interpolation rules. Keep explicit
     arguments in declaration order so normalization writes only those paths to the child config.
     """
+    section = config.get("reef")
+    if isinstance(section, Mapping) and "token" in section:
+        raise ValueError("reef.token was removed. Set reef.tokens to a list of bearer tokens.")
     supplied = {}
     for argument in arguments:
         value = _argument_value(config, argument)
@@ -84,6 +87,8 @@ def parse_settings(
 def parse_service_arguments(config: Mapping[str, Any]) -> tuple[dict[str, Any], tuple[ConfigArgument, ...]]:
     """Derive the retry timeout from the inference timeout only when the caller omitted it."""
     values, supplied = parse_settings(config, service_config_arguments())
+    # Keep rotation order and discard empty environment substitutions.
+    values["tokens"] = tuple(dict.fromkeys(token.strip() for token in values["tokens"] if token.strip()))
     if not any(argument.name == "inference_retry_timeout_s" for argument in supplied):
         values["inference_retry_timeout_s"] = values["inference_timeout_s"]
     return values, supplied
@@ -111,11 +116,6 @@ def normalize_service_config(config: Mapping[str, Any]) -> dict[str, Any]:
 def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
     """Read the Reef server settings from a resolved deployment's ``reef`` section."""
     values, _ = parse_service_arguments(config)
-    # ``reef.token`` (one) and ``reef.tokens`` (a list) are equivalent credentials;
-    # several let a caller rotate without downtime. An empty entry, such as an
-    # unset ``${REEF_TOKEN}``, is not a credential.
-    tokens = (token.strip() for token in (values.pop("token") or "", *values["tokens"]))
-    values["tokens"] = tuple(dict.fromkeys(token for token in tokens if token))
     values["console_origins"] = console_origins(values["console_origins"])
     values["routing_deployment"] = routing_deployment_settings(values["routing_deployment"])
     execution = {key: config[key] for key in ("execution", "executors") if key in config}

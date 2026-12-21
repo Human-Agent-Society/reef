@@ -14,7 +14,7 @@ request:
 .. code:: yaml
 
    reef:
-     token: ${REEF_TOKEN:?}
+     tokens: ["${REEF_TOKEN:?}"]
    inference:
      upstream-url: https://api.openai.com
      upstream-api-key: ${REEF_UPSTREAM_API_KEY:?}
@@ -26,7 +26,10 @@ Set the token and your provider key, and start Reef:
    export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...
    reef serve -c serve.yaml
 
-A file reads an environment variable only through ``${VAR}``. So with a file that has no ``reef.token`` or
+Replace the retired ``reef.token`` setting with a one-entry ``reef.tokens`` list before upgrading.
+If you used both settings, put the former single token first in the list. Reef rejects the old key.
+
+A file reads an environment variable only through ``${VAR}``. So with a file that has no
 ``reef.tokens``, a Reef on ``127.0.0.1`` takes requests without a token, even when ``REEF_TOKEN`` is set. Without a
 file, Reef reads ``REEF_TOKEN`` (`How Reef reads values`_).
 
@@ -174,7 +177,7 @@ processes. Output (shortened):
      inference.upstream-url = https://api.openai.com  (file)
      inference.upstream-api-key = ****  (file)
      ...
-     reef.token = ****  (file)
+     reef.tokens = ["****"]  (file)
      ...
 
 Reef masks secret fields in ``--print-config``. Credentials embedded in ordinary URLs can still appear.

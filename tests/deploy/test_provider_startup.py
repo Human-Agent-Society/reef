@@ -246,7 +246,7 @@ def test_provider_probe_uses_a_reachable_bind_address(host, probe_host):
     config = {
         "reef": {
             "host": host,
-            "token": "test-token",
+            "tokens": ["test-token"],
             "upstream_url": "http://localhost:8000",
         }
     }
@@ -320,8 +320,8 @@ def provider_service(tmp_path):
                     # reef serve binds a free port before it starts the server, so no other process can take it.
                     "--reef.port",
                     "0",
-                    "--reef.token",
-                    "test-token",
+                    "--reef.tokens",
+                    '["test-token"]',
                 ],
                 cwd=tmp_path,
                 env=env,

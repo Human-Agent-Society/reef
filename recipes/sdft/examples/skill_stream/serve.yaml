@@ -24,7 +24,7 @@ reef:
   host: 0.0.0.0
   port: 28902
   run-dir: /var/lib/reef/run             # the stage's own logs and runtime config, beside its state
-  token: ${REEF_TOKEN}                 # run.sh mints one per run directory
+  tokens: ["${REEF_TOKEN}"]                 # run.sh mints one per run directory
 inference:
   timeout-s: 1800
   # Four single-GPU engines on their own four GPUs.

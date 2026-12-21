@@ -248,7 +248,7 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
 _ENVIRONMENT_FIELDS = {
     ("inference", "upstream-url"): "REEF_UPSTREAM_URL",
     ("inference", "upstream-api-key"): "REEF_UPSTREAM_API_KEY",
-    ("reef", "token"): "REEF_TOKEN",
+    ("reef", "tokens"): "REEF_TOKEN",
 }
 _CONFIGURED_FIELDS = {
     "teacher_model_path",
@@ -277,7 +277,9 @@ def command_line_config(environ: Mapping[str, str]) -> dict[str, Any]:
     config: dict[str, Any] = {}
     for (section, name), variable in _ENVIRONMENT_FIELDS.items():
         if environ.get(variable, "").strip():
-            config.setdefault(section, {})[name] = environ[variable]
+            config.setdefault(section, {})[name] = (
+                [environ[variable]] if variable == "REEF_TOKEN" else environ[variable]
+            )
     return config
 
 
