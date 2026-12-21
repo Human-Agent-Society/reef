@@ -6,7 +6,6 @@ import logging
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +14,9 @@ from reef.artifact.sources import SourceFiles
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.dispatcher_settings import DispatcherSettings
+from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.committer_artifacts import ComponentArtifact
-from reef.control.scenario.factory import ModelStart
 from reef.control.scenario.registry import InstanceState, ScenarioRegistry
-from reef.control.scenario.scenario import Scenario
 from reef.control.workers.training_manager import ManagedTraining
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ScenarioNotFoundError
@@ -47,32 +45,20 @@ def managed_request(request: JobRequestSummary | None) -> bool:
 
 
 class DispatcherManagerHost(ABC):
-    """The dispatcher that ``DispatcherManager`` reads and updates.
+    """Supply the scenario and work stores of one dispatcher's training manager.
 
-    Values: a valid host binds ``registry``, ``queue``, and ``data_store`` and implements the abstract
-    hooks below.
-
-    Purpose: ``Dispatcher`` implements it for its ``DispatcherManager`` collaborator.
+    ``access`` locks instances in ``registry``. The queue, lifecycle, settings and records
+    belong to that dispatcher. The data store is optional. Artifact copy requests name
+    scenarios in the same registry.
     """
 
     registry: ScenarioRegistry
+    access: ScenarioAccess
     queue: WorkQueue
     data_store: DataStore | None
     lifecycle: DispatcherLifecycle
     records: DispatcherRecords
     settings: DispatcherSettings
-
-    @abstractmethod
-    def get_or_create_scenario(
-        self, scenario: str, start: ModelStart | None = None, *, allow_implicit_creation: bool | None = None
-    ) -> Scenario | None:
-        """Return ``scenario``, creating it if allowed."""
-
-    @abstractmethod
-    def locked_scenario(
-        self, scenario: str, *, wait_for_newest_commit: bool = True
-    ) -> AbstractContextManager[Scenario]:
-        """Acquire ``scenario``'s lock and yield its current instance."""
 
     @abstractmethod
     def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
@@ -143,7 +129,7 @@ class DispatcherManager(ManagedTraining):
     def file_manager_request(self, view: ManagerView, action: Train, job_limit: int) -> None:
         """File the request of ``action``, unless the scenario has ``job_limit`` manager requests whose jobs wait or
         run, or that wait for a job. The count is read now, since ``view`` can be old."""
-        with self.dispatcher.locked_scenario(view.scenario) as current:
+        with self.dispatcher.access.locked(view.scenario) as current:
             queued = () if current.training_requests is None else current.training_requests.queued()
             waiting = sum(request.id.startswith(MANAGER_REQUEST_PREFIX) for request in queued)
         running = sum(
@@ -223,7 +209,7 @@ class DispatcherManager(ManagedTraining):
             return published
 
     def current_artifact(self, scenario: str) -> Artifact:
-        current = self.dispatcher.get_or_create_scenario(scenario)
+        current = self.dispatcher.registry.get_or_create(scenario)
         if current is None:
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         return Artifact(current.repository.require_current_artifact(), current.repository)

@@ -26,7 +26,7 @@ from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes
-from reef.control.scenario.registry import CommitFollower, ScenarioRegistry
+from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
@@ -98,7 +98,7 @@ class Dispatcher(
     - Storage: ``storage``, ``record_storage``, ``record_access``, ``data_store``, ``job_directory_store``.
     - Training: ``job_components`` and their training workers, ``live`` (the trainers' view of the live objects),
       ``experiment_tracker``.
-    - Scenarios: ``registry``, ``commit_follower``, ``access``, ``candidates``, ``errors``, ``local_workers``.
+    - Scenarios: ``registry``, ``access``, ``candidates``, ``errors``, ``local_workers``.
     - Control's workers: ``publisher``, ``sweeper``, and the samples service's
       ``sample_workers``. Each is None in a process that does not run its service.
     - Reads: ``serving``, ``training_status``, ``operational_metrics``.
@@ -268,10 +268,8 @@ class Dispatcher(
             training_requests=TrainingRequestQueue(self.queue),
             recipes=recipes,
         )
-        #: The loads of newer scenario instances, in a process that does not run control (``locked_scenario``).
-        self.commit_follower = CommitFollower(self.registry)
         #: Holds each loaded scenario under its lock at its newest commit (``locked_scenario``).
-        self.access = ScenarioAccess(self.registry, self.commit_follower, runs_control=self.services.runs_control)
+        self.access = ScenarioAccess(self.registry, runs_control=self.services.runs_control)
         #: The evaluation service's reads of the scenarios, and the evaluation data of their rollouts.
         self.candidates = ScenarioCandidates(self.access, scenario_storage, self.data_store)
         self.errors = TrainingErrors()
@@ -485,7 +483,7 @@ class Dispatcher(
             return
         if not isinstance(recipe, Mapping):
             raise ValueError("recipe must be an object or null")
-        self.registry.settings.check_recipe(scenario, recipe)
+        self.registry.check_recipe(scenario, recipe)
 
     def set_recipe(self, scenario: str, recipe: object) -> dict[str, Any]:
         """Mount ``recipe`` on ``scenario``, or unmount its recipe for None, and load the scenario again with it
@@ -493,7 +491,7 @@ class Dispatcher(
         recipe that is not an object or null, or that the registry refuses."""
         if recipe is not None and not isinstance(recipe, Mapping):
             raise ValueError("recipe must be an object or null")
-        current = self.registry.settings.set_recipe(scenario, recipe)
+        current = self.registry.set_recipe(scenario, recipe)
         return {"recipe": current.recipe_setting}
 
     def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
@@ -614,7 +612,7 @@ class Dispatcher(
             if self.local_workers.closed.is_set():
                 return
             local_workers = self.local_workers.begin_close()
-            self.commit_follower.close()
+            self.access.close()
             join_started(self.background_threads.preload_thread)
             join_started(self.background_threads.idle_unload_thread)
             for worker in local_workers:

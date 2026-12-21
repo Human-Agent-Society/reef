@@ -242,7 +242,7 @@ def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(
         math = dispatcher.get_or_create_scenario("math")
         code = dispatcher.get_or_create_scenario("code")
         assert math is not None and code is not None
-        dispatcher.registry.settings.set_serves("math", False)
+        dispatcher.serving.set_served("math", {})
         assert ("write_settings", "math") in factory.events
         assert factory.read_settings("math") == ScenarioSettings(serves=False)
         math.records.append(trace("first"))
