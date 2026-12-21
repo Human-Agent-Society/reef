@@ -61,6 +61,14 @@ TOKEN_GRACE_SECONDS = 3600
 STEP_SECONDS = 5.0
 
 
+class RoundChoiceError(ReefError):
+    """The artifact that a round chose cannot serve: the scenario does not list it as an artifact of the component,
+    or its snapshot cannot be restored. The message says why.
+
+    Purpose: ``RoundActivation`` raises it; the loop then runs the round again as its next attempt.
+    """
+
+
 class RoundActivation(ABC):
     """What the loop asks of the dispatcher: serve a candidate that a round chose.
 
@@ -69,7 +77,10 @@ class RoundActivation(ABC):
 
     @abstractmethod
     def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
-        """Serve ``artifact_id`` as the active artifact of ``component`` of ``scenario``."""
+        """Make ``artifact_id`` the active artifact of ``component`` of ``scenario``, and publish what the scenario
+        serves. A second call with the same arguments changes nothing more. Raise ``RoundChoiceError`` when the
+        artifact cannot serve, before anything changes. Any other error, such as a commit that waits or a lost control
+        lease, says nothing of the choice: the loop decides the round again at its next step."""
 
 
 class RoundLoop(ServiceWorker):
@@ -275,8 +286,9 @@ class RoundLoop(ServiceWorker):
         result: RoundTrialResult,
     ) -> None:
         """Decide ``record`` from the trial's ``result``: serve its choice, and keep its summary and carried files. A
-        choice that cannot serve fails the attempt (``retry``). A step that stops between the writes decides the round
-        again: each write and the activation give the same result twice."""
+        choice that cannot serve fails the attempt (``retry``). Another error of the activation leaves the round open,
+        and the next step decides it again; so does a step that stops between the writes: each write and the
+        activation give the same result twice."""
         check = result.check
         served: str | None
         if check is None:
@@ -294,7 +306,7 @@ class RoundLoop(ServiceWorker):
             component = manifest.target if len(current.artifact_status()) > 1 else None
             try:
                 self.activation.activate_round_artifact(current.name, served, component)
-            except (ReefError, ValueError) as exc:
+            except RoundChoiceError as exc:
                 self.retry(
                     current, run, manifest, runs, rounds, record, f"the round's choice {served} cannot serve: {exc}"
                 )
@@ -313,4 +325,4 @@ class RoundLoop(ServiceWorker):
         rounds.advance(record, "decided")
 
 
-__all__ = ["MAX_ATTEMPTS", "RoundActivation", "RoundLoop"]
+__all__ = ["MAX_ATTEMPTS", "RoundActivation", "RoundChoiceError", "RoundLoop"]

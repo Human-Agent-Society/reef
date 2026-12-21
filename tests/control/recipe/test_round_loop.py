@@ -10,7 +10,7 @@ from tests.support.recipe_sources import tar_gz
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.recipe import Recipe
-from reef.control.recipe.round_loop import MAX_ATTEMPTS, RoundActivation, RoundLoop
+from reef.control.recipe.round_loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
 from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
@@ -223,7 +223,7 @@ def test_a_run_that_failed_before_its_round_closed_opens_no_other_round(tmp_path
 def test_a_choice_that_cannot_serve_fails_the_attempt(tmp_path: Path) -> None:
     class RefusedActivation(RecordedActivation):
         def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
-            raise ReefError(f"{artifact_id} is no weights artifact")
+            raise RoundChoiceError(f"{artifact_id} is no weights artifact")
 
     dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
     loop.activation = RefusedActivation()
@@ -237,5 +237,48 @@ def test_a_choice_that_cannot_serve_fails_the_attempt(tmp_path: Path) -> None:
         loop.step_scenario("s")
         # The round runs again as its next attempt, under the bounded retry.
         assert (rounds.current().round, rounds.current().attempt) == (0, 2)
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_an_activation_that_fails_after_its_choice_leaves_the_round_to_the_next_step(tmp_path: Path) -> None:
+    class LostLease(RecordedActivation):
+        def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+            self.served.append((scenario, artifact_id, component))
+            if len(self.served) == 1:
+                # The choice is active; publishing it failed, such as when another instance took the lease.
+                raise ReefError("control lease 3 is not the current one")
+
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    loop.activation = LostLease()
+    try:
+        loop.step_scenario("s")
+        rounds = rounds_of(dispatcher, run)
+        candidate = dispatcher.get_or_create_scenario("s").serving_artifact_id()
+        with dispatcher.registry.lock_for("s"):
+            rounds.propose(rounds.current(), candidate)
+        finish_trial(dispatcher, RoundTrialResult(None))
+        with pytest.raises(ReefError, match="control lease"):
+            loop.step_scenario("s")
+        # No attempt failed: the round stays open, and the next step serves the choice again and decides it.
+        assert (rounds.current().attempt, rounds.current().stage) == (1, "src")
+        loop.step_scenario("s")
+        (summary,) = rounds.summaries()
+        assert summary.outcome == "served" and summary.served_artifact == candidate
+        assert rounds.current().stage == "decided"
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_the_dispatcher_refuses_a_choice_that_the_scenario_does_not_list(tmp_path: Path) -> None:
+    dispatcher, _, _, _ = open_loop(tmp_path, SRC_ONLY)
+    try:
+        before = dispatcher.get_or_create_scenario("s").serving_artifact_id()
+        with pytest.raises(RoundChoiceError):
+            dispatcher.activate_round_artifact("s", "artifact:" + "0" * 32, None)
+        assert dispatcher.get_or_create_scenario("s").serving_artifact_id() == before
+        dispatcher.activate_round_artifact("s", before, None)
     finally:
         dispatcher.close()

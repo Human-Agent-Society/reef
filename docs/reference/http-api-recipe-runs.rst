@@ -25,9 +25,10 @@ Control's round loop runs each running run, one round at a time:
    carried files travel as a gzip tar in base64 text of at most 1 MiB (1,048,576 characters), so the compressed tar
    holds at most 768 KiB.
 
-A round that fails (``src`` exits with an error, or Harbor runs no trial) runs again as its next attempt, up to three
-attempts; then the run fails. A run also ends when its budget's deadline passes. A scenario with a running run stays
-loaded, and the loop goes on after a restart of control from what the store keeps.
+A round that fails (``src`` exits with an error, Harbor runs no trial, or the scenario cannot serve the chosen
+artifact) runs again as its next attempt, up to three attempts; then the run fails. A run also ends when its budget's
+deadline passes. A scenario with a running run stays loaded, and the loop goes on after a restart of control from
+what the store keeps.
 
 Start a recipe run
 ------------------

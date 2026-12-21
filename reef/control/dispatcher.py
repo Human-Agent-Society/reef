@@ -10,8 +10,10 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Any, Self
 
+from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.snapshot_chain import SnapshotNotRestorableError
 from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
 from reef.control.candidates import ScenarioCandidates
 from reef.control.dispatcher_lifecycle import DispatcherLifecycleMixin
@@ -20,7 +22,7 @@ from reef.control.dispatcher_records import DispatcherRecordsMixin
 from reef.control.dispatcher_settings import DispatcherSettingsMixin
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
-from reef.control.recipe.round_loop import RoundActivation, RoundLoop
+from reef.control.recipe.round_loop import RoundActivation, RoundChoiceError, RoundLoop
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
@@ -526,8 +528,14 @@ class Dispatcher(
         self.samples_added(scenario)
 
     def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
-        """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``)."""
-        self.serving.activate(scenario, artifact_id, component)
+        """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``). The errors of
+        ``Scenario.resolve_artifact`` refuse the choice before anything changes; they become ``RoundChoiceError``."""
+        with self.registry.lock_for(scenario):
+            try:
+                self.registry.require(scenario).resolve_artifact(artifact_id, component)
+            except (ValueError, ArtifactNotFoundError, SnapshotNotRestorableError) as exc:
+                raise RoundChoiceError(str(exc)) from exc
+            self.serving.activate(scenario, artifact_id, component)
 
     def request_samples(self, current: Scenario, trigger: str) -> None:
         """Queue a record selection of the new records of each trainer of ``current`` that trains,
