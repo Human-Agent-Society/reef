@@ -76,7 +76,7 @@ def test_fail_stopped_reconciles_persisted_pending_activation(
     with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=_request("a1"), created_at=1.0)
-        activates = results.end(current, "e1", _request("a1"), result=_result(0.8), error=None)
+        activates = results.end(current, "e1", _request("a1"), result=_result(0.8))
         assert activates is True
         assert [row.evaluation_id for row in current.store.evaluations.pending_activations()] == ["e1"]
 
@@ -107,7 +107,7 @@ def test_exhausted_activation_attempts_stay_pending_until_reconciled(
     with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
-        assert results.end(current, "e1", req, result=_result(0.8), error=None) is True
+        assert results.end(current, "e1", req, result=_result(0.8)) is True
 
     blocked = True
     calls: list[str] = []
@@ -149,7 +149,7 @@ def test_permanent_failure_clears_pending_activation(
     with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
-        assert results.end(current, "e1", req, result=_result(0.8), error=None) is True
+        assert results.end(current, "e1", req, result=_result(0.8)) is True
 
     def activate(scenario: str, artifact_id: str, component: str) -> None:
         raise ReefError("artifact is invalid")
@@ -175,8 +175,8 @@ def test_superseding_activation_clears_older_pending_activation(
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=older, created_at=1.0)
         current.store.evaluations.create(evaluation_id="e2", owner="u", request=later, created_at=2.0)
-        assert results.end(current, "e1", older, result=_result(0.7), error=None) is True
-        assert results.end(current, "e2", later, result=_result(0.9), error=None) is True
+        assert results.end(current, "e1", older, result=_result(0.7)) is True
+        assert results.end(current, "e2", later, result=_result(0.9)) is True
 
     calls: list[str] = []
 
@@ -207,8 +207,8 @@ def test_end_persists_pending_activation_atomically_with_finish(dispatcher_stack
         current.store.evaluations.create(evaluation_id="e-pass", owner="u", request=req_pass, created_at=1.0)
         current.store.evaluations.create(evaluation_id="e-skip", owner="u", request=req_skip, created_at=2.0)
 
-        assert results.end(current, "e-pass", req_pass, result=_result(0.8), error=None) is True
-        assert results.end(current, "e-skip", req_skip, result=_result(0.2), error=None) is False
+        assert results.end(current, "e-pass", req_pass, result=_result(0.8)) is True
+        assert results.end(current, "e-skip", req_skip, result=_result(0.2)) is False
         pending = current.store.evaluations.pending_activations()
         assert [entry.evaluation_id for entry in pending] == ["e-pass"]
 
@@ -232,7 +232,7 @@ def test_activation_rule_error_still_finishes_and_later_activation_clears_older_
     with dispatcher.access.locked("s") as current:
         current.set_activation_rule(_BoomRule())  # type: ignore[arg-type]
         current.store.evaluations.create(evaluation_id="e-err", owner="u", request=req_err, created_at=1.0)
-        assert results.end(current, "e-err", req_err, result=_result(0.9), error=None) is False
+        assert results.end(current, "e-err", req_err, result=_result(0.9)) is False
         finished = current.store.evaluations.read("e-err")
         assert finished is not None and finished.state == "finished"
         assert current.store.evaluations.pending_activations() == ()
@@ -241,8 +241,8 @@ def test_activation_rule_error_still_finishes_and_later_activation_clears_older_
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e-old", owner="u", request=older, created_at=2.0)
         current.store.evaluations.create(evaluation_id="e-new", owner="u", request=newer, created_at=3.0)
-        assert results.end(current, "e-old", older, result=_result(0.7), error=None) is True
-        assert results.end(current, "e-new", newer, result=_result(0.9), error=None) is True
+        assert results.end(current, "e-old", older, result=_result(0.7)) is True
+        assert results.end(current, "e-new", newer, result=_result(0.9)) is True
 
     # Simulate retry exhaustion dropping e-old from memory while keeping its durable marker.
     results.activations.pending_activation_evaluations.pop(("s", older.component, older.artifact_id), None)
@@ -265,7 +265,7 @@ def test_reopened_evaluation_drops_queued_activation_retry(
     with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
-        assert results.end(current, "e1", req, result=_result(0.8), error=None) is True
+        assert results.end(current, "e1", req, result=_result(0.8)) is True
 
     calls: list[str] = []
 
@@ -282,7 +282,7 @@ def test_reopened_evaluation_drops_queued_activation_retry(
     # Reopen the evaluation and finish it again with a non-activating score.
     with dispatcher.access.locked("s") as current:
         current.store.evaluations.reopen("e1")
-        assert results.end(current, "e1", req, result=_result(0.2), error=None) is False
+        assert results.end(current, "e1", req, result=_result(0.2)) is False
         assert current.store.evaluations.pending_activations() == ()
 
     monkeypatch.setattr(dispatcher.serving, "activate", lambda s, a, c: calls.append(f"activated:{a}"))
@@ -304,7 +304,7 @@ def test_transient_marker_read_failure_requeues_activation_retry(
     with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
-        assert results.end(current, "e1", req, result=_result(0.8), error=None) is True
+        assert results.end(current, "e1", req, result=_result(0.8)) is True
 
     calls: list[str] = []
 

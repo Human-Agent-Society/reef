@@ -1385,7 +1385,7 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
         store_end = evaluations.results.end
         retries: list[threading.Thread] = []
 
-        def end_while_a_retry_arrives(current, evaluation_id, request, **ending):
+        def end_while_a_retry_arrives(current, evaluation_id, request, result):
             if not retries:
                 entered = threading.Event()
 
@@ -1401,7 +1401,7 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
                 # The retry waits for the scenario's lock, which the settle holds from its read of the rollouts:
                 # it cannot finish while the end is stored. An end that is stored under no lock lets it finish.
                 retry.join(timeout=5)
-            return store_end(current, evaluation_id, request, **ending)
+            return store_end(current, evaluation_id, request, result)
 
         evaluations.results.end = end_while_a_retry_arrives
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
