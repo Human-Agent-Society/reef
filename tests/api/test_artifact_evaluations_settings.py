@@ -39,7 +39,7 @@ from reef.control.operations.evaluation_progress import (
     STOPPED_ERROR,
     evaluation_stop_reason,
 )
-from reef.control.operations.evaluation_reads import EvaluationReads
+from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
@@ -543,7 +543,8 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
 
     async def run() -> None:
         server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}))
-        processor = ScoredRolloutProcessor(dispatcher, EvaluationReads(dispatcher, evaluations.results))
+        reads = EvaluationCallReads(evaluations.results)
+        processor = ScoredRolloutProcessor(dispatcher.data_store, reads)
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
@@ -560,9 +561,13 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             reply = {"choices": [{"message": {"role": "assistant", "content": "correct"}}]}
             call = EvaluationCall(summary, question, reply)
             dispatcher.candidates.add_evaluation_call("s", evaluation_id, artifact_id, call)
-            for _ in range(2):
-                await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
+            await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
             result = processor.end("s", "s", "run-1")
+            with pytest.raises(ReefError, match="ran in this process"):
+                processor.end("s", "other", "run-1")
+            restarted = ScoredRolloutProcessor(dispatcher.data_store, reads)
+            await asyncio.to_thread(restarted.start, "s", "s", "run-1", request)
+            assert restarted.end("s", "s", "run-1") == result
             assert result == {"set": result["set"], "read": 2, "kept": 1, "trajectory_count": 2}
             store = dispatcher.data_store
             (written,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-1")

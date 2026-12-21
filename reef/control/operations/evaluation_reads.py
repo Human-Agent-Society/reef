@@ -17,7 +17,6 @@ from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any, cast
 
-from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_progress import (
     rollout_cancelled,
     rollout_ended,
@@ -26,7 +25,7 @@ from reef.control.operations.evaluation_progress import (
     rollout_result,
     rollout_waits,
 )
-from reef.control.operations.evaluation_reads_calls import EvaluationCallReads, EvaluationLookup
+from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.core.evaluation import Caller, EvaluationCallTotals
 from reef.core.work.evaluation import (
@@ -137,13 +136,13 @@ def evaluation_summary(view: Mapping[str, object]) -> dict[str, object]:
     }
 
 
-class EvaluationReads(EvaluationLookup):
+class EvaluationReads(EvaluationCallReads):
     """Reads the artifact evaluations of a service's scenarios, their rollouts, and the calls of their rollouts.
 
     Values: ``dispatcher`` holds the scenarios. ``queue`` is the dispatcher's work queue, which holds the rollouts.
     ``results`` lists the rollouts of an evaluation (``EvaluationResults.rollouts``): in control's app, the
-    ``results`` of its ``ArtifactEvaluations``. ``calls`` is the ``EvaluationCallReads`` collaborator that reads
-    kept calls and trajectories. ``ended_progress`` keeps the
+    ``results`` of its ``ArtifactEvaluations``. The reader extends ``EvaluationCallReads`` with rollout pages
+    and evaluation status. ``ended_progress`` keeps the
     progress of ended evaluations for ``status_json``, and ``ended_summaries`` keeps their summaries for
     ``summaries_json``, at most ``ENDED_PROGRESS_ENTRIES``, in the order of their last use; ``ended_summaries_lock``
     guards ``ended_summaries``.
@@ -155,68 +154,11 @@ class EvaluationReads(EvaluationLookup):
     ended evaluation that it computed, and ``rollout_views`` the call totals of an ended rollout.
     """
 
-    def __init__(self, dispatcher: Dispatcher, results: EvaluationResults) -> None:
-        self.dispatcher = dispatcher
-        self.queue = dispatcher.queue
-        self.results = results
-        self.calls = EvaluationCallReads(dispatcher, results, self)
+    def __init__(self, results: EvaluationResults) -> None:
+        super().__init__(results)
         self.ended_progress = EndedProgress()
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()
-
-    def rollout_calls_kept(self, scenario: str, evaluation_id: str, item: WorkItem, now: float) -> bool:
-        return self.calls.rollout_calls_kept(scenario, evaluation_id, item, now)
-
-    def calls_json(
-        self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller = "agent"
-    ) -> list[dict[str, JsonValue]] | None:
-        return self.calls.calls_json(scenario, evaluation_id, task_index, repeat, caller)
-
-    def call_json(
-        self,
-        scenario: str,
-        evaluation_id: str,
-        task_index: int,
-        repeat: int,
-        attempt: int,
-        index: int,
-        caller: Caller = "agent",
-    ) -> dict[str, JsonValue] | None:
-        return self.calls.call_json(scenario, evaluation_id, task_index, repeat, attempt, index, caller)
-
-    def trajectories_json(
-        self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller = "agent"
-    ) -> list[dict[str, Any]] | None:
-        return self.calls.trajectories_json(scenario, evaluation_id, task_index, repeat, caller)
-
-    def exported_rollouts(self, scenario: str, evaluation_id: str) -> tuple[WorkItem, ...] | None:
-        return self.calls.exported_rollouts(scenario, evaluation_id)
-
-    def rollout_trajectories(
-        self,
-        scenario: str,
-        evaluation_id: str,
-        item: WorkItem,
-        *,
-        every_attempt: bool,
-        include_records: bool = True,
-    ) -> list[dict[str, Any]]:
-        return self.calls.rollout_trajectories(
-            scenario, evaluation_id, item, every_attempt=every_attempt, include_records=include_records
-        )
-
-    def iter_rollout_trajectories(
-        self,
-        scenario: str,
-        evaluation_id: str,
-        item: WorkItem,
-        *,
-        every_attempt: bool,
-        include_records: bool = True,
-    ) -> Iterator[dict[str, Any]]:
-        return self.calls.iter_rollout_trajectories(
-            scenario, evaluation_id, item, every_attempt=every_attempt, include_records=include_records
-        )
 
     def rollout_page_json(
         self,
@@ -432,7 +374,7 @@ class EvaluationReads(EvaluationLookup):
             return listed
         evaluation_id = stored.evaluation_id
         by_position = {item_position(item.id)[1:]: item for item in items}
-        place = self.calls.call_store(scenario)
+        place = self.call_store(scenario)
         wanted = None if positions is None else [(view["task_index"], view["repeat"]) for view in listed]
         kept = None if place is None else place[0].call_totals.read(place[1], scenario, evaluation_id, wanted)
         if kept is None:
@@ -488,7 +430,7 @@ class EvaluationReads(EvaluationLookup):
         store does not know the call totals yet. A rollout that no worker took has no call, so it is not read. With
         ``every_rollout`` and more than ``SINGLE_ROLLOUT_READS`` rollouts to read, one pass reads all the calls of
         the evaluation."""
-        place = self.calls.call_store(scenario)
+        place = self.call_store(scenario)
         unread: list[tuple[int, int]] = []
         for view in listed:
             position = (view["task_index"], view["repeat"])
@@ -516,11 +458,6 @@ class EvaluationReads(EvaluationLookup):
             for position in unread
             if (scenario, evaluation_id, *position) in summed
         }
-
-    def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
-        """The evaluation ``evaluation_id`` of ``scenario``, or None."""
-        with self.dispatcher.locked_scenario(scenario, wait_for_newest_commit=False) as current:
-            return current.store.evaluations.read(evaluation_id)
 
     def status_json(
         self,

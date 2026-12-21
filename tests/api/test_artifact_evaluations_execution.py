@@ -452,7 +452,7 @@ def test_retry_expected_attempts_keeps_peers_and_does_not_repeat_later_failures(
 def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)
-    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
+    evaluation_reads = EvaluationReads(evaluations.results)
     queue = dispatcher.queue
 
     async def run() -> None:
@@ -508,7 +508,7 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
     # A lost scored rollout: see test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume.
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)
-    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
+    evaluation_reads = EvaluationReads(evaluations.results)
     queue = dispatcher.queue
 
     async def run() -> None:
@@ -538,7 +538,7 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
 def test_a_rollout_that_the_queue_loss_ended_has_no_cause_of_its_earlier_attempt(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)
-    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
+    evaluation_reads = EvaluationReads(evaluations.results)
     queue = dispatcher.queue
 
     async def run() -> None:
@@ -581,7 +581,7 @@ def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_it
 ) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)
-    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
+    evaluation_reads = EvaluationReads(evaluations.results)
     queue = dispatcher.queue
     sweeper = dispatcher.sweeper
     sweeper.retention_seconds = 100.0
@@ -908,7 +908,7 @@ def test_an_in_flight_evaluation_preserves_its_recorded_task_mode_across_rolling
 
             scored(items[1].id)
             new_control.results.settle("s", evaluation_id)
-            stored = EvaluationReads(dispatcher, new_control.results).get("s", evaluation_id)
+            stored = EvaluationReads(new_control.results).get("s", evaluation_id)
             assert stored is not None and stored.state == "finished" and stored.mean_score == 1.0
 
     asyncio.run(run())
@@ -982,7 +982,7 @@ def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_cou
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     queue = dispatcher.queue
     evaluations = ArtifactEvaluations(dispatcher)
-    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
+    evaluation_reads = EvaluationReads(evaluations.results)
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))

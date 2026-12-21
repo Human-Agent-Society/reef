@@ -52,7 +52,7 @@ def create_data_app(
     register_data_service_routes(
         app,
         request_handling=request_handling,
-        evaluation_reads=EvaluationReads(dispatcher, EvaluationResults(dispatcher)),
+        evaluation_reads=EvaluationReads(EvaluationResults(dispatcher)),
         max_task_archive_bytes=max_task_archive_bytes,
     )
     if internal_api is not None:
