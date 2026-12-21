@@ -218,7 +218,7 @@ def test_a_separate_inference_service_follows_a_ratio_change_without_a_restart(t
         value, _, _, newest, older = two_artifacts(tmp_path)
         handler = ArtifactEcho()
         storage = SQLiteScenarioStorage(tmp_path / "agent-record")
-        app = build_inference_app(value.coordination.served_models, storage, FixedEngineClients(handler), tokens=None)
+        app = build_inference_app(value.coordination, storage, FixedEngineClients(handler), tokens=None)
         client = TestClient(TestServer(app))
         await client.start_server()
 
@@ -394,7 +394,7 @@ def retried_request(
                 table.write_traffic_weights("math", {"artifact-x": 100}, control_lease_number=lease)
             # No runtime: each row's URL gets its own proxy handler, as for independently configured endpoints.
             engines = DeploymentEngineClients(None, provider_key=None, timeout_seconds=30.0)
-            app = build_inference_app(table, storage, engines, tokens=None)
+            app = build_inference_app(coordination, storage, engines, tokens=None)
             route, model = RETRY_CALLS[selection][:2]
             async with TestClient(TestServer(app)) as client:
                 answer = await client.post(route, json={**chat(), "model": model, "stream": stream}, headers=HEADERS)

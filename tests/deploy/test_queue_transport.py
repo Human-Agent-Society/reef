@@ -24,7 +24,7 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.work.samples import SAMPLES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.data.client import RemoteWorkQueue
-from reef.data.serving_client import RemoteServedModels
+from reef.data.serving_client import RemoteServingRequests
 from reef.data.transport import QueueTransportResources, configure_queue_transport, data_queue_settings
 from reef.deploy.server import services
 from reef.deploy.server import startup as server
@@ -223,10 +223,21 @@ def test_standalone_workers_receive_remote_queue_and_app_cleanup_closes_it(
             assert (await client.get("/healthz")).status == 200
             assert workers and all(worker.queue is coordination.work_queue for worker in workers)
             assert isinstance(coordination.work_queue, RemoteWorkQueue)
-            assert isinstance(coordination.served_models, RemoteServedModels)
-            assert coordination.served_models.local is local_routes
-            assert coordination.served_models.queue is coordination.work_queue
+            assert isinstance(coordination.serving_requests, RemoteServingRequests)
+            assert coordination.served_models is local_routes
+            assert coordination.serving_requests.queue is coordination.work_queue
             assert coordination.control_lease is local_lease
+            if service == "inference":
+
+                def unavailable(method, path, body):
+                    raise OSError("Data is unavailable")
+
+                monkeypatch.setattr(coordination.work_queue.http, "request_json", unavailable)
+                response = await client.get(
+                    "/reef/scenarios/math/inference/status", headers={"Authorization": "Bearer public-service-token"}
+                )
+                assert response.status == 503
+                assert await response.text() == "Inference startup status is unavailable."
 
     asyncio.run(run())
     assert isinstance(coordination.database, QueueTransportResources)

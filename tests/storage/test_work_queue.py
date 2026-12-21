@@ -37,7 +37,7 @@ from reef.execution.workers import (
 )
 from reef.protocol.base import ReefError
 from reef.storage.coordination.control_lease import ControlLease
-from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter
+from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import (
     LEASE_RETRY_MAX_SECONDS,
     LeaseExtender,
@@ -56,7 +56,7 @@ from reef.storage.sql.tables import IN_LIST_SIZE
 @dataclass
 class Coordination:
     queue: WorkQueue
-    served: ServedModelsWriter
+    served: SQLServedModels
     lease: ControlLease
 
 

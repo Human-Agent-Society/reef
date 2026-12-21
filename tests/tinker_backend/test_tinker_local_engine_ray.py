@@ -380,7 +380,7 @@ def wait_for_serving(
     routes = dispatcher.coordination.served_models
     deadline = time.monotonic() + (1500 if REAL else 120)
     while time.monotonic() < deadline:
-        item = routes.current_request(SCENARIO)
+        item = dispatcher.coordination.serving_requests.current_request(SCENARIO)
         selected = dispatcher.get_or_create_scenario(SCENARIO).artifact_selection().to_dict()
         if item is not None and item.payload.get("selection") == selected:
             # A restart can read the prior worker's completed request before recovering its adapter.

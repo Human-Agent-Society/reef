@@ -32,7 +32,7 @@ class ServedModels(ABC):
 
     Purpose: inference replicas read the served artifact of a request's key (``read``) and the override that the
     handler applies to the request (``read_serving_config``).
-    Readers find route changes by ``changed_sequence`` and startup work by ``current_request``.
+    Readers find route changes by ``changed_sequence``.
     """
 
     @abstractmethod
@@ -56,19 +56,10 @@ class ServedModels(ABC):
     def changed_sequence(self) -> int:
         """The number of changes so far; it increases at each write, removal and stop change."""
 
-    @abstractmethod
-    def current_request(self, scenario: str) -> WorkItem | None:
-        """The newest serving request for ``scenario``, or None before its first request.
-
-        Its payload (``ServePayload``) is a withdrawal, or describes the scenario's desired artifacts.
-        The work item supplies startup status; its result is ready only after its routes were published.
-        """
-
 
 class ServedModelsWriter(ServedModels):
-    """Writes of serving work and routes, with the lease of the operation's owner.
+    """Writes of routes and scheduled stops, with the lease of the operation's owner.
 
-    Control selects work with ``request``. Inference completes startup and cleanup with ``complete_request`` and ``complete_stop``.
     Direct operations ``write``, ``delete``, ``schedule_stop`` and ``delete_stop`` check ``control_lease_number``.
     A stale control number raises ``ControlLeaseConflictError`` without a change. Reads require no lease.
     """
@@ -108,6 +99,30 @@ class ServedModelsWriter(ServedModels):
     @abstractmethod
     def all_served(self) -> frozenset[ServedArtifact]:
         """Every served artifact that some row names."""
+
+
+class ServingStatus(ABC):
+    """Read the latest serving work of each scenario for an inference replica's startup status.
+
+    A scenario has no work before its first request. Its latest request remains readable
+    after completion, failure or withdrawal, until control selects newer work.
+    """
+
+    @abstractmethod
+    def current_request(self, scenario: str) -> WorkItem | None:
+        """The newest serving request for ``scenario``, or None before its first request.
+
+        Its payload (``ServePayload``) is a withdrawal, or describes the scenario's desired artifacts.
+        The work item supplies startup status; its result is ready only after its routes were published.
+        """
+
+
+class ServingRequests(ServingStatus):
+    """The serving work of a deployment, accessed in SQL or through the Data Service.
+
+    Each scenario has at most one current request. Control selects it under a control lease.
+    The inference owner completes startup and stops, and recovers work after a takeover.
+    """
 
     @abstractmethod
     def request(
@@ -205,4 +220,6 @@ __all__ = [
     "ControlLeaseConflictError",
     "ServedModels",
     "ServedModelsWriter",
+    "ServingRequests",
+    "ServingStatus",
 ]

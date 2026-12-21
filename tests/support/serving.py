@@ -82,7 +82,7 @@ def wait_for_serving(dispatcher: Dispatcher, scenario: str = "math") -> None:
     """Wait for the current selection's published routes, or report its startup failure."""
 
     def published() -> bool:
-        item = dispatcher.coordination.served_models.current_request(scenario)
+        item = dispatcher.coordination.serving_requests.current_request(scenario)
         selected = dispatcher.get_or_create_scenario(scenario).artifact_selection()
         request = None if item is None else SERVE_KIND_CONTRACT.payload_of(item).request
         if item is not None and request is not None and request.selection == selected:

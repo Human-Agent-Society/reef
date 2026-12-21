@@ -17,7 +17,7 @@ from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout, candidate_work
 from reef.core.work.inference import WITHDRAWAL, ScenarioModel, ServePayload, ServeRequest
 from reef.core.work.queue import NewWork
-from reef.data.serving_client import RemoteServedModels
+from reef.data.serving_client import RemoteServingRequests
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.control_lease import SQLControlLease
@@ -41,8 +41,8 @@ def test_remote_serving_publishes_recovers_withdraws_and_completes_cleanup(tmp_p
                 closing(remote(server, "control")) as control_queue,
                 closing(remote(server, "inference")) as inference_queue,
             ):
-                control = RemoteServedModels(local, control_queue)
-                inference = RemoteServedModels(local, inference_queue)
+                control = RemoteServingRequests(control_queue)
+                inference = RemoteServingRequests(inference_queue)
                 assert await asyncio.to_thread(control.current_request, "demo") is None
                 selected = await asyncio.to_thread(
                     control.request, "demo", selection("a1"), control_lease_number=holder.number
@@ -152,7 +152,7 @@ def test_serving_idempotency_and_stale_owner_do_not_republish(tmp_path: Path) ->
             assert denied.status == 403
             assert len(queue.items("serving")) == 1
             with closing(remote(server, "inference")) as inference_queue:
-                inference = RemoteServedModels(local, inference_queue)
+                inference = RemoteServingRequests(inference_queue)
                 await asyncio.to_thread(
                     inference_queue.request, "inference-owner", "inference", "inference-owner", "inference-owner", {}
                 )
@@ -189,8 +189,8 @@ def test_superseded_serving_claim_finishes_without_publishing(tmp_path: Path) ->
                 closing(remote(server, "control")) as control_queue,
                 closing(remote(server, "inference")) as inference_queue,
             ):
-                control = RemoteServedModels(local, control_queue)
-                inference = RemoteServedModels(local, inference_queue)
+                control = RemoteServingRequests(control_queue)
+                inference = RemoteServingRequests(inference_queue)
                 await asyncio.to_thread(control.request, "demo", selection("a1"), control_lease_number=holder.number)
                 await asyncio.to_thread(
                     inference_queue.request, "inference-owner", "inference", "inference-owner", "inference-owner", {}

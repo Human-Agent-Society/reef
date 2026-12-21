@@ -15,7 +15,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from reef.storage.coordination.control_lease import ControlLease
-from reef.storage.coordination.served_models import ServedModelsWriter
+from reef.storage.coordination.served_models import ServedModelsWriter, ServingRequests
 from reef.storage.coordination.work_queue import WorkQueue
 
 
@@ -40,7 +40,8 @@ class Coordination:
     """The coordination store of a deployment, opened by one process.
 
     Values: ``database`` holds the tables; ``work_queue``, ``served_models`` and ``control_lease`` are the stores
-    on it.
+    on it. ``serving_requests`` selects, completes and recovers serving work through the same transport as
+    ``work_queue``. The route table stays local when the transport is HTTP.
 
     Purpose: assembly opens it once per process (``open_coordination``) and gives each service the store it uses.
     """
@@ -49,6 +50,7 @@ class Coordination:
     work_queue: WorkQueue
     served_models: ServedModelsWriter
     control_lease: ControlLease
+    serving_requests: ServingRequests
 
     def close(self) -> None:
         self.database.close()

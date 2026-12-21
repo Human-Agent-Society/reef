@@ -197,7 +197,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
         # Control names the training start and imports nothing; inference loads the selected import.
         wait_for_serving(restarted)
         assert component.restore_order == ["inference"]
-        request = restarted.coordination.served_models.current_request("math")
+        request = restarted.coordination.serving_requests.current_request("math")
         assert request.payload["artifact_id"] == imported.artifact_id
     finally:
         restarted.close()

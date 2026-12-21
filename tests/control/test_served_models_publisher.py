@@ -95,7 +95,8 @@ class Instance(ControlInstance):
 def coordination(*, lease_seconds: float = 30.0) -> Coordination:
     database = SQLiteCoordinationDatabase(None)
     lease = SQLControlLease(database, lease_seconds=lease_seconds)
-    return Coordination(database, SQLWorkQueue(database), SQLServedModels(database, lease), lease)
+    serving = SQLServedModels(database, lease)
+    return Coordination(database, SQLWorkQueue(database), serving, lease, serving_requests=serving)
 
 
 def fail_current_request(store: Coordination, *, now: float) -> str:
@@ -119,7 +120,7 @@ def test_control_queues_the_selected_artifact_without_publishing_a_ready_route()
         stop_delay_seconds=CACHE_SECONDS + 10,
     )
     assert publisher.run_once(now=100.0)
-    first = store.served_models.current_request("math")
+    first = store.serving_requests.current_request("math")
     assert first.state == "queued" and first.started_at is None
     assert first.payload == {
         "artifact_id": "artifact-1",
@@ -130,11 +131,11 @@ def test_control_queues_the_selected_artifact_without_publishing_a_ready_route()
     }
     assert store.served_models.read_scenario("math") == {}
     assert publisher.run_once(now=100.5)
-    assert store.served_models.current_request("math").id == first.id
+    assert store.serving_requests.current_request("math").id == first.id
 
     runtime.artifact_id = "artifact-2"
     assert publisher.run_once(now=101.0)
-    second = store.served_models.current_request("math")
+    second = store.serving_requests.current_request("math")
     assert second.id != first.id and second.payload["artifact_id"] == "artifact-2"
     assert store.work_queue.read(first.queue, first.id).state == "failed"
     assert store.served_models.read_scenario("math") == {}
@@ -154,7 +155,7 @@ def test_control_queues_beside_artifacts_as_references_and_withdraws_the_current
     lease = store.control_lease.acquire("control", now=0)
     publisher = ServedModelsPublisher(registry, store, Instance(), lease, instance_id="control", stop_delay_seconds=60)
     publisher.run_once(now=1)
-    request = store.served_models.current_request("math")
+    request = store.serving_requests.current_request("math")
     assert request.payload["beside"] == {
         "older-weights": {
             "selection": registry.scenario.artifact_selection(SimpleNamespace(revision="artifact-0")).to_dict(),
@@ -162,7 +163,7 @@ def test_control_queues_beside_artifacts_as_references_and_withdraws_the_current
         }
     }
     publisher.withdraw("math", now=2)
-    assert store.served_models.current_request("math").payload == {}
+    assert store.serving_requests.current_request("math").payload == {}
     assert store.work_queue.read(request.queue, request.id).state == "failed"
 
 
@@ -266,10 +267,10 @@ def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_ho
     for retries, delay in enumerate(delays):
         failed = fail_current_request(store, now=moment)
         assert publisher.run_once(now=moment + delay - 1)
-        assert store.served_models.current_request("math").id == failed
+        assert store.serving_requests.current_request("math").id == failed
         moment += delay
         assert publisher.run_once(now=moment)
-        retried = store.served_models.current_request("math")
+        retried = store.serving_requests.current_request("math")
         assert retried.id != failed and retried.state == "queued"
         assert retried.metadata == {AUTOMATIC_RETRIES: retries + 1}
 
@@ -277,7 +278,7 @@ def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_ho
     fail_current_request(store, now=moment)
     runtime.artifact_id = "artifact-2"
     assert publisher.run_once(now=moment + 1)
-    replaced = store.served_models.current_request("math")
+    replaced = store.serving_requests.current_request("math")
     assert replaced.payload["artifact_id"] == "artifact-2" and replaced.metadata == {}
 
 
@@ -291,17 +292,17 @@ def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
     fail_current_request(store, now=0.0)
     publisher.run_once(now=60.0)
     fail_current_request(store, now=60.0)
-    assert store.served_models.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
+    assert store.serving_requests.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
 
     # Activate and restore publish with retry_failed: the retry starts before the 120 s delay ends.
     publisher.publish(registry.scenario, retry_failed=True, now=61.0)
-    manual = store.served_models.current_request("math")
+    manual = store.serving_requests.current_request("math")
     assert manual.state == "queued" and manual.metadata == {}
     fail_current_request(store, now=61.0)
     publisher.run_once(now=120.0)
-    assert store.served_models.current_request("math").id == manual.id
+    assert store.serving_requests.current_request("math").id == manual.id
     publisher.run_once(now=121.0)
-    assert store.served_models.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
+    assert store.serving_requests.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
 
 
 @pytest.mark.unit
@@ -319,14 +320,14 @@ def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> No
     lease = store.control_lease.acquire("control", now=0.0)
     publisher = ServedModelsPublisher(registry, store, Instance(), lease, instance_id="control", stop_delay_seconds=60)
     assert publisher.run_once(now=0.0)
-    published = store.served_models.current_request("math")
+    published = store.serving_requests.current_request("math")
     assert published is not None and published.payload["artifact_id"] == "artifact-1"
 
     # The scenario unloads after loaded_scenarios() snapshots it and before desired() reads it.
     registry.loaded = False
     assert publisher.desired("math") is None
     assert publisher.run_once(now=1.0)
-    assert store.served_models.current_request("math").id == published.id
+    assert store.serving_requests.current_request("math").id == published.id
 
 
 def renewed_after(store: Coordination, expires_at: float):

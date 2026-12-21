@@ -103,7 +103,7 @@ async def qualify_inference(
     storage = SQLiteScenarioStorage(directory / "records")
     table = coordination.served_models
     app = build_inference_app(
-        table, storage, case.engines, tokens=token, timeout_seconds=case.runtime.inference_timeout_s
+        coordination, storage, case.engines, tokens=token, timeout_seconds=case.runtime.inference_timeout_s
     )
     runner = web.AppRunner(app)
     completed = 0

@@ -18,7 +18,7 @@ from reef.inference.api.service import INFERENCE_PATHS, InferenceReplica
 from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler, InferenceRuntime
 from reef.inference.engine_clients import DeploymentEngineClients
-from reef.storage.coordination.served_models import ServedModels
+from reef.storage.coordination.store import Coordination
 from reef.storage.scenario.store import ScenarioStorage
 
 
@@ -117,7 +117,7 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
 
 
 def deployment_replica(
-    served_models: ServedModels,
+    coordination: Coordination,
     storage: ScenarioStorage,
     runtime: InferenceRuntime | None,
     *,
@@ -143,7 +143,8 @@ def deployment_replica(
         else FixedEngineClients(inference_handler)
     )
     return InferenceReplica(
-        ServedModelsCache(served_models),
+        ServedModelsCache(coordination.served_models),
+        coordination.serving_requests,
         storage,
         engines,
         timeout_seconds,
@@ -153,7 +154,7 @@ def deployment_replica(
 
 
 def build_inference_app(
-    served_models: ServedModels,
+    coordination: Coordination,
     storage: ScenarioStorage,
     engines: EngineClients,
     *,
@@ -165,7 +166,8 @@ def build_inference_app(
 ) -> web.Application:
     """The inference HTTP app: model routes, startup status, and ``/healthz`` behind the service tokens."""
     replica = InferenceReplica(
-        ServedModelsCache(served_models, max_cache_age_seconds=max_cache_age_seconds),
+        ServedModelsCache(coordination.served_models, max_cache_age_seconds=max_cache_age_seconds),
+        coordination.serving_requests,
         storage,
         engines,
         timeout_seconds,

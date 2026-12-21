@@ -116,7 +116,7 @@ class InferenceApp(ServiceApp):
             add_inference_routes(
                 app,
                 deployment_replica(
-                    coordination.served_models,
+                    coordination,
                     storage,
                     runtime,
                     upstream_api_key=settings.upstream_api_key,

@@ -91,7 +91,7 @@ def serving(tmp_path):
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
-    inference = build_inference_app(coordination.served_models, storage, FixedEngineClients(handler), tokens=None)
+    inference = build_inference_app(coordination, storage, FixedEngineClients(handler), tokens=None)
     # Each test stops the worker before it closes control, which closes the coordination store.
     return control, worker, runtime, handler, inference
 
@@ -146,7 +146,7 @@ def test_a_changed_serving_config_reaches_the_engine_and_each_request_without_an
     restarted = control_of(memory_coordination(), SQLiteScenarioStorage(tmp_path / "records"))
     try:
         restarted.settings.scenario_settings("math")
-        payload = restarted.coordination.served_models.current_request("math").payload
+        payload = restarted.coordination.serving_requests.current_request("math").payload
         assert payload["serving_config"] == {"min_replicas": 1}
     finally:
         restarted.close()
@@ -222,7 +222,7 @@ def test_an_evaluation_serves_an_artifact_with_the_config_of_the_newest_request_
         control.create_scenario("math")
         control.settings.set_serving_config("math", {"weights": {"min_replicas": 2}})
         routes = control.coordination.served_models
-        request = SERVE_KIND_CONTRACT.payload_of(routes.current_request("math")).request
+        request = SERVE_KIND_CONTRACT.payload_of(control.coordination.serving_requests.current_request("math")).request
         # No request has published routes, so the published config is still empty.
         assert routes.read_serving_config("math") == {}
         worker.serve_artifact("math", ServeArtifactRequest(request.selection, "weights"), runtime)

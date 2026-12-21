@@ -30,7 +30,7 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue, canonical_json, require_text
-from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter
+from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter, ServingRequests
 from reef.storage.coordination.work_queue import clock
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import (
@@ -47,7 +47,7 @@ def served_from_row(row: RowMapping) -> ServedArtifact:
     return ServedArtifact(row["artifact_id"], row["url"], row["model_name"])
 
 
-class SQLServedModels(ServedModelsWriter):
+class SQLServedModels(ServedModelsWriter, ServingRequests):
     """Serving work and routes in one database. Each write checks its control or work lease in its transaction."""
 
     def __init__(self, database: CoordinationDatabase, lease: SQLControlLease) -> None:
