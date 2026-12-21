@@ -11,16 +11,12 @@ from reef.samples.context import PipelineContext
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.train.jobs import Jobs
 
-#: The config of ``ThresholdSamples``: the sample assembly. A recipe file's ``recipe.samples.max-artifact-lag``, the
-#: older place of the staleness bound, reaches the pipeline as its bound, not this class.
-ThresholdSettings = SampleAssemblySettings
-
 
 class ThresholdSamples(ReportSamples):
     """One report becomes one sample, with no score filtering; every report by itself, or in ``grouping``'s groups."""
 
-    settings_type = ThresholdSettings
-    settings: ThresholdSettings
+    settings_type = SampleAssemblySettings
+    settings: SampleAssemblySettings
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
         return SampleAssembly(self.settings).build(context, context.require_score())
@@ -50,7 +46,7 @@ def threshold_pipeline(
     ``job_samples`` is the job size of the default jobs class, and
     ``max_artifact_lag`` is the pipeline's staleness bound.
     """
-    settings = ThresholdSettings(accept_multi_turn_policy_samples=accept_multi_turn)
+    settings = SampleAssemblySettings(accept_multi_turn_policy_samples=accept_multi_turn)
     return TrainingPipeline(
         context,
         samples=(ThresholdSamples(context, settings, grouping=grouping) if samples is None else samples),

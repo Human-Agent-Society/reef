@@ -33,7 +33,6 @@ from reef.train.tinker_backend.objectives import TinkerAlgorithm
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
-SFT = WEIGHT_TRAINING_RECIPE
 HARNESS = "reef.control.recipe.harness:HarnessEvolutionRecipe"
 #: A recipe that a scenario mounts: SFT with other job parameters, another training mode and another activation rule.
 MOUNTED = deep_merge(
@@ -112,7 +111,7 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": MOUNTED})
             assert created.status == 201, await created.text()
             stored = (await created.json())["recipe"]
-            assert stored["implementation"] == SFT and stored["activation"] == {"module": "never"}
+            assert stored["implementation"] == WEIGHT_TRAINING_RECIPE and stored["activation"] == {"module": "never"}
             settings = await settings_of(client, "math")
             assert settings["recipe"] == stored
             assert settings["job_parameters"]["trajectory"]["marker"] == "mounted"
@@ -188,10 +187,14 @@ def test_the_training_mode_follows_each_mount_and_an_update_cannot_set_it(tmp_pa
 #: The recipes that control's checks refuse before it stores anything.
 CHECKED_REFUSALS = [
     # Named recipes and their run policy were removed: a mount that still names them is refused.
-    pytest.param({"implementation": SFT, "recipes": {}}, "takes the keys", id="removed-named-recipes"),
-    pytest.param({"implementation": SFT, "colour": "red"}, "takes the keys", id="unknown-key"),
+    pytest.param(
+        {"implementation": WEIGHT_TRAINING_RECIPE, "recipes": {}}, "takes the keys", id="removed-named-recipes"
+    ),
+    pytest.param({"implementation": WEIGHT_TRAINING_RECIPE, "colour": "red"}, "takes the keys", id="unknown-key"),
     pytest.param({"implementation": "no_such_package.recipe:Recipe"}, "cannot import", id="unknown-class"),
-    pytest.param({"implementation": SFT, "config": {"no_such_field": 1}}, "no_such_field", id="unknown-field"),
+    pytest.param(
+        {"implementation": WEIGHT_TRAINING_RECIPE, "config": {"no_such_field": 1}}, "no_such_field", id="unknown-field"
+    ),
     pytest.param(
         {"implementation": HARNESS, "config": evolution_config()},
         "trains the harness component, which the deployment does not declare",
@@ -227,7 +230,9 @@ def test_a_refused_recipe_stores_nothing(tmp_path: Path, recipe: dict[str, Any],
             response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": recipe})
             assert response.status == 400 and message in await response.text()
             assert dispatcher.settings.stored_settings("math").recipe == loaded.recipe_setting
-            assert loaded.recipe_setting is not None and loaded.recipe_setting["implementation"] == SFT
+            assert (
+                loaded.recipe_setting is not None and loaded.recipe_setting["implementation"] == WEIGHT_TRAINING_RECIPE
+            )
             assert dispatcher.registry.require("math") is loaded
 
     asyncio.run(run())
@@ -320,7 +325,7 @@ def composite_section(**evolution: Any) -> dict[str, Any]:
     return {
         "components": {
             "weights": {
-                "implementation": SFT,
+                "implementation": WEIGHT_TRAINING_RECIPE,
                 "report": SFT_MOUNT["report"],
                 "config": deep_merge(
                     SFT_MOUNT["config"],
