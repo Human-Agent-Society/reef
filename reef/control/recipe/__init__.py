@@ -37,10 +37,11 @@ from it.
 
 - ``sources`` keeps the uploaded recipe directories by digest, and ``directory`` reads and checks the manifest of one
   when a run starts.
-- ``round_store`` keeps each scenario's recipe runs, their rounds, the state of their scripts, the summary of each
-  decided round and the files that the last one carried.
+- ``round_store`` keeps each scenario's recipe runs, their rounds, the state of their scripts, the first result of
+  each keyed action, the summary of each decided round and the files that the last one carried.
+- ``round_training`` reads where the training request of a round's ``train`` action stands.
 - ``round_loop`` holds ``RoundLoop``, control's loop that opens each round, queues its trial (``recipe_rounds``),
-  decides it, and tries a failed round again.
+  decides it, tries a failed round again, and opens the next round when its condition holds or ends a finished run.
 - ``round_worker`` holds ``RoundTrialWorker``, the evaluation service's worker that runs each round as a Harbor
   trial.
 

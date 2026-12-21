@@ -24,6 +24,8 @@ Control's round loop runs each running run, one round at a time:
    see its metrics and reason), and gets the files that the last round carried (``carry`` in ``recipe.yml``). The
    carried files travel as a gzip tar in base64 text of at most 1 MiB (1,048,576 characters), so the compressed tar
    holds at most 768 KiB.
+#. The next round opens once the round is decided, unless a script of the round set a condition (`Set when the next
+   round opens`_) or finished the run (`Finish the run`_).
 
 A round that fails (``src`` exits with an error, Harbor runs no trial, or the scenario cannot serve the chosen
 artifact) runs again as its next attempt, up to three attempts; then the run fails. A run also ends when its budget's
@@ -107,6 +109,13 @@ stage that ended gets 403 ``round_closed``.
 ``state/tests``, which ``src`` cannot see. Both states carry over from one round of a run to the next. A request that
 the token's script may not make gets 403 ``round_forbidden``; the service token is no round token and gets the same.
 
+Both scripts read the scenario's records and where a training stands, and set when the next round opens. ``src``
+alone registers trajectory sets and trains. Each of these two actions takes a ``key``, 1 to 128 letters, digits,
+``.``, ``_`` or ``-`` that starts with a letter or a digit. The first result of an action stays under its key for the
+whole run: the same key with the same request answers that result and acts no more, also in a later attempt or
+round, so a script that runs again after a failure can repeat its calls. The same key with another action or another
+request returns 409 ``action_conflict``. A refused action keeps no result.
+
 Read the round
 --------------
 
@@ -119,8 +128,9 @@ Read the round
 **Request:** No body.
 
 **Response:** 200 with ``round`` (from 0), ``attempt`` (from 1), ``stage``, ``start_artifact`` and
-``serving_artifact`` (artifact IDs, or null while the runtime has none), and ``candidates``, the artifact IDs that
-``src`` proposed in this round, in order.
+``serving_artifact`` (artifact IDs, or null while the runtime has none), ``candidates``, the artifact IDs that
+``src`` proposed in this round, in order, ``resume``, the condition of the next round or null (`Set when the next
+round opens`_), and ``finish_reason``, or null (`Finish the run`_).
 
 List the keys of a state
 ------------------------
@@ -190,3 +200,125 @@ candidates.
 
 **Response:** 200 with the round, as `Read the round`_ gives it. A repeated proposal changes nothing. An artifact that
 the scenario does not have returns 404.
+
+List the scenario's records
+---------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/records``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body. Query: ``after_sequence`` (from 0, default 0), ``limit`` (1 to 100, default 50) and
+``request_type`` (``inference``, ``report`` or another record type; default all).
+
+**Response:** 200 with the page that ``GET /reef/scenarios/{scenario}/records`` gives: ``records``, each with its
+``sequence``, ``agent_record_id``, ``request_type``, ``created_at``, ``references``, ``artifact_id`` and, for a
+report, ``score``; and ``next_after_sequence``. A script picks records by these fields, such as reports with a score
+of at least 1.
+
+Read one record
+---------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/records/{record_id}``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body.
+
+**Response:** 200 with the record and its ``payload``, as ``GET /reef/scenarios/{scenario}/records/{record_id}``
+gives it. A record that the scenario no longer keeps returns 404.
+
+Register a trajectory set
+-------------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/rounds/v1/sets``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** ``{"key": "...", "records": [...], "title": "..."}``. ``records`` lists 1 to 1000 distinct record IDs of
+the scenario; ``title`` is optional, and is the key without one. Only ``src`` registers a set.
+
+An inference record gives the trajectory that it ends. A report gives the trajectory of each inference record that it
+references, with the report's ``score`` as the reward. Each trajectory is in the scenario's train split.
+
+**Response:** 200 with ``{"set": ..., "records": ..., "trajectory_count": ...}``: the name of the new trajectory set of
+the scenario's owner, which `Train`_ takes, and the counts. A record that the scenario does not keep returns 400.
+
+Train
+-----
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/rounds/v1/train``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** ``{"key": "...", "sets": [...], "objective": "...", "parameters": {...}, "train_from": "...", "text":
+"..."}``. Only ``key`` is required. ``sets`` and ``train_from`` are those of ``POST /reef/train``, such as
+``[{"name": "<set>"}]``. ``objective`` names a built-in objective of the training backend, such as ``sft``, and goes
+in ``parameters.objective``; ``parameters`` holds the other job parameters. Only ``src`` trains.
+
+The action files a training request of the scenario, as ``POST /reef/train`` does, and returns at once: the job runs
+after the round, and a later round can read its result.
+
+**Response:** 200 with ``{"request_id": ...}``. A request that ``POST /reef/train`` refuses, such as a set that holds
+no trajectory of the scenario, returns 400.
+
+Read a training
+---------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/train/{key}``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body. ``key`` names a `Train`_ action of the run.
+
+**Response:** 200 with ``request_id``, ``state``, ``job_id``, ``artifact_id`` and ``error``. ``state`` is ``queued``
+before the request has a job, ``running`` while its job runs, ``finished`` when the job finished and control
+committed its checkpoint, and ``failed`` when the request or its job failed or a person cancelled it; ``error`` says
+why. ``artifact_id`` is the artifact of the job's newest committed checkpoint, the candidate to propose. A key that
+names no train action returns 400.
+
+Set when the next round opens
+-----------------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/rounds/v1/resume``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** exactly one of:
+
+- ``{"new_records": N}``: the next round opens once at least ``N`` (from 1) records came after the scenario's newest
+  record now.
+- ``{"at": T}``: the next round opens at or after the Unix time ``T`` in seconds.
+- ``{"done": "<key>"}``: the next round opens once the training of the `Train`_ action ``key`` ended, in success or
+  failure.
+
+A later call replaces the condition. An attempt that fails keeps no condition: the next attempt sets its own.
+
+**Response:** 200 with the round, as `Read the round`_ gives it, with ``resume``, the condition. Without a condition,
+the next round opens once this round is decided.
+
+Finish the run
+--------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/rounds/v1/finish``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** ``{"reason": "..."}``, a non-empty text of at most 1000 characters.
+
+**Response:** 200 with the round, with ``finish_reason``. Once the round is decided, the run ends as ``finished``
+with this reason; no other round opens.

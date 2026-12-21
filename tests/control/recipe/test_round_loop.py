@@ -3,17 +3,21 @@ trial, decides it from what the trial left, and tries a failed round again befor
 
 from __future__ import annotations
 
+import time
 from pathlib import Path, PurePosixPath
 
 import pytest
 from tests.support.recipe_sources import tar_gz
+from tests.support.records import inference
 from tests.support.trajectory_uploads import dispatcher_for
 
+from reef.control.operations import recipe_actions
 from reef.control.recipe import Recipe
 from reef.control.recipe.round_loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
-from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.round_store import RoundAction, RoundResume, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.core.http.auth import RoundCredential
 from reef.core.recipe_rounds.round_values import RoundCheckResult
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
@@ -317,5 +321,69 @@ def test_a_step_after_a_stop_changes_nothing(tmp_path: Path) -> None:
         loop.begin_stop()
         loop.step_scenario("s")
         assert rounds_of(dispatcher, run).current() is None
+    finally:
+        dispatcher.close()
+
+
+def src_credential(run) -> RoundCredential:
+    return RoundCredential("s", run.run_id, 0, 1, "src", int(time.time()) + 600)
+
+
+@pytest.mark.integration
+def test_a_round_that_finished_the_run_ends_it_once_decided(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        loop.step_scenario("s")
+        recipe_actions.finish(dispatcher, src_credential(run), {"reason": "no gain in 3 rounds"})
+        finish_trial(dispatcher, RoundTrialResult(None))
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().stage == "decided"
+        loop.step_scenario("s")
+        ended = scenario_recipe_runs(dispatcher.registry.require("s")).read(run.run_id)
+        assert (ended.state, ended.reason) == ("finished", "no gain in 3 rounds")
+        assert dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_the_next_round_waits_for_new_records(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        dispatcher.records.accept_record(inference("before", scenario="s", messages=[]))
+        loop.step_scenario("s")
+        round_record = recipe_actions.resume_when(dispatcher, src_credential(run), {"new_records": 2})
+        assert round_record["resume"]["new_records"] == 2
+        finish_trial(dispatcher, RoundTrialResult(None))
+        loop.step_scenario("s")
+        # The record from before the call counts for nothing.
+        for name in ("after-1", None, "after-2"):
+            loop.step_scenario("s")
+            assert rounds_of(dispatcher, run).current().round == 0
+            if name is not None:
+                dispatcher.records.accept_record(inference(name, scenario="s", messages=[]))
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().round == 1
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_the_next_round_waits_for_its_time_or_the_training_it_names(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        loop.step_scenario("s")
+        recipe_actions.resume_when(dispatcher, src_credential(run), {"at": time.time() + 3600})
+        finish_trial(dispatcher, RoundTrialResult(None))
+        loop.step_scenario("s")
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().round == 0
+        # A training of which Reef keeps nothing ended: the round that waits on it opens.
+        with dispatcher.registry.lock_for("s"):
+            rounds = rounds_of(dispatcher, run)
+            rounds.write_action("t", RoundAction("train", "0" * 64, {"request_id": "recipe:round:gone"}))
+            rounds.resume_when(rounds.current(), RoundResume(done="t"))
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().round == 1
     finally:
         dispatcher.close()

@@ -3,23 +3,26 @@
 A scenario runs at most one recipe at a time: a recipe run (``RecipeRun``) holds the recipe directory's source, the
 config of the run, and its state. ``ScenarioRecipeRuns`` keeps the runs in the scenario's task store
 ``recipe-runs``; ``ScenarioRounds`` keeps the rounds of one run there, the state of each of its scripts (``state``
-for ``src``, ``tests_state`` for ``tests``), the summary of each decided round and the files that the last decided
-round carried. The round loop (``reef.control.recipe.round_loop``) opens, moves and decides the rounds; the round
+for ``src``, ``tests_state`` for ``tests``), the first result of each action of the run under its key
+(``RoundAction``), the summary of each decided round and the files that the last decided round carried. The round loop (``reef.control.recipe.round_loop``) opens, moves and decides the rounds; the round
 routes (``reef.control.api.routes.recipe_rounds``) serve the scripts.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Literal, get_args
 
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import RequestStatusError
 from reef.core.recipe_rounds.round_values import RoundSummary
-from reef.protocol.base import JsonValue, ReefError, json_copy, object_copy
+from reef.protocol.base import JsonValue, ReefError, canonical_json, json_copy, object_copy
 from reef.storage.data.tasks import TaskStore
 
 RUNS_STORE_NAME = "recipe-runs"
@@ -33,10 +36,120 @@ MAX_STATE_VALUE_BYTES = 1 << 20
 #: The most candidates that the src of one round proposes.
 MAX_CANDIDATES = 64
 RUN_KEY_PREFIX = "run/"
+#: The actions of a run that keep their first result under their key (``RoundAction``).
+ActionKind = Literal["register_set", "train"]
+#: The most characters of the reason of a ``finish``.
+MAX_REASON_CHARACTERS = 1000
 
 
 class RoundStoreError(ReefError, ValueError):
     """A change of the rounds that breaks their order: a round that is not the next one, or a stage out of turn."""
+
+
+@dataclass(frozen=True)
+class RoundResume:
+    """When the round after a decided round opens: the condition that a script of the round set (``resume_when``).
+
+    Values: exactly one of three conditions.
+
+    - ``new_records`` is an integer from 1 and ``after_sequence`` an integer from 0, the append sequence of the
+      scenario's newest record when the script asked: the next round opens once at least ``new_records`` records
+      came after it.
+    - ``at`` is a finite positive Unix time in seconds: the next round opens at or after it.
+    - ``done`` is the key of a ``train`` action of the run: the next round opens once that training ended, in
+      success or failure.
+
+    ``after_sequence`` is None exactly when ``new_records`` is. Purpose: the resume route makes it; the round loop
+    reads it before it opens the next round.
+    """
+
+    new_records: int | None = None
+    after_sequence: int | None = None
+    at: float | None = None
+    done: str | None = None
+
+    def __post_init__(self) -> None:
+        if sum(value is not None for value in (self.new_records, self.at, self.done)) != 1:
+            raise ValueError("resume_when takes exactly one of new_records, at and done")
+        if self.new_records is not None and not is_whole(self.new_records, 1):
+            raise ValueError("new_records is an integer from 1")
+        if (self.after_sequence is None) != (self.new_records is None):
+            raise RoundStoreError("after_sequence comes with new_records alone")
+        if self.after_sequence is not None and not is_whole(self.after_sequence, 0):
+            raise RoundStoreError("after_sequence is an integer from 0")
+        if self.at is not None and (
+            isinstance(self.at, bool) or not isinstance(self.at, (int, float)) or not math.isfinite(self.at)
+        ):
+            raise ValueError("at is a Unix time in seconds")
+        if self.at is not None and self.at <= 0:
+            raise ValueError("at is a positive Unix time in seconds")
+        if self.done is not None and not STATE_KEY_PATTERN.fullmatch(self.done):
+            raise ValueError("done is the key of a train action of the run")
+
+    def document(self) -> dict[str, JsonValue]:
+        """The condition as the JSON object that the store keeps and the round route answers: its one condition,
+        with ``after_sequence`` beside ``new_records``."""
+        if self.new_records is not None:
+            return {"new_records": self.new_records, "after_sequence": self.after_sequence}
+        if self.at is not None:
+            return {"at": self.at}
+        return {"done": self.done}
+
+    @classmethod
+    def from_document(cls, document: JsonValue) -> RoundResume:
+        """The condition of ``document``, an object that ``document`` made."""
+        if not isinstance(document, dict):
+            raise RoundStoreError("a stored resume condition is an object")
+        new_records, after_sequence, at, done = (
+            document.get("new_records"),
+            document.get("after_sequence"),
+            document.get("at"),
+            document.get("done"),
+        )
+        return cls(
+            new_records=None if new_records is None else require_int(new_records),
+            after_sequence=None if after_sequence is None else require_int(after_sequence),
+            at=None if at is None else float(require_number(at)),
+            done=optional_text(done),
+        )
+
+
+@dataclass(frozen=True)
+class RoundAction:
+    """The first result of one action of a recipe run under its key (RFC #2370 §5).
+
+    Values: ``kind`` is an ``ActionKind``. ``fingerprint`` is the SHA-256, as 64 lowercase hexadecimal digits, of the
+    canonical JSON of the action's request (``fingerprint_of``). ``result`` is the JSON object that the action
+    answered the first time. Purpose: the action routes store it after the action; a repeat of the key with the same
+    kind and request answers ``result`` without acting again, and one with another kind or request is refused.
+    """
+
+    kind: ActionKind
+    fingerprint: str
+    result: dict[str, JsonValue]
+
+    def __post_init__(self) -> None:
+        if self.kind not in get_args(ActionKind):
+            raise RoundStoreError(f"an action is one of {list(get_args(ActionKind))}")
+        if not re.fullmatch(r"[0-9a-f]{64}", self.fingerprint):
+            raise RoundStoreError("an action's fingerprint is 64 lowercase hexadecimal digits")
+
+    def document(self) -> dict[str, JsonValue]:
+        """The action as the JSON object that the store keeps."""
+        return {"kind": self.kind, "fingerprint": self.fingerprint, "result": object_copy(self.result)}
+
+    @classmethod
+    def from_document(cls, document: dict[str, JsonValue]) -> RoundAction:
+        """The action of ``document``, an object that ``document`` made."""
+        kind, result = document["kind"], document["result"]
+        if kind not in get_args(ActionKind) or not isinstance(result, dict):
+            raise RoundStoreError("a stored action has a known kind and an object result")
+        return cls("train" if kind == "train" else "register_set", str(document["fingerprint"]), result)
+
+
+def fingerprint_of(request: Mapping[str, JsonValue]) -> str:
+    """The SHA-256 hex of the canonical JSON of ``request``: two requests with the same JSON have the same one."""
+    return hashlib.sha256(canonical_json(dict(request)).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -47,7 +160,12 @@ class RoundRecord:
     runs, ``tests`` while the tests run, and ``decided`` after control applied the decision. ``start_artifact`` and
     ``serving_artifact`` are the artifacts of the round's context, each None while the runtime has none.
     ``candidates`` holds the distinct non-empty artifact IDs that ``src`` proposed, in order, at most
-    ``MAX_CANDIDATES``. Purpose: ``ScenarioRounds`` writes and reads it; the routes check tokens against it.
+    ``MAX_CANDIDATES``. ``resume`` is the condition of the next round that a script set, or None: the next round
+    opens once this round is decided. ``finish_reason`` is the non-empty reason, at most ``MAX_REASON_CHARACTERS``
+    long, with which a script finished the run, or None: the run ends as ``finished`` once this round is decided. An
+    attempt that fails keeps neither: the next attempt's record starts without them. Purpose: ``ScenarioRounds``
+    writes and reads it; the routes check tokens against it, and the round loop reads ``resume`` and
+    ``finish_reason``.
     """
 
     round: int
@@ -56,6 +174,8 @@ class RoundRecord:
     start_artifact: str | None = None
     serving_artifact: str | None = None
     candidates: tuple[str, ...] = ()
+    resume: RoundResume | None = None
+    finish_reason: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.round, bool) or not isinstance(self.round, int) or self.round < 0:
@@ -68,6 +188,8 @@ class RoundRecord:
             raise RoundStoreError(f"a round has at most {MAX_CANDIDATES} candidates")
         if len(set(self.candidates)) != len(self.candidates) or not all(self.candidates):
             raise RoundStoreError("a round's candidates are distinct artifact IDs")
+        if self.finish_reason is not None:
+            check_reason(self.finish_reason)
 
     def document(self) -> dict[str, JsonValue]:
         """The record as the JSON object that the store keeps and the routes answer."""
@@ -78,6 +200,8 @@ class RoundRecord:
             "start_artifact": self.start_artifact,
             "serving_artifact": self.serving_artifact,
             "candidates": list(self.candidates),
+            "resume": None if self.resume is None else self.resume.document(),
+            "finish_reason": self.finish_reason,
         }
 
     @classmethod
@@ -93,6 +217,9 @@ class RoundRecord:
             start_artifact=optional_text(document["start_artifact"]),
             serving_artifact=optional_text(document["serving_artifact"]),
             candidates=tuple(str(item) for item in candidates),
+            # A record of a release before the actions has neither key.
+            resume=None if document.get("resume") is None else RoundResume.from_document(document["resume"]),
+            finish_reason=optional_text(document.get("finish_reason")),
         )
 
 
@@ -272,6 +399,25 @@ class ScenarioRounds:
             return record
         return self.write(replace(record, candidates=(*record.candidates, artifact_id)))
 
+    def resume_when(self, record: RoundRecord, resume: RoundResume) -> RoundRecord:
+        """Set ``resume`` as the condition of the round after ``record``, the current record; a later call replaces
+        it."""
+        return self.write(replace(record, resume=resume))
+
+    def finish(self, record: RoundRecord, reason: str) -> RoundRecord:
+        """Finish the run with ``reason`` once ``record``, the current record, is decided; a later call replaces the
+        reason."""
+        return self.write(replace(record, finish_reason=check_reason(reason)))
+
+    def action(self, key: str) -> RoundAction | None:
+        """The action of the run under ``key``, or None when no action used the key."""
+        document = self.store.state_document(self.prefix + action_key(key))
+        return None if document is None else RoundAction.from_document(json.loads(document))
+
+    def write_action(self, key: str, action: RoundAction) -> None:
+        """Store ``action`` under ``key``."""
+        self.store.write_state_document(key=self.prefix + action_key(key), document=json.dumps(action.document()))
+
     def write(self, record: RoundRecord) -> RoundRecord:
         """Store ``record`` as the record of its round, and return it."""
         key = f"{self.prefix}round/{record.round:09d}"
@@ -331,6 +477,34 @@ def state_key(namespace: StateNamespace, key: str) -> str:
     if not STATE_KEY_PATTERN.fullmatch(key):
         raise ValueError("a state key is 1 to 128 letters, digits, '.', '_' or '-', and starts with a letter or digit")
     return f"{namespace}/{key}"
+
+
+def action_key(key: str) -> str:
+    """The store key of the action key ``key``; ``ValueError`` for a key outside ``STATE_KEY_PATTERN``."""
+    if not STATE_KEY_PATTERN.fullmatch(key):
+        raise ValueError(
+            "an action key is 1 to 128 letters, digits, '.', '_' or '-', and starts with a letter or digit"
+        )
+    return f"action/{key}"
+
+
+def is_whole(value: object, minimum: int) -> bool:
+    """Whether ``value`` is an int, not a bool, of at least ``minimum``."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+def check_reason(reason: str) -> str:
+    """``reason`` when it is a non-empty string of at most ``MAX_REASON_CHARACTERS``; else ``ValueError``."""
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > MAX_REASON_CHARACTERS:
+        raise ValueError(f"a reason is a non-empty text of at most {MAX_REASON_CHARACTERS} characters")
+    return reason
+
+
+def require_number(value: JsonValue) -> int | float:
+    """``value`` when it is an int or a float and not a bool; else ``RoundStoreError``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RoundStoreError("a stored time is a number")
+    return value
 
 
 def stage_of(value: JsonValue) -> RoundStage:

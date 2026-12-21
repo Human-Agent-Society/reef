@@ -300,6 +300,41 @@
     "path": "/reef/scenarios/{scenario}/rounds/v1/propose"
   },
   {
+    "operation": "recipe_rounds.get_records",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/records"
+  },
+  {
+    "operation": "recipe_rounds.get_record",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/records/{record_id}"
+  },
+  {
+    "operation": "recipe_rounds.post_set",
+    "method": "POST",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/sets"
+  },
+  {
+    "operation": "recipe_rounds.post_train",
+    "method": "POST",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/train"
+  },
+  {
+    "operation": "recipe_rounds.get_training",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/train/{key}"
+  },
+  {
+    "operation": "recipe_rounds.post_resume",
+    "method": "POST",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/resume"
+  },
+  {
+    "operation": "recipe_rounds.post_finish",
+    "method": "POST",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/finish"
+  },
+  {
     "operation": "records.post_import_record",
     "method": "POST",
     "path": "/reef/records"
