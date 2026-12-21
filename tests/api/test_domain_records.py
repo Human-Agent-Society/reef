@@ -9,7 +9,7 @@ from dataclasses import replace
 import httpx
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers, remote
+from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers
 from tests.support.record_import import imported
 
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -19,6 +19,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.http.web import service_application
+from reef.data.http_client import DataClient
 from reef.data.record_client import RemoteRecords
 from reef.data.records import record_operation
 from reef.data.routes import register_internal_routes
@@ -104,7 +105,7 @@ def test_assembly_selects_record_access_for_remote_control_only(tmp_path, monkey
     try:
         if component == "control" and use_http:
             assert isinstance(dispatcher.record_access, RemoteRecords)
-            assert dispatcher.record_access.queue is dispatcher.queue
+            assert dispatcher.record_access.http is dispatcher.queue.http
         else:
             assert dispatcher.record_access is None
     finally:
@@ -167,6 +168,10 @@ def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers
     asyncio.run(run())
 
 
+def control_client(server: TestServer) -> DataClient:
+    return DataClient(str(server.make_url("")), token=TOKENS["control"], deployment=DEPLOYMENT)
+
+
 def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
     control, data = record_dispatchers
     control.get_or_create_scenario("s")
@@ -174,7 +179,7 @@ def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
 
     async def run():
         async with TestServer(record_app(data)) as server:
-            with closing(remote(server, "control")) as transport:
+            with closing(control_client(server)) as transport:
                 records = RemoteRecords(transport)
                 stored, inserted = await asyncio.to_thread(
                     records.append_many, [record("inference"), record("feedback", references=("inference",))]
@@ -182,33 +187,30 @@ def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
                 assert inserted
                 retried, inserted = await asyncio.to_thread(records.append_many, stored)
                 assert retried == stored and not inserted
-                with closing(remote(server, "control")) as reader:
-                    page = await asyncio.to_thread(
-                        reader.request_json, "GET", "/records", params={"scenario": "s", "limit": 1}
-                    )
-                    assert [item["agent_record_id"] for item in page["records"]] == ["inference"]
-                    after = page["resume_after_sequence"]
-                    assert page["next_after_sequence"] == after
-                    last = await asyncio.to_thread(
-                        reader.request_json, "GET", "/records", params={"scenario": "s", "after_sequence": after}
-                    )
-                    assert [item["agent_record_id"] for item in last["records"]] == ["feedback"]
-                    assert last["next_after_sequence"] is None
-                    empty = await asyncio.to_thread(
-                        reader.request_json,
-                        "GET",
-                        "/records",
-                        params={"scenario": "s", "after_sequence": last["resume_after_sequence"]},
-                    )
-                    assert empty["records"] == []
-                    assert empty["resume_after_sequence"] == last["resume_after_sequence"]
-                    filtered = await asyncio.to_thread(
-                        RemoteRecords(reader).read_many, "s", request_type=RequestType.REPORT
-                    )
-                    assert [item["agent_record_id"] for item in filtered["records"]] == ["feedback"]
-                    assert await asyncio.to_thread(records.read, "other", "inference") is None
-                    detail = await asyncio.to_thread(records.read, "s", "feedback")
-                    assert detail["payload"] == {"score": 1, "references": ["inference"]}
+                page = await asyncio.to_thread(
+                    transport.request_json, "GET", "/records", params={"scenario": "s", "limit": 1}
+                )
+                assert [item["agent_record_id"] for item in page["records"]] == ["inference"]
+                after = page["resume_after_sequence"]
+                assert page["next_after_sequence"] == after
+                last = await asyncio.to_thread(
+                    transport.request_json, "GET", "/records", params={"scenario": "s", "after_sequence": after}
+                )
+                assert [item["agent_record_id"] for item in last["records"]] == ["feedback"]
+                assert last["next_after_sequence"] is None
+                empty = await asyncio.to_thread(
+                    transport.request_json,
+                    "GET",
+                    "/records",
+                    params={"scenario": "s", "after_sequence": last["resume_after_sequence"]},
+                )
+                assert empty["records"] == []
+                assert empty["resume_after_sequence"] == last["resume_after_sequence"]
+                filtered = await asyncio.to_thread(records.read_many, "s", request_type=RequestType.REPORT)
+                assert [item["agent_record_id"] for item in filtered["records"]] == ["feedback"]
+                assert await asyncio.to_thread(records.read, "other", "inference") is None
+                detail = await asyncio.to_thread(records.read, "s", "feedback")
+                assert detail["payload"] == {"score": 1, "references": ["inference"]}
             await asyncio.to_thread(control.lifecycle.delete_scenario, "s")
             async with TestClient(server) as client:
                 for path in ("/internal/v1/records", "/internal/v1/records/inference"):
@@ -229,7 +231,7 @@ def test_record_ids_keep_their_exact_opaque_value(record_dispatchers, record_id)
 
     async def run():
         async with TestServer(record_app(data)) as server:
-            with closing(remote(server, "control")) as transport:
+            with closing(control_client(server)) as transport:
                 records = RemoteRecords(transport)
                 await asyncio.to_thread(records.append, record(record_id))
                 detail = await asyncio.to_thread(records.read, "s", record_id)
@@ -244,7 +246,7 @@ def test_record_retry_after_lost_response_keeps_one_stored_record(record_dispatc
 
     async def run():
         async with TestServer(record_app(data)) as server:
-            with closing(remote(server, "control")) as transport:
+            with closing(control_client(server)) as transport:
                 request = transport.client.request
                 lost = False
 
@@ -284,7 +286,7 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
 
     async def run():
         async with TestServer(record_app(data)) as server:
-            with closing(remote(server, "control")) as transport:
+            with closing(control_client(server)) as transport:
                 control.record_access = RemoteRecords(transport)
                 try:
                     handling = RequestHandling(control)

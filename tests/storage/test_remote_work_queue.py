@@ -11,7 +11,8 @@ import pytest
 
 from reef.core.http.data import task_response
 from reef.core.work.queue import NewWork, WorkItem
-from reef.data.client import RemoteQueueSizeError, RemoteQueueUnavailableError, RemoteWorkQueue
+from reef.data.client import RemoteWorkQueue
+from reef.data.http_client import RemoteQueueSizeError, RemoteQueueUnavailableError
 from reef.data.wire import claim_for
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError
@@ -54,7 +55,7 @@ def test_control_lease_conflicts_preserve_the_domain_exception():
         ) as queue,
         pytest.raises(ControlLeaseConflictError, match="lease expired"),
     ):
-        queue.request_json("POST", "/serving/recover", {})
+        queue.http.request_json("POST", "/serving/recover", {})
 
 
 @pytest.mark.parametrize("item_id", [".", "..", "../job", "job/../other", "job/./part", "job\\..\\other"])
@@ -742,10 +743,10 @@ def test_domain_credentials_require_tls_outside_loopback(host):
 @pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
 def test_local_data_service_allows_plaintext_for_loopback(host):
     with closing(RemoteWorkQueue(f"http://{host}:8901", token="example")) as queue:
-        assert queue.base_url.startswith("http://")
+        assert queue.http.base_url.startswith("http://")
 
 
-def test_read_pages_delegates_through_remote_work_queue():
+def test_search_sends_the_requested_cursor_and_limit():
     stored = (queued_item(1), queued_item(2))
     requests = []
 
