@@ -86,9 +86,10 @@ class ScenarioAccess:
                 return self.loads[current.name]
             load: Future[None] = Future()
             thread = Thread(target=self.load, args=(current, load), name=f"reef-follow-{current.name}", daemon=True)
+            # The worker takes this same lock before completing. Register only a successful start.
+            thread.start()
             self.loads[current.name] = load
             self.threads.add(thread)
-            thread.start()
             return load
 
     def load(self, current: Scenario, load: Future[None]) -> None:

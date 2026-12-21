@@ -942,6 +942,31 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
 
 
 @pytest.mark.unit
+def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Path, monkeypatch) -> None:
+    control, data = _control_and_data(tmp_path)
+    try:
+        control.get_or_create_scenario("math")
+        _listed(data)
+        artifact_id = _import_weights(control, tmp_path)
+
+        def unavailable(thread: Thread) -> None:
+            raise RuntimeError("cannot start worker")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Thread, "start", unavailable)
+            for _ in range(2):
+                with (
+                    pytest.raises(RuntimeError, match="cannot start worker"),
+                    data.locked_scenario("math", wait_for_newest_commit=False),
+                ):
+                    pytest.fail("the read reused a load that never started")
+        assert artifact_id in {row["artifact_id"] for row in data.list_artifacts("math")}
+    finally:
+        data.close()
+        control.close()
+
+
+@pytest.mark.unit
 def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next_read_loads_again(
     tmp_path: Path, monkeypatch
 ) -> None:
