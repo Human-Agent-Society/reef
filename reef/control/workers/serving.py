@@ -71,7 +71,8 @@ class ServingLease(LeaseExtender):
     The opener cleans up on return. Otherwise renewal continues through normal runtime shutdown.
     Only inference-owner work is accepted. A lost lease prevents further opens and closes admission
     even before the first open. The service owns an untouched runtime. The lease sets needs_shutdown
-    before calling open and clears it only when shutdown succeeds, including after a partial open.
+    before calling open. It clears the flag after shutdown succeeds or the receiver confirms
+    another owner has taken over. Other failures leave cleanup pending, even after a partial open.
     """
 
     def __init__(
@@ -135,7 +136,13 @@ class ServingLease(LeaseExtender):
             self.runtime.close_admission()
         with self.runtime_lock:
             if self.needs_shutdown:
-                self.runtime.shutdown()
+                try:
+                    self.runtime.shutdown()
+                except InferenceOwnerLostError:
+                    # This receiver will never accept another command from the superseded owner.
+                    self.lease_lost.set()
+                    self.stopped.set()
+                    self.runtime.close_admission()
                 self.needs_shutdown = False
 
     def fence(self) -> None:

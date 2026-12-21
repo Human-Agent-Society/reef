@@ -728,6 +728,8 @@ def test_receiver_ownership_loss_preserves_the_selection_even_when_cleanup_is_fe
     assert item.attempt_count == 1
     assert worker.owner.lease_lost.is_set() and worker.stopped.is_set()
     assert not worker.run_once()
+    worker.stop()
+    assert worker.owner is None
 
 
 @pytest.mark.unit
