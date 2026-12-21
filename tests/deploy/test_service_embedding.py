@@ -161,8 +161,10 @@ def test_a_failed_artifact_backend_names_itself_and_releases_the_storage(tmp_pat
 def test_a_failed_app_closes_the_dispatcher_and_keeps_the_original_error(tmp_path, monkeypatch, no_git_lfs) -> None:
     dispatcher = assembly.build_dispatcher(_settings(tmp_path), environ={})
     closed = []
+    close_dispatcher = dispatcher.close
 
     def close() -> None:
+        close_dispatcher()
         closed.append(True)
         raise RuntimeError("close failed")
 

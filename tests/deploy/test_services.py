@@ -381,7 +381,7 @@ def test_failed_assembly_stops_workers_before_closing_their_stores(
 
     def fail_start(worker: DataWorker) -> None:
         workers.append(worker)
-        publisher = dispatchers[0].publisher
+        publisher = dispatchers[0].lifecycle.publisher
         assert publisher is not None and publisher.thread is not None
         threads.append(publisher.thread)
         start_data_worker(worker)

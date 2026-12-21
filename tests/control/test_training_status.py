@@ -65,8 +65,8 @@ def scenario_double(
     """A scenario with one trainer; it carries what the status, the local workers and ``Dispatcher.close`` read."""
     pipeline = SimpleNamespace(
         background_jobs_running=lambda: background_jobs_running,
-        training_mode="auto",
-        supported_training_modes=frozenset({"auto"}),
+        context=PipelineContext("s"),
+        facts=SimpleNamespace(training_modes=frozenset({"auto"})),
     )
     trainer = SimpleNamespace(
         pipeline=pipeline,
