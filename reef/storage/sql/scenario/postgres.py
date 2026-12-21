@@ -129,14 +129,17 @@ class PostgresRecordDatabase:
     def schema(self) -> str:
         return self._schema
 
-    def active_storage_id(self, name: str) -> str | None:
-        """The active generation of a store name, or ``None`` when the name has none."""
+    def read_settings(self, name: str) -> ScenarioSettings:
+        """Read the active generation and its settings in one snapshot. Missing or archived names use defaults."""
         key = hashlib.sha256(name.encode("utf-8")).hexdigest()
         with self.transaction(read_only=True) as connection:
             storage_id = connection.execute(
-                select(self._stores.c.storage_id).where(self._stores.c.active_key == key)
+                select(self._stores.c.storage_id).where(self._stores.c.active_key == key, self._stores.c.name == name)
             ).scalar_one_or_none()
-        return None if storage_id is None else str(storage_id)
+            if storage_id is None:
+                return ScenarioSettings()
+            settings = ScopedTable(self.settings_table, {"storage_id": str(storage_id)})
+            return SQLScenarioDatabase.read_settings_in(connection, settings)
 
     def lock_generation(self, connection: Connection, name: str) -> tuple[str, str | None]:
         """Lock this schema's name until commit. Return the active key and the current ID, if any."""
@@ -397,14 +400,7 @@ class PostgresScenarioStorage(ScenarioStorage):
 
     def read_settings(self, scenario: str) -> ScenarioSettings:
         with self.operation(scenario):
-            return self.settings_for_active_generation(scenario)
-
-    def settings_for_active_generation(self, scenario: str) -> ScenarioSettings:
-        """Read under the name reservation without creating a generation for an unknown scenario."""
-        if self._database.active_storage_id(scenario) is None:
-            return ScenarioSettings()
-        with closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
-            return database.read_settings()
+            return self._database.read_settings(scenario)
 
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         with self.operation(scenario), closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
@@ -412,7 +408,7 @@ class PostgresScenarioStorage(ScenarioStorage):
 
     def archive(self, scenario: str) -> tuple[str, ...]:
         with self.operation(scenario):
-            self.data.delete_scenario(self.settings_for_active_generation(scenario).owner or scenario, scenario)
+            self.data.delete_scenario(self._database.read_settings(scenario).owner or scenario, scenario)
             storage_id = self._database.archive(scenario)
             archived_files = self.task_files.archive(scenario)
             if storage_id is None:
