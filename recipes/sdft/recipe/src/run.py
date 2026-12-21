@@ -23,6 +23,8 @@ from reef_client.recipe import Reef
 #: The built-in samples class and report type of SDFT, which Reef runs on the chosen reports.
 SAMPLES = "reef.plugins.samples:DemonstrationSamples"
 REPORT = "reef.plugins.samples:TeacherContextReport"
+#: The most records that one register_set takes.
+SET_RECORDS = 1000
 
 reef = Reef.from_env()
 config = reef.config
@@ -44,17 +46,17 @@ def make_plan() -> dict:
             return {**plan, "wait": training_key}
         if training.state == "finished" and training.artifact_id is not None:
             plan["propose"] = training.artifact_id
-    reports = []
-    for report in reef.records(after_sequence=plan["through"], request_type="report"):
-        reports.append(report)
-        if len(reports) == job_samples:
-            break
+    reports: list[str] = []
     # The last report read: a round without a job waits for reports after it.
-    plan["read"] = reports[-1]["sequence"] if reports else plan["through"]
-    if len(reports) == job_samples:
-        plan["train"], plan["through"] = [report["agent_record_id"] for report in reports], plan["read"]
-    else:
-        plan["missing"] = job_samples - len(reports)
+    plan["read"] = plan["through"]
+    for report in reef.records(after_sequence=plan["through"], request_type="report"):
+        plan["read"] = report["sequence"]
+        reports.append(report["agent_record_id"])
+        if len(reports) == job_samples:
+            # The job takes these reports: the cursor moves past the last one, and the next round reads on from it.
+            plan["train"], plan["through"] = reports, plan["read"]
+            return plan
+    plan["missing"] = job_samples - len(reports)
     return plan
 
 
@@ -68,26 +70,30 @@ if plan.get("wait") is not None:
     raise SystemExit(0)
 if plan["propose"] is not None:
     reef.propose(plan["propose"])
-made = None
+sets = []
 if plan["train"] is not None:
-    made = reef.register_set(
-        plan["train"],
-        key=f"round-{number}-reports",
-        samples=SAMPLES,
-        samples_config={"max_teacher_tokens": max_teacher_tokens},
-        report=REPORT,
-    )
-if made is None:
+    # register_set takes at most SET_RECORDS records: a larger job registers several sets.
+    for start in range(0, len(plan["train"]), SET_RECORDS):
+        made = reef.register_set(
+            plan["train"][start : start + SET_RECORDS],
+            key=f"round-{number}-reports-{start // SET_RECORDS}",
+            samples=SAMPLES,
+            samples_config={"max_teacher_tokens": max_teacher_tokens},
+            report=REPORT,
+        )
+        sets.append(made)
+trained = [made for made in sets if made.trajectory_count > 0]
+if plan["train"] is None:
     reef.state.update(training=None, through=plan["through"])
     # The next round opens once a report came after the last one read for each report that is missing, and reads
     # again from the cursor.
     reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
-elif made.trajectory_count == 0:
+elif not trained:
     # Reef made no sample of the reports, such as of reports whose teacher_context is no text, or that retention
     # removed (made.skipped). The cursor moves past them all the same.
     reef.state.update(training=None, through=plan["through"])
     reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
 else:
-    reef.train(key=f"round-{number}-job", sets=[made], objective="sdft", parameters=job_parameters)
+    reef.train(key=f"round-{number}-job", sets=trained, objective="sdft", parameters=job_parameters)
     reef.state.update(training=f"round-{number}-job", through=plan["through"])
     reef.resume_when(done=f"round-{number}-job")

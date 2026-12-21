@@ -1,0 +1,138 @@
+"""Run the round script of a weight recipe directory as Reef runs it in a round, against a Reef app with a stub
+trainer, without Harbor or Docker.
+
+``ServedReef`` serves the app on a port of this host. ``run_round`` starts a run of a recipe directory on the
+scenario ``s`` and runs ``src/run.py`` of its round 0 as a process, with the round's environment variables and
+``round.json``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from tests.support.records import inference, report
+from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.served_app import Served
+from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
+
+from reef.artifact.backend import DefaultStart
+from reef.control.api.app import create_app
+from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
+from reef.control.recipe import Recipe
+from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
+from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from reef.core.work.recipe_rounds import RoundWork
+from reef.storage.data.training_job import TrainingJob
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOKEN = "service-token"
+REPLY = {"choices": [{"message": {"role": "assistant", "content": "It is 4."}, "finish_reason": "stop"}]}
+
+
+class SavingComponent(UploadComponent):
+    """An upload component whose jobs save one checkpoint, so that each finished job publishes an artifact."""
+
+    def train(self, job: TrainingJob):
+        super().train(job)
+        return StubTrainingComponent.train(self, job)
+
+
+class ServedReef:
+    """A Reef app with a stub trainer, served on a port of this host: its ``dispatcher``, and the jobs that its
+    trainer ran, in ``batches``."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.batches: list[RecordedJob] = []
+        component = SavingComponent(self.batches, DefaultStart())
+        component.checkpoint_root = tmp_path / "checkpoints"
+        runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
+        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
+        self.dispatcher.round_loop.stop()
+        self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
+
+    def close(self) -> None:
+        self.served.close()
+        self.dispatcher.close()
+
+    def wait_for_job(self, timeout_s: float = 120) -> RecordedJob:
+        """The first job that the trainer ran."""
+        deadline = time.monotonic() + timeout_s
+        while not self.batches:
+            if time.monotonic() > deadline:
+                raise TimeoutError("timed out waiting for the training job")
+            time.sleep(0.1)
+        return self.batches[0]
+
+
+def run_round(tmp_path: Path, reef: ServedReef, recipe: str, config: dict) -> str:
+    """Start a run of ``recipe`` with ``config`` on the scenario ``s``, and run its round 0 as Reef runs it; return
+    the run's ID."""
+    dispatcher, served = reef.dispatcher, reef.served
+    directory = REPO_ROOT / "recipes" / recipe / "recipe"
+    manifest = read_recipe_manifest(directory)
+    current = dispatcher.get_or_create_scenario("s")
+    target = next(row["component"] for row in current.artifacts() if row["active"])
+    with dispatcher.registry.lock_for("s"):
+        run = scenario_runs(dispatcher, "s").start(
+            "0" * 64,
+            target,
+            {**manifest.config, **config},
+            actions=manifest.permissions.actions,
+            objectives=manifest.permissions.objectives,
+        )
+        scenario_rounds(dispatcher, "s", run.run_id).open(0, 1, None, None)
+    work = RoundWork(
+        run_id=run.run_id,
+        round=0,
+        attempt=1,
+        source="0" * 64,
+        config={**manifest.config, **config},
+        start_artifact=None,
+        serving_artifact=None,
+        history=(),
+        carry=None,
+        expires_at=int(time.time()) + 600,
+    )
+    round_file = tmp_path / "round.json"
+    round_file.write_text(json.dumps(RoundTrialWorker.context(manifest, work).document(for_tests=False)))
+    credential = RoundCredential("s", run.run_id, 0, 1, "src", work.expires_at)
+    environ = {
+        **os.environ,
+        "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{served.port}", "s"),
+        "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
+        "REEF_ROUND_FILE": str(round_file),
+    }
+    script = directory / manifest.src.entry
+    finished = subprocess.run([sys.executable, str(script)], env=environ, capture_output=True, text=True, timeout=300)
+    if finished.returncode != 0:
+        raise RuntimeError(f"src/run.py of {recipe} failed: {finished.stderr}")
+    return run.run_id
+
+
+def accept_reports(dispatcher, count: int, **payload: object) -> None:
+    """``count`` calls of the served model, each with a report of ``payload``, such as its ``metadata``."""
+    for number in range(count):
+        messages = [{"role": "user", "content": f"What is {number} + 4?"}]
+        dispatcher.records.accept_record(inference(f"i{number}", scenario="s", messages=messages, response=REPLY))
+        dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", **payload))
+
+
+def set_plan_sizes(reef: ServedReef, run_id: str, prefix: str, count: int) -> list[int | None]:
+    """The number of records of the ``register_set`` requests ``<prefix>-0`` to ``<prefix>-<count - 1>`` of round 0
+    of the run ``run_id``; None for a key that no request used."""
+    rounds = scenario_rounds(reef.dispatcher, "s", run_id)
+    with reef.dispatcher.registry.lock_for("s"):
+        plans = [rounds.set_plan(f"{prefix}-{index}") for index in range(count)]
+    return [None if plan is None else plan.records for plan in plans]
+
+
+def current_resume(reef: ServedReef, run_id: str):
+    """When the round of the run ``run_id`` that is open now asked to open the next round."""
+    with reef.dispatcher.registry.lock_for("s"):
+        return scenario_rounds(reef.dispatcher, "s", run_id).current().resume

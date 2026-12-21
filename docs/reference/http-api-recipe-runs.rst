@@ -282,7 +282,8 @@ no trajectory:
 - a record that the scenario no longer keeps, or a record one of whose calls it no longer keeps. Retention removes
   the oldest records, so a record that a script read may be gone when it registers the set. A record gives a whole
   trajectory or none.
-- with ``samples``, a report that the report type refuses.
+- with ``samples``, a report that the report type refuses, or of which the samples class makes no sample, such as
+  an OPD report whose ``teacher_context`` is not empty.
 
 A set may so have no trajectory. The set gets all its trajectories at once or none of them, so a call that stopped
 leaves no half-written set: the same request then finishes it, also when retention removed its records since. A

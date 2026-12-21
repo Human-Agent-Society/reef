@@ -219,8 +219,8 @@ def report_samples(
     """The samples that ``made`` makes of ``report``, a report of ``scenario``: its set holds the calls of the
     trajectories that it references, in reference order and each once, then the report. ``ValueError`` for a record
     that is no report, or a sample that is no trajectory. A report of which the scenario no longer keeps every call,
-    and a report that the report type refuses (``ReportValidationError``), make no sample: ``register_set`` lists
-    them in ``skipped``."""
+    a report that the report type refuses (``ReportValidationError``), and a report that the samples class refuses
+    (``ValueError``) make no sample: ``register_set`` lists them in ``skipped``."""
     if report.request_type is not RequestType.REPORT:
         raise ValueError(
             f"record {report.agent_record_id!r} is no report: a samples class makes the samples of reports"
@@ -244,9 +244,10 @@ def report_samples(
             SetToMake(report.agent_record_id, "report", ids), [*(read[c] for c in calls), report], None, report_type
         )
         samples = made.make_samples(candidate).samples
-    except ReportValidationError as exc:
-        # The scenario stored a report that the report type refuses: it trains nothing, as RFC #2370 has a script
-        # skip a report that its checks refuse. The request itself stays good.
+    except (ReportValidationError, ValueError) as exc:
+        # The scenario stored a report that the report type refuses, or of which the samples class makes no sample,
+        # such as an OPD report with a teacher_context: it trains nothing, as RFC #2370 has a script skip a report
+        # that its checks refuse. The request itself stays good.
         logger.info("register_set skips report %s of %r: %s", report.agent_record_id, scenario, exc)
         return ()
     if not all(isinstance(sample, TrajectorySample) for sample in samples):
@@ -268,7 +269,8 @@ def register_set(
     then the report. Each trajectory is in the scenario's train split, with the sample's group when it has one. The
     result is ``{set, records, trajectory_count, skipped}``: the set's name, to pass to ``train``, the counts, and the
     records that give no trajectory: a record or a call that the scenario no longer keeps, as retention removes the
-    oldest records, and, with ``samples``, a report that the report type refuses. A set may have no trajectory.
+    oldest records, and, with ``samples``, a report that the report type or the samples class refuses. A set may
+    have no trajectory.
 
     The set is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``, whose ``source.request``
     is the fingerprint of the request (``fingerprint_of``). A request goes through three writes, each safe to send
