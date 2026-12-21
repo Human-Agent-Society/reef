@@ -22,16 +22,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Any
 
-from reef.control.recipe.interface import (
-    ControlQueries,
-    RecipeAlgorithm,
-    RecipeDecision,
-    RecipeEvent,
-    RecipeFacts,
-    RecipeProgress,
-    RecordArrived,
-    decision_from_json,
-)
+from reef.control.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, RecipeFacts, RecipeProgress
+from reef.control.recipe.interface.decisions import RecipeDecision, decision_from_json
+from reef.control.recipe.interface.events import RecipeEvent, RecordArrived
 from reef.control.recipe.sources import unpack_source
 from reef.control.recipe.stages import PipelineSettings, stage_class_name
 from reef.core.errors import InternalError
@@ -39,11 +32,11 @@ from reef.core.plugins import class_reference, import_plugin_class
 from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.reports import Report
 from reef.protocol.samples import TrajectorySample, sample_to_dict
-from reef.samples import Samples
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext, RecordReader
 from reef.storage.data.tasks import TaskStoreError
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads
-from reef.train.jobs import Jobs
+from reef.train.jobs.base import Jobs
 
 #: A stream of frames: a pipe, or a raw socket file whose waits ``select`` sees.
 FrameStream = IO[bytes] | io.RawIOBase

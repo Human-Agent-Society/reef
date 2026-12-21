@@ -36,7 +36,7 @@ RECIPE_KEYS = ("implementation", "report", *RECIPE_OBJECT_KEYS)
 
 
 #: The recipe class that a mount of a removed built-in recipe names instead (``OLDER_BUILTIN_RECIPES``).
-WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
+WEIGHT_TRAINING_RECIPE = "reef.plugins.samples:WeightTrainingRecipe"
 
 
 @dataclass(frozen=True)
@@ -61,7 +61,7 @@ class OlderBuiltinRecipe:
 #: The built-in recipe classes that Reef removed, by their class reference, with the values that each gave.
 OLDER_BUILTIN_RECIPES: Mapping[str, OlderBuiltinRecipe] = {
     "reef.control.recipe.sft:SFTRecipe": OlderBuiltinRecipe(
-        report="reef.core.reports:TeacherContextReport",
+        report="reef.plugins.samples:TeacherContextReport",
         samples="reef.samples.sft:SFTSamples",
         jobs="reef.train.jobs.sft:SFTJobData",
         objective="sft",
@@ -69,13 +69,13 @@ OLDER_BUILTIN_RECIPES: Mapping[str, OlderBuiltinRecipe] = {
     ),
     "reef.control.recipe.dataset:DatasetRecipe": OlderBuiltinRecipe(
         report=None,
-        samples="reef.samples:NoSamples",
+        samples="reef.plugins.samples:NoSamples",
         jobs="reef.train.jobs.dataset:DatasetJobData",
         objective="slime_dataset",
     ),
     "reef.control.recipe.generated_tasks:GeneratedTaskRecipe": OlderBuiltinRecipe(
-        report="reef.core.reports:ScoredRolloutReport",
-        samples="reef.samples.generated_tasks:GeneratedTaskSamples",
+        report="reef.plugins.samples:ScoredRolloutReport",
+        samples="reef.plugins.samples:GeneratedTaskSamples",
         jobs="reef.train.jobs.generated_tasks:GeneratedTaskJobData",
     ),
 }

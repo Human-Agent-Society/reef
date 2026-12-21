@@ -90,7 +90,7 @@ class LiveObjects:
     - ``harness_models`` are the models of the harness runs (``harness_models``): the runtime as the model under
       test and the deployment's named models, or ``None`` when the deployment evolves no harness.
     - ``sample_queue`` is the work queue to which the trainers send the record sets whose samples the samples
-      service makes (``reef.samples.service.QueuedSampleSets``), or ``None`` when the trainers make all samples
+      service makes (``reef.samples.service.making.QueuedSampleSets``), or ``None`` when the trainers make all samples
       in this process. Only the value that the dispatcher gives its scenarios has it.
     - ``recipe_calls`` is where the trainers keep the calls that control makes for a recipe outside the trainer's
       lock (``reef.control.trainers.recipe_calls.RecipeCalls``), or ``None`` in a process that makes none.
@@ -102,7 +102,7 @@ class LiveObjects:
       ``reef.recipe_host``): in this process by default.
     - ``samples_in_process`` is whether this process also runs the samples service. Its trainers then make the
       samples of a class that calls no model themselves, and send only the sets of a class that calls one
-      (``reef.samples.Samples.model_call_concurrency``).
+      (``reef.samples.base.Samples.model_call_concurrency``).
 
     The facts of a backend are ``training_facts`` and ``harness_facts``: a component's own ``facts``, or the facts
     that the field holds. They write the default start of a new scenario and check a root and an import

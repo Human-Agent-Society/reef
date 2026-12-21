@@ -13,11 +13,10 @@ from tests.support.task_service_stubs import StandInGenerator, generator_state, 
 
 from recipes.beta.spade import SpadeTaskGenerator
 from reef.core.plugins import PluginConfigError
-from reef.core.tasks import read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.samples.context import PipelineContext
-from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generated_tasks.generation import GenerationJob
 from reef.samples.generated_tasks.generator import (
     FailedTask,
@@ -27,6 +26,8 @@ from reef.samples.generated_tasks.generator import (
     RolledOutTask,
 )
 from reef.samples.generated_tasks.results import TaskRolloutResult
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.settings import GeneratedTaskSettings
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.generator.client import GeneratorError, TaskNameConflictError
 

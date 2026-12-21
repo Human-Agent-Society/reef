@@ -7,7 +7,7 @@ import math
 import subprocess
 from pathlib import Path
 
-from reef.evaluation.harness import TaskScorer
+from reef.evaluation.harness.scoring import TaskScorer
 from reef.harness.runs.run import TaskResult
 
 MANIFEST = json.loads(Path(__file__).with_name("tasks.json").read_text(encoding="utf-8"))

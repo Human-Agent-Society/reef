@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from reef.execution.executor import ExecutorLaunch, WorkerSpec
+from reef.execution.executor.base import ExecutorLaunch, WorkerSpec
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor

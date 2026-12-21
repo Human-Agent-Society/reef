@@ -26,7 +26,7 @@ from reef.core.evaluation.policy import PolicyHarness, RolloutRequest
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskResult
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 
 
 def run_requests(evaluator, *pairings):
@@ -127,7 +127,7 @@ def test_the_example_config_loads_the_built_in_gepa_method(load):
     import yaml
 
     from reef.control.recipe.harness import HarnessEvolutionRecipe
-    from reef.train.harness_backend.methods.gepa import GEPA
+    from reef.train.harness_backend.methods.gepa.algorithm import GEPA
     from reef.train.jobs.traces import TraceJobData
 
     section = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]
@@ -241,8 +241,8 @@ def test_driver_evaluates_with_isolated_workers(load, monkeypatch, tmp_path, exe
 
 
 def test_driver_binds_the_example_hooks_to_one_snapshot_and_keeps_other_hooks(load, monkeypatch):
-    from reef.evaluation.harness import VerifierRewardScorer
-    from reef.train.harness_backend.methods.gepa import ScoreFeedback
+    from reef.evaluation.harness.scoring import VerifierRewardScorer
+    from reef.train.harness_backend.methods.gepa.feedback import ScoreFeedback
 
     driver = load("run")
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
@@ -254,7 +254,7 @@ def test_driver_binds_the_example_hooks_to_one_snapshot_and_keeps_other_hooks(lo
     recipe_file = driver.load_config(EXAMPLE_DIR / "recipe.yaml")
     evolution = recipe_file["recipe"]["config"]["evolution"]
     evolution["evaluation"]["scorer"] = "reef.plugins.evaluation:VerifierRewardScorer"
-    evolution["method"]["config"]["feedback"] = "reef.train.harness_backend.methods.gepa:ScoreFeedback"
+    evolution["method"]["config"]["feedback"] = "reef.train.harness_backend.methods.gepa.feedback:ScoreFeedback"
     read_in_place(monkeypatch, driver, {"recipe.yaml": recipe_file})
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     component = driver.harness_component(live)

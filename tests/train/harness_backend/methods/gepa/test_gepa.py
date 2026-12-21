@@ -32,22 +32,18 @@ from tests.support.harness_jobs import (
 from tests.support.harness_service import backend_step
 from tests.support.trajectories import recorded_trajectory
 
-from reef.control.recipe import RecipeConfigError, load_recipe
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.loading import load_recipe
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import ScoredRolloutReport
-from reef.evaluation.harness import (
-    ComparePolicy,
-    DecisionRecord,
-    EvaluationPolicy,
-    FailureObservation,
-    History,
-    RunRecord,
-)
+from reef.core.reports.scored_rollout import ScoredRolloutReport
+from reef.evaluation.harness.history import DecisionRecord, History, RunRecord
+from reef.evaluation.harness.policy import ComparePolicy, EvaluationPolicy
+from reef.evaluation.harness.scoring import FailureObservation
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.evaluation.selection import Evaluation, VersionScores
 from reef.protocol.samples import TrajectorySample
@@ -55,12 +51,13 @@ from reef.protocol.training.job_data import JobData
 from reef.samples.reports import ReportSamples
 from reef.testing.pipeline import OfflinePipeline
 from reef.train.harness_backend.backend import HarnessBackend
-from reef.train.harness_backend.methods.gepa import GEPA, GEPASettings, ScoreFeedback, components, reflection
-from reef.train.harness_backend.methods.gepa.algorithm import ARCHIVE_FILE, archive_for_job
+from reef.train.harness_backend.methods.gepa import components, reflection
+from reef.train.harness_backend.methods.gepa.algorithm import ARCHIVE_FILE, GEPA, GEPASettings, archive_for_job
 from reef.train.harness_backend.methods.gepa.archive import Archive, Candidate
+from reef.train.harness_backend.methods.gepa.feedback import ScoreFeedback
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 MARKER = "SHOW-YOUR-WORK"
 SEED_TEXT = "Answer briefly."
@@ -372,7 +369,7 @@ def test_the_config_parses_into_settings_and_builds_the_feedback() -> None:
         "max_metric_calls": 150,
         "components": ["rules"],
         "trainset_size": 45,
-        "feedback": "reef.train.harness_backend.methods.gepa:ScoreFeedback",
+        "feedback": "reef.train.harness_backend.methods.gepa.feedback:ScoreFeedback",
     }
     method = GEPA.from_config(config)
     assert method.settings == GEPASettings(**{**config, "components": ("rules",)})
@@ -389,7 +386,7 @@ def test_the_config_parses_into_settings_and_builds_the_feedback() -> None:
         ({"archive": "gepa"}, "unknown config fields: archive"),
         ({"minibatch_size": 0}, "minibatch_size must be positive"),
         ({"seed": "zero"}, "GEPA.seed must be a valid int"),
-        ({"feedback": "reef.evaluation.harness:VerifierRewardScorer"}, "inherits Feedback"),
+        ({"feedback": "reef.plugins.evaluation:VerifierRewardScorer"}, "inherits Feedback"),
     ],
 )
 def test_an_invalid_config_is_refused(config: dict[str, Any], message: str) -> None:

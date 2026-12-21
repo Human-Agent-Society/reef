@@ -10,7 +10,7 @@ import pytest
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.core.plugins import PluginConfigError
-from reef.train.harness_backend.methods.reefine import ReefineMethod
+from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.methods.reefine.multimodal import MultimodalSettings
 
 

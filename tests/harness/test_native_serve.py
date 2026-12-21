@@ -48,8 +48,9 @@ from reef.harness.runners.native import serve, serve_types
 from reef.harness.runners.native.artifact_client import ArtifactClient, ArtifactClientError, EventWriter, HeadWatch
 from reef.harness.runners.native.serve import Server
 from reef.harness.runners.native.serve_types import HARNESS_SNAPSHOT_FILE, ServeError
-from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import NATIVE_RESERVED_TOOL_NAMES
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 
 RULES = {"rules.md": "Be brief."}
 

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
-from reef.samples import ReportContext, ReportGrouping, ReportSamples, Samples
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.train.jobs import Jobs
+from reef.samples.reports import ReportContext, ReportGrouping, ReportSamples
+from reef.train.jobs.base import Jobs
 
 
 class ThresholdSamples(ReportSamples):

@@ -12,7 +12,7 @@ builds the method, the scorer and the selection policy of each job.
 
 A recipe file uses this class and names the method in ``evolution.method``: a built-in method by its name
 (``reef.train.harness_backend.methods.BUILTIN_METHODS``, such as ``gepa``), or any
-``reef.train.harness_backend.HarnessAlgorithm`` by its reference::
+``reef.train.harness_backend.contract.HarnessAlgorithm`` by its reference::
 
     evolution:
       seed: seed/
@@ -53,15 +53,17 @@ from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
 from reef.core.plugins import PluginConfigError, PluginReference, class_reference
-from reef.core.reports import ScoredRolloutReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.values import deep_merge
 from reef.evaluation.activation import AlwaysActivate
-from reef.evaluation.harness import EvaluationSettings, PublicationPolicy, policy_name_of
+from reef.evaluation.harness.policy import PublicationPolicy, policy_name_of
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.sync import HARNESS_COMPONENT
-from reef.harness.tree import HarnessTree, validate_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 from reef.protocol.evaluation.selection import Evaluation
 from reef.protocol.reports import Report
 from reef.protocol.samples import SAMPLE_KINDS, SampleKind

@@ -39,11 +39,11 @@ from reef.harness.runs.vendor_install import (
     resolve_binary,
     version_probe_env,
 )
-from reef.harness.tree import TreePatch
+from reef.harness.tree.tree import TreePatch
 from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 PI_PIN = "@earendil-works/pi-coding-agent@0.84.2"
 

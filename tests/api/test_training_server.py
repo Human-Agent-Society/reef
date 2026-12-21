@@ -32,7 +32,7 @@ from reef.config.training import training_recipe_config
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import WeightTrainingRecipe
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import FixedRecipe

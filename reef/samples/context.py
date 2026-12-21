@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from reef.core.trajectory.index import RecordLink
-from reef.observability import ExperimentLogger, NullExperimentLogger
+from reef.observability.base import ExperimentLogger, NullExperimentLogger
 from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
 from reef.protocol.samples import SAMPLE_KINDS, SampleKind

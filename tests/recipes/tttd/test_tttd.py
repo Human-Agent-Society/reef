@@ -18,9 +18,9 @@ from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
 from reef.protocol.training.job_data import trajectory_groups
-from reef.samples import NoSamples
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
-from reef.train.jobs import JobsSettings
+from reef.train.jobs.base import JobsSettings
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 

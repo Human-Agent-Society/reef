@@ -94,8 +94,7 @@ from recipes.beta.autoenvscaling.designer import (
 from recipes.beta.autoenvscaling.designer_credentials import CredentialHeldError
 from recipes.beta.autoenvscaling.sources import SessionSource, load_sources
 from reef.core.plugins import PluginConfigError
-from reef.core.tasks import HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
-from reef.core.tasks.harbor import TASK_NAME_PATTERN
+from reef.core.tasks.harbor import TASK_NAME_PATTERN, HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.execution.sandbox.config import remote_executor
 from reef.execution.sandbox.process import SandboxUnavailableError
 from reef.execution.sandbox.remote import RemoteExecutor

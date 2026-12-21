@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 
-from reef.control.recipe.interface import RecipeAlgorithm, RecipeFacts
+from reef.control.recipe.interface.algorithm import RecipeAlgorithm, RecipeFacts
 from reef.protocol.samples import TrajectorySample
 from reef.storage.scenario.samples import ListedSample, TrainerSamples
 

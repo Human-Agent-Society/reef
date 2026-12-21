@@ -30,7 +30,7 @@ from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
-from reef.train.jobs import Jobs
+from reef.train.jobs.base import Jobs
 
 pytestmark = pytest.mark.unit
 

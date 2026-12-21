@@ -14,8 +14,8 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.trajectory.atif import make_trajectory, source_record_id
 from reef.harness.adapters import get_adapter
 from reef.samples.context import PipelineContext
-from reef.train.harness_backend import Workspace
-from reef.train.harness_backend.methods.reasoning_bank import ReasoningBank
+from reef.train.harness_backend.methods.reasoning_bank.algorithm import ReasoningBank
+from reef.train.harness_backend.workspace import Workspace
 
 
 def test_each_call_that_ends_a_run_is_one_sample_and_one_job_as_the_method_reads_a_run(tmp_path: Path) -> None:

@@ -15,7 +15,7 @@ from reef.config.settings import ServiceSettings
 from reef.core.config import config_option
 from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginSettings
-from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.deploy.server.startup import build_dispatcher
 from reef.storage.data.local_tasks import (
     FilesDigest,

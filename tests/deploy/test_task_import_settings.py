@@ -11,7 +11,7 @@ from tests.support.task_service_stubs import task_for
 from reef.config.layout import translate_layout
 from reef.config.parsing import normalize_service_config, service_config_from_mapping
 from reef.config.settings import ServiceSettings
-from reef.core.tasks import write_harbor_task
+from reef.core.tasks.harbor import write_harbor_task
 from reef.core.tasks.split import TaskSplit, write_split_manifest
 from reef.deploy.server.startup import build_dispatcher
 

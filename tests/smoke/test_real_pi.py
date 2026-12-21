@@ -24,7 +24,8 @@ from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import run_task
 from reef.harness.sync import layer_install
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 REAL_PI = os.environ.get("REEF_REAL_PI_BINARY", "")
 

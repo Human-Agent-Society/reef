@@ -12,7 +12,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.registration import ModelStart

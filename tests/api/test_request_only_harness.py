@@ -11,11 +11,11 @@ from tests.support.runtime_stubs import RecordingComponent
 from tests.support.trajectory_uploads import TOKEN, dispatcher_for, upload_trajectories
 
 from reef.control.api.app import create_app
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import request_component
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.training_request import TrainingRequest
-from reef.evaluation.harness import EvaluationSettings
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters import get_adapter
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext

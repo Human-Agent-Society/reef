@@ -23,7 +23,7 @@ from reef.artifact.memory import InMemoryContents, InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.admission import ScenarioLimits
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects, default_start
@@ -32,7 +32,7 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
-from reef.core.reports import ScoredRolloutReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.work.queue import NewWork
 from reef.core.work.samples import SAMPLES_QUEUE
 from reef.core.work.scenario import DELETES_QUEUE

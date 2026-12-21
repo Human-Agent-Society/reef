@@ -17,7 +17,7 @@ from tests.support.task_service_stubs import task_for
 
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.core.plugins import class_reference
-from reef.core.tasks import HarborTask
+from reef.core.tasks.harbor import HarborTask
 from reef.core.work.samples import (
     GENERATE_TASKS_KIND,
     GENERATE_TASKS_KIND_CONTRACT,
@@ -51,16 +51,11 @@ from reef.samples.generated_tasks.generator import (
     TaskValidationResult,
 )
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
-from reef.samples.service import (
-    QueuedGenerations,
-    SampleSources,
-    SamplesWorker,
-    ScenarioStores,
-    StoredSampleSources,
-    TaskGeneration,
-)
+from reef.samples.service.generating import QueuedGenerations, TaskGeneration
+from reef.samples.service.making import SampleSources, ScenarioStores, StoredSampleSources
+from reef.samples.service.worker import SamplesWorker
 from reef.storage.sql.coordination.store import memory_coordination
-from reef.train.jobs import JobsSettings
+from reef.train.jobs.base import JobsSettings
 
 pytestmark = pytest.mark.unit
 

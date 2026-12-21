@@ -7,8 +7,7 @@ from typing import Any, Self
 
 from reef.core.trajectory.index import RecordLink
 from reef.protocol.records import AgentRecord
-from reef.samples import Samples
-from reef.samples.base import NoSamples, NoStage, SampleStage
+from reef.samples.base import NoSamples, NoStage, Samples, SampleStage
 from reef.samples.context import PipelineContext
 
 

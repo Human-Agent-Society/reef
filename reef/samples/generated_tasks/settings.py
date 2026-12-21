@@ -11,11 +11,11 @@ from typing import Any
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples import ReportContext, ReportGrouping
 from reef.samples.generated_tasks.generation import GenerationRunner
 from reef.samples.generated_tasks.generator import GeneratorState, TaskGenerator
 from reef.samples.generated_tasks.pool import PoolReviewRule, TrainingPool
 from reef.samples.generated_tasks.training import SingleUseTraining, TaskTraining
+from reef.samples.reports import ReportContext, ReportGrouping
 from reef.storage.data.tasks import GenerationState, TaskStore, TaskStoreReads
 
 DEFAULT_JOBS_PER_ROUND = 1

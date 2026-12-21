@@ -2,7 +2,7 @@
 
 ``GeneratedTaskSamples`` (``samples.py``) submits a ``GenerationJob`` when a round is due, through its
 ``GenerationRequests``: the samples service runs the job with ``GenerationRunner``
-(``reef.samples.service.QueuedGenerations``), or, without a queue, ``LocalGenerations`` runs it at once. A generation
+(``reef.samples.service.generating.QueuedGenerations``), or, without a queue, ``LocalGenerations`` runs it at once. A generation
 job:
 
 1. Asks the generator for tasks, with the round's source sessions when the round has any.
@@ -35,7 +35,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.tasks.split import TaskSplit, TaskSplitConflictError, extend_split_by_source
 from reef.execution.jobs import Failed, SupportsReceipt
 from reef.protocol.base import require_integer
@@ -336,7 +336,7 @@ class GenerationRunner:
     failed; it may be empty and contain repeated task names, since the store keeps only each task's first result.
 
     Purpose: the samples service runs each job of a ``generate_tasks`` item with a runner that it builds for the item
-    (``reef.samples.service.TaskGeneration``); ``LocalGenerations`` runs them with the stage's own runner. The runner
+    (``reef.samples.service.generating.TaskGeneration``); ``LocalGenerations`` runs them with the stage's own runner. The runner
     writes candidates, validation results, task publications and delivery markers. The stage reads them to schedule
     rounds and emit samples. The stage's job-end path calls ``save_result`` on its own runner, and saves the results
     that failed again before it asks for a delivery (``save_unsaved_results``). The scenario session owns and closes
@@ -641,7 +641,7 @@ class GenerationRequests(ABC):
     ``GenerationOutcome`` or ``DeliveryOutcome`` with the job's receipt, or ``Failed`` for a job that did not finish.
     Purpose: the stage submits jobs (``GeneratedTaskStage.start_round``, ``deliver_later``) to its
     ``LaterGenerations`` and polls them (``finished_rounds``). Control runs them: ``LocalGenerations`` runs each job in
-    control's process, and ``reef.samples.service.QueuedGenerations`` sends it to the samples service.
+    control's process, and ``reef.samples.service.generating.QueuedGenerations`` sends it to the samples service.
     """
 
     @abstractmethod
@@ -664,7 +664,7 @@ class LaterGenerations(GenerationRequests):
     ``outcomes`` the outcomes that ``deliver`` took and ``poll`` has not given, in order. After ``close``, ``submit``
     takes no job.
     Purpose: a generated-task stage with rounds holds one, so the stage runs no job and opens no queue. The recipe
-    asks control to run each job (``reef.control.recipe.interface.GenerateTasks``), and gives the stage each outcome
+    asks control to run each job (``reef.control.recipe.interface.decisions.GenerateTasks``), and gives the stage each outcome
     (``CallFinished``).
     """
 

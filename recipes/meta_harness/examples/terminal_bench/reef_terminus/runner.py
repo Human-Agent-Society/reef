@@ -41,7 +41,7 @@ from reef_terminus.tree import (
     terminus_kwargs,
 )
 
-from reef.core.tasks import primary_reward
+from reef.core.tasks.harbor import primary_reward
 from reef.execution.sandbox.process import ISOLATION_ENV
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HARBOR_TASK_ENVIRONMENTS

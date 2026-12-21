@@ -16,15 +16,8 @@ from tests.support.scored_runs import PassingRuns, ScoreReport
 from reef.control.recipe.channel import RecipeHostError
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.host import HostedSampleWorkers, SubprocessHost
-from reef.control.recipe.interface import (
-    MakeSamples,
-    RecordArrived,
-    RequestSamples,
-    SampleServiceStarted,
-    SamplesMade,
-    SkipRecords,
-    TimePassed,
-)
+from reef.control.recipe.interface.decisions import MakeSamples, RequestSamples, SkipRecords
+from reef.control.recipe.interface.events import RecordArrived, SampleServiceStarted, SamplesMade, TimePassed
 from reef.core.plugins import class_reference
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.work.samples import (
@@ -40,16 +33,15 @@ from reef.core.work.samples import (
 )
 from reef.protocol.base import MessageError
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples import ReportSamples
 from reef.samples.base import ReadyUnit, Samples
 from reef.samples.context import PipelineContext
-from reef.samples.service import QueuedSampleSets, SampleMaker, SamplesWorker, StoredSampleSources
-from reef.samples.service.making import set_to_make
-from reef.samples.service.worker import SampleProducers
+from reef.samples.reports import ReportSamples
+from reef.samples.service.making import QueuedSampleSets, SampleMaker, StoredSampleSources, set_to_make
+from reef.samples.service.worker import SampleProducers, SamplesWorker
 from reef.samples.trajectories import TrajectorySamples, TrajectorySet
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.jobs import NoJobData
+from reef.train.jobs.base import NoJobData
 
 
 def call(record_id: str) -> AgentRecord:

@@ -11,7 +11,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
-from reef.observability import ExperimentTracker, NullExperimentLogger
+from reef.observability.base import ExperimentTracker, NullExperimentLogger
 from reef.protocol.records import AgentRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

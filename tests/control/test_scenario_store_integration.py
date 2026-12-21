@@ -21,7 +21,7 @@ from reef.control.trainers.trainer_data import TrainerData
 from reef.core.errors import ScenarioDeletedError
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples import NoSamples
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
@@ -34,7 +34,7 @@ from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, Scena
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 
 class OpaqueStore(ScenarioStore):

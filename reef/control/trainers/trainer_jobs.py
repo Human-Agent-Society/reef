@@ -16,7 +16,8 @@ from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import JobDataRef
 from reef.storage.scenario.records import RecordStore
 from reef.train.component import JobCheckPendingError
-from reef.train.types import PreparedCommit, TrainingCommit
+from reef.train.types.commits import PreparedCommit
+from reef.train.types.results import TrainingCommit
 
 
 class TrainerJobsBase(ABC):

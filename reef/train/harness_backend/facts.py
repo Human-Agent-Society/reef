@@ -19,7 +19,8 @@ from reef.core.errors import ConfigError
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
 from reef.harness.sync import HarnessFiles, HarnessLayout
-from reef.harness.tree import HarnessTree, validate_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 from reef.protocol.base import JsonValue
 from reef.protocol.samples import SampleKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts

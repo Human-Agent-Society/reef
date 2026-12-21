@@ -24,35 +24,32 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.snapshot import SnapshotRef
-from reef.core.tasks import write_harbor_task
+from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import Sample, SampleResult, TaskSample, TrajectorySample
 from reef.protocol.training.job_data import JobData, JobOutcome
-from reef.samples import (
+from reef.samples.base import NoSamples, Samples, SampleStage
+from reef.samples.context import PipelineContext
+from reef.samples.reports import (
     GroupDecision,
-    NoSamples,
-    RecordSet,
     ReportContext,
     ReportGrouping,
     ReportSamples,
     ReportStage,
-    Samples,
-    SampleStage,
-    SingleRecordSet,
     SkippedReport,
 )
-from reef.samples.context import PipelineContext
-from reef.samples.service import Selection
+from reef.samples.service.worker import Selection
+from reef.samples.sets import RecordSet, SingleRecordSet
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.items import NewItem
 from reef.storage.data.job_data import StoredJobData, WrittenSamples, job_data_key
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
-from reef.train.jobs import Jobs, JobsSettings
+from reef.train.jobs.base import Jobs, JobsSettings
 
 
 class RecordingSamples(EachRecordSamples):

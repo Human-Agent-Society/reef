@@ -23,13 +23,14 @@ from typing import Any, Self
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.prompts import untrusted_text
-from reef.evaluation.harness import EvaluationSettings
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import TreePatch
-from reef.train.harness_backend import HarnessAlgorithm, HarnessJob, Trace
+from reef.harness.tree.tree import TreePatch
+from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.methods.ace.playbook import Playbook, bullet_tags, merged, normalized, rules_with
 from reef.train.harness_backend.methods.ace.traces import is_run, trace_text
+from reef.train.harness_backend.workspace import Trace
 
 PROMPTS_DIR = Path(__file__).with_name("prompts")
 REFLECTOR_PROMPT = (PROMPTS_DIR / "reflector.md").read_text(encoding="utf-8")

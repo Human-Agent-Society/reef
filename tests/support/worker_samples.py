@@ -3,7 +3,7 @@ the test process never imports this module."""
 
 from __future__ import annotations
 
-from reef.samples import ReportSamples
+from reef.samples.reports import ReportSamples
 
 
 class WorkerOnlySamples(ReportSamples):

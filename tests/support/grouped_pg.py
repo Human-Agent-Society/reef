@@ -26,10 +26,10 @@ from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectory_groups
-from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.context import PipelineContext
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.train.jobs import Jobs
+from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
+from reef.train.jobs.base import Jobs
 from reef.train.objectives import TrainingSignal, next_steps
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 

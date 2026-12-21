@@ -22,19 +22,21 @@ from typing import Any
 from tests.support.harness_jobs import harness_backend, head_of
 
 from reef.core.training_request import TrainingRequest
-from reef.evaluation.harness import NoEvaluationPolicy
+from reef.evaluation.harness.policy import NoEvaluationPolicy
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
-from reef.harness.tree import HarnessTree, ValidationResult, validate_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import ValidationResult, validate_tree
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
-from reef.train.harness_backend import AgentOutcome, HarnessAlgorithm, Services, Trace, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.calls import JobCalls
+from reef.train.harness_backend.contract import AgentOutcome, HarnessAlgorithm, Services
 from reef.train.harness_backend.methods.reefine.answer import Answer, answer_request
 from reef.train.harness_backend.methods.reefine.answer_formatting import EXTENSION_ADAPTER
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import TrainingCommit
+from reef.train.harness_backend.workspace import Trace, Workspace
+from reef.train.types.results import TrainingCommit
 
 #: What marks the plan call's prompt, the first of a request's calls.
 PLAN_MARKER = '"needs_tool": true or false'

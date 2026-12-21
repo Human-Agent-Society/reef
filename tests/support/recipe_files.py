@@ -12,14 +12,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from reef.control.recipe import WeightTrainingRecipe, load_recipe
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.loading import load_recipe
 from reef.core.values import deep_merge
 
-WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
+WEIGHT_TRAINING_RECIPE = "reef.plugins.samples:WeightTrainingRecipe"
 
 SFT_MOUNT: Mapping[str, Any] = {
     "implementation": WEIGHT_TRAINING_RECIPE,
-    "report": "reef.core.reports:TeacherContextReport",
+    "report": "reef.plugins.samples:TeacherContextReport",
     "config": {"job_parameters": {"objective": "sft"}, "job_parameter_kinds": ["trajectory"]},
     "pipeline": {
         "samples": {"module": "reef.samples.sft:SFTSamples"},
@@ -29,9 +30,9 @@ SFT_MOUNT: Mapping[str, Any] = {
 
 GENERATED_TASKS_MOUNT: Mapping[str, Any] = {
     "implementation": WEIGHT_TRAINING_RECIPE,
-    "report": "reef.core.reports:ScoredRolloutReport",
+    "report": "reef.plugins.samples:ScoredRolloutReport",
     "pipeline": {
-        "samples": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples"},
+        "samples": {"module": "reef.plugins.samples:GeneratedTaskSamples"},
         "jobs": {"module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData"},
     },
 }
@@ -40,7 +41,7 @@ GENERATED_TASKS_MOUNT: Mapping[str, Any] = {
 #: The recipe file of the built-in ``sdft`` algorithm: a report's demonstration goes into the teacher's request.
 SDFT_MOUNT: Mapping[str, Any] = {
     "implementation": WEIGHT_TRAINING_RECIPE,
-    "report": "reef.core.reports:TeacherContextReport",
+    "report": "reef.plugins.samples:TeacherContextReport",
     "config": {"job_parameters": {"objective": "sdft"}},
     "pipeline": {"samples": {"module": "reef.samples.distill:DemonstrationSamples"}},
 }
@@ -48,7 +49,7 @@ SDFT_MOUNT: Mapping[str, Any] = {
 #: The recipe file of the built-in ``opd`` algorithm: the teacher scores the student's own sequence.
 OPD_MOUNT: Mapping[str, Any] = {
     "implementation": WEIGHT_TRAINING_RECIPE,
-    "report": "reef.core.reports:TeacherContextReport",
+    "report": "reef.plugins.samples:TeacherContextReport",
     "config": {"job_parameters": {"objective": "opd"}},
     "pipeline": {"samples": {"module": "reef.samples.distill:StudentSequenceSamples"}},
 }

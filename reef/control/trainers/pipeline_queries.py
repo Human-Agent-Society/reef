@@ -6,7 +6,13 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence, Set
 from typing import Any, Literal
 
-from reef.control.recipe.interface import ControlQueries, RecipeAlgorithm, RecipeFacts, SampleOrigin, SampleSummary
+from reef.control.recipe.interface.algorithm import (
+    ControlQueries,
+    RecipeAlgorithm,
+    RecipeFacts,
+    SampleOrigin,
+    SampleSummary,
+)
 from reef.control.trainers.pipeline_job_data import PipelineJobData
 from reef.control.trainers.sample_selection import SampleSelection
 from reef.core.training_request import TrainingRequest

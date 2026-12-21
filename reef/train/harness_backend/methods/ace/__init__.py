@@ -9,7 +9,3 @@ no selection step, so its recipe files set ``evolution.evaluation.policy: none``
 - ``playbook`` — the playbook, the merge of a reflection and a curation into it, and its block in ``rules.md``.
 - ``traces`` — which traces of a job are runs, and what the Reflector reads of one run.
 """
-
-from reef.train.harness_backend.methods.ace.algorithm import ACE, ACESettings
-
-__all__ = ["ACE", "ACESettings"]

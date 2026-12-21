@@ -14,9 +14,9 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report, ReportValidationError
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
-from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.context import PipelineContext
-from reef.train.jobs import Jobs
+from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
+from reef.train.jobs.base import Jobs
 
 
 class NamedReportSamples(ReportSamples):
@@ -110,8 +110,8 @@ class GroupPipeline(SamplePipeline):
 def test_a_report_shaped_for_another_component_is_released_not_raised() -> None:
     """Ingress of a scenario with several components admits what any accepts; this trainer keeps only its own."""
     from recipes.tttd.report import TTTDGroupedRolloutReport
-    from reef.core.reports import ScoredRolloutReport
     from reef.core.reports.any_component import any_component_report
+    from reef.core.reports.scored_rollout import ScoredRolloutReport
 
     alone = SamplePipeline(report_type=TTTDGroupedRolloutReport)
     alone.push(inference("i1"))

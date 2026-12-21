@@ -19,7 +19,7 @@ from reef.core.trajectory.index import RecordLink
 from reef.core.work.samples import ProducedSamples
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import RecordReader
-from reef.samples.service import Selection
+from reef.samples.service.worker import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.commits import CommitRecord

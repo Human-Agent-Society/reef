@@ -25,7 +25,8 @@ import time
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.trajectory_processor import TrajectoryProcessor
-from reef.control.recipe.interface import CallFinished, RequestTraining, StartEvaluation
+from reef.control.recipe.interface.decisions import RequestTraining, StartEvaluation
+from reef.control.recipe.interface.events import CallFinished
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.errors import ScenarioNotFoundError

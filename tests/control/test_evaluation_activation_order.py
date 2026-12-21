@@ -13,7 +13,7 @@ import pytest
 
 from reef.control.operations.evaluation_activations import EvaluationActivations
 from reef.control.operations.evaluation_results import EvaluationResults
-from reef.control.recipe.interface import Activate
+from reef.control.recipe.interface.decisions import Activate
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel

@@ -14,7 +14,7 @@ from reef.core.plugins import NoSettings
 from reef.core.values import deep_merge
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData
-from reef.samples import Samples
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
 from reef.train.jobs.base import Jobs
 

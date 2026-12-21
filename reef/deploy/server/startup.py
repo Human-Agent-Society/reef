@@ -59,7 +59,7 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceSet
 from reef.inference.api.routed_inference import InferenceRetryPolicy
 from reef.inference.contracts import InferenceHandler
-from reef.observability import build_experiment_tracker, build_record_observer
+from reef.observability.factory import build_experiment_tracker, build_record_observer
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import LifecycleSettings
 from reef.routing.preview import PreviewSettings

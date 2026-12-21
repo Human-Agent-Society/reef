@@ -22,12 +22,14 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from reef.core.plugins import ConfiguredPlugin
-from reef.evaluation.harness import EvaluationSettings, RunRecord
+from reef.evaluation.harness.history import RunRecord
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.gateway import ModelCalls
 from reef.harness.runs.model_binding import ModelBindings
-from reef.harness.tree import HarnessTree, ValidationResult
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import ValidationResult
 from reef.train.harness_backend.workspace import Workspace
 
 

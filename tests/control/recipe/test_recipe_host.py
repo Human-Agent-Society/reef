@@ -27,15 +27,14 @@ from reef.control.recipe.channel import (
     write_frame,
 )
 from reef.control.recipe.host import CHILD_VARIABLES, InProcessHost, SubprocessHost, recipe_host
-from reef.control.recipe.interface import RecordArrived
+from reef.control.recipe.interface.events import RecordArrived
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples import Samples
-from reef.samples.base import NoSamples
+from reef.samples.base import NoSamples, Samples
 from reef.samples.context import PipelineContext, RecordReader
-from reef.train.jobs import Jobs, NoJobData
+from reef.train.jobs.base import Jobs, NoJobData
 
 
 def stages(samples: type[Samples] = NoSamples, config: dict | None = None) -> PipelineSettings:

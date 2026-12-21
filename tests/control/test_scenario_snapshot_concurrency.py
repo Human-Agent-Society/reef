@@ -34,7 +34,7 @@ from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 
 class _LocalJobs(StubTrainingComponent):

@@ -11,7 +11,7 @@ from __future__ import annotations
 from tests.support.harness_jobs import traced
 
 from reef.core.trajectory.atif import prompt_of
-from reef.evaluation.harness import EvaluationTasks, TaskCollector
+from reef.evaluation.harness.tasks import EvaluationTasks, TaskCollector
 
 SEED = ("task one",)
 

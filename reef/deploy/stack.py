@@ -23,7 +23,7 @@ from typing import Any
 from reef.core.config import interpolate_config
 from reef.deploy.execution import process_executor_config, process_executor_selection
 from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS, log_status
-from reef.execution.executor import Executor
+from reef.execution.executor.base import Executor
 from reef.execution.executor.config import ExecutorSelection, role_executor_settings, select_executor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.ray_runtime import RayRuntimeLease, acquire_ray_runtime

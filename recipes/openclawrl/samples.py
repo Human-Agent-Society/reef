@@ -57,9 +57,8 @@ from reef.core.trajectory.index import declared_parent
 from reef.core.trajectory.rendering import TeacherRequest, trajectory_tools
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import TrajectorySample
-from reef.samples import TrajectorySamples
 from reef.samples.context import PipelineContext
-from reef.samples.trajectories import TrajectorySet
+from reef.samples.trajectories import TrajectorySamples, TrajectorySet
 
 
 @dataclass(frozen=True)

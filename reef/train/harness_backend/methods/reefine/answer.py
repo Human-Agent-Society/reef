@@ -30,8 +30,8 @@ from reef.harness.adapters import get_adapter
 from reef.harness.adapters.parts import TreeLayout
 from reef.harness.gateway import ModelCalls
 from reef.harness.runs.model_binding import ModelBindings
-from reef.harness.tree import HarnessTree, TreePatch
-from reef.train.harness_backend import Services, Trace
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.train.harness_backend.contract import Services
 
 #: The one adapter whose extension API Reefine knows; the others take rules, skills and commands from it.
 from reef.train.harness_backend.methods.reefine.answer_formatting import (
@@ -79,6 +79,7 @@ from reef.train.harness_backend.methods.reefine.answer_formatting import (
     widened_permissions,
 )
 from reef.train.harness_backend.methods.reefine.harness_facts import harness_facts
+from reef.train.harness_backend.workspace import Trace
 
 
 @dataclass(frozen=True)

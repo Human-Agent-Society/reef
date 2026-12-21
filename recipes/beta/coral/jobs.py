@@ -17,7 +17,7 @@ from dataclasses import replace
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectories
-from reef.train.jobs import Jobs
+from reef.train.jobs.base import Jobs
 
 logger = logging.getLogger(__name__)
 

@@ -17,13 +17,8 @@ from reef.core.evaluation.selection import (
     SelectionDecision,
     UpdateCandidate,
 )
-from reef.evaluation.harness import (
-    ComparePolicy,
-    FloorPolicy,
-    HarnessCandidateEvaluator,
-    NoEvaluationPolicy,
-    TaskScorePolicy,
-)
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy, NoEvaluationPolicy, TaskScorePolicy
 from reef.protocol.evaluation.selection import EVALUATION_SIDES
 
 

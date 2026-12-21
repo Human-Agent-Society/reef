@@ -14,8 +14,7 @@ from reef.config.parsing import mounted_recipe_settings
 from reef.config.recipe_settings import RecipeSettings
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for, training_recipe_config
-from reef.control.recipe import Recipe, WeightTrainingRecipe
-from reef.control.recipe.base import ALGORITHM_SECTION
+from reef.control.recipe.base import ALGORITHM_SECTION, Recipe, WeightTrainingRecipe
 from reef.control.recipe.config_fields import resolve_config_field_values
 from reef.control.recipe.loading import build_recipe, load_recipe, weight_training_selection
 from reef.control.recipe.registry import recipe_class_for

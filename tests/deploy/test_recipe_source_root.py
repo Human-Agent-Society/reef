@@ -112,7 +112,7 @@ def test_a_process_imports_the_recipe_package_beside_the_config(tmp_path: Path, 
     """End to end: a service started from an example directory imports the
     cookbook package without the launcher exporting ``PYTHONPATH``."""
     root, config_path = _checkout(tmp_path)
-    (root / "recipes" / "probe_method.py").write_text("from reef.control.recipe import Recipe\n")
+    (root / "recipes" / "probe_method.py").write_text("from reef.control.recipe.base import Recipe\n")
     marker = tmp_path / "imported_from.txt"
     probe = "import recipes.probe_method as m, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(m.__file__)"
     config_path.write_text(f"reef:\n  run-dir: {tmp_path / 'run'}\ninference:\n  upstream-url: http://127.0.0.1:9\n")

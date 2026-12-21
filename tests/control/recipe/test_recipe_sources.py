@@ -30,8 +30,8 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 #: The package of the tests' source. The test process never imports it.
 PACKAGE = "uploaded_recipe_source_pkg"
 STAGES = '''
-from reef.samples import ReportSamples
-from reef.train.jobs import NoJobData
+from reef.samples.reports import ReportSamples
+from reef.train.jobs.base import NoJobData
 
 
 class UploadedSamples(ReportSamples):
@@ -156,6 +156,26 @@ def test_control_runs_no_recipe_of_a_source_in_its_own_process() -> None:
         TrainingPipeline.of(source_stages(), PipelineContext("s"))
     with pytest.raises(PluginConfigError, match="keeps no recipe sources"):
         SubprocessHost().start(source_stages(), PipelineContext("s"))
+    assert PACKAGE not in sys.modules
+
+
+@pytest.mark.unit
+def test_a_recipe_process_resolves_a_stored_stage_alongside_uploaded_jobs(sources: DirectorySources) -> None:
+    stages = PipelineSettings.from_setting(
+        {
+            "source": {"sha256": DIGEST},
+            "samples": {"module": "reef.samples:NoSamples"},
+            "jobs": {"module": f"{PACKAGE}.stages:UploadedTaskJobs"},
+        },
+        spec=PipelineSpec(),
+        environ={},
+    )
+    channel = SubprocessHost(sources=sources).start(stages, PipelineContext("s"))
+    try:
+        assert channel.facts.samples_class == "reef.samples.base:NoSamples"
+        assert channel.facts.task_jobs_only
+    finally:
+        channel.close()
     assert PACKAGE not in sys.modules
 
 

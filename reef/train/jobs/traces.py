@@ -17,7 +17,7 @@ from reef.core.config import config_option
 from reef.core.training_request import request_parameter
 from reef.protocol.records import RequestType
 from reef.protocol.training.job_data import JobData
-from reef.samples import Samples
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
 from reef.train.jobs.base import JobsSettings, request_over_recipe
 from reef.train.jobs.distill import DistillJobData

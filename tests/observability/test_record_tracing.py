@@ -20,7 +20,8 @@ from reef.control.scenario.factory import FixedRecipe
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
 from reef.inference.api.streaming import stream_record
-from reef.observability import TracingSettings, build_record_observer
+from reef.observability.factory import build_record_observer
+from reef.observability.tracing import TracingSettings
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import ObservedScenarioStorage, RecordObserver

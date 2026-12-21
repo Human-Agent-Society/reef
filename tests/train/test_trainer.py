@@ -30,7 +30,7 @@ from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTT
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe import WeightTrainingRecipe
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.builder import TrainerSpec, build_trainers
@@ -59,10 +59,11 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import PreparedCommit, TrainingCommit
+from reef.train.types.commits import PreparedCommit
+from reef.train.types.results import TrainingCommit
 
 NUM_GPUS = 0
 
@@ -516,7 +517,7 @@ def test_the_trainer_builds_jobs_only_from_samples_that_the_samples_service_made
 
 @pytest.mark.unit
 def test_a_selection_names_the_tasks_that_read_and_stored_each_sample() -> None:
-    from reef.samples.service import Selection
+    from reef.samples.service.worker import Selection
 
     class Recording(Selection):
         def __init__(self) -> None:

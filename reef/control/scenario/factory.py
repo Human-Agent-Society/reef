@@ -53,19 +53,19 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT, SnapshotComponents, snapshot_components
 from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginConfigError, PluginReference
-from reef.core.reports import shared_report_type
+from reef.core.reports.any_component import shared_report_type
 from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
-from reef.observability import ExperimentTracker, NullExperimentTracker
+from reef.observability.base import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
 from reef.protocol.base import ReefError
 from reef.protocol.reports import Report
-from reef.samples import NoSamples
+from reef.samples.base import NoSamples
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.commits import CommitRecord, parse_scenario_metadata, served_snapshot
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.facts import HARNESS_COMPONENT
-from reef.train.jobs import Jobs, NoJobData
+from reef.train.jobs.base import Jobs, NoJobData
 from reef.train.jobs.sft import SFTJobData
 from reef.train.jobs.traces import TraceJobData
 
@@ -151,7 +151,7 @@ def scenario_report_type(recipe: Recipe) -> type[Report] | None:
     """The report contract that the ingress of a scenario of ``recipe`` checks; ``None`` keeps ingress open.
 
     It is the contract of the report types that the scenario's recipes declare
-    (``reef.core.reports.shared_report_type`` over ``component_recipes``): a recipe's own ``report_type``, and
+    (``reef.core.reports.any_component.shared_report_type`` over ``component_recipes``): a recipe's own ``report_type``, and
     for a composite the one that its components share, or a contract that a payload meets when any component's
     parses it. Each trainer parses reports with its own component's contract, so a weight recipe with a strict
     report and a harness recipe with a plain scored one share a scenario: ingress refuses only a report that no

@@ -31,13 +31,13 @@ from reef.observability.operations import OperationMetrics
 from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
-from reef.samples.service import Selection
+from reef.samples.service.worker import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.store import ScenarioStore, recipe_sha256
 from reef.train.component import TrainingComponent
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 
 class Scenario:

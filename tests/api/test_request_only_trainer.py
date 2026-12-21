@@ -15,7 +15,7 @@ from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import request_component, with_samples_configs
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.work.training_requests import request_failure

@@ -25,8 +25,8 @@ from tests.support.trajectory_uploads import (
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe import Recipe
-from reef.core.tasks import write_harbor_task
+from reef.control.recipe.base import Recipe
+from reef.core.tasks.harbor import write_harbor_task
 from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords

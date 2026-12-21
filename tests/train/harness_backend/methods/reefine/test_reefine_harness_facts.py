@@ -26,7 +26,7 @@ from tests.train.harness_backend.methods.reefine.support import (
 
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.train.harness_backend.methods.reefine import answer_formatting as reefine_formatting
 from reef.train.harness_backend.methods.reefine.harness_facts import harness_facts
 

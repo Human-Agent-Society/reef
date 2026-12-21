@@ -10,9 +10,11 @@ from tests.support.records import report
 
 from reef.core.plugins import PluginConfigError
 from reef.protocol.records import AgentRecord
-from reef.samples import ReportSamples, ReportSet, SampleStage, TrajectorySamples
+from reef.samples.base import SampleStage
 from reef.samples.context import PipelineContext
+from reef.samples.reports import ReportSamples, ReportSet
 from reef.samples.traces import InferenceSamples
+from reef.samples.trajectories import TrajectorySamples
 
 
 def report_stage() -> SampleStage:

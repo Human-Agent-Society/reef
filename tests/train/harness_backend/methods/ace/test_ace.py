@@ -30,23 +30,25 @@ from tests.support.harness_methods import QueueChat
 from tests.support.harness_service import backend_step, drive_job, harness_dispatcher, report_once
 from tests.support.trajectories import recorded_trajectory
 
-from reef.control.recipe import RecipeConfigError
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
-from reef.core.reports import ScoredRolloutReport
-from reef.evaluation.harness import EvaluationSettings, NoEvaluationPolicy
+from reef.core.reports.scored_rollout import ScoredRolloutReport
+from reef.evaluation.harness.policy import NoEvaluationPolicy
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
-from reef.harness.tree import HarnessTree, validate_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.samples.reports import ReportSamples
-from reef.train.harness_backend import HarnessJob, Workspace
-from reef.train.harness_backend.methods.ace import ACE, ACESettings
+from reef.train.harness_backend.contract import HarnessJob
+from reef.train.harness_backend.methods.ace.algorithm import ACE, ACESettings
 from reef.train.harness_backend.methods.ace.traces import is_run, trace_text
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
-from reef.train.harness_backend.workspace import JobOutput
+from reef.train.harness_backend.workspace import JobOutput, Workspace
 from reef.train.jobs.traces import TraceJobData
 
 PI = get_adapter("pi")

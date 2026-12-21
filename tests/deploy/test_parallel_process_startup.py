@@ -15,7 +15,7 @@ from reef.deploy import stack as stack_module
 from reef.deploy.execution import validate_processes
 from reef.deploy.process import ProcessWorker
 from reef.deploy.stack import _Stack
-from reef.execution.executor import Executor
+from reef.execution.executor.base import Executor
 from reef.execution.executor.ray import RayExecutor
 
 

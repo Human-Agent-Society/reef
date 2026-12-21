@@ -55,7 +55,8 @@ from reef.control.api.app import create_app
 from reef.control.api.pages.artifact import harness_artifact_page
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
-from reef.control.recipe import CompositeRecipe, Recipe
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.composite import CompositeRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.scenario.scenario import Scenario, validate_component_trainers
@@ -76,9 +77,8 @@ from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData
-from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportSamples
+from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import (
     CommitHistoryError,

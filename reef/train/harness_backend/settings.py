@@ -2,7 +2,7 @@
 
 ``HarnessDeploymentSettings`` is the deployment's ``harness`` section: the adapter, the models, the sandbox and the
 agent that every harness job of the process runs with. ``EvolutionSettings`` is a harness recipe's ``evolution``
-section without its ``evaluation`` section (``reef.evaluation.harness.EvaluationSettings``). ``HarnessJobSettings``
+section without its ``evaluation`` section (``reef.evaluation.harness.settings.EvaluationSettings``). ``HarnessJobSettings``
 is what the recipe gives each job: the method, the evaluation and the limits.
 """
 
@@ -17,8 +17,8 @@ from typing import Any
 
 from reef.core.config import Settings, config_option
 from reef.core.errors import ConfigError
-from reef.core.tasks import TaskSplitError, manifest_task_paths
-from reef.evaluation.harness import EvaluationSettings
+from reef.core.tasks.split import TaskSplitError, manifest_task_paths
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters.descriptor import AdapterDescriptor
 
 #: The directory of the harness training component's jobs and starts under ``harness.state_dir``.

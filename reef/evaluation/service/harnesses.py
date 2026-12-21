@@ -39,7 +39,8 @@ from reef.harness.harbor.releases import (
 )
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
 from reef.harness.harbor.runner import tree_agent
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 #: The limit of a tree agent's command, in seconds. Harbor's agent timeout of each task ends the run first.
 TREE_AGENT_TIMEOUT_S = 24 * 3600.0

@@ -351,7 +351,7 @@ A recipe class names one class for each step of learning, by the service that ru
 Where to import extension types
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Use ``reef.control.recipe.WeightTrainingRecipe`` for the class that ties the steps together. Write the report class
+Use ``reef.plugins.samples.WeightTrainingRecipe`` for the class that ties the steps together. Write the report class
 and the samples class beside it. `Python protocols <../reference/python-protocols.rst>`__ shows the values they
 exchange. `Recipe classes <../user-guide/recipes/recipe-classes.rst>`__ lists the methods you can override.
 
@@ -433,7 +433,7 @@ A run below ``min_score`` trains nothing, and every other run becomes one trajec
 To give a class a setting:
 
 #. Declare a frozen dataclass that subclasses the settings of the base class: ``PluginSettings`` for a samples
-   class, ``JobsSettings`` (``from reef.train.jobs import JobsSettings``) for a jobs class. ``JobsSettings``
+   class, ``JobsSettings`` (``from reef.plugins.samples import JobsSettings``) for a jobs class. ``JobsSettings``
    holds ``job-samples`` and ``buffer-size``: a jobs class whose settings subclass only ``PluginSettings`` fails on
    ``recipe.jobs.job-samples`` as an unknown field.
 #. Give each field a default and a help text with ``config_option(default, help=...)``.

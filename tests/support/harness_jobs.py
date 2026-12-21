@@ -24,7 +24,7 @@ from tests.support.strategies import resolve_method, resolve_task_scorer
 from tests.support.trajectories import recorded_trajectory
 
 from reef.artifact.artifact import ArtifactNotFoundError
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import component_recipes
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSettings
@@ -33,7 +33,11 @@ from reef.core.errors import ConfigError
 from reef.core.evaluation.selection import CandidateEvaluationPlugin
 from reef.core.plugins import PluginReference
 from reef.deploy.server.startup_recipes import with_harness_components
-from reef.evaluation.harness import POLICY_CLASSES, EvaluationSettings, History, TaskCollector, TaskScorer
+from reef.evaluation.harness.history import History
+from reef.evaluation.harness.policy import POLICY_CLASSES
+from reef.evaluation.harness.scoring import TaskScorer
+from reef.evaluation.harness.settings import EvaluationSettings
+from reef.evaluation.harness.tasks import TaskCollector
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings
 from reef.execution.sandbox.config import build_executor
 from reef.execution.sandbox.process import ProgramExecutor
@@ -41,17 +45,18 @@ from reef.harness.adapters import get_adapter
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.samples import TrajectorySample
-from reef.train.harness_backend import AgentExecution, HarnessAlgorithm, HarnessJob, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.calls import JobCalls
 from reef.train.harness_backend.component import HarnessTrainingComponent, JobObjects
+from reef.train.harness_backend.contract import AgentExecution, HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.job_values import ArtifactTextFiles, CommittedArtifacts
 from reef.train.harness_backend.services import JobServices
 from reef.train.harness_backend.settings import DEPLOYMENT_KEYS, EvolutionSettings, HarnessDeploymentSettings
+from reef.train.harness_backend.workspace import Workspace
 
 #: The fake pi scores itself: its session event carries the rendered rules text, so a scorer can prefer a tree whose
 #: rules hold the marker.

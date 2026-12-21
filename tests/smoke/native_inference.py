@@ -2647,9 +2647,9 @@ async def qualify_lifecycle(run: Run) -> None:
     from tests.support.policy_recipe import TestPolicyRecipe
 
     from reef.control.recipe.harness import HarnessEvolutionRecipe
-    from reef.evaluation.harness import EvaluationSettings
+    from reef.evaluation.harness.settings import EvaluationSettings
     from reef.harness.sync import HARNESS_COMPONENT
-    from reef.harness.tree import HarnessTree
+    from reef.harness.tree.tree import HarnessTree
     from reef.train.harness_backend.settings import EvolutionSettings
 
     native, provider = run.native, run.provider

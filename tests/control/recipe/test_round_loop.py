@@ -12,7 +12,7 @@ from tests.support.records import inference, report
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations import recipe_actions
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
 from reef.control.recipe.round_store import RoundResume, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import pack_carry, unpack_carry

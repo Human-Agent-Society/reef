@@ -9,9 +9,11 @@ import pytest
 from tests.support.harness_jobs import build_harness_backend, harness_recipe
 
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
-from reef.evaluation.harness import EvaluationWorkerPool, TaskScorer, evaluation_selection
-from reef.execution.executor import ExecutorFailedError, WorkerSpec
+from reef.evaluation.harness.runner import EvaluationWorkerPool, evaluation_selection
+from reef.evaluation.harness.scoring import TaskScorer
+from reef.execution.executor.base import WorkerSpec
 from reef.execution.executor.config import ExecutorSettings
+from reef.execution.executor.failure import ExecutorFailedError
 
 
 def run_requests(evaluator, *pairings):

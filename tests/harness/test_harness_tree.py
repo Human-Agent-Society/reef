@@ -12,8 +12,8 @@ import pytest
 
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.adapters.parts import Format, Part, TreeLayout, TreeLayoutError, layout_from_evolve
-from reef.harness.tree import HarnessTree, TreePatch, ValidationResult, validate_patch, validate_tree
-from reef.harness.tree.tree import normalized_path
+from reef.harness.tree.tree import HarnessTree, TreePatch, normalized_path
+from reef.harness.tree.validate import ValidationResult, validate_patch, validate_tree
 
 PI = get_adapter("pi")
 NATIVE = get_adapter("native")

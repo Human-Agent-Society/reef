@@ -17,7 +17,8 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import Recipe, RecipeConfigError
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.registration import ItemStart
@@ -27,12 +28,12 @@ from reef.core.plugins import PluginReference
 from reef.core.snapshot import SCENARIO_METADATA_KEY, ItemIdentity, RootSource
 from reef.harness.adapters import get_adapter
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples import NoSamples
+from reef.samples.base import NoSamples
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
-from reef.train.jobs import NoJobData
+from reef.train.jobs.base import NoJobData
 
 
 def test_dispatcher_constructor_has_no_redundant_scenario_binding_stores() -> None:

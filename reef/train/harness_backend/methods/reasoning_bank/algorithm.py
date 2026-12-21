@@ -33,7 +33,7 @@ from reef.core.trajectory.atif import atif_messages
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.checks import directive_shaped, secret_shaped
 from reef.protocol.base import ReefError
-from reef.train.harness_backend import HarnessAlgorithm, HarnessJob, Trace
+from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.methods.reasoning_bank.memory import (
     MAX_DESCRIPTION_CHARS,
     MEMORY_FILE,
@@ -44,6 +44,7 @@ from reef.train.harness_backend.methods.reasoning_bank.memory import (
     slug_of,
     write_bank,
 )
+from reef.train.harness_backend.workspace import Trace
 
 PROMPTS = Path(__file__).parent / "prompts"
 #: The judge's prompt; ``$trace`` is the run.

@@ -10,18 +10,11 @@ import pytest
 from tests.support.trajectories import recorded_trajectory
 
 from reef.control.recipe.activation import ScenarioActivation
-from reef.control.recipe.interface import (
+from reef.control.recipe.interface.algorithm import RecipeFacts, RecipeProgress, SampleSummary
+from reef.control.recipe.interface.decisions import (
     Activate,
-    ArtifactEvaluated,
-    ArtifactMade,
-    CallFinished,
     CallModel,
-    CommandGiven,
     GenerateTasks,
-    JobEnded,
-    JobPlan,
-    JobPlanEntry,
-    JobSlotFree,
     KeepInactive,
     LogMetrics,
     MakeNamedSample,
@@ -29,31 +22,36 @@ from reef.control.recipe.interface import (
     MarkStale,
     ProcessTrajectories,
     PutState,
-    RecipeFacts,
-    RecipeProgress,
-    RecordArrived,
-    RecordsConsumed,
     RequestSamples,
     RequestTraining,
-    SamplePatch,
-    SampleServiceStarted,
     SampleSet,
-    SamplesMade,
-    SampleSummary,
     SaveTaskResults,
-    ServedChanged,
     SkipRecords,
     StartEvaluation,
     StartJob,
     StorePublishedTasks,
-    TimePassed,
-    TrainingModeChanged,
-    TrainingRequested,
     WithdrawSamples,
     WriteTaskDocuments,
     decision_from_json,
+)
+from reef.control.recipe.interface.events import (
+    ArtifactEvaluated,
+    ArtifactMade,
+    CallFinished,
+    CommandGiven,
+    JobEnded,
+    JobSlotFree,
+    RecordArrived,
+    RecordsConsumed,
+    SampleServiceStarted,
+    SamplesMade,
+    ServedChanged,
+    TimePassed,
+    TrainingModeChanged,
+    TrainingRequested,
     event_from_json,
 )
+from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.training_request import TrainingRequest
@@ -238,9 +236,9 @@ FACTS = RecipeFacts(
     max_job_samples=None,
     builds_job_data_in_batches=False,
     model_call_concurrency=0,
-    samples_class="reef.samples:Samples",
+    samples_class="reef.plugins.samples:Samples",
     generation=None,
-    jobs_class="reef.train.jobs:NoJobData",
+    jobs_class="reef.plugins.samples:NoJobData",
     task_jobs_only=False,
 )
 

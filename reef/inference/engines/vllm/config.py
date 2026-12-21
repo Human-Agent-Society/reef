@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.execution.executor import Executor
+from reef.execution.executor.base import Executor
 from reef.inference.engines.control import EngineSettings
 
 #: Engine arguments Reef derives from its own settings; ``options`` may not repeat them.

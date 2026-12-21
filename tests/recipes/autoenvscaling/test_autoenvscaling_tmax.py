@@ -15,7 +15,7 @@ import pytest
 
 from recipes.beta.autoenvscaling import admitted_task, tmax, workspace_reply
 from recipes.beta.autoenvscaling.generator import seed_tasks
-from reef.core.tasks import HarborTask, read_harbor_task
+from reef.core.tasks.harbor import HarborTask, read_harbor_task
 
 CONTAINER_DEF = """Bootstrap: docker
 From: python:3.12-slim

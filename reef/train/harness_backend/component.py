@@ -49,22 +49,20 @@ from reef.core.evaluation.selection import CandidateEvaluationPlugin, Evaluation
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import request_from_parameters
-from reef.evaluation.harness import (
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator, HarnessTaskEvaluator
+from reef.evaluation.harness.history import History
+from reef.evaluation.harness.policy import (
     POLICY_CLASSES,
     ComparePolicy,
     EvaluationPolicy,
-    EvaluationTasks,
     FloorPolicy,
-    HarnessCandidateEvaluator,
-    HarnessTaskEvaluator,
-    History,
     NoEvaluationPolicy,
     PublicationPolicy,
-    TaskCollector,
-    TaskScorer,
-    evaluation_selection,
     policy_name_of,
 )
+from reef.evaluation.harness.runner import evaluation_selection
+from reef.evaluation.harness.scoring import TaskScorer
+from reef.evaluation.harness.tasks import EvaluationTasks, TaskCollector
 from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.config import build_executor
 from reef.execution.sandbox.process import ProgramExecutor
@@ -72,7 +70,7 @@ from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.vendor_install import AdapterProgram
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.evaluation.selection import EVALUATION_SIDES, Evaluation
 from reef.storage.data.training_job import TrainingJob

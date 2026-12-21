@@ -60,15 +60,15 @@ from recipes.beta.autoenvscaling.designer_credentials import CredentialHeldError
 from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm
 from reef.config.parsing import recipe_settings_from_mapping
 from reef.core.plugins import PluginConfigError
-from reef.core.tasks import HarborTask, read_harbor_task
+from reef.core.tasks.harbor import HarborTask, read_harbor_task
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.samples.context import PipelineContext
-from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generated_tasks.generation import GenerationJob, complete_generation_count
 from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
 from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
-from reef.samples.generated_tasks.settings import DEFAULT_GENERATION_DEADLINE_SECONDS
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.settings import DEFAULT_GENERATION_DEADLINE_SECONDS, GeneratedTaskSettings
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.generator.client import DuplicateTaskError, GeneratorError, WrittenTask
 from reef.samples.generator.harbor import ORACLE_TIMEOUT_S

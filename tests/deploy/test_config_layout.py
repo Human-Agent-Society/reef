@@ -269,7 +269,7 @@ def mounted(recipe):
 
 
 def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
-    recipe = {"implementation": "reef.control.recipe:WeightTrainingRecipe", "config": {"training-mode": None}}
+    recipe = {"implementation": "reef.plugins.samples:WeightTrainingRecipe", "config": {"training-mode": None}}
     with pytest.raises(DeployConfigError, match="does not accept null"):
         mounted(recipe)
 
@@ -344,7 +344,7 @@ def test_a_deployment_file_refuses_a_reference_to_a_recipe_value(tmp_path):
 def test_recipe_config_refuses_the_removed_artifact_cadence():
     # The training backend's saves decide which versions become artifacts; no recipe setting does.
     recipe = {
-        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "implementation": "reef.plugins.samples:WeightTrainingRecipe",
         "config": {"checkpoint-every-n-versions": 1},
     }
     with pytest.raises(DeployConfigError, match=r"unknown recipe\.config field: checkpoint_every_n_versions"):
@@ -353,14 +353,14 @@ def test_recipe_config_refuses_the_removed_artifact_cadence():
 
 def test_recipe_config_refuses_a_stage_setting():
     # The training backend owns batch_size; the recipe config has no such field.
-    recipe = {"implementation": "reef.control.recipe:WeightTrainingRecipe", "config": {"batch-size": 4}}
+    recipe = {"implementation": "reef.plugins.samples:WeightTrainingRecipe", "config": {"batch-size": 4}}
     with pytest.raises(DeployConfigError, match=r"unknown recipe\.config field: batch_size"):
         mounted(recipe)
 
 
 def test_the_recipe_object_holds_the_settings_of_the_recipe_s_stages_and_algorithm():
     recipe = {
-        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "implementation": "reef.plugins.samples:WeightTrainingRecipe",
         "samples": {"max-artifact-lag": 2},
         "jobs": {"job-samples": 4},
         "algorithm": {"lambda-alpha": 0.5},
@@ -381,7 +381,7 @@ def test_the_recipe_object_holds_the_settings_of_the_recipe_s_stages_and_algorit
 
 def test_a_mounted_recipe_refuses_the_older_key_recipe_objective():
     # recipe.objective was the older key of recipe.algorithm (removed by RFC #1918).
-    recipe = {"implementation": "reef.control.recipe:WeightTrainingRecipe", "objective": {"lambda-alpha": 0.5}}
+    recipe = {"implementation": "reef.plugins.samples:WeightTrainingRecipe", "objective": {"lambda-alpha": 0.5}}
     with pytest.raises(DeployConfigError, match=r"recipe\.objective"):
         mounted(recipe)
 
@@ -693,8 +693,8 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
         "config": {
             "components": {
                 "weights": {
-                    "implementation": "reef.control.recipe:WeightTrainingRecipe",
-                    "report": "reef.core.reports:TeacherContextReport",
+                    "implementation": "reef.plugins.samples:WeightTrainingRecipe",
+                    "report": "reef.plugins.samples:TeacherContextReport",
                     "config": {"pipeline": {"jobs": {"config": {"job_samples": 8}}}},
                 },
                 "records": {"implementation": "recipe"},
@@ -702,7 +702,7 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
         },
     }
     components = mounted(recipe).recipe_config["components"]
-    assert components["weights"]["report"] == "reef.core.reports:TeacherContextReport"
+    assert components["weights"]["report"] == "reef.plugins.samples:TeacherContextReport"
     assert "report" not in components["records"]
     # A stage that the component leaves out is its class's own: a weight recipe's are NoSamples and DistillJobData.
     assert components["weights"]["config"]["pipeline"] == {
@@ -722,7 +722,7 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
 
 def test_recipe_report_names_the_report_type_that_replaces_the_recipe_s():
     recipe = {
-        "implementation": "reef.control.recipe:WeightTrainingRecipe",
-        "report": "reef.core.reports:ScoredRolloutReport",
+        "implementation": "reef.plugins.samples:WeightTrainingRecipe",
+        "report": "reef.plugins.samples:ScoredRolloutReport",
     }
-    assert mounted(recipe).report_setting == "reef.core.reports:ScoredRolloutReport"
+    assert mounted(recipe).report_setting == "reef.plugins.samples:ScoredRolloutReport"

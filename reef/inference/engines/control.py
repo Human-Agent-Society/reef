@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Generic, TypeVar
 
 from reef.core.weight_layout import WeightFiles
-from reef.execution.executor import Executor, ExecutorLaunch, WorkerSpec
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 from reef.execution.executor.config import ExecutorSettings, select_executor
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.ray import RayExecutor

@@ -49,9 +49,10 @@ from reef.harness.gateway import AgentTool
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import headless_argv, launch_agent, read_session
 from reef.harness.runs.trajectory import final_assistant_text
-from reef.harness.tree import HarnessTree, TreePatch, render_tree
-from reef.train.harness_backend import AgentExecution, Services, Workspace
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.train.harness_backend.agent.run import agent_env
+from reef.train.harness_backend.contract import AgentExecution, Services
 from reef.train.harness_backend.methods.reefine.agent_gateway import ReefineGateway
 from reef.train.harness_backend.methods.reefine.answer import Answer, review_answer
 from reef.train.harness_backend.methods.reefine.answer_formatting import (
@@ -67,6 +68,7 @@ from reef.train.harness_backend.methods.reefine.answer_formatting import (
 from reef.train.harness_backend.methods.reefine.multimodal import MultimodalProvider
 from reef.train.harness_backend.methods.reefine.prompts import prompt
 from reef.train.harness_backend.methods.reefine.trial import trial_script
+from reef.train.harness_backend.workspace import Workspace
 
 AGENT_RULES = Path(__file__).with_name("agent_rules.md")
 AGENT_TOOLS = Path(__file__).with_name("agent_tools.ts")

@@ -15,7 +15,7 @@ from tests.support.chat_templates import CharTemplate
 from tests.support.records import teacher_context_report
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.protocol.records import AgentRecord, RequestType
@@ -23,7 +23,7 @@ from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamples, DistillSamplesSettings
 from reef.samples.recorded import recorded_response
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 
 QUESTION = "What is the boiling point of water?"
 REPLY = "About 90 degrees."

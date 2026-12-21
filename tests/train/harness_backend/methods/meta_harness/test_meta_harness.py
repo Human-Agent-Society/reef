@@ -45,25 +45,25 @@ from tests.support.harness_service import backend_step, drive_job, harness_dispa
 from tests.support.records import memory_records
 from tests.support.trainers import recipe_trainer
 
-from reef.control.recipe import RecipeConfigError
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import build_recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import ScoredRolloutReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.training_request import TrainingRequest
-from reef.evaluation.harness import ComparePolicy
-from reef.harness.tree import HarnessTree
+from reef.evaluation.harness.policy import ComparePolicy
+from reef.harness.tree.tree import HarnessTree
 from reef.protocol.training.job_data import JobData
 from reef.samples.reports import ReportSamples
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.job_values import ComponentArtifacts
-from reef.train.harness_backend.methods.meta_harness import MetaHarness, MetaHarnessSettings
+from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarness, MetaHarnessSettings
 from reef.train.harness_backend.methods.meta_harness.proposal import parse_proposal
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 #: A tree without the marker: it scores 0 like the seed, so compare rejects it.
 LOSER = HarnessTree({"rules.md": "Answer quickly.\n"})

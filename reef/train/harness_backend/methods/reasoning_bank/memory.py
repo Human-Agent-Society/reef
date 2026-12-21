@@ -16,7 +16,7 @@ from pathlib import Path
 
 import yaml
 
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 
 #: The outcomes of a run: an item is a strategy from a success, or a lesson from a failure.
 OUTCOMES = ("success", "failure")

@@ -36,7 +36,7 @@ from types import MappingProxyType
 from typing import Any, Self
 
 from reef.evaluation.harness.scoring import FailureObservation, ScoredRun
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.protocol.evaluation.scores import RolloutScore
 
 CANDIDATES_FILE = "candidates.jsonl"

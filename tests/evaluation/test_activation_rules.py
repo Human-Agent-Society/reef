@@ -6,7 +6,8 @@ import pytest
 from tests.support.activation_rule_plugin import ComponentRule
 
 from reef.config.training import training_recipe_config
-from reef.control.recipe import RecipeConfigError, WeightTrainingRecipe
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel

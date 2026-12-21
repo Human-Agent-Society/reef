@@ -18,8 +18,8 @@ import queue
 import threading
 from dataclasses import dataclass
 
-from reef.control.recipe.interface import CallFinished, ProcessTrajectories, RequestTraining, StartEvaluation
-
+from reef.control.recipe.interface.decisions import ProcessTrajectories, RequestTraining, StartEvaluation
+from reef.control.recipe.interface.events import CallFinished
 from reef.core.http.records import RECIPE_CALL_PREFIX, TRAINING_PREFIX
 
 

@@ -32,7 +32,7 @@ from reef.control.api.pages.request import MAX_ACTIVITY_SHOWN, REFRESH_SECONDS, 
 from reef.control.operations.harness import STATE_WORDS, RequestView, settled_step
 from reef.core.http.auth import page_key_for_digest
 from reef.core.training_request import TrainingRequest
-from reef.harness.tree import TreePatch
+from reef.harness.tree.tree import TreePatch
 from reef.protocol.records import AgentRecord, RequestType
 from reef.train.harness_backend.backend import JobProgress
 

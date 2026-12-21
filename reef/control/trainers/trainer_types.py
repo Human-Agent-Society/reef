@@ -10,7 +10,8 @@ from reef.protocol.training.job_data import JobData
 from reef.samples.generated_tasks.training import task_sample_prefix
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import consumed_sample_id
-from reef.train.types import PreparedCommit, TrainingCommit
+from reef.train.types.commits import PreparedCommit
+from reef.train.types.results import TrainingCommit
 
 
 @dataclass(frozen=True)

@@ -42,12 +42,12 @@ from reef.control.recipe.config_fields import config_field
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.plugins import PluginConfigError, class_reference
-from reef.core.reports import ScoredRolloutReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.evaluation.activation import activation_reference
-from reef.evaluation.harness import FloorPolicy
+from reef.evaluation.harness.policy import FloorPolicy
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
-from reef.samples import ReportSamples
+from reef.samples.reports import ReportSamples
 
 #: The first tree of a new Reefine scenario: the starter skill.
 SEED_DIRECTORY = Path(__file__).with_name("seed")

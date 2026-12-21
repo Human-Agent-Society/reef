@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 from tests.support.config_helpers import offline_pipeline
 
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.samples.distill import DemonstrationSamples
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "recipes" / "sdft" / "examples" / "skill_stream"

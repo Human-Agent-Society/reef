@@ -52,7 +52,9 @@ from reef.artifact.files import ArtifactFiles
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.adapters.parts import Format, TreeLayout
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree, render_tree, validate_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 
 #: The component name of a harness evolution recipe's harness.
 HARNESS_COMPONENT = "harness"

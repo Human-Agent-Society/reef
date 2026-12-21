@@ -33,10 +33,12 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
-from reef.control.recipe import CompositeRecipe, Recipe, RecipeConfigError, WeightTrainingRecipe, build_recipe
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
+from reef.control.recipe.composite import CompositeRecipe
 from reef.control.recipe.config import recipe_config_from_file_layout
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.recipe.loading import weight_training_selection
+from reef.control.recipe.loading import build_recipe, weight_training_selection
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe, read_trainer_specs, scenario_report_type, with_samples_configs
 from reef.control.scenario.live_objects import (
@@ -50,20 +52,23 @@ from reef.control.scenario.live_objects import (
 )
 from reef.control.trainers import builder as trainer_builder
 from reef.core.plugins import PluginReference
-from reef.core.reports import ScoredRolloutReport, TeacherContextReport
+from reef.core.reports.any_component import AnyComponentReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.snapshot import RootSource
 from reef.core.training_jobs import SavedCheckpoint
 from reef.deploy.server.startup_recipes import with_harness_components
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
-from reef.evaluation.harness import EvaluationSettings
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.workers import ServiceSet
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HarnessFiles
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.inference.contracts import InferenceHandler
 from reef.inference.http import resolve_proxy_runtime
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
@@ -71,7 +76,7 @@ from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 
 class _FileJobs(StubTrainingComponent):
@@ -384,9 +389,35 @@ def test_composite_recipe_builds_from_config() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("reference", "report"),
+    [
+        ("reef.core.reports:TeacherContextReport", TeacherContextReport),
+        ("reef.core.reports:AnyComponentReport", AnyComponentReport),
+    ],
+)
+def test_stored_composite_resolves_retired_component_classes(reference: str, report: type) -> None:
+    options = {"feedback": "reef.samples:NoSamples", "module": "reef.train.jobs:NoJobData"}
+    component = {
+        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "report": reference,
+        "config": {"pipeline": {"samples": {"module": "reef.samples:NoSamples", "config": dict(options)}}},
+    }
+    config = composite_config({"implementation": TREE})
+    config["components"]["weights"] = component
+    recipe = build_recipe("reef.control.recipe:CompositeRecipe", {}, config=config)
+    child = recipe.components["weights"]
+    assert isinstance(child, WeightTrainingRecipe)
+    assert child.report_type is report
+    assert child.stages().samples.plugin_class is NoSamples
+    assert child.stages().samples.config == options
+    assert component["config"]["pipeline"]["samples"]["module"] == "reef.samples:NoSamples"
+
+
+@pytest.mark.unit
 def test_each_component_of_a_composite_sets_its_own_report_type() -> None:
     environ = {"REEF_UPSTREAM_URL": "http://upstream.test"}
-    report = "reef.core.reports:TeacherContextReport"
+    report = "reef.plugins.samples:TeacherContextReport"
     recipe = build_recipe(COMPOSITE, environ, config=composite_config({"implementation": TREE, "report": report}))
     assert recipe.components["harness"].report_type is TeacherContextReport
     with pytest.raises(RecipeConfigError, match=r"no report type of its own: set components\.<name>\.report"):

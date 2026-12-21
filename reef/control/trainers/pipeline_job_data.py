@@ -9,16 +9,10 @@ from itertools import batched
 from typing import Any
 
 from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES
-from reef.control.recipe.interface import (
-    JobPlan,
-    JobPlanEntry,
-    JobSlotFree,
-    RecipeDecision,
-    RecipeEvent,
-    RecipeFacts,
-    StartJob,
-    TrainingRequested,
-)
+from reef.control.recipe.interface.algorithm import RecipeFacts
+from reef.control.recipe.interface.decisions import RecipeDecision, StartJob
+from reef.control.recipe.interface.events import JobSlotFree, RecipeEvent, TrainingRequested
+from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.pipeline_requests import PipelineRequests
 from reef.control.trainers.sample_selection import SampleSelection
 from reef.core.training_request import TrainingRequest

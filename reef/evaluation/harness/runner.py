@@ -21,7 +21,7 @@ from pathlib import Path
 from threading import Lock
 
 from reef.evaluation.harness.scoring import FailureObservation, ScoredRun, TaskScorer
-from reef.execution.executor import Executor, ExecutorLaunch, WorkerSpec
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 from reef.execution.executor.config import (
     ExecutorSelection,
     ExecutorSettings,

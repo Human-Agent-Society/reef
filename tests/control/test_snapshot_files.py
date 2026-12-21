@@ -21,7 +21,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.core.plugins import PluginReference
 from reef.evaluation.activation import NeverActivate
-from reef.harness.tree import TreePatch
+from reef.harness.tree.tree import TreePatch
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.job_values import ArtifactTextFiles

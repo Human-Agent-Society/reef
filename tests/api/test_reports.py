@@ -22,8 +22,9 @@ from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.http.records import normalize_request_payload
-from reef.core.reports import ScoredRolloutReport, TeacherContextReport
 from reef.core.reports.any_component import AnyComponentReport, any_component_report
+from reef.core.reports.scored_rollout import ScoredRolloutReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import JSON_SCHEMA_DIALECT, Report, ReportValidationError
 from reef.samples.context import PipelineContext

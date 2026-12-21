@@ -30,7 +30,8 @@ from reef.harness.runs.trajectory import (
     read_pi_session,
     reader_for,
 )
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 PI_FAKE = """\
 #!/usr/bin/env python3

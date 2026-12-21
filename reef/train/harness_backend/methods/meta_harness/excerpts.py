@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from reef.evaluation.harness import History
+from reef.evaluation.harness.history import History
 from reef.harness.tree.checks import redact_secret_shaped
 from reef.train.harness_backend.methods.meta_harness.population import Member
 

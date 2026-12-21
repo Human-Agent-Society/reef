@@ -129,7 +129,10 @@ def move_older_recipes(connection: Connection, table: Table) -> None:
             continue
         key = [column == row[column.name] for column in table.primary_key.columns]
         value_json = json.dumps(mount, ensure_ascii=False)
-        connection.execute(update(table).where(*key).values(value_json=value_json))
+        # Control can replace this row while a PostgreSQL store opens.
+        connection.execute(
+            update(table).where(*key, table.c.value_json == row["value_json"]).values(value_json=value_json)
+        )
 
 
 class SQLScenarioDatabase(Closeable):

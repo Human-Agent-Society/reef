@@ -8,13 +8,13 @@ from tests.support.chat_templates import CharTemplate
 from tests.support.recipe_files import OPD_MOUNT, mounted_recipe
 
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamplesSettings, StudentSequenceSamples
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family

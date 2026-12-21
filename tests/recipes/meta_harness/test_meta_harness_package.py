@@ -13,8 +13,8 @@ from tests.support.strategies import resolve_task_scorer
 
 from reef.control.recipe.loading import build_recipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.harness.tree import HarnessTree
-from reef.train.harness_backend import AgentMethod
+from reef.harness.tree.tree import HarnessTree
+from reef.train.harness_backend.agent.method import AgentMethod
 
 #: The Meta-Harness package of the cookbook: its README, the agent folder, the example and the results.
 RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "meta_harness"

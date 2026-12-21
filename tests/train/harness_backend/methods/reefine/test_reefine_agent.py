@@ -24,12 +24,11 @@ from reef.execution.sandbox.remote import pack
 from reef.harness.adapters import get_adapter
 from reef.harness.gateway import reply_tool_calls, tool_summary
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
-from reef.harness.tree import TreePatch
+from reef.harness.tree.tree import TreePatch
 from reef.protocol.training.job_data import JobData
-from reef.train.harness_backend import AgentExecution, HarnessJob, Services, Workspace
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.calls import JobCalls
-from reef.train.harness_backend.methods.reefine import ReefineMethod
+from reef.train.harness_backend.contract import AgentExecution, HarnessJob, Services
 from reef.train.harness_backend.methods.reefine import agent as reefine_agent
 from reef.train.harness_backend.methods.reefine.agent import (
     AgentRun,
@@ -40,8 +39,10 @@ from reef.train.harness_backend.methods.reefine.agent import (
     answer_with_agent,
 )
 from reef.train.harness_backend.methods.reefine.agent_gateway import ReefineGateway
+from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.methods.reefine.multimodal import PRESETS, MultimodalProvider, MultimodalSettings
 from reef.train.harness_backend.methods.reefine.trial import trial_script
+from reef.train.harness_backend.workspace import Workspace
 
 REVIEW = {"result": "complete", "covered": ["reads answers aloud"], "uncovered": [], "delivers": True}
 SPEAK = "export default function (pi) { if (process.env.PI_OFFLINE) return; }"

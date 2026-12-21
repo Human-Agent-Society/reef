@@ -1,8 +1,8 @@
 """Harness evolution: the backend that evolves one harness tree, and the contract its methods implement.
 
-A method imports this package's root and nothing below it::
+A built-in method imports its contract directly::
 
-    from reef.train.harness_backend import HarnessAlgorithm, HarnessJob
+    from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 
 One job goes from the head tree to a kept tree in ``backend``:
 ``HarnessBackend`` is the job as the harness training
@@ -36,18 +36,3 @@ component (``reef.train.component.TrainingBackendFacts``).
 The tree itself is ``reef.harness.tree``; the evaluation, the history and the
 publication policies are ``reef.evaluation.harness``.
 """
-
-from reef.train.harness_backend.agent.method import AgentMethod
-from reef.train.harness_backend.contract import AgentExecution, AgentOutcome, HarnessAlgorithm, HarnessJob, Services
-from reef.train.harness_backend.workspace import Trace, Workspace
-
-__all__ = [
-    "AgentExecution",
-    "AgentMethod",
-    "AgentOutcome",
-    "HarnessAlgorithm",
-    "HarnessJob",
-    "Services",
-    "Trace",
-    "Workspace",
-]

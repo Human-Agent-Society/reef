@@ -28,7 +28,7 @@ from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation
 from reef.core.errors import TrainingStartRefusedError
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
-from reef.observability import ExperimentLogger, NullExperimentLogger
+from reef.observability.base import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.protocol.reports import Report
 from reef.protocol.samples import SAMPLE_KINDS, SampleKind
@@ -42,7 +42,7 @@ from reef.storage.scenario.record_items import used_records
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleListing, TrainerSamples, memory_samples
 from reef.train.component import ScenarioRoot
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 logger = logging.getLogger(__name__)
 

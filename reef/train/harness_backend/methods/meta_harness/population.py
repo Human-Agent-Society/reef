@@ -1,6 +1,6 @@
 """The population of a Meta-Harness search: the candidates of the scenario's history that a proposal may branch from.
 
-The method keeps no archive of its own. The history (``reef.evaluation.harness.History``) holds every tree that
+The method keeps no archive of its own. The history (``reef.evaluation.harness.history.History``) holds every tree that
 the method proposed, the runs of the evaluation on each tree, and the decision of each job. ``search_population``
 reads the population of one job from it, and ``member_json`` is what a prompt shows of one member.
 """
@@ -11,8 +11,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from reef.evaluation.harness import CandidateRecord, History, RunRecord
-from reef.harness.tree import HarnessTree
+from reef.evaluation.harness.history import CandidateRecord, History, RunRecord
+from reef.harness.tree.tree import HarnessTree
 from reef.protocol.evaluation.scores import mean_score
 
 #: What happened to a candidate: the job builds on it, a decision selected it, decisions only rejected it, or none

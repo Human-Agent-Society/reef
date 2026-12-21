@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Sequence
 
-from reef.control.recipe.interface import (
+from reef.control.recipe.interface.decisions import (
     GenerateTasks,
     LogMetrics,
     MakeNamedSample,
@@ -34,7 +34,7 @@ from reef.protocol.samples import Sample
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import GenerationRequests, GenerationRunner, job_from_json
 from reef.samples.generated_tasks.training import readable_task_item, sample_name
-from reef.samples.service import QueuedSampleSets
+from reef.samples.service.making import QueuedSampleSets
 from reef.storage.scenario.samples import TrainerSamples
 
 logger = logging.getLogger("reef.control.trainers.pipeline")

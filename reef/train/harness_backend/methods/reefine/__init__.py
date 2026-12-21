@@ -15,7 +15,3 @@ request, the floor evaluation on the health task, and the activation of a tree t
     ``agent_gateway`` and ``trial`` serve it, and ``multimodal`` relays the provider calls of the harness and its
     trials.
 """
-
-from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
-
-__all__ = ["ReefineMethod"]

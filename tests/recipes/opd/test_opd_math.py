@@ -14,11 +14,11 @@ from tests.support.config_helpers import offline_pipeline
 
 from recipes.opd.examples.math.prepare import OPENTHOUGHTS3_DUPLICATE_IDS, select_prompts
 from recipes.opd.examples.math.run import Campaign, boxed_answer
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.deploy.scenario_cli import read_recipe_file
 from reef.samples.distill import StudentSequenceSamples
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 
 EXAMPLE_CONFIG = Path(__file__).resolve().parents[3] / "recipes" / "opd" / "examples" / "math" / "serve.yaml"
 ROUTING_TUTORIAL = Path(__file__).resolve().parents[3] / "tutorials" / "semantic-router" / "opd"

@@ -11,14 +11,10 @@ from typing import Any
 import pytest
 
 from reef.control.recipe.classic import ClassicRecipe
-from reef.control.recipe.interface import (
-    JobPlan,
-    JobPlanEntry,
-    JobSlotFree,
-    SampleSummary,
-    StartJob,
-    TrainingRequested,
-)
+from reef.control.recipe.interface.algorithm import SampleSummary
+from reef.control.recipe.interface.decisions import StartJob
+from reef.control.recipe.interface.events import JobSlotFree, TrainingRequested
+from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_queries import PipelineQueries
 from reef.core.training_request import TrainingRequest

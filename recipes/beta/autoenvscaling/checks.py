@@ -33,7 +33,7 @@ from typing import Literal
 
 from recipes.beta.autoenvscaling.designer import ModelReplies
 from reef.core.prompts import untrusted_text
-from reef.core.tasks import HarborTask
+from reef.core.tasks.harbor import HarborTask
 from reef.harness.harbor.rollouts import rewards_of
 from reef.protocol.samples.generator import TaskRollout
 from reef.samples.generator.client import Generator, GeneratorError, WrittenTask

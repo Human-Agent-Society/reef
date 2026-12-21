@@ -37,7 +37,8 @@ from reef.control.operations.evaluation_settlement import (
     plan_prefix,
     plan_settlement,
 )
-from reef.control.recipe.interface import Activate, ArtifactEvaluated
+from reef.control.recipe.interface.decisions import Activate
+from reef.control.recipe.interface.events import ArtifactEvaluated
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import InternalError, ScenarioNotFoundError
 from reef.core.evaluation.policy import PolicyEvaluation

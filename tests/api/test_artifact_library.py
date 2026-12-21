@@ -24,7 +24,7 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_transfer import ArchiveWriters
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.core.snapshot import SnapshotRef
 from reef.data.worker import DataWorker, copy_scenario_artifacts, data_jobs

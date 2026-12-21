@@ -102,7 +102,7 @@ from recipes.beta.continual_envs.generation_service import (
 )
 from recipes.beta.continual_envs.sessions import record_files, traffic_sessions
 from reef.core.plugins import PluginConfigError
-from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.protocol.base import JsonValue
 from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.samples.generated_tasks.generator import (

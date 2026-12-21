@@ -28,8 +28,6 @@ from collections.abc import Mapping
 from aiohttp import web
 
 from reef.config.settings import ServiceSettings
-from reef.deploy.cli import build_parser
-from reef.deploy.orchestrator import DeployStartupError, load_service_settings, main, run_service
 from reef.execution.workers import ServiceSet
 from reef.inference.contracts import InferenceHandler
 from reef.routing.lifecycle import LifecycleSettings
@@ -67,13 +65,3 @@ def build_app(
         lifecycle=lifecycle,
         components=ServiceSet.every().names if components is None else components,
     )
-
-
-__all__ = [
-    "DeployStartupError",
-    "build_app",
-    "build_parser",
-    "load_service_settings",
-    "main",
-    "run_service",
-]

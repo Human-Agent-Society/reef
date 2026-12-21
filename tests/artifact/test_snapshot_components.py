@@ -31,11 +31,11 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, snapshot_components
 from reef.core.snapshot import SnapshotRef
 from reef.evaluation.activation import activation_reference
-from reef.observability import NullExperimentTracker
+from reef.observability.base import NullExperimentTracker
 from reef.protocol.base import ReefError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 WEIGHTS = "weights"
 HARNESS = "harness"

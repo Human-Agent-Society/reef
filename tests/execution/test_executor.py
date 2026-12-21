@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from reef.core.plugins import PluginConfigError
-from reef.execution.executor import Executor, ExecutorFuture, ExecutorLaunch, WorkerSpec, resolve
+from reef.execution.executor.base import Executor, ExecutorFuture, ExecutorLaunch, WorkerSpec, resolve
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import ConcurrentExecutorFuture, UniProcExecutor
 
@@ -257,7 +257,7 @@ def guarded_import(name, *args, **kwargs):
         raise AssertionError('local executor imported Ray')
     return original_import(name, *args, **kwargs)
 builtins.__import__ = guarded_import
-from reef.execution.executor import Executor, ExecutorLaunch, WorkerSpec
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 class Worker:
     def value(self):
         return 42
@@ -448,7 +448,7 @@ def test_ray_does_not_confuse_business_timeout_with_get_timeout(fake_ray):
 
 
 def test_ray_rpc_observed_death_records_failure_without_waiting_for_monitor(fake_ray):
-    from reef.execution.executor import ExecutorFailedError
+    from reef.execution.executor.failure import ExecutorFailedError
 
     actor = FakeActor(fake_ray, Worker(0), init_error=FakeActorDeathError())
     executor = RayExecutor.from_workers([actor])

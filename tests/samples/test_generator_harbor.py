@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from reef.core.tasks import read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
 from reef.core.work.images import PreparedImage
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.prepared_images import TaskImages

@@ -36,8 +36,10 @@ from reef.control.workers.training_manager import ManagedTraining, TrainingManag
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.work.inference import CACHE_SECONDS
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
-from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration
+from reef.observability.base import ExperimentTracker, NullExperimentTracker
+from reef.samples.service.generating import TaskGeneration
+from reef.samples.service.making import SampleMaker, StoredSampleSources
+from reef.samples.service.worker import SamplesWorker
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore

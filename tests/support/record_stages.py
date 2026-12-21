@@ -10,9 +10,10 @@ from reef.core.trajectory.index import RecordLink
 from reef.execution.jobs import SupportsReceipt
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TrajectorySample
-from reef.samples import Samples, SampleStage, SingleRecordSet, TrajectorySamples
+from reef.samples.base import Samples, SampleStage
 from reef.samples.context import PipelineContext
-from reef.samples.trajectories import TrajectorySet
+from reef.samples.sets import SingleRecordSet
+from reef.samples.trajectories import TrajectorySamples, TrajectorySet
 
 
 class EachRecordSamples(Samples, ABC):

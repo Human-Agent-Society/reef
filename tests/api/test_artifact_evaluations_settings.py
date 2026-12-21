@@ -43,8 +43,9 @@ from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
-from reef.control.recipe import Recipe
-from reef.control.recipe.interface import CallFinished, StartEvaluation
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.interface.decisions import StartEvaluation
+from reef.control.recipe.interface.events import CallFinished
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection

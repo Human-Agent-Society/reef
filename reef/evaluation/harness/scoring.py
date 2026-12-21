@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from reef.core.plugins import ConfiguredPlugin
-from reef.core.tasks import primary_reward
+from reef.core.tasks.harbor import primary_reward
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.run import TaskResult

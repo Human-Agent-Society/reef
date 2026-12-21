@@ -59,7 +59,8 @@ from reef.harness.harbor.uv_runtime import UV_BUILDS, UV_VERSION, UvBuild, UvRun
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskRunError
 from reef.harness.runs.trajectory import failed_trial_error
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 SESSION_EVENT = {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "391"}]}}
 

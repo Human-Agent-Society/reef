@@ -29,7 +29,7 @@ from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination.store import memory_coordination
-from reef.train.jobs import Jobs
+from reef.train.jobs.base import Jobs
 
 
 def request(request_id: str, text: str | None = None) -> TrainingRequest:

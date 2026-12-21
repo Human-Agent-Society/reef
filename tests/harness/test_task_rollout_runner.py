@@ -17,7 +17,8 @@ from tests.support.stand_in_reef import StandInReef
 
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
 from reef.core.http.wire import ROLLOUT_HEADER
-from reef.core.tasks import HarborTask, TaskSplit, read_split_manifest, write_harbor_task, write_split_manifest
+from reef.core.tasks.harbor import HarborTask, write_harbor_task
+from reef.core.tasks.split import TaskSplit, read_split_manifest, write_split_manifest
 from reef.core.work.images import PreparedImage
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.task_environment import (
