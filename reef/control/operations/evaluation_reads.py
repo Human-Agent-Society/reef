@@ -17,7 +17,6 @@ from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any, cast
 
-from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_progress import (
     rollout_cancelled,
     rollout_ended,
@@ -155,8 +154,8 @@ class EvaluationReads(EvaluationCallReads):
     ended evaluation that it computed, and ``rollout_views`` the call totals of an ended rollout.
     """
 
-    def __init__(self, dispatcher: Dispatcher, results: EvaluationResults) -> None:
-        super().__init__(dispatcher, results)
+    def __init__(self, results: EvaluationResults) -> None:
+        super().__init__(results)
         self.ended_progress = EndedProgress()
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()

@@ -161,7 +161,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     dispatcher = dispatcher_for(tmp_path, Recipe(), factory, live=served_weights_live(ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher, pin_task_files=True)
-    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
+    evaluation_reads = EvaluationReads(evaluations.results)
     original_append = dispatcher.queue.append
     restored_body: dict[str, object] = {}
     accepted_digest = ""
@@ -1260,7 +1260,7 @@ def test_collection_average_controls_progress_and_activation(
                         {key: value for key, value in row.items() if key not in newer} for row in kept["benchmarks"]
                     ]
                     store.keep_ended_progress(evaluation_id, stored.finished_at, {**older, "mean_score": 1.0})
-                later = EvaluationReads(dispatcher, EvaluationResults(dispatcher))
+                later = EvaluationReads(EvaluationResults(dispatcher))
                 progress = later.status_json("s", [stored], score_levels=True)[0]["progress"]
                 assert progress["mean_score"] is None
                 for counts in (progress, *progress["benchmarks"]):

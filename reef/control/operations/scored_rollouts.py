@@ -18,6 +18,7 @@ several scored conversations.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 
 from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
@@ -37,16 +38,15 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
 
     Values: ``reads`` reads evaluations and their trajectories. ``store`` is the destination data store, or
     None when the deployment has none. ``results`` maps each completed (scenario, owner, run ID) to
-    its scenario generation and result. The result contains the set name and the counts of
+    its result. The result contains the set name and the counts of
     rollouts read, rollouts kept and trajectories written.
 
-    Operations: ``start`` requires an ended evaluation on every attempt. A repeat in the same
-    scenario generation returns without rewriting completed conversations. After restart, the
-    same run reuses its set by source key, independent of edits to its title or source description.
-    The owner, scenario and run ID identify the same stored set across upgrades and downgrades.
-    A generation change invalidates reuse in ``start``. It cannot undo a published set, so ``end``
-    returns the last completed result even after archive. It raises ``ReefError`` if this process
-    has no result for the run.
+    Operations: ``start`` requires an ended evaluation on every attempt. Each kept rollout writes
+    its conversations in one transaction. On replay, including after restart, a rollout with stored
+    trajectories keeps that batch even if more calls arrived. A rollout with no stored trajectories
+    can still publish its first batch. The owner, scenario and run ID identify the same set across
+    upgrades and rollbacks. ``end`` returns the last completed result even after archive and raises
+    ``ReefError`` if this process has no result for the run.
 
     Purpose: the recipe call runner uses this processor to build trajectory sets from scored rollouts.
     """
@@ -54,13 +54,12 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
     def __init__(self, store: DataStore | None, reads: EvaluationCallReads) -> None:
         self.store = store
         self.reads = reads
-        self.results: dict[tuple[str, str, str], tuple[str, Mapping[str, JsonValue]]] = {}
+        self.results: dict[tuple[str, str, str], Mapping[str, JsonValue]] = {}
 
     def start(self, scenario: str, owner: str, run_id: str, request: Mapping[str, JsonValue]) -> None:
         store = self.store
         if store is None:
             raise ValueError("this deployment has no data store to write a trajectory set to")
-        generation = store.scenario_generation(owner, scenario)
         if not set(request) <= REQUEST_KEYS:
             raise ValueError("a trajectory processing request is {evaluation_id, name, min_score?}")
         evaluation_id, name, min_score = request.get("evaluation_id"), request.get("name"), request.get("min_score")
@@ -76,16 +75,26 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
         if evaluation.finished_at is None:
             raise ValueError(f"evaluation {evaluation_id!r} is {evaluation.state}")
         key = (scenario, owner, run_id)
-        cached = self.results.get(key)
-        if cached is not None and cached[0] == generation:
-            return
         source = {"kind": "recipe_run", "scenario": scenario, "evaluation_id": evaluation_id}
-        written, _ = store.stored_sets.create(
+        written, created = store.stored_sets.create(
             owner,
             TRAJECTORY_SET,
             source_key=f"recipe-run:{scenario}:{run_id}",
             attributes={"title": name, "source": source},
         )
+        published: Counter[str] = Counter()
+        if not created:
+            after = 0
+            while page := store.query(
+                owner,
+                kind="trajectory",
+                trajectory_set=written.name,
+                after=after,
+                content=False,
+                id_prefix=f"recipe-run/{written.name}/",
+            ):
+                published.update(entry.item_id.rsplit(".", 1)[0] for entry in page)
+                after = page[-1].sequence
         read = kept = trajectory_count = 0
         for item in self.reads.exported_rollouts(scenario, evaluation_id) or ():
             result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
@@ -97,6 +106,10 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
                 continue
             kept += 1
             rollout = rollout_of(item)
+            prefix = f"recipe-run/{written.name}/{rollout.task_index}.{rollout.repeat}"
+            if prefix in published:
+                trajectory_count += published[prefix]
+                continue
             trajectories = self.reads.iter_rollout_trajectories(
                 scenario, evaluation_id, item, every_attempt=False, include_records=False
             )
@@ -105,7 +118,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
                 owner,
                 [
                     NewItem(
-                        f"recipe-run/{written.name}/{rollout.task_index}.{rollout.repeat}.{conversation}",
+                        f"{prefix}.{conversation}",
                         trajectory,
                         {"kind": "trajectory", "trajectory_sets": [written.name]},
                     )
@@ -113,7 +126,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
                 ],
             )
             trajectory_count += len(scored)
-        self.results[key] = generation, {
+        self.results[key] = {
             "set": written.name,
             "read": read,
             "kept": kept,
@@ -124,4 +137,4 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
         cached = self.results.get((scenario, owner, run_id))
         if cached is None:
             raise ReefError(f"no trajectory processing run {run_id!r} of scenario {scenario!r} ran in this process")
-        return cached[1]
+        return cached

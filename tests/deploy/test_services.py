@@ -925,7 +925,7 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
         with ThreadPoolExecutor(2) as pool:
             reads = [pool.submit(data.list_artifacts, "math") for _ in range(2)]
             assert started.wait(20)
-            assert EvaluationReads(data, EvaluationResults(data)).summaries_json("math") == []
+            assert EvaluationReads(EvaluationResults(data)).summaries_json("math") == []
             with data.locked_scenario("math", wait_for_newest_commit=False) as current:
                 assert current is behind
             assert not any(read.done() for read in reads)

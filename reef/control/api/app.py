@@ -509,7 +509,7 @@ def create_app(
             request_handling=request_handling,
             replica=replica,
             evaluations=artifact_evaluations,
-            evaluation_reads=EvaluationReads(dispatcher, artifact_evaluations.results),
+            evaluation_reads=EvaluationReads(artifact_evaluations.results),
             imports=imports,
             max_task_archive_bytes=max_task_archive_bytes,
         )

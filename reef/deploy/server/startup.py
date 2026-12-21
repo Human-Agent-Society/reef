@@ -593,7 +593,7 @@ def build_app(
         # Reef's own trajectory processor; a deployment can give the runner another one before the app starts.
         recipe_call_runner = RecipeCallRunner(dispatcher, recipe_calls, evaluations)
         recipe_call_runner.use_processor(
-            ScoredRolloutProcessor(dispatcher.data_store, EvaluationCallReads(dispatcher, evaluations.results))
+            ScoredRolloutProcessor(dispatcher.data_store, EvaluationCallReads(evaluations.results))
         )
         # No tokens (e.g. REEF_TOKEN="" in the environment) means no auth,
         # not auth with the empty string.

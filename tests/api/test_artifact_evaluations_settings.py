@@ -543,7 +543,7 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
 
     async def run() -> None:
         server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}))
-        reads = EvaluationCallReads(dispatcher, evaluations.results)
+        reads = EvaluationCallReads(evaluations.results)
         processor = ScoredRolloutProcessor(dispatcher.data_store, reads)
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
@@ -561,10 +561,6 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
 
             store = dispatcher.data_store
             store.stored_sets.update("s", "trajectory_set", result["set"], {"title": "edited"})
-            restarted = ScoredRolloutProcessor(store, reads)
-            await asyncio.to_thread(restarted.start, "s", "s", "run-1", request)
-            assert restarted.end("s", "s", "run-1") == result
-
             # A late subagent call belongs to a new run. Retrying the completed run must not rewrite it.
             summary = EvaluationCallSummary(0, 0, 1, 1, "/v1/chat/completions", 200, 5.0, 0.1, 3, 1, "stop", 0)
             question = {"messages": [{"role": "user", "content": "check the sum"}]}
@@ -573,6 +569,10 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             dispatcher.candidates.add_evaluation_call("s", evaluation_id, artifact_id, call)
             await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
             assert processor.end("s", "s", "run-1") == result
+            restarted = ScoredRolloutProcessor(store, reads)
+            await asyncio.to_thread(restarted.start, "s", "s", "run-1", request)
+            assert restarted.end("s", "s", "run-1") == result
+
             with pytest.raises(ReefError, match="ran in this process"):
                 processor.end("s", "other", "run-1")
             (written,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-1")

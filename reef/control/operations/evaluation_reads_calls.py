@@ -6,7 +6,6 @@ from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
-from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.evaluation_trajectories import (
     StoredCalls,
@@ -91,11 +90,17 @@ class EvaluationCallReads:
     ``dispatcher`` resolves scenarios, owners and the data store. ``queue`` is its work queue.
     ``results`` lists the rollouts in that queue. The scored rollout processor uses these
     reads directly. ``EvaluationReads`` adds status and list operations for the HTTP routes.
+
+    Lookup and export return None for a missing evaluation. An evaluation with no matching
+    rollout or call has empty lists and no individual call. Summaries read metadata only.
+    Call bodies load on access. Exports order rollouts by task and repeat, then conversations
+    by attempt, with verifier files first. A reader considers an ended rollout complete once
+    all counted calls arrive or the settlement interval expires.
     """
 
-    def __init__(self, dispatcher: Dispatcher, results: EvaluationResults) -> None:
-        self.dispatcher = dispatcher
-        self.queue = dispatcher.queue
+    def __init__(self, results: EvaluationResults) -> None:
+        self.dispatcher = results.dispatcher
+        self.queue = results.queue
         self.results = results
 
     def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:

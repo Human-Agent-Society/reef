@@ -854,7 +854,7 @@ def test_the_end_of_an_evaluation_keeps_its_progress_and_a_list_reads_no_rollout
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     queue = dispatcher.queue
     evaluations = ArtifactEvaluations(dispatcher)
-    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
+    evaluation_reads = EvaluationReads(evaluations.results)
 
     def kept(evaluation_id: str) -> dict[str, object]:
         with dispatcher.locked_scenario("s") as current:
@@ -900,7 +900,7 @@ def test_the_end_of_an_evaluation_keeps_its_progress_and_a_list_reads_no_rollout
             assert reads == []
             # A process that starts later has no progress in memory: the store gives the progress that was kept.
             stored = evaluation_reads.get("s", first)
-            later = EvaluationReads(dispatcher, EvaluationResults(dispatcher))
+            later = EvaluationReads(EvaluationResults(dispatcher))
             later_reads = counted(later)
             assert later.status_json("s", [stored])[0]["progress"] == ended["progress"]
             assert later_reads == []
@@ -970,7 +970,7 @@ def test_ended_progress_keeps_nothing_while_a_rollout_has_not_ended(tmp_path: Pa
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     queue = dispatcher.queue
     evaluations = ArtifactEvaluations(dispatcher)
-    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
+    evaluation_reads = EvaluationReads(evaluations.results)
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
@@ -995,7 +995,7 @@ def test_the_list_reads_an_ended_evaluation_without_rollouts_once(
     # The queue deletes the rollouts of an old evaluation, and an evaluation that fails at its start has none.
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     evaluations = ArtifactEvaluations(dispatcher)
-    evaluation_reads = EvaluationReads(dispatcher, evaluations.results)
+    evaluation_reads = EvaluationReads(evaluations.results)
     reads: list[str] = []
 
     def no_rollouts(evaluation_id: str, scenario: str, *, payload: bool = True) -> tuple[WorkItem, ...]:

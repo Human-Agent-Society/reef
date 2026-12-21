@@ -44,7 +44,7 @@ def verifier_names(data: MagicMock, page: list[StoredItem]) -> list[str]:
     dispatcher.queue.read.return_value = WorkItem(
         EVALUATIONS_QUEUE, value.item_id(), value.scenario, EVALUATION_ROLLOUT_KIND, value.to_json()
     )
-    reads = EvaluationReads(dispatcher, EvaluationResults(dispatcher))
+    reads = EvaluationReads(EvaluationResults(dispatcher))
     views = reads.trajectories_json(
         value.scenario, value.evaluation_id, value.task_index, value.repeat, caller="verifier"
     )
