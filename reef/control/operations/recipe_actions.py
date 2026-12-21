@@ -175,13 +175,14 @@ def read_record(dispatcher: Dispatcher, credential: RoundCredential, record_id: 
 
 def call_view(record: AgentRecord) -> dict[str, Any] | None:
     """The inference record ``record`` as a chat template reads it, as a distillation sample of it has it
-    (``student_call``): ``{messages, tools, reply}``, the request's messages normalized for a chat template, its
-    tools or None, and the text of the reply. None for a record whose response is no reply."""
+    (``student_call``): ``{messages, tools, reply, reply_message}``, the request's messages normalized for a chat
+    template, its tools or None, the text of the reply, and the reply as a normalized assistant message, with its
+    reasoning and tool calls. None for a record whose response is no reply."""
     try:
         call = student_call(make_trajectory([record]))
     except ValueError:
         return None
-    return {"messages": call.messages, "tools": call.tools, "reply": call.reply}
+    return {"messages": call.messages, "tools": call.tools, "reply": call.reply, "reply_message": call.reply_message}
 
 
 @dataclass(frozen=True)

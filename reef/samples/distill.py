@@ -60,7 +60,8 @@ class StudentCall:
     """The student's call of a distillation sample, as chat messages that a chat template takes.
 
     Values: ``messages`` is the request of the call, normalized for a chat template
-    (``normalize_messages_for_template``); ``tools`` its tools, or None; ``reply`` the text of its reply.
+    (``normalize_messages_for_template``); ``tools`` its tools, or None; ``reply`` the text of its reply; ``reply_message`` the reply as an assistant message
+    normalized for a chat template, with its reasoning and tool calls.
     Purpose: ``student_call`` makes it from the sample's ATIF trajectory; a recipe composes the teacher's request
     from it.
     """
@@ -68,6 +69,7 @@ class StudentCall:
     messages: list[dict[str, Any]]
     tools: list[dict[str, Any]] | None
     reply: str
+    reply_message: dict[str, Any]
 
 
 def student_call(sample: TrajectorySample) -> StudentCall:
@@ -79,7 +81,10 @@ def student_call(sample: TrajectorySample) -> StudentCall:
     if not conversation or conversation[-1]["role"] != "assistant":
         raise ValueError("a distillation sample ends with the student's reply")
     return StudentCall(
-        conversation[:-1], trajectory_tools(sample.trajectory), flatten_content(conversation[-1].get("content"))
+        conversation[:-1],
+        trajectory_tools(sample.trajectory),
+        flatten_content(conversation[-1].get("content")),
+        conversation[-1],
     )
 
 
