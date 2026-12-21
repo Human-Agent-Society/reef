@@ -326,6 +326,9 @@ def register_set(
     key = action_key(body.get("key"))
     title = key if body.get("title") is None else require_text(body.get("title"), "title")
     built_in = None if body.get("samples") is None else BuiltInSamples.of(body["samples"])
+    if built_in is not None and any(choice.teacher is not None for choice in chosen.values()):
+        # A samples class makes its own samples, and a teacher request describes one call: the two do not go together.
+        raise ValueError("a record's teacher goes without samples")
     request: dict[str, JsonValue] = {"key": key, "records": list(record_ids), "title": title}
     if built_in is not None:
         request["samples"] = built_in.document()
@@ -419,11 +422,12 @@ class RecordChoice:
     """What a ``register_set`` request names for one of its records besides its ID, for each trajectory that the
     record gives.
 
-    Values: ``group`` is None or a text of 1 to ``MAX_GROUP_CHARACTERS`` characters: the trajectory's group, such as
-    a comparison set of a grouped algorithm, in place of the group that a samples class gives. ``teacher`` is None or
-    the request that a distillation teacher reads before the student's reply (``TeacherRequest``), in place of the
-    one that a samples class gives. ``weight`` is None or a finite number from 0: the sample's weight in a
-    distillation loss (the training field ``distill_sample_weight``). At least one is not None.
+    Values: ``group`` is None or a text of 1 to ``MAX_GROUP_CHARACTERS`` characters: the trajectory's group, such as a
+    comparison set of a grouped algorithm, in place of the group that a samples class gives. ``teacher`` is None or the
+    request that a distillation teacher reads before the student's reply (``TeacherRequest``), in place of the one that
+    a samples class gives; a record with a teacher gives each call that it ends alone, without the calls before it, and
+    goes without a samples class. ``weight`` is None or a finite number from 0: the sample's weight in a distillation
+    loss (the training field ``distill_sample_weight``). At least one is not None.
     Purpose: ``set_records`` reads it from a record ``{record, group?, teacher?, weight?}``, and ``set_trajectories``
     applies it to the record's trajectories (``applied``). Its ``document`` is part of the request's fingerprint.
     """
@@ -438,14 +442,19 @@ class RecordChoice:
         group, teacher, weight = entry.get("group"), entry.get("teacher"), entry.get("weight")
         if group is not None and (not isinstance(group, str) or not 1 <= len(group) <= MAX_GROUP_CHARACTERS):
             raise ValueError(f"a record's group is a text of 1 to {MAX_GROUP_CHARACTERS} characters")
-        if weight is not None and (
-            isinstance(weight, bool) or not isinstance(weight, int | float) or not math.isfinite(weight) or weight < 0
-        ):
-            raise ValueError("a record's weight is a finite number from 0")
+        if weight is not None:
+            if isinstance(weight, bool) or not isinstance(weight, int | float):
+                raise ValueError("a record's weight is a finite number from 0")
+            try:
+                weight = float(weight)
+            except OverflowError:
+                raise ValueError("a record's weight is a finite number from 0") from None
+            if not math.isfinite(weight) or weight < 0:
+                raise ValueError("a record's weight is a finite number from 0")
         request = None if teacher is None else teacher_request(teacher)
         if group is None and request is None and weight is None:
             raise ValueError("a record object names a group, a teacher or a weight")
-        return cls(group, request, None if weight is None else float(weight))
+        return cls(group, request, weight)
 
     def document(self) -> dict[str, JsonValue]:
         """The choice as a JSON object, for the request's fingerprint."""
@@ -546,7 +555,10 @@ def set_trajectories(
             score = record.payload.get("score") if record.request_type is RequestType.REPORT else None
             reward = float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else None
             ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
-            ended = [records.trajectory(scenario, end) for end in ends]
+            # A teacher request describes the call that the record ends: the record then gives that call alone, as a
+            # distillation sample of it, so the teacher scores only that call's reply.
+            alone = chosen.get(record_id) is not None and chosen[record_id].teacher is not None
+            ended = [[end] if alone else records.trajectory(scenario, end) for end in ends]
             read = records.read_many(scenario, [call for calls in ended for call in calls])
             # A call of the record that is gone leaves the record without a trajectory, rather than with a part of one.
             complete = all(calls and all(call in read for call in calls) for calls in ended)

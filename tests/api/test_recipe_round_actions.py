@@ -516,9 +516,34 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 [{"record": "r0", "teacher": {"messages": ["text"]}}],
                 [{"record": "r0", "teacher": {"messages": [], "max_tokens": -1}}],
                 [{"record": "r0", "teacher": {"messages": [], "other": 1}}],
+                [{"record": "r0", "weight": 10**400}],
             ):
                 answer = await client.post(f"{ROUND}/sets", headers=src, json={"key": "bad", "records": refused})
                 assert answer.status == 400, (refused, await answer.text())
+            # A call that follows an earlier one: without a teacher, the record gives the whole trajectory; with one, the
+            # call alone, which the teacher request describes.
+            first = [{"role": "user", "content": "2+2?"}]
+            dispatcher.records.accept_record(inference("i-first", scenario="s", messages=first, response=REPLY))
+            second = [*first, {"role": "assistant", "content": "4"}, {"role": "user", "content": "Sure?"}]
+            dispatcher.records.accept_record(inference("i-second", scenario="s", messages=second, response=REPLY))
+            dispatcher.records.accept_record(report("r-second", "i-second", scenario="s", score=1.0))
+            for key, entry in (("whole", "r-second"), ("alone", {"record": "r-second", "teacher": teacher})):
+                made = await client.post(f"{ROUND}/sets", headers=src, json={"key": key, "records": [entry]})
+                assert made.status == 200, await made.text()
+                (item,) = dispatcher.data_store.query(
+                    "s", kind="trajectory", trajectory_set=(await made.json())["set"]
+                )
+                # A reply that the trajectory copies from a later request trains nothing; the others are the replies
+                # of the calls that the record gives.
+                steps = dict(item.content)["steps"]
+                replies = [step for step in steps if step["source"] == "agent" and not step.get("is_copied_context")]
+                assert len(replies) == (2 if key == "whole" else 1), key
+
+            # A teacher request describes one call: it goes without a samples class.
+            samples = {"class": "reef.plugins.samples:ScoredRolloutSamples"}
+            body = {"key": "bad", "records": [{"record": "r0", "teacher": teacher}], "samples": samples}
+            answer = await client.post(f"{ROUND}/sets", headers=src, json=body)
+            assert answer.status == 400 and "without samples" in await answer.text()
 
     try:
         asyncio.run(run())

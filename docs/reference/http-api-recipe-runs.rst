@@ -286,7 +286,9 @@ decides of it, in place of what a samples class gives:
   "tools": [...], "max_prompt_tokens": ..., "max_tokens": ...}``. ``messages`` is a list of chat messages; ``tools``
   is optional; the two limits are optional non-negative ints, 0 for none: the teacher's prompt is cut to
   ``max_prompt_tokens``, and a teacher sequence longer than ``max_tokens`` does not train. A script writes it from
-  the call (`Read one record`_), such as SDPO's question with a correct sibling's reply.
+  the call (`Read one record`_), such as SDPO's question with a correct sibling's reply. The request describes one
+  call, so a record with a teacher gives the trajectory of each call that it ends alone, without the calls before
+  it, and goes without ``samples``.
 - ``weight``: a finite number from 0, the sample's weight in a distillation loss. A sample of weight 0 adds nothing
   to the loss.
 
