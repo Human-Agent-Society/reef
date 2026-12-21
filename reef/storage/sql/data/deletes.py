@@ -80,10 +80,11 @@ class ItemDeletes(DeletedItems):
             ).all()
             connection.execute(delete(uses).where(uses.c.owner == owner, uses.c.scenario == scenario))
             deleted = self.database.deleted_table
-            # A scenario name is in the text of each metadata that names it, so the condition reads fewer rows.
+            # Match the name as stored in metadata_json, including unescaped Unicode.
             named = connection.execute(
                 select(deleted.c.item_id, deleted.c.metadata_json).where(
-                    deleted.c.owner == owner, deleted.c.metadata_json.contains(json.dumps(scenario), autoescape=True)
+                    deleted.c.owner == owner,
+                    deleted.c.metadata_json.contains(canonical_json(scenario), autoescape=True),
                 )
             ).all()
             rewritten = []

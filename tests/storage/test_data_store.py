@@ -1162,14 +1162,15 @@ def test_a_purge_ends_a_deleted_item_and_maintain_purges_the_old_ones(store, mon
     assert store.deleted_items.page("acme") == ()
 
 
-def test_the_archive_of_a_scenario_removes_it_from_deleted_items(store):
-    store.create("acme", [trajectory("t1", scenarios={"coding": "train", "review": "train"})])
+@pytest.mark.parametrize("scenario", ["coding", "数学"])
+def test_the_archive_of_a_scenario_removes_it_from_deleted_items(store, scenario):
+    store.create("acme", [trajectory("t1", scenarios={scenario: "train", "review": "train"})])
     store.delete("acme", "t1")
-    assert store.delete_scenario("acme", "coding") == 0
+    assert store.delete_scenario("acme", scenario) == 0
     (deleted,) = store.deleted_items.page("acme")
     assert deleted.item.scenarios == {"review": "train"}
     store.deleted_items.restore("acme", ["t1"])
-    assert uses_of(store, "coding", kind="trajectory") == []
+    assert uses_of(store, scenario, kind="trajectory") == []
     assert uses_of(store, "review", kind="trajectory") == [("t1", "train", None)]
 
 
