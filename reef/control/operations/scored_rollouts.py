@@ -39,8 +39,8 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
     None when the deployment has none. ``results`` maps each completed (scenario, owner, run ID) to the
     set name and the counts of rollouts read, rollouts kept and trajectories written.
 
-    Operations: ``start`` finishes the run before returning. Repeating it leaves the result and set unchanged,
-    even if more calls arrive. After a restart the processor has no results. It reuses the owner's set
+    Operations: ``start`` finishes the run before returning. Each attempt validates the evaluation and reads its
+    current rollouts. Retries and restarts reuse the owner's set
     with source key ``recipe-run:<scenario>:<run_id>`` and the item IDs derived from that set and rollout.
     ``end`` returns the completed result or raises ``ReefError`` for a run absent from this process.
 
@@ -53,9 +53,6 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
         self.results: dict[tuple[str, str, str], Mapping[str, JsonValue]] = {}
 
     def start(self, scenario: str, owner: str, run_id: str, request: Mapping[str, JsonValue]) -> None:
-        key = (scenario, owner, run_id)
-        if key in self.results:
-            return
         if not set(request) <= REQUEST_KEYS:
             raise ValueError("a trajectory processing request is {evaluation_id, name, min_score?}")
         evaluation_id, name, min_score = request.get("evaluation_id"), request.get("name"), request.get("min_score")
@@ -107,7 +104,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
                 ],
             )
             trajectory_count += len(scored)
-        self.results[key] = {
+        self.results[(scenario, owner, run_id)] = {
             "set": written.name,
             "read": read,
             "kept": kept,
