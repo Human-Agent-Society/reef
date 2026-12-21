@@ -252,8 +252,12 @@ Register a trajectory set
    **Served by:** `control <services.rst#control>`__
 
 **Request:** ``{"key": "...", "records": [...], "title": "...", "samples": {...}, "jobs": {...}}``. ``records``
-lists 1 to 1000 distinct record IDs of the scenario; ``title`` is optional, and is the key without one. Only ``src``
-registers a set.
+lists 1 to 1000 distinct records of the scenario, each its ID or ``{"record": "<ID>", "group": "..."}``; ``title``
+is optional, and is the key without one. Only ``src`` registers a set.
+
+A record's ``group``, a text of 1 to 200 characters, is the group of each trajectory that the record gives: the
+comparison set of a grouped algorithm, such as ``tttd``, which compares the rewards within a group. It replaces the
+group that a samples class gives. A record without one keeps the samples class's group, or none.
 
 Without ``samples``, an inference record gives the trajectory that it ends, and a report gives the trajectory of each
 inference record that it references, with the report's ``score`` as the reward.
@@ -303,6 +307,7 @@ no trajectory:
   an OPD report whose ``teacher_context`` is not empty.
 - with ``samples``, a report whose group does not train, such as each report of a step whose calls name two
   artifacts.
+- with ``jobs``, a report of which the job data class keeps no sample.
 
 A set may so have no trajectory. The set gets all its trajectories at once or none of them, so a call that stopped
 leaves no half-written set: the same request then finishes it, also when retention removed its records since. When

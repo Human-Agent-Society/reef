@@ -25,6 +25,7 @@ from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.plugins import samples as samples_catalog
 from reef.storage.data.training_job import TrainingJob
+from reef.train.jobs.grid import SiblingDemonstrationJobData
 
 TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -147,6 +148,9 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
             for path, body in (
                 ("sets", {"key": "k", "records": []}),
                 ("sets", {"key": "k", "records": ["a"], "extra": 1}),
+                ("sets", {"key": "k", "records": [{"record": "a"}]}),
+                ("sets", {"key": "k", "records": [{"record": "a", "group": ""}]}),
+                ("sets", {"key": "k", "records": ["a", {"record": "a", "group": "g"}]}),
                 ("train", {"key": "k", "sets": [{"name": "no-such-set"}]}),
                 ("train", {"key": "k", "objective": "sft", "parameters": {"objective": "opd"}}),
                 ("resume", {"new_records": 0}),
@@ -536,6 +540,91 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             assert refused.status == 400
             with dispatcher.registry.lock_for("s"):
                 assert rounds.set_plan("k3") is None
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_report_whose_samples_the_job_data_class_leaves_out_is_skipped(tmp_path: Path, monkeypatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+    make_job_data = SiblingDemonstrationJobData.make_job_data
+
+    def without_r1(self, samples, data_id):
+        made = make_job_data(self, samples, data_id)
+        return replace(made, samples=tuple(s for s in made.samples if s.source_agent_record_ids[-1] != "r1"))
+
+    monkeypatch.setattr(SiblingDemonstrationJobData, "make_job_data", without_r1)
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            for rollout in range(2):
+                called = inference(
+                    f"i{rollout}", scenario="s", messages=[{"role": "user", "content": "2+2?"}], response=REPLY
+                )
+                dispatcher.records.accept_record(replace(called, artifact_id="v1"))
+                metadata = {"step": 0, "group": 0, "rollout": rollout}
+                dispatcher.records.accept_record(
+                    report(f"r{rollout}", f"i{rollout}", scenario="s", score=1.0, metadata=metadata)
+                )
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            body = {
+                "key": "k",
+                "records": ["r0", "r1"],
+                "samples": {
+                    "class": "reef.plugins.samples:GridSamples",
+                    "config": {"groups_per_step": 1, "rollouts_per_group": 2},
+                    "report": "reef.plugins.samples:GridRolloutReport",
+                },
+                "jobs": {"class": "reef.plugins.samples:SiblingDemonstrationJobData"},
+            }
+            made = await client.post(f"{ROUND}/sets", headers=bearer(started.run_id, "src"), json=body)
+            assert made.status == 200, await made.text()
+            result = await made.json()
+            assert (result["trajectory_count"], result["skipped"]) == (1, ["r1"])
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_record_s_group_is_the_group_of_its_trajectories(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            for number in range(3):
+                dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
+                dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", score=number / 2))
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+            records = [{"record": "r0", "group": "g0"}, {"record": "r1", "group": "g0"}, "r2"]
+            for key, samples in (
+                ("plain", None),
+                ("scored", {"class": "reef.plugins.samples:ScoredRolloutSamples"}),
+            ):
+                body = {"key": key, "records": records, **({} if samples is None else {"samples": samples})}
+                made = await client.post(f"{ROUND}/sets", headers=src, json=body)
+                assert made.status == 200, await made.text()
+                items = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+                groups = {item.item_id.rsplit("/", 1)[-1]: item.metadata.get("group_id") for item in items}
+                assert groups == {"r0.0": "g0", "r1.0": "g0", "r2.0": None}, key
+            # Another group is another request.
+            other = [{"record": "r0", "group": "g1"}, {"record": "r1", "group": "g0"}, "r2"]
+            refused = await client.post(f"{ROUND}/sets", headers=src, json={"key": "plain", "records": other})
+            assert refused.status == 409
 
     try:
         asyncio.run(run())
