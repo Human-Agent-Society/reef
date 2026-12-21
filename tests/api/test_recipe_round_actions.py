@@ -514,6 +514,13 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             rows = {row["agent_record_id"]: row for row in page["records"]}
             assert (rows["i-tagged"]["tags"], rows["i-tagged"]["parent"]) == ({"session": "chat-1"}, "i0")
             assert (rows["i0"]["tags"], rows["i0"]["parent"]) == ({}, None)
+            # A report's own metadata is no call's declaration.
+            dispatcher.records.accept_record(
+                report("r-tagged", "i-tagged", scenario="s", metadata={"tags": {"session": "x"}, "parent": "i0"})
+            )
+            page = await (await client.get(f"{ROUND}/records", headers=src, params={"request_type": "report"})).json()
+            (tagged_report,) = [row for row in page["records"] if row["agent_record_id"] == "r-tagged"]
+            assert (tagged_report["tags"], tagged_report["parent"]) == ({}, None)
             assert "call" not in await (await client.get(f"{ROUND}/records/r0", headers=src)).json()
 
             teacher = {"messages": [{"role": "user", "content": "2+2? Correct solution: 4"}], "max_tokens": 64}

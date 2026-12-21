@@ -158,9 +158,10 @@ Lists the retained records, oldest first, without payloads.
 
 **Response:** 200 with ``Cache-Control: no-store`` and ``{scenario, records, next_after_sequence}``. Each row is
 ``{sequence, agent_record_id, request_type, created_at, references, artifact_id, score, tags, parent}``;
-``artifact_id`` is the artifact that answered, or null. ``tags`` holds the ``x-reef-tag-*`` headers of the call, such
-as ``{"session": "..."}`` for ``x-reef-tag-session``, ``{}`` without any; ``parent`` is the receipt that its
-``x-reef-parent`` header names, or null.
+``artifact_id`` is the artifact that answered, or null. For a call, ``tags`` and ``parent`` are the
+``metadata.tags`` and ``metadata.parent`` of its payload, which the ``x-reef-tag-*`` and ``x-reef-parent`` headers
+set, such as ``{"session": "..."}`` for ``x-reef-tag-session``; Reef links the call's trajectory by the same
+``parent``. A report, and a call without them, has ``{}`` and null.
 
 Read a record
 -------------
