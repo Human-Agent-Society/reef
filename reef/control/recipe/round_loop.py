@@ -1,0 +1,341 @@
+"""Control's round loop: it runs each scenario's recipe run round by round (RFC #2370).
+
+For each loaded scenario with a running recipe run, one step of the loop does the next thing that the run needs:
+
+- No round is open, or the current round is decided: open the next round and queue its trial (``recipe_round``),
+  with the history of the decided rounds and the files that the last one carried.
+- The current round's trial runs: wait.
+- The trial ended with an error, or its item failed: run the round again as its next attempt, up to
+  ``MAX_ATTEMPTS``; then the run fails.
+- The trial ended: decide the round. The candidate that the tests activate serves, when ``src`` proposed it; a recipe
+  without tests serves the last candidate of the round. The round's summary and carried files go to the next round.
+
+A run also ends when its budget's deadline passes, or when a person stops it; the next step then closes its open
+round: it cancels the round's trial and decides the round as failed. The loop keeps nothing in memory but the
+manifest of each source: each step reads the runs, the round and the trial's item, so a restart of control or
+another control instance goes on from the store. The loop stops when control loses its lease.
+"""
+
+from __future__ import annotations
+
+import logging
+import tempfile
+import threading
+import time
+from abc import ABC, abstractmethod
+from datetime import UTC, datetime
+from pathlib import Path
+
+from reef.control.recipe.round_store import (
+    RecipeRun,
+    RoundRecord,
+    ScenarioRecipeRuns,
+    ScenarioRounds,
+    scenario_recipe_rounds,
+    scenario_recipe_runs,
+)
+from reef.control.recipe.sources import RecipeSourceError, RecipeSourceNotFoundError, RecipeSources, unpack_source
+from reef.control.scenario.registry import ScenarioRegistry
+from reef.control.scenario.scenario import Scenario
+from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
+from reef.core.recipe_rounds.round_values import RoundSummary
+from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.recipe_rounds import (
+    RECIPE_ROUND_KIND,
+    RECIPE_ROUNDS_QUEUE,
+    RoundTrialResult,
+    RoundWork,
+    round_item_id,
+)
+from reef.execution.workers import IntervalWorker
+from reef.protocol.base import ReefError
+from reef.storage.coordination.work_queue import WorkQueue
+
+logger = logging.getLogger(__name__)
+
+#: The attempts of one round before its run fails.
+MAX_ATTEMPTS = 3
+#: The seconds that a round's tokens open the routes beyond the timeouts of its scripts.
+TOKEN_GRACE_SECONDS = 3600
+#: The seconds between two steps of the loop.
+STEP_SECONDS = 5.0
+
+
+class RoundChoiceError(ReefError):
+    """The artifact that a round chose cannot serve: the scenario does not list it as an artifact of the component,
+    or its snapshot cannot be restored. The message says why.
+
+    Purpose: ``RoundActivation`` raises it; the loop then runs the round again as its next attempt.
+    """
+
+
+class RoundActivation(ABC):
+    """What the loop asks of the dispatcher: serve a candidate that a round chose.
+
+    Purpose: the dispatcher implements it; the loop serves each round's choice through it.
+    """
+
+    @abstractmethod
+    def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+        """Make ``artifact_id`` the active artifact of ``component`` of ``scenario``, and publish what the scenario
+        serves. A second call with the same arguments changes nothing more. Raise ``RoundChoiceError`` when the
+        artifact cannot serve, before anything changes. Any other error, such as a commit that waits or a lost control
+        lease, says nothing of the choice: the loop decides the round again at its next step."""
+
+
+class RoundLoop(IntervalWorker):
+    """The loop of a control process that runs the recipe runs of the loaded scenarios (module docstring).
+
+    Values: ``registry`` holds the loaded scenarios; ``queue`` holds the round trials; ``sources`` holds the recipe
+    directories, or is None in a deployment that keeps none; ``activation`` serves the candidates. One step of every
+    loaded scenario runs each ``step_seconds``, a positive number. ``manifests`` keeps the manifest of each recipe
+    source that a step read, by digest: the bytes of a digest never change. ``ended`` is set by the first
+    ``begin_stop`` or ``stop`` and never cleared, under ``lifecycle_lock`` with ``start``: a loop that began to stop
+    never starts again, since control lost its lease and another instance runs the rounds now.
+
+    Purpose: the assembly of a process that runs control starts one. ``run_round`` is one step of every scenario (an
+    ``IntervalWorker`` round, not a recipe round), and ``step_scenario`` the step of one scenario, which a test calls
+    directly.
+    """
+
+    def __init__(
+        self,
+        registry: ScenarioRegistry,
+        queue: WorkQueue,
+        sources: RecipeSources | None,
+        activation: RoundActivation,
+        *,
+        step_seconds: float = STEP_SECONDS,
+    ) -> None:
+        super().__init__(
+            thread_name="reef-round-loop",
+            interval_seconds=step_seconds,
+            round_error="the round loop failed a step",
+        )
+        self.registry = registry
+        self.queue = queue
+        self.sources = sources
+        self.activation = activation
+        #: The manifest of each recipe source that the loop read, by its digest: a source never changes.
+        self.manifests: dict[str, RecipeManifest] = {}
+        #: Serializes ``start`` with ``begin_stop`` and ``stop``, so a stop during a start is never cleared.
+        self.lifecycle_lock = threading.Lock()
+        #: Set by the first stop, and never cleared: the loop never runs again.
+        self.ended = False
+
+    def start(self) -> None:
+        with self.lifecycle_lock:
+            if self.ended:
+                return
+            super().start()
+
+    def begin_stop(self) -> None:
+        with self.lifecycle_lock:
+            self.ended = True
+            super().begin_stop()
+
+    def stop(self) -> None:
+        with self.lifecycle_lock:
+            self.ended = True
+        super().stop()
+
+    def run_round(self) -> None:
+        """One step of each loaded scenario; a step that fails is logged, and the next step tries again."""
+        for current in self.registry.loaded_scenarios():
+            if self.stopped.is_set():
+                # Control lost its lease, or the process stops: another instance runs the rounds now.
+                return
+            try:
+                self.step_scenario(current.name)
+            except Exception:
+                logger.exception("the round loop failed a step of scenario %r", current.name)
+
+    def step_scenario(self, scenario: str) -> None:
+        """One step of the recipe runs of ``scenario``: close the open round of each run that ended (``close``), then
+        take the next step of the running run, if it has one."""
+        with self.registry.lock_for(scenario):
+            # A stop while the step waited for the lock: another control instance may run the rounds now.
+            if self.stopped.is_set():
+                return
+            current = self.registry.get_optional(scenario)
+            if current is None:
+                return
+            runs = scenario_recipe_runs(current)
+            for ended in runs.runs():
+                if ended.state != "running":
+                    self.close(current, ended)
+            run = runs.running()
+            if run is None:
+                return
+            manifest = self.manifest(run)
+            if isinstance(manifest, str):
+                runs.end(run, "failed", manifest)
+                return
+            deadline = manifest.budget.deadline
+            if deadline is not None and datetime.now(UTC) > deadline:
+                # The run ends first; the next step closes its open round (``close``).
+                runs.end(run, "finished", "the budget's deadline passed")
+                return
+            rounds = scenario_recipe_rounds(current, run.run_id)
+            record = rounds.current()
+            if record is None or record.stage == "decided":
+                self.open(current, run, manifest, rounds, 0 if record is None else record.round + 1, 1)
+                return
+            item = self.queue.read(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt))
+            if item is None:
+                # The round opened, and its item was never queued, such as when control stopped in between.
+                self.queue_trial(current, run, manifest, rounds, record)
+                return
+            if not item.final:
+                return
+            result = RECIPE_ROUND_KIND_CONTRACT.result_of(item)
+            if result is None or result.error is not None:
+                error = "the round's trial failed" if result is None else result.error
+                self.retry(current, run, manifest, runs, rounds, record, str(error))
+                return
+            self.decide(current, run, manifest, runs, rounds, record, result)
+
+    def close(self, current: Scenario, run: RecipeRun) -> None:
+        """Close the open round of ``run``, which ended: cancel its trial, whose worker then stops it, and decide the
+        round as failed with the run's reason. A round that is decided, or none, needs nothing. Each step does it
+        again until the round is decided, so a run that ended keeps no trial and no open round, also when control
+        stopped between the writes."""
+        rounds = scenario_recipe_rounds(current, run.run_id)
+        record = rounds.current()
+        if record is None or record.stage == "decided":
+            return
+        reason = run.reason or f"the run {run.state}"
+        self.queue.cancel(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt), reason)
+        rounds.write_summary(RoundSummary(record.round, "failed", record.candidates, reason=reason))
+        rounds.advance(record, "decided")
+
+    def manifest(self, run: RecipeRun) -> RecipeManifest | str:
+        """The manifest of the recipe directory of ``run``, or why it cannot be read."""
+        known = self.manifests.get(run.source)
+        if known is not None:
+            return known
+        if self.sources is None:
+            return "this deployment keeps no recipe sources"
+        with tempfile.TemporaryDirectory(prefix="reef-round-loop-") as directory:
+            try:
+                unpack_source(self.sources.get(run.source), Path(directory))
+                manifest = read_recipe_manifest(Path(directory))
+            except (RecipeSourceNotFoundError, RecipeSourceError, RecipeManifestError) as exc:
+                return f"recipe source {run.source}: {exc}"
+        self.manifests[run.source] = manifest
+        return manifest
+
+    def open(
+        self,
+        current: Scenario,
+        run: RecipeRun,
+        manifest: RecipeManifest,
+        rounds: ScenarioRounds,
+        round_number: int,
+        attempt: int,
+    ) -> None:
+        """Open ``attempt`` of round ``round_number`` from what the scenario serves now, and queue its trial."""
+        status = current.artifact_status().get(manifest.target, {})
+        record = rounds.open(round_number, attempt, status.get("training_start"), status.get("active"))
+        self.queue_trial(current, run, manifest, rounds, record)
+
+    def queue_trial(
+        self, current: Scenario, run: RecipeRun, manifest: RecipeManifest, rounds: ScenarioRounds, record: RoundRecord
+    ) -> None:
+        """Queue the trial of ``record``; a repeat of the same item ID adds nothing."""
+        tests = 0.0 if manifest.tests is None else manifest.tests.timeout_seconds
+        lifetime = manifest.src.timeout_seconds + tests + TOKEN_GRACE_SECONDS
+        work = RoundWork(
+            run_id=run.run_id,
+            round=record.round,
+            attempt=record.attempt,
+            source=run.source,
+            config=run.config,
+            start_artifact=record.start_artifact,
+            serving_artifact=record.serving_artifact,
+            history=rounds.summaries(),
+            carry=rounds.carry(),
+            expires_at=int(time.time() + lifetime),
+        )
+        item_id = round_item_id(run.run_id, record.round, record.attempt)
+        self.queue.append(
+            RECIPE_ROUND_KIND_CONTRACT.new_work(RECIPE_ROUNDS_QUEUE, item_id, current.name, RECIPE_ROUND_KIND, work)
+        )
+
+    def retry(
+        self,
+        current: Scenario,
+        run: RecipeRun,
+        manifest: RecipeManifest,
+        runs: ScenarioRecipeRuns,
+        rounds: ScenarioRounds,
+        record: RoundRecord,
+        error: str,
+    ) -> None:
+        """Run the failed ``record`` again as its next attempt; after ``MAX_ATTEMPTS`` the run fails. The run ends
+        before its round is decided: the next step closes the round (``close``), so a stop of control between the
+        writes never opens another round."""
+        if record.attempt < MAX_ATTEMPTS:
+            # The error can hold the scripts' output, so it stays in the round's item and the run, not in the log.
+            logger.info(
+                "attempt %d of round %d of recipe run %s failed; trying again",
+                record.attempt,
+                record.round,
+                run.run_id,
+            )
+            self.open(current, run, manifest, rounds, record.round, record.attempt + 1)
+            return
+        ended = runs.end(run, "failed", f"round {record.round} failed {MAX_ATTEMPTS} times: {error}")
+        self.close(current, ended)
+
+    def decide(
+        self,
+        current: Scenario,
+        run: RecipeRun,
+        manifest: RecipeManifest,
+        runs: ScenarioRecipeRuns,
+        rounds: ScenarioRounds,
+        record: RoundRecord,
+        result: RoundTrialResult,
+    ) -> None:
+        """Decide ``record`` from the trial's ``result``: serve its choice, and keep its summary and carried files. A
+        choice that cannot serve fails the attempt (``retry``). Another error of the activation leaves the round open,
+        and the next step decides it again; so does a step that stops between the writes: each write and the
+        activation give the same result twice."""
+        check = result.check
+        served: str | None
+        if check is None:
+            # A recipe without tests serves what its last proposal made.
+            served = record.candidates[-1] if record.candidates else None
+            reason = (
+                "the round has no tests" if served is None else "the round has no tests: its last candidate serves"
+            )
+        else:
+            served = check.activate if check.activate in record.candidates else None
+            reason = check.reason
+            if check.activate is not None and served is None:
+                reason = f"{reason} (the tests chose {check.activate}, which src did not propose)"
+        if served is not None:
+            component = manifest.target if len(current.artifact_status()) > 1 else None
+            try:
+                self.activation.activate_round_artifact(current.name, served, component)
+            except RoundChoiceError as exc:
+                self.retry(
+                    current, run, manifest, runs, rounds, record, f"the round's choice {served} cannot serve: {exc}"
+                )
+                return
+        summary = RoundSummary(
+            record.round,
+            "served" if served is not None else "kept",
+            record.candidates,
+            served,
+            {} if check is None else check.feedback,
+            {} if check is None else check.metrics,
+            reason,
+        )
+        rounds.write_summary(summary)
+        rounds.write_carry(result.carry)
+        rounds.advance(record, "decided")
+
+
+__all__ = ["MAX_ATTEMPTS", "RoundActivation", "RoundChoiceError", "RoundLoop"]

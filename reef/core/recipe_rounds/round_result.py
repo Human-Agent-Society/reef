@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
 from pathlib import Path
 
 from harbor.models.trial.result import TrialResult
 from pydantic import ValidationError
 
+from reef.core.recipe_rounds.round_values import RoundCheckResult
 from reef.core.tasks.harbor import primary_reward
-from reef.protocol.base import JsonValue, ReefError, object_copy
+from reef.protocol.base import ReefError, object_copy
 
 DECISION_FILE = "decision.json"
 DECISION_KEYS = frozenset(("activate", "reason", "feedback"))
@@ -25,36 +25,6 @@ DECISION_KEYS = frozenset(("activate", "reason", "feedback"))
 
 class RoundResultError(ReefError, ValueError):
     """A trial directory without a readable ``result.json``: Harbor did not finish writing the trial."""
-
-
-@dataclass(frozen=True)
-class RoundCheckResult:
-    """What the tests of one round decided.
-
-    Values: ``activate`` is the non-empty ID of the candidate that serves, or None. ``error`` is the trial's error
-    as ``Type: message``, or None; with an error, ``activate`` is None. ``reward`` is the check's primary reward
-    (``primary_reward``), or None. ``metrics`` maps each reward name, the primary one included, to a finite number.
-    ``reason`` is a non-empty explanation for a person. ``feedback`` is the JSON object that later rounds of
-    ``src`` see. Purpose: ``read_round_check`` makes it; control serves ``activate`` after it checks that ``src``
-    proposed it, and keeps the rest in the round's record.
-    """
-
-    activate: str | None
-    reason: str
-    error: str | None = None
-    reward: float | None = None
-    metrics: dict[str, float] = field(default_factory=dict)
-    feedback: dict[str, JsonValue] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if self.activate is not None and not (isinstance(self.activate, str) and self.activate.strip()):
-            raise RoundResultError("activate is a non-empty artifact ID or None")
-        if self.error is not None and self.activate is not None:
-            raise RoundResultError("a round whose trial failed serves no candidate")
-        if not self.reason.strip():
-            raise RoundResultError("a round check result has a reason")
-        if not all(math.isfinite(value) for value in self.metrics.values()):
-            raise RoundResultError("the metrics of a round check are finite numbers")
 
 
 def read_round_check(trial_directory: Path) -> RoundCheckResult:

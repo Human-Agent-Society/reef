@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 
 from reef.core.work.data import DATA_CONTRACT, DATA_SYNC_CONTRACT
-from reef.core.work.evaluation import EVALUATIONS_CONTRACT
+from reef.core.work.evaluation import EVALUATIONS_CONTRACT, RECIPE_ROUNDS_CONTRACT
 from reef.core.work.harness import HARNESS_SYNC_CONTRACT
 from reef.core.work.inference import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
 from reef.core.work.queue import QueueContract
@@ -28,6 +28,7 @@ QUEUES: tuple[QueueContract, ...] = (
     DATA_CONTRACT,
     DATA_SYNC_CONTRACT,
     HARNESS_SYNC_CONTRACT,
+    RECIPE_ROUNDS_CONTRACT,
     SCENARIO_DELETES_CONTRACT,
 )
 

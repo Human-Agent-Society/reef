@@ -45,6 +45,8 @@ from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.round_loop import RoundLoop
+from reef.control.recipe.round_worker import RoundTrialWorker
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import (
     LiveObjects,
@@ -118,12 +120,13 @@ def worker_types(tmp_path: Path, components: frozenset[str]) -> set[type]:
 
 @pytest.mark.unit
 def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> None:
-    control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker}
+    control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker, RoundLoop}
     assert worker_types(tmp_path / "all", frozenset(SERVICE_NAMES)) == control | {
         SamplesWorker,
         DataWorker,
         EvaluationRolloutWorker,
         TaskTemplateWorker,
+        RoundTrialWorker,
     }
     # Control runs the record selections; the samples service makes the samples of the sets that they form.
     assert worker_types(tmp_path / "control", frozenset({"control"})) == control | {SamplesWorker}
@@ -133,6 +136,7 @@ def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> 
     assert worker_types(tmp_path / "evaluation", frozenset({"evaluation"})) == {
         EvaluationRolloutWorker,
         TaskTemplateWorker,
+        RoundTrialWorker,
         DeletedScenarioFollower,
     }
     with pytest.raises(ValueError, match="unknown services"):

@@ -32,6 +32,18 @@ weights or the harness*. This package holds everything a method binds to:
 - ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
   that a recipe gives control, and the job plan. A recipe that implements ``RecipeAlgorithm`` acts only through it.
 
+A recipe directory (RFC #2370) is the other kind of recipe: a scenario runs it in rounds, and control imports nothing
+from it.
+
+- ``sources`` keeps the uploaded recipe directories by digest, and ``directory`` reads and checks the manifest of one
+  when a run starts.
+- ``round_store`` keeps each scenario's recipe runs, their rounds, the state of their scripts, the summary of each
+  decided round and the files that the last one carried.
+- ``round_loop`` holds ``RoundLoop``, control's loop that opens each round, queues its trial (``recipe_rounds``),
+  decides it, and tries a failed round again.
+- ``round_worker`` holds ``RoundTrialWorker``, the evaluation service's worker that runs each round as a Harbor
+  trial.
+
 The activation rule is part of this contract, not a separate subsystem:
 every ``Recipe`` carries ``activation``, built from the top-level
 ``activation`` section of its config, and the scenario asks it, through

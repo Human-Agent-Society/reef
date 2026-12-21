@@ -11,6 +11,7 @@ from threading import Lock
 from typing import Any
 
 from reef.control.candidates import ScenarioCandidates
+from reef.control.recipe.round_store import scenario_recipe_runs
 from reef.control.scenario.factory import ModelStart
 from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -27,6 +28,9 @@ from reef.storage.data.store import DataStore
 from reef.storage.scenario.records import RecordRetention
 
 logger = logging.getLogger(__name__)
+
+#: The seconds between two tries to preload the scenarios that found no free load slot.
+PRELOAD_RETRY_SECONDS = 30.0
 
 
 class DispatcherLifecycleHost(ABC):
@@ -210,6 +214,8 @@ class DispatcherLifecycle(ScenarioLifecycle):
         - No trainer has records that it would still train on.
         - No trainer has a training job that runs.
         - No reload or close of an instance waits.
+        - The round loop has no step to take on it (``ScenarioRecipeRuns.need_steps``): it steps loaded scenarios
+          alone.
 
         A weight-training scenario is never idle, because only a delete
         releases its training component binding. The caller holds the lock and the
@@ -220,6 +226,8 @@ class DispatcherLifecycle(ScenarioLifecycle):
         if current.operations.active_count() > 0:
             return False
         if self.dispatcher.local_workers.instance_change_pending(current.name):
+            return False
+        if scenario_recipe_runs(current).need_steps():
             return False
         return not any(
             component_trainer.trainer.job_running or component_trainer.trainer.holds_untrained_records()
@@ -266,20 +274,37 @@ class DispatcherLifecycle(ScenarioLifecycle):
     def preload_scenarios(self, scenarios: tuple[str, ...]) -> None:
         """Load each of ``scenarios`` and wake its workers, on the preload thread of a control process.
 
-        A scenario that finds no free load slot loads on its first request. Any other failure is logged and
-        stored as the scenario's preload error (``ScenarioRegistry.record_preload_error``). The training status
-        shows it in its own field, because a scenario that does not load at start is a different failure from a
-        training step that does not commit.
+        A scenario that finds no free load slot, because every loaded scenario has work, is tried again every
+        ``PRELOAD_RETRY_SECONDS`` until it loads, is deleted, or the dispatcher closes: its work, such as a recipe
+        run, goes on without a request. At the limit, a load unloads only an idle scenario, so a retry stops no work.
+        Any other failure is logged and stored as the scenario's preload error
+        (``ScenarioRegistry.record_preload_error``). The training status shows it in its own field, because a
+        scenario that does not load at start is a different failure from a training step that does not commit.
         """
-        for scenario in scenarios:
-            try:
-                current = self.dispatcher.get_or_create_scenario(scenario)
-                if current is not None:
-                    # Rows that the last run did not read train now, before the next record arrives.
-                    self.dispatcher.local_workers.wake(current)
-            except ScenarioCapacityFullError:
-                # This is not a preload failure. The scenario loads on its first request, when a load slot is free.
-                logger.info("scenario %r is not preloaded: the service holds its limit of loaded scenarios", scenario)
-            except Exception as exc:
-                logger.exception("failed to preload scenario %r", scenario)
-                self.dispatcher.registry.record_preload_error(scenario, f"{type(exc).__name__}: {exc}")
+        pending = scenarios
+        retry = False
+        while pending:
+            deferred: list[str] = []
+            for scenario in pending:
+                try:
+                    # A retry loads a scenario that still exists; it never creates one that a person deleted since.
+                    current = self.dispatcher.get_or_create_scenario(
+                        scenario, allow_implicit_creation=False if retry else None
+                    )
+                    if current is not None:
+                        # Rows that the last run did not read train now, before the next record arrives.
+                        self.dispatcher.local_workers.wake(current)
+                except ScenarioCapacityFullError:
+                    if not retry:
+                        logger.info(
+                            "scenario %r is not preloaded yet: the service holds its limit of loaded scenarios",
+                            scenario,
+                        )
+                    deferred.append(scenario)
+                except Exception as exc:
+                    logger.exception("failed to preload scenario %r", scenario)
+                    self.dispatcher.registry.record_preload_error(scenario, f"{type(exc).__name__}: {exc}")
+            if not deferred or self.dispatcher.local_workers.closed.wait(PRELOAD_RETRY_SECONDS):
+                return
+            pending = tuple(deferred)
+            retry = True

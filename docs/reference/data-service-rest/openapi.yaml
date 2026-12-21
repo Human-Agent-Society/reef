@@ -894,7 +894,7 @@ components:
           schema: {$ref: '#/components/schemas/Error'}
   schemas:
     QueueName: {type: string, enum: [serving, inference-owner, samples, training_requests, jobs, training_checks,
-        evaluations, data, data_sync, recipe_commands, harness_sync, scenario_deletes]}
+        evaluations, data, data_sync, harness_sync, recipe_rounds, scenario_deletes]}
     TaskState: {type: string, enum: [queued, assigned, running, finished, failed]}
     TerminalReason: {type: [string, 'null'], enum: [permanent_error, attempts_exhausted, cancelled, deadline_exceeded,
         null]}
