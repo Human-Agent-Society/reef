@@ -13,6 +13,7 @@ import hashlib
 import os
 import shutil
 import stat
+import tempfile
 import uuid
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +23,7 @@ from pathlib import Path
 from threading import Lock, RLock
 from urllib.parse import urlsplit
 
-from reef.artifact.artifact import ArtifactSourceError
+from reef.artifact.artifact import ArtifactMaterializationError, ArtifactPublicationError, ArtifactSourceError
 from reef.artifact.composite import link_or_copy
 from reef.artifact.git_client import GitClient
 
@@ -557,6 +558,58 @@ class GitWorkspace:
         ordered = sorted(commits)
         for start in range(0, len(ordered), FETCH_BATCH_COMMITS):
             self.git("fetch", "origin", *ordered[start : start + FETCH_BATCH_COMMITS])
+
+    def cache_checkout(
+        self,
+        destination: Path,
+        revision: str,
+        *,
+        component: str | None = None,
+        paths: tuple[str, ...] | None = None,
+    ) -> None:
+        """Install a checkout atomically, keeping a concurrent reader's completed entry.
+
+        A component selects its directory. Paths are relative to that directory or the root.
+        None selects the whole tree under that prefix. An empty tuple needs no Git objects.
+        """
+        if destination.is_dir():
+            return
+        prefix = "" if component is None else f"{component}/"
+        selection: tuple[str, ...] | None
+        if paths is None:
+            selection = None if component is None else (prefix,)
+        else:
+            selection = tuple(f"{prefix}{path}" for path in paths)
+        temporary = Path(tempfile.mkdtemp(prefix=f".{revision}-", dir=destination.parent))
+        checkout = temporary / "artifact"
+        try:
+            if selection != ():
+                self.clone_for_materialize(checkout, revision, selection)
+            tree = checkout / prefix
+            # Git omits empty directories and selections with no matching files.
+            if selection is not None:
+                tree.mkdir(parents=True, exist_ok=True)
+            if component is None:
+                git_metadata = checkout / ".git"
+                if git_metadata.is_dir():
+                    shutil.rmtree(git_metadata)
+                else:
+                    git_metadata.unlink(missing_ok=True)
+            try:
+                tree.rename(destination)
+            except OSError:
+                if not destination.is_dir():
+                    raise
+        except ArtifactPublicationError as exc:
+            if paths is not None:
+                source = f"files {list(paths)} of {revision}"
+            elif component is not None:
+                source = f"component {component!r} of {revision}"
+            else:
+                source = f"artifact {revision}"
+            raise ArtifactMaterializationError(f"failed to materialize {source}: {exc}") from exc
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
 
     def clone_for_materialize(self, destination: Path, version: str, paths: tuple[str, ...] | None = None) -> None:
         """Check out ``version`` in a new clone at ``destination``, with the bytes of its LFS files; with ``paths``,
