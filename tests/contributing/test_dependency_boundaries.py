@@ -282,7 +282,7 @@ def test_implementation_modules_export_only_their_own_names() -> None:
         if path.name == "__init__.py" or path.parent == root / "plugins":
             continue
         source = path.read_text(encoding="utf-8")
-        if "__all__" not in source:
+        if "__all__" not in unicodedata.normalize("NFKC", source):
             continue
         imported = set()
         for node in ast.parse(source).body:
