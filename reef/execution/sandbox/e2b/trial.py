@@ -9,7 +9,7 @@ shared ``environment_config`` puts the class in the config of Reef's Harbor roll
 standalone Harbor trial that selects only ``e2b`` uses Harbor's own class.
 
 This module can load without the optional E2B SDK. Opening a sandbox requires the SDK; the Harbor subclass also
-requires Harbor 0.25, installed through ``reef-infra[e2b]``.
+requires Harbor 0.30.0, installed through ``reef-infra[e2b]``.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, override
 
+from harbor.environments.definition import SNAPSHOT_HASH_LEN
 from harbor.environments.e2b import E2BEnvironment
 from harbor.models.task.config import EnvironmentConfig, NetworkMode
 from harbor.models.task.task import Task
@@ -40,7 +41,7 @@ from reef.core.errors import InternalError
 from reef.core.work.images import PreparedImage, PreparedImageJson, prepared_images_from_json
 from reef.execution.sandbox.prepared_images import select_prepared_image
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxCreateError, SandboxRequestError
-from reef.execution.sandbox.task_environment import e2b_trial_environment
+from reef.execution.sandbox.task_environment import SANDBOX_LIFETIME_MAX_S, e2b_trial_environment
 
 logger = logging.getLogger(__package__)
 
@@ -144,7 +145,7 @@ def dockerfile_with_copy_modes(dockerfile: str, context_dir: Path) -> str:
 
 
 #: The part of a session ID that Harbor gives a separate verifier environment of a trial
-#: (``Trial._separate_verifier_session_id`` in Harbor 0.25).
+#: (``Trial._separate_verifier_session_id`` in Harbor 0.30.0).
 VERIFIER_SESSION_MARKER = "__verifier__"
 #: The share of startup time available for placement. Leave the rest for attach and readiness.
 CAPACITY_WAIT_SHARE = 0.8
@@ -173,8 +174,8 @@ class E2BTrialEnvironment(E2BEnvironment):
     template keeps the modes of ``COPY --chmod``.
 
     Values: those of ``E2BEnvironment``. Harbor makes one from a trial's environment config, so the sandbox's lifetime
-    (``sandbox_timeout_secs``), its metadata, its startup environment and its network options are the parent's, and
-    ``type()`` is ``e2b``. The template alias is the parent's template name in the alias grammar of
+    (``sandbox_timeout_secs``), its startup environment and its network options are the parent's, and
+    ``type()`` is ``e2b``. The template alias uses the task name and environment hash in the grammar of
     ``task_template_alias``, and then ``template_alias_suffix``: for a task that builds its image from a Dockerfile
     with ``--chmod``, the template is built from ``dockerfile_with_copy_modes`` of it, and its alias ends with
     ``COPY_MODES_TEMPLATE_SUFFIX``.
@@ -208,7 +209,7 @@ class E2BTrialEnvironment(E2BEnvironment):
     emptied ``/tmp`` (``SYSTEMD_TMP_CLEANUP_WAIT``).
     """
 
-    #: The template alias, which Harbor's constructor makes from the environment name.
+    #: The alias shared by template preparation and trial startup.
     _template_name: str
 
     def __init__(
@@ -223,9 +224,14 @@ class E2BTrialEnvironment(E2BEnvironment):
             raise TypeError("builds_templates is a bool")
         if (prepared_images is None) != (task_directory is None):
             raise ValueError("prepared_images and task_directory are given together")
-        super().__init__(*args, **kwargs)
-        # Harbor's template name can hold a character that the alias grammar of some services refuses.
-        self._template_name = task_template_alias(self._template_name)
+        # Keep the fixed lifetime of saved trials. Harbor 0.30 defaults to a renewable one-hour lease.
+        if "sandbox_timeout_secs" in kwargs:
+            kwargs["sandbox_timeout_sec"] = kwargs.pop("sandbox_timeout_secs")
+        kwargs.setdefault("sandbox_timeout_sec", SANDBOX_LIFETIME_MAX_S)
+        super().__init__(*args, renew_interval_sec=0, **kwargs)
+        # Keep existing prepared aliases. Harbor's new tagged templates have a separate lifecycle.
+        alias = f"{self.environment_name}__{self.environment_id[:SNAPSHOT_HASH_LEN]}"
+        self._template_name = task_template_alias(alias.replace("/", "__").replace(".", "-"))
         self.builds_templates = builds_templates
         #: The ``time.monotonic()`` value when ``start`` began, or None before it.
         self.started_at: float | None = None
@@ -270,8 +276,16 @@ class E2BTrialEnvironment(E2BEnvironment):
             raise
 
     async def start_sandbox(self, force_build: bool) -> None:
-        """Harbor's start: build a missing template, create the sandbox, and prepare it for the trial."""
-        await super().start(force_build)
+        """Use the same template policy as prebuilding, including for separate verifiers."""
+        if self._compose_mode:
+            raise ValueError("this E2B environment requires a single-container task")
+        if force_build or not await self._does_template_exist():
+            await self._create_template()
+        await self._create_sandbox()
+        if self._sandbox is None:
+            raise RuntimeError("the E2B service returned no sandbox")
+        await self.ensure_dirs(self._mount_targets(writable_only=True))
+        await self._upload_environment_dir_after_start()
         # A task image can boot systemd, which empties /tmp some seconds after the start. The agent's install
         # uploads its archives there next, so it waits for that step. The wait is a best effort: its result is not
         # checked.
@@ -281,18 +295,15 @@ class E2BTrialEnvironment(E2BEnvironment):
         """Release what a start that failed or was cancelled left, and that Harbor's ``stop`` does not delete.
         Harbor's own start leaves nothing."""
 
-    @override
     async def _does_template_exist(self) -> bool:
         if self.prepared_image is not None:
             # A prepared image needs no template build; ``start_prepared`` checks what it starts from.
             return True
-        return await super()._does_template_exist()
+        from e2b import AsyncTemplate
 
-    # Harbor 0.25.0's template build, with three changes: an environment with a prepared image builds nothing; an
-    # environment that builds no template refuses; and the Dockerfile is ``dockerfile_with_copy_modes`` of the task's
-    # Dockerfile. Harbor's retry policy applies to builds. A trial that cannot build fails immediately.
-    # The parity test in tests/sandbox/test_task_environment.py compares the build with Harbor's for a Dockerfile
-    # without ``--chmod``.
+        return await AsyncTemplate.alias_exists(self._template_name)
+
+    # A permanent refusal to build must reach the caller on the first attempt.
     @retry(
         # tenacity gives every BaseException to the condition. A cancelled build must end, not build again.
         retry=retry_if_exception_type(Exception) & retry_if_not_exception_type(TemplateNotPreparedError),
@@ -300,7 +311,6 @@ class E2BTrialEnvironment(E2BEnvironment):
         wait=wait_exponential(multiplier=1, min=1, max=10),
         reraise=True,
     )
-    @override
     async def _create_template(self) -> None:
         await self.create_template_once()
 
@@ -345,8 +355,7 @@ class E2BTrialEnvironment(E2BEnvironment):
             memory_mb=self._effective_memory_mb,
         )
 
-    # Harbor 0.25.0 names this method and the attributes that it reads; an override cannot rename them. The decorator
-    # preserves Harbor's retry for transient failures; each call has the session's idempotency key, so that a retry
+    # Retry transient failures only; each call has the session's idempotency key, so that a retry
     # cannot make a second sandbox. Bad requests and capacity refusals fail immediately: verifiers already wait for
     # capacity inside this method, and agent rollouts defer in the queue. An answer that can leave a sandbox
     # (``SandboxCreateError``) fails immediately too.
@@ -435,7 +444,7 @@ class E2BTrialEnvironment(E2BEnvironment):
                     template=template,
                     metadata=trial_sandbox_metadata(self.environment_name, self.session_id),
                     envs=self._startup_env(),
-                    timeout=self._sandbox_timeout,
+                    timeout=self._sandbox_timeout_sec,
                     allow_internet_access=self.network_policy.network_mode != NetworkMode.NO_NETWORK,
                     network=self._sandbox_create_network_options(),
                     lifecycle={"on_timeout": "kill"},
@@ -492,7 +501,7 @@ class E2BTrialEnvironment(E2BEnvironment):
         # Keep this optional SDK import inside sandbox creation.
         from e2b import AsyncSandbox
 
-        self._sandbox = await AsyncSandbox.connect(sandbox_id, timeout=self._sandbox_timeout)
+        self._sandbox = await AsyncSandbox.connect(sandbox_id, timeout=self._sandbox_timeout_sec)
 
 
 def task_environments(task: Task) -> list[tuple[Path, EnvironmentConfig]]:

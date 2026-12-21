@@ -35,9 +35,17 @@ from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 #: Every Harbor task environment type Reef passes to Harbor: local Docker, and each cloud type in
 #: ``REMOTE_TASK_ENVIRONMENTS``.
 HARBOR_TASK_ENVIRONMENTS: tuple[str, ...] = ("docker", *REMOTE_TASK_ENVIRONMENTS)
-#: The top level names that Harbor's e2b environment imports from the e2b package (harbor 0.25.0,
-#: ``harbor/environments/e2b.py`` lines 32 to 39); without one of them Harbor marks the environment missing.
-HARBOR_E2B_NAMES = ("ALL_TRAFFIC", "AsyncSandbox", "AsyncTemplate", "FileType", "SandboxNetworkOpts", "Template")
+#: The top level names that Harbor's e2b environment imports from the e2b package (Harbor 0.30.0,
+#: ``harbor/environments/e2b.py``); without one of them Harbor marks the environment missing.
+HARBOR_E2B_NAMES = (
+    "ALL_TRAFFIC",
+    "AsyncSandbox",
+    "AsyncTemplate",
+    "FileType",
+    "PtySize",
+    "SandboxNetworkOpts",
+    "Template",
+)
 DOCKER_PROBE_TIMEOUT_S = 5.0
 #: Harbor's time limits for a task whose ``task.toml`` names none, in seconds.
 HARBOR_BUILD_TIMEOUT_S = 600
@@ -45,7 +53,7 @@ HARBOR_VERIFIER_TIMEOUT_S = 600
 #: What a cloud sandbox of a trial lives beyond the time limits that ``environment_config`` adds up: the agent's setup
 #: within Harbor's default limit, and the file transfers.
 SANDBOX_LIFETIME_MARGIN_S = 3600
-#: Harbor's default lifetime of an E2B and of a Modal sandbox, in seconds; a lifetime Reef computes is never longer.
+#: Reef's maximum lifetime of an E2B or Modal sandbox, in seconds; a lifetime Reef computes is never longer.
 SANDBOX_LIFETIME_MAX_S = 24 * 60 * 60
 #: The lifetime of the Modal sandbox of a trial whose agent has no time limit, in seconds.
 MODAL_SANDBOX_DEFAULT_S = 2 * 60 * 60
@@ -362,10 +370,10 @@ def environment_config(
       the sandbox when the trial ends. This lifetime ends the sandbox of a trial whose process was killed, which no
       one stops.
     - When the agent has no time limit, no other time limit counts. On ``modal``, ``kwargs.sandbox_timeout_secs`` is
-      ``MODAL_SANDBOX_DEFAULT_S``. On ``e2b``, the config holds no lifetime, and the sandbox keeps Harbor's default.
+      ``MODAL_SANDBOX_DEFAULT_S``. On ``e2b``, the config holds no lifetime, and Reef sets a fixed one-day lifetime.
 
-    The lifetime has two limits. First, it is at most ``SANDBOX_LIFETIME_MAX_S``, Harbor's default. A trial whose time
-    limits add up to more than that loses its sandbox at one day, as it does with Harbor's default. Second, the
+    The lifetime has two limits. First, it is at most ``SANDBOX_LIFETIME_MAX_S``. A trial whose time
+    limits add up to more than that loses its sandbox at one day. Second, the
     lifetime reads no other trial setting. It ignores ``agent["max_timeout_sec"]``, which only shortens the trial. It
     does not read Harbor's timeout multipliers or a verifier override, because no caller of this function passes one
     to Harbor.
@@ -409,7 +417,7 @@ def environment_config(
         config["import_path"] = HARBOR_MODAL_ENVIRONMENT
         if (task_path / "environment" / "docker-compose.yaml").is_file() and task_environment.get("gpus", 0) == 0:
             kwargs["modal_vm_runtime"] = True
-    # Harbor 0.25.0 (``Trial._compute_agent_timeout_sec``): the override, or the task's limit; None is no limit.
+    # Harbor 0.30.0 (``Trial._compute_agent_timeout_sec``): the override, or the task's limit; None is no limit.
     agent_timeout_seconds = agent_limits.override_timeout_sec or task.get("agent", {}).get("timeout_sec")
     if agent_timeout_seconds is None:
         # E2B sets no lifetime here, so its sandbox keeps Harbor's default.
