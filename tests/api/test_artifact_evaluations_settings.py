@@ -855,7 +855,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 assert await asyncio.to_thread(entered[0].wait, 8)
                 evaluations.cancel("s", evaluation_id)
                 assert evaluations.results.preparation(evaluation_id).cancelled
-                evaluations.resume("s", evaluation_id)
+                evaluations.run_again("s", evaluation_id, "resume")
                 # The old attempt returns after resume. Its answer cannot release the new attempt.
                 ready[0].set()
                 assert await asyncio.to_thread(entered[1].wait, 8)
@@ -876,7 +876,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 dispatcher.lifecycle.sweeper.sweep()
                 assert evaluations.results.preparation(evaluation_id).state == "finished"
                 evaluations.cancel("s", evaluation_id)
-                evaluations.resume("s", evaluation_id)
+                evaluations.run_again("s", evaluation_id, "resume")
                 assert await asyncio.to_thread(entered[2].wait, 8)
                 assert queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]) is None
                 ready[2].set()
@@ -913,7 +913,7 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
             assert answer["progress"]["failed"] == 0
             assert not dispatcher.queue.items(EVALUATIONS_QUEUE)
             runtime.serve_error = None
-            evaluations.resume("s", evaluation_id)
+            evaluations.run_again("s", evaluation_id, "resume")
             assert (await finished(client, evaluation_id))["state"] == "finished"
 
     asyncio.run(run())

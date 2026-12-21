@@ -868,7 +868,9 @@ def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item
             # The rollouts of a task are a run of their own: the held rollouts of the later task do not make a
             # rollout of the earlier task, which waits for its template, a lost one.
             with pytest.raises(ValueError) as refusal:
-                evaluations.retry("s", evaluation_id, expected_attempts={rollout_item_id(evaluation_id, 0, 0): 1})
+                evaluations.run_again(
+                    "s", evaluation_id, "retry", expected_attempts={rollout_item_id(evaluation_id, 0, 0): 1}
+                )
             assert not isinstance(refusal.value, EvaluationStateConflictError)
             # The rollouts of the earlier task start once its template is ready and the limit lets them.
             queue.finish(EVALUATIONS_QUEUE, add_template.id, "w", {})
@@ -1389,7 +1391,7 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
 
                 def run_retry():
                     entered.set()
-                    evaluations.retry("s", evaluation_id)
+                    evaluations.run_again("s", evaluation_id, "retry")
 
                 retry = threading.Thread(target=run_retry)
                 retry.start()

@@ -18,11 +18,12 @@ from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations, RetrySelectionConflictError
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.data import DataAccess
 from reef.control.operations.evaluation_progress import CANCELLED_ERROR, ROLLOUTS_LOST_ERROR
 from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_reads_calls import CALLS_SETTLE_SECONDS
+from reef.control.operations.evaluation_retries import RetrySelectionConflictError
 from reef.control.recipe import Recipe
 from reef.control.workers import work_retention
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
@@ -462,7 +463,7 @@ def test_retry_expected_attempts_keeps_peers_and_does_not_repeat_later_failures(
             peer = queue.take(EVALUATIONS_QUEUE, "peer", [EVALUATION_ROLLOUT_KIND])
             queue.fail(EVALUATIONS_QUEUE, failed.id, "w", "provider unavailable", retryable=False)
             expected = {failed.id: failed.attempt_count}
-            retried = evaluations.retry("s", evaluation_id, expected_attempts=expected)
+            retried = evaluations.run_again("s", evaluation_id, "retry", expected_attempts=expected)
             assert retried.evaluation_id == evaluation_id
             assert queue.read(EVALUATIONS_QUEUE, peer.id) == peer
             attempt = queue.take(EVALUATIONS_QUEUE, "replacement", [EVALUATION_ROLLOUT_KIND])
@@ -470,10 +471,10 @@ def test_retry_expected_attempts_keeps_peers_and_does_not_repeat_later_failures(
             queue.fail(EVALUATIONS_QUEUE, attempt.id, "replacement", "failed again", retryable=False)
             queue.fail(EVALUATIONS_QUEUE, peer.id, "peer", "a later failure", retryable=False)
             before = queue.items(EVALUATIONS_QUEUE, scenario="s")
-            evaluations.retry("s", evaluation_id, expected_attempts=expected)
+            evaluations.run_again("s", evaluation_id, "retry", expected_attempts=expected)
             assert queue.items(EVALUATIONS_QUEUE, scenario="s") == before
             with pytest.raises(ValueError):
-                evaluations.retry("s", evaluation_id, expected_attempts={"other-evaluation:0:0": 1})
+                evaluations.run_again("s", evaluation_id, "retry", expected_attempts={"other-evaluation:0:0": 1})
             assert queue.items(EVALUATIONS_QUEUE, scenario="s") == before
 
     asyncio.run(run())
@@ -502,7 +503,7 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(dis
             never_added = rollout_item_id(evaluation_id, 1, 0)
             assert queue.read(EVALUATIONS_QUEUE, never_added) is None
             with pytest.raises(ValueError) as refusal:
-                evaluations.retry("s", evaluation_id, expected_attempts={never_added: 1})
+                evaluations.run_again("s", evaluation_id, "retry", expected_attempts={never_added: 1})
             assert not isinstance(refusal.value, EvaluationStateConflictError)
             queue.fail(EVALUATIONS_QUEUE, first.id, "first", "provider unavailable", retryable=False)
             expected = {first.id: first.attempt_count}
@@ -513,7 +514,9 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(dis
             before = evaluation_reads.get("s", evaluation_id)
             assert before.state == "running"
             with pytest.raises(RetrySelectionConflictError):
-                evaluations.retry("s", evaluation_id, {"max_concurrent_rollouts": 2}, expected_attempts=expected)
+                evaluations.run_again(
+                    "s", evaluation_id, "retry", {"max_concurrent_rollouts": 2}, expected_attempts=expected
+                )
             # Bad selections stay plain value errors: an ID out of the evaluation's range, a count above the stored
             # count, and a count of 0 for a rollout that the queue does not hold.
             for selection in (
@@ -522,7 +525,7 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(dis
                 {first.id: 0},
             ):
                 with pytest.raises(ValueError) as refusal:
-                    evaluations.retry("s", evaluation_id, expected_attempts=selection)
+                    evaluations.run_again("s", evaluation_id, "retry", expected_attempts=selection)
                 assert not isinstance(refusal.value, EvaluationStateConflictError)
             assert evaluation_reads.get("s", evaluation_id) == before
             assert queue.read(EVALUATIONS_QUEUE, first.id) is None
@@ -530,7 +533,7 @@ def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(dis
             # A scored attempt is not a failed one.
             queue.finish(EVALUATIONS_QUEUE, peer.id, "peer", {"score": 1.0})
             with pytest.raises(ValueError) as refusal:
-                evaluations.retry("s", evaluation_id, expected_attempts={peer.id: peer.attempt_count})
+                evaluations.run_again("s", evaluation_id, "retry", expected_attempts={peer.id: peer.attempt_count})
             assert not isinstance(refusal.value, EvaluationStateConflictError)
 
     asyncio.run(run())
@@ -841,7 +844,7 @@ def test_a_cancel_and_a_resume_right_after_a_park_leave_the_resumed_rollout_queu
                 # A client cancels and resumes the evaluation just after the worker gave the rollout back.
                 given = give_back(*args, **kwargs)
                 evaluations.cancel("s", evaluation_id)
-                evaluations.resume("s", evaluation_id)
+                evaluations.run_again("s", evaluation_id, "resume")
                 return given
 
             monkeypatch.setattr(queue, "give_back", cancelled_and_resumed)
@@ -1013,9 +1016,9 @@ def test_a_retry_keeps_max_concurrent_rollouts_and_queues_the_others_as_rollouts
             if fixed_selection:
                 expected = {item.id: item.attempt_count for item in queue.items(EVALUATIONS_QUEUE, scenario="s")}
                 evaluations = ArtifactEvaluations(dispatcher)
-                evaluations.retry("s", accepted["evaluation_id"], expected_attempts=expected)
+                evaluations.run_again("s", accepted["evaluation_id"], "retry", expected_attempts=expected)
                 before = queue.items(EVALUATIONS_QUEUE, scenario="s")
-                evaluations.retry("s", accepted["evaluation_id"], expected_attempts=expected)
+                evaluations.run_again("s", accepted["evaluation_id"], "retry", expected_attempts=expected)
                 assert queue.items(EVALUATIONS_QUEUE, scenario="s") == before
             else:
                 assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202

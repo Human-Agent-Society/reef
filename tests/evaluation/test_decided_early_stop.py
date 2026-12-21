@@ -340,7 +340,7 @@ def test_resume_bypasses_decided_stop() -> None:
     evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
-    resumed = evaluations.resume("s1", evaluation_id)
+    resumed = evaluations.run_again("s1", evaluation_id, "resume")
     assert resumed is not None
     assert resumed.state == "running"
     assert eval_store.stored.state == "running"
@@ -409,7 +409,7 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
     evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
-    retried = evaluations.retry("s1", evaluation_id)
+    retried = evaluations.run_again("s1", evaluation_id, "retry")
     assert retried is not None and retried.state == "running"
     item0 = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 0, 0))
     assert item0 is not None
@@ -428,7 +428,7 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
     assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 1, 0)) is None
 
     # Explicit resume clears the stop markers, sets bypass, and admits the next unstarted rollout.
-    resumed = evaluations.resume("s1", evaluation_id)
+    resumed = evaluations.run_again("s1", evaluation_id, "resume")
     assert resumed is not None and resumed.state == "running"
     item0_after = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 0, 0))
     assert item0_after is not None
@@ -472,7 +472,7 @@ def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row() -> None:
     evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
-    resumed = evaluations.resume("s1", evaluation_id)
+    resumed = evaluations.run_again("s1", evaluation_id, "resume")
     assert resumed is not None and resumed.state == "running"
     for index in range(4):
         row = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, index, 0))
@@ -490,7 +490,7 @@ def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row() -> None:
     queue.write_metadata = lambda *args, **kwargs: None
     try:
         with pytest.raises(EvaluationStateConflictError, match="no longer keeps its rollouts"):
-            evaluations.resume("s1", evaluation_id)
+            evaluations.run_again("s1", evaluation_id, "resume")
         assert eval_store.stored.state == "failed"
     finally:
         queue.write_metadata = original_write
@@ -631,7 +631,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
     evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
 
-    resumed = evaluations.resume("s1", evaluation_id)
+    resumed = evaluations.run_again("s1", evaluation_id, "resume")
     assert resumed is not None and resumed.state == "running"
     assert eval_store.completed_starts == [evaluation_id]
     queued = queue.read(EVALUATIONS_QUEUE, work.id)
@@ -655,7 +655,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
         if failure is None:
             fail_queue.write_metadata = lambda *args, **kwargs: None
             with pytest.raises(EvaluationStateConflictError, match="no longer keeps its rollouts"):
-                fail_evals.resume("s1", evaluation_id)
+                fail_evals.run_again("s1", evaluation_id, "resume")
         else:
 
             def raise_write(*args: object, err: RuntimeError = failure, **kwargs: object) -> Any:
@@ -663,7 +663,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
 
             fail_queue.write_metadata = raise_write
             with pytest.raises(RuntimeError, match="metadata write failed"):
-                fail_evals.resume("s1", evaluation_id)
+                fail_evals.run_again("s1", evaluation_id, "resume")
 
         assert fail_store.completed_starts == []
         cancelled_item = fail_queue.read(EVALUATIONS_QUEUE, work.id)

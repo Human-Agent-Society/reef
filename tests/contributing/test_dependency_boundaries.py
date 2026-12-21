@@ -93,6 +93,10 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         ("control.trainers.sample_selection", "control.trainers.pipeline"),
         ("control.trainers.pipeline_job_data", "control.trainers.pipeline"),
         ("evaluation.service.rollout_results", "evaluation.service.worker"),
+        ("control.operations.evaluation_settlement", "control.operations.evaluation_results"),
+        ("control.operations.evaluation_retries", "control.operations.artifact_evaluations"),
+        ("storage.data.item_writes", "storage.data.store"),
+        ("storage.sql.coordination.work_queue", "storage.sql.coordination.request_receipts"),
     ],
 )
 def test_operations_do_not_import_their_orchestrator(operation: str, orchestrator: str) -> None:
