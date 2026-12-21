@@ -365,6 +365,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         if not (self.agent.get("name") or self.agent.get("import_path")):
             raise TaskRolloutError("agent must carry a Harbor agent name or an import_path")
         self.agent_host = agent_host
+        self.application_overlay: Path | None = None
         self.environment = environment
         self.labels = checked_labels(dict(labels or {}))
         for path in extra_instruction_paths:
@@ -565,7 +566,10 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             agent = bound_agent(self.agent, model=self.model, base_url=base_url, api_key=PLACEHOLDER_API_KEY)
             # The environment config reads the agent's own time limits, so a cloud sandbox lives for them. They are
             # numbers, which bound_agent leaves as they are, so the task's build gets the same config.
-            overrides: dict[str, object] = {"environment": self.trial_environment(task_path)}
+            environment = self.trial_environment(task_path)
+            overrides: dict[str, object] = {"environment": environment}
+            if self.application_overlay is not None:
+                overrides["environment"] = {**environment, "extra_docker_compose": [str(self.application_overlay)]}
             # Harbor gets the texts that this read, not the paths: the rollout records what the agent received, also
             # when a file changes after the read.
             if extra_instructions:

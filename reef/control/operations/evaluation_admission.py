@@ -32,11 +32,12 @@ from reef.core.evaluation import (
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, EvaluationRollout, candidate_work
-from reef.evaluation.service.harnesses import TreeHarness, artifact_agent, harbor_agent
+from reef.evaluation.service.harnesses import TreeHarness, artifact_agent, harbor_agent, package_agent
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
 from reef.harness.harbor.agent import can_run_in_task_container
+from reef.harness.harbor.releases import catalog
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.work_queue import WorkQueue
@@ -142,6 +143,7 @@ class EvaluationAdmission:
         api: str,
         env: Mapping[str, str],
         config: Mapping[str, Mapping[str, Any]],
+        sandbox: str,
     ) -> TreeHarness | Mapping[str, object]:
         """Resolve the owner's harness item once, before queuing the first rollout.
 
@@ -160,13 +162,16 @@ class EvaluationAdmission:
             raise ValueError(f"{owner!r} stores no item {item_id!r}")
         if item.kind != "artifact" or item.content is None or item.content["kind"] != "harness":
             raise ValueError(f"item {item_id!r} is not an artifact of the kind harness")
-        if "harbor_package" in item.metadata:
-            raise ValueError("a Harbor source package is for storage only and cannot run an evaluation")
         uri, adapter = item.content["source_uri"], item.metadata.get("adapter")
         if uri is None:
             raise ValueError(
                 f"artifact item {item_id!r} has no source_uri: only a published artifact can be evaluated"
             )
+        if "harbor_package" in item.metadata:
+            if adapter not in (None, "harbor") or env or config or api != "openai" or sandbox != "docker":
+                raise ValueError("a Harbor package requires Docker, openai and no overrides")
+            catalog()
+            return package_agent(self._host.sources.open(uri), owner)
         if not isinstance(adapter, str):
             raise ValueError(f"artifact item {item_id!r} names no adapter in its metadata")
         if adapter == "harbor":
@@ -254,7 +259,12 @@ class EvaluationAdmission:
             harbor_agent(request.harness)
             if item is None
             else self.item_harness(
-                scenario, item, api, harness_item_env(request.harness), harness_item_config(request.harness)
+                scenario,
+                item,
+                api,
+                harness_item_env(request.harness),
+                harness_item_config(request.harness),
+                request.sandbox,
             )
         )
         tree = harness if isinstance(harness, TreeHarness) else None

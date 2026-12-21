@@ -37,12 +37,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypeVar
 
@@ -71,7 +72,7 @@ from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
 from reef.core.work.queue import WorkItem
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
 from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints
-from reef.evaluation.service.harnesses import TreeHarness
+from reef.evaluation.service.harnesses import TreeHarness, resolve_package
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.prepared_images import TaskImages
@@ -85,6 +86,7 @@ from reef.execution.workers import (
     WorkerStoppedError,
 )
 from reef.harness.adapters import get_adapter
+from reef.harness.harbor.releases import PACKAGE
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.harness.harbor.runner import task_agent_tools, trial_directory
 from reef.protocol.base import JsonValue, ReefError
@@ -527,6 +529,15 @@ class EvaluationRolloutWorker(QueueWorker):
             if rollout.task_digest is not None and task_digest != rollout.task_digest:
                 raise ItemFailedError("the task resolver returned different files from the pinned version")
             prepared_images = prepared_task_images(template, task_digest)
+            effective, services = rollout, None
+            if rollout.agent is not None and rollout.agent.get("name") == PACKAGE:
+                try:
+                    agent, services = resolve_package(
+                        rollout.agent, self.endpoints.task_owner(rollout), rollout.sandbox, task_directory
+                    )
+                    effective = replace(rollout, agent=agent)
+                except (ValueError, OSError) as exc:
+                    raise ItemFailedError(str(exc)) from exc
             if rollout.tree is not None:
                 # A retry runs the same task with the same tree, so a task that asks for what the tree's agent cannot
                 # give fails for good, before its candidate is served.
@@ -542,7 +553,11 @@ class EvaluationRolloutWorker(QueueWorker):
                 tempfile.TemporaryDirectory(prefix="reef-evaluation-") as work,
                 self.endpoints.open(rollout, served) as endpoint,
             ):
-                runner = self.rollout_runner(rollout, endpoint, Path(work), task_directory, prepared_images, calls)
+                runner = self.rollout_runner(effective, endpoint, Path(work), task_directory, prepared_images, calls)
+                if services is not None:
+                    overlay_path = Path(work) / "services.yaml"
+                    overlay_path.write_text(json.dumps(services), encoding="utf-8")
+                    runner.application_overlay = overlay_path
                 request = RolloutRequest(runner.harness, runner.policy_model, str(task_directory))
                 try:
                     [result] = asyncio.run(
