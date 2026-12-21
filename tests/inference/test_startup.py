@@ -612,32 +612,80 @@ def test_owner_lease_loss_stops_the_runtime_and_prevents_reacquisition(startup):
 
 
 @pytest.mark.unit
-def test_stop_returns_the_claim_while_runtime_startup_is_stalled(startup, monkeypatch):
+def test_a_stalled_start_cannot_keep_renewing_after_the_worker_drain_deadline(startup, monkeypatch):
     control, worker, runtime, _ = startup
-    worker.run_once()
-    owner = worker.owner
-    assert owner is not None
+    control.create_scenario("math")
+    worker.queue.lease_seconds = 3.0
     opening, resume, closed = threading.Event(), threading.Event(), threading.Event()
 
     def stalled_open():
         opening.set()
-        assert resume.wait(10)
+        assert resume.wait(15)
 
     monkeypatch.setattr(runtime, "open", stalled_open)
     monkeypatch.setattr(runtime, "shutdown", closed.set)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        started = pool.submit(owner.open_runtime)
-        try:
-            assert opening.wait(5)
-            pool.submit(worker.stop).result(timeout=2)
-            assert not closed.is_set()
-            replacement = take_inference_owner(control.coordination.work_queue, "replacement")
-            assert replacement.changed_sequence > owner.item.changed_sequence
-        finally:
-            resume.set()
-        with pytest.raises(WorkLeaseLostError):
-            started.result(timeout=5)
+    worker.start()
+    try:
+        assert opening.wait(5)
+        assert not worker.drain(0)
+        owner = worker.owner
+        assert owner is not None
+        owner.thread.join(timeout=3)
+        assert not owner.thread.is_alive()
+        assert not closed.is_set()
+        after_expiry = time.time() + worker.queue.lease_seconds + 1
+        worker.queue.maintenance.requeue_expired(now=after_expiry)
+        replacement = take_inference_owner(worker.queue, "replacement", now=after_expiry)
+        assert replacement.changed_sequence > owner.item.changed_sequence
+    finally:
+        resume.set()
+        worker.stop()
     assert closed.is_set()
+    assert not control.coordination.served_models.read_scenario("math")
+
+
+@pytest.mark.unit
+def test_idle_lease_loss_closes_admission_before_the_first_open(startup):
+    _, worker, runtime, _ = startup
+    worker.queue.lease_seconds = 3.0
+    worker.run_once()
+    owner = worker.owner
+    assert owner is not None
+    worker.queue.cancel(owner.item.queue, owner.item.id, "test takeover")
+    assert owner.lease_lost.wait(10)
+    owner.stop()
+    assert runtime.opens == 0 and runtime.shutdowns == 1
+
+
+@pytest.mark.unit
+def test_shutdown_renews_the_claim_and_retries_failed_cleanup(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    worker.queue.lease_seconds = 3.0
+    control.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    owner = worker.owner
+    assert owner is not None
+    shutdowns = []
+
+    def shutdown():
+        shutdowns.append(time.monotonic())
+        if len(shutdowns) == 1:
+            claim = worker.queue.read(owner.item.queue, owner.item.id)
+            wait_until(
+                lambda: worker.queue.read(owner.item.queue, owner.item.id).lease_expires_at > claim.lease_expires_at,
+                timeout_seconds=2.5,
+                message="the owner stopped renewing during shutdown",
+            )
+            raise OSError("cleanup interrupted")
+
+    monkeypatch.setattr(runtime, "shutdown", shutdown)
+    with pytest.raises(OSError, match="cleanup interrupted"):
+        worker.stop()
+    assert worker.queue.read(owner.item.queue, owner.item.id).state == "running"
+    worker.stop()
+    assert len(shutdowns) == 2
+    assert worker.queue.read(owner.item.queue, owner.item.id).state == "finished"
 
 
 @pytest.mark.unit
