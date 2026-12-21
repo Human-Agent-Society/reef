@@ -164,6 +164,8 @@ class EvaluationAdmission:
             raise ValueError(f"{owner!r} stores no item {item_id!r}")
         if item.kind != "artifact" or item.content is None or item.content["kind"] != "harness":
             raise ValueError(f"item {item_id!r} is not an artifact of the kind harness")
+        if "harbor_package" in item.metadata:
+            raise ValueError("a Harbor source package is for storage only and cannot run an evaluation")
         uri, adapter = item.content["source_uri"], item.metadata.get("adapter")
         if uri is None:
             raise ValueError(
