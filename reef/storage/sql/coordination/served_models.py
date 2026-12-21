@@ -153,9 +153,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
             self.write_serving_config(connection, served_counter, scenario, {})
             traffic = self.tables.traffic_weights
             connection.execute(delete(traffic).where(traffic.c.scenario == scenario))
-            return self.work.write_item(
-                connection, counter, item, moment, state="finished", result=ServeResult({}).to_json(), ended_at=moment
-            )
+            return self.work.finish_item(connection, counter, item, moment, ServeResult({}).to_json())
 
     def write_routes(
         self,
@@ -247,17 +245,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                     self.schedule_unreferenced(
                         connection, served_counter, set(models.values()), moment + stop_delay_seconds
                     )
-            return self.work.write_item(
-                connection,
-                counter,
-                held,
-                moment,
-                state="finished",
-                result=result.to_json(),
-                worker_id=None,
-                lease_expires_at=None,
-                ended_at=moment,
-            )
+            return self.work.finish_item(connection, counter, held, moment, result.to_json())
 
     def complete_stop(
         self,
@@ -282,17 +270,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                 ).rowcount
                 if deleted:
                     served_counter.next()
-                return self.work.write_item(
-                    connection,
-                    counter,
-                    held,
-                    moment,
-                    state="finished",
-                    result=EmptyMessage().to_json(),
-                    worker_id=None,
-                    lease_expires_at=None,
-                    ended_at=moment,
-                )
+                return self.work.finish_item(connection, counter, held, moment, EmptyMessage().to_json())
 
     def checked_owner(self, connection: Connection, owner: WorkItem, worker_id: str, now: float) -> None:
         """Check the inference owner's lease and attempt inside the serving transaction."""

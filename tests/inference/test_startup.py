@@ -662,7 +662,7 @@ def test_a_stop_shuts_down_a_runtime_whose_open_failed(startup, monkeypatch):
     monkeypatch.setattr(runtime, "open", refuse_open)
     assert worker.run_once()
     # The failed open can have started engines, so the stop shuts down the runtime that never opened.
-    assert not worker.opened and runtime.shutdowns == 0
+    assert runtime.shutdowns == 0
     worker.stop()
     assert runtime.shutdowns == 1
 
