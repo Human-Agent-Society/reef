@@ -74,17 +74,23 @@ class CommitterCommits:
 
     def settle(
         self,
-        trainer: Trainer,
-        component: str | None,
+        component_trainer: ComponentTrainer,
         result: TrainingCommit,
-        next_commit_number: int,
         correlation_metrics: Mapping[str, Any] | None,
     ) -> None:
-        """Settle one training result while the committer holds both operation and publication locks.
+        """Settle the pending result of one of this scenario's component trainers.
 
-        Finish an existing record after a lost acknowledgment. Otherwise publish and append the
-        next record before exposing the new trainer state.
+        ScenarioCommitter.commit holds the operation and publication locks. It supplies the
+        component trainer selected from this host, that trainer's pending result and the
+        tracker's fields for this attempt, or None when absent or retrying a recorded commit.
+
+        The next number is the host's current commit number plus one. A matching record at
+        that number completes a retry without another publication. A different record raises
+        ScenarioStoreConflictError. Otherwise publish any saved artifact and append the record.
+        On success the host advances to that number and the trainer adopts the committed state.
         """
+        trainer, component = component_trainer.trainer, component_trainer.component
+        next_commit_number = self._host._commit_number + 1
         prepared = trainer.jobs.prepare_commit(result, correlation_metrics)
         # The recipe's activation decides whether the step's artifact serves. The training record keeps the
         # result. The artifact has no ID yet, so the event names the commit.

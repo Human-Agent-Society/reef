@@ -191,7 +191,7 @@ class ScenarioCommitter(CommitterArtifactsHost, CommitterCommitsHost):
                 None if retrying else self.training.prepare_experiment(trainer, next_commit_number, component, result)
             )
             with self._publication_lock:
-                self.training.settle(trainer, component, result, next_commit_number, correlation_metrics)
+                self.training.settle(component_trainer, result, correlation_metrics)
                 return result.state
 
     def activate(self, artifact_id: str, component: str | None = None) -> ComponentArtifact:
