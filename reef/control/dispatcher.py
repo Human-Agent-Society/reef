@@ -268,6 +268,8 @@ class Dispatcher(
             training_requests=TrainingRequestQueue(self.queue),
             recipes=recipes,
         )
+        #: Gives each scenario its recipe, and the environment that the samples classes read (``stage_environ``).
+        self.recipe_loader = recipes
         #: Holds each loaded scenario under its lock at its newest commit (``locked_scenario``).
         self.access = ScenarioAccess(self.registry, runs_control=self.services.runs_control)
         #: The evaluation service's reads of the scenarios, and the evaluation data of their rollouts.
@@ -516,6 +518,11 @@ class Dispatcher(
         current = self.registry.get_loaded(scenario)
         if current is not None:
             self.local_workers.wake(current)
+
+    def stage_environ(self) -> Mapping[str, str]:
+        """The environment that the samples classes read when they are built (``Samples.from_config``), as the samples
+        service builds them: a recipe round's ``register_set`` builds a built-in samples class with it."""
+        return {} if self.recipe_loader is None else self.recipe_loader.stage_environ()
 
     def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
         """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``). The errors of

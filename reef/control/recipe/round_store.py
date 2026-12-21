@@ -4,7 +4,7 @@ A scenario runs at most one recipe at a time: a recipe run (``RecipeRun``) holds
 config of the run, and its state. ``ScenarioRecipeRuns`` keeps the runs in the scenario's task store
 ``recipe-runs``; ``ScenarioRounds`` keeps the rounds of one run there, the state of each of its scripts (``state``
 for ``src``, ``tests_state`` for ``tests``), the fingerprint of the training request of each ``train`` key, the
-summary of each decided round and the files that the last decided round carried. The round loop (``reef.control.recipe.round_loop``) opens, moves and decides the rounds; the round
+plan of each ``register_set`` key, the summary of each decided round and the files that the last decided round carried. The round loop (``reef.control.recipe.round_loop``) opens, moves and decides the rounds; the round
 routes (``reef.control.api.routes.recipe_rounds``) serve the scripts.
 """
 
@@ -128,6 +128,61 @@ def fingerprint_of(request: Mapping[str, JsonValue]) -> str:
     """The SHA-256 hex of the canonical JSON of ``request``: two requests with the same JSON have the same one. An
     action stores it with what it writes, so a repeat of its key can tell the same request from another."""
     return hashlib.sha256(canonical_json(dict(request)).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class SetPlan:
+    """What a ``register_set`` request writes, kept once its records are read and before its first item is written.
+
+    Values: ``request`` is the fingerprint of the request (``fingerprint_of``). ``set_name`` is the non-empty name of
+    its trajectory set, which each of its items names. ``records`` is the number of records of the request, from 1;
+    ``trajectory_count`` the number of the set's items, from 0; ``skipped`` the distinct reports of which a samples
+    class made no sample. Purpose: the first call of a request stores it in the run
+    (``ScenarioRounds.write_set_plan``); a later call with the key compares its fingerprint, writes the items or the
+    set that a stopped call left unwritten, and answers ``result``.
+    """
+
+    request: str
+    set_name: str
+    records: int
+    trajectory_count: int
+    skipped: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[0-9a-f]{64}", self.request):
+            raise RoundStoreError("a set plan's request is a fingerprint of 64 lowercase hexadecimal digits")
+        if not isinstance(self.set_name, str) or not self.set_name:
+            raise RoundStoreError("a set plan names its set")
+        if not is_whole(self.records, 1) or not is_whole(self.trajectory_count, 0):
+            raise RoundStoreError("a set plan counts its records from 1 and its trajectories from 0")
+        if len(set(self.skipped)) != len(self.skipped) or not all(
+            isinstance(name, str) and name for name in self.skipped
+        ):
+            raise RoundStoreError("a set plan's skipped are distinct record IDs")
+
+    def result(self) -> dict[str, JsonValue]:
+        """What ``register_set`` answers: ``{set, records, trajectory_count, skipped}``."""
+        return {
+            "set": self.set_name,
+            "records": self.records,
+            "trajectory_count": self.trajectory_count,
+            "skipped": list(self.skipped),
+        }
+
+    def document(self) -> dict[str, JsonValue]:
+        """The plan as the JSON object that the store keeps."""
+        return {"request": self.request, **self.result()}
+
+    @classmethod
+    def from_document(cls, document: dict[str, JsonValue]) -> SetPlan:
+        """The plan of ``document``, an object that ``document`` made."""
+        return cls(
+            str(document["request"]),
+            str(document["set"]),
+            require_int(document["records"]),
+            require_int(document["trajectory_count"]),
+            text_tuple(document["skipped"]),
+        )
 
 
 @dataclass(frozen=True)
@@ -417,6 +472,18 @@ class ScenarioRounds:
     def write_filed_request(self, key: str, fingerprint: str) -> None:
         """Keep ``fingerprint`` as that of the training request of the ``train`` action ``key``."""
         self.store.write_state_document(key=f"{self.prefix}train/{key}", document=fingerprint)
+
+    def set_plan(self, key: str) -> SetPlan | None:
+        """The plan of the ``register_set`` action ``key`` of the run, or None before its first call stored one."""
+        document = self.store.state_document(f"{self.prefix}set/{key}")
+        return None if document is None else SetPlan.from_document(json.loads(document))
+
+    def write_set_plan(self, key: str, plan: SetPlan) -> None:
+        """Keep ``plan`` as the plan of the ``register_set`` action ``key``."""
+        document = json.dumps(plan.document())
+        if len(document.encode()) > MAX_STATE_VALUE_BYTES:
+            raise ValueError("the request skips more reports than one set plan holds: register fewer records")
+        self.store.write_state_document(key=f"{self.prefix}set/{key}", document=document)
 
     def write(self, record: RoundRecord) -> RoundRecord:
         """Store ``record`` as the record of its round, and return it."""

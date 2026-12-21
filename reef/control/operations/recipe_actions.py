@@ -23,8 +23,9 @@ as the filing. Each call checks that its round token opens the current round
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Mapping
-from itertools import batched
+from dataclasses import dataclass
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
@@ -36,20 +37,51 @@ from reef.control.operations.recipe_rounds import (
     scenario_rounds,
     scenario_runs,
 )
-from reef.control.recipe.round_store import STATE_KEY_PATTERN, RecipeRun, RoundResume, check_reason, fingerprint_of
+from reef.control.recipe.round_store import (
+    STATE_KEY_PATTERN,
+    RecipeRun,
+    RoundResume,
+    SetPlan,
+    check_reason,
+    fingerprint_of,
+)
 from reef.control.recipe.round_training import round_request_id, train_action_progress
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
+from reef.core.plugins import PluginConfigError
+from reef.core.reports.grid_rollout import GridRolloutReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import make_trajectory
-from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.core.work.samples import SetToMake
 from reef.protocol.base import JsonValue, require_text
-from reef.protocol.records import RequestType
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.reports import Report
+from reef.protocol.samples import TrajectorySample
+from reef.samples.context import PipelineContext
+from reef.samples.distill import DemonstrationSamples, StudentSequenceSamples
+from reef.samples.reports import ReportSamples
+from reef.samples.scored_rollout import ScoredRolloutSamples
+from reef.samples.service.making import built_set
+from reef.samples.sft import SFTSamples
 from reef.storage.data.items import NewItem
-from reef.storage.data.sets import StoredSet
-from reef.storage.data.store import DataStore
-from reef.storage.scenario.records import RecordConflictError
+from reef.storage.data.sets import StoredSet, check_set_attributes
+from reef.storage.scenario.records import RecordConflictError, RecordStore
 
 logger = logging.getLogger(__name__)
+
+#: The module of the plugin catalog under which a request names a built-in class (``BuiltInSamples``).
+CATALOG_MODULE = "reef.plugins.samples"
+#: The samples classes that ``register_set`` runs, by name: the built-in ``ReportSamples`` classes of the catalog,
+#: imported from their own modules. Control imports no other code for a recipe round.
+BUILT_IN_SAMPLES: dict[str, type[ReportSamples]] = {
+    declared.__name__: declared
+    for declared in (ReportSamples, SFTSamples, DemonstrationSamples, StudentSequenceSamples, ScoredRolloutSamples)
+}
+#: The report types that a built-in samples class may parse its reports with, by name.
+BUILT_IN_REPORTS: dict[str, type[Report]] = {
+    declared.__name__: declared for declared in (TeacherContextReport, ScoredRolloutReport, GridRolloutReport)
+}
 
 #: The most records that one ``register_set`` names.
 MAX_SET_RECORDS = 1000
@@ -109,33 +141,129 @@ def read_record(dispatcher: Dispatcher, credential: RoundCredential, record_id: 
     return dispatcher.records.read_record(credential.scenario, record_id)
 
 
+@dataclass(frozen=True)
+class BuiltInSamples:
+    """A built-in samples class that ``register_set`` runs on chosen reports, as a recipe class's samples service runs
+    it.
+
+    Values: ``samples_class`` is a class of ``BUILT_IN_SAMPLES`` and ``report_type`` one of ``BUILT_IN_REPORTS`` or
+    None: built-in classes that ``reef.plugins.samples`` lists, so control imports no other code. ``config`` is
+    the class's config, a JSON object, as ``recipe.samples`` of a recipe file gives it. Purpose: ``of`` reads it from
+    the ``samples`` of a ``register_set`` request, and ``build`` builds the class for a scenario.
+    """
+
+    samples_class: type[ReportSamples]
+    report_type: type[Report] | None
+    config: dict[str, JsonValue]
+
+    @classmethod
+    def of(cls, value: JsonValue) -> BuiltInSamples:
+        """The built-in class of ``{class, config?, report?}``; ``ValueError`` for another key or value."""
+        if not isinstance(value, dict) or not set(value) <= {"class", "config", "report"} or "class" not in value:
+            raise ValueError("samples is {class, config?, report?}: a built-in samples class of reef.plugins.samples")
+        config = value.get("config", {})
+        if not isinstance(config, dict):
+            raise ValueError("samples.config is a JSON object")
+        samples_class = catalog_class(value["class"], BUILT_IN_SAMPLES, "samples.class")
+        report = value.get("report")
+        report_type = None if report is None else catalog_class(report, BUILT_IN_REPORTS, "samples.report")
+        return cls(samples_class, report_type, config)
+
+    def document(self) -> dict[str, JsonValue]:
+        """The request's ``samples``, with each class by its catalog reference."""
+        document: dict[str, JsonValue] = {"class": catalog_reference(self.samples_class), "config": self.config}
+        if self.report_type is not None:
+            document["report"] = catalog_reference(self.report_type)
+        return document
+
+    def build(self, scenario: str, environ: Mapping[str, str]) -> ReportSamples:
+        """The samples class of ``scenario``, built from ``config`` as the samples service builds it."""
+        context = PipelineContext(scenario=scenario, report_type=self.report_type)
+        try:
+            return self.samples_class.from_config(self.config, context=context, environ=environ)
+        except PluginConfigError as exc:
+            raise ValueError(f"samples.config: {exc}") from exc
+
+
+def catalog_class[T](reference: JsonValue, allowed: Mapping[str, type[T]], label: str) -> type[T]:
+    """The class of ``allowed`` that ``reference``, ``reef.plugins.samples:<Name>``, names; ``ValueError`` for
+    another reference."""
+    module, _, name = str(reference).partition(":")
+    found = allowed.get(name) if module == CATALOG_MODULE else None
+    if found is None:
+        names = ", ".join(f"{CATALOG_MODULE}:{known}" for known in sorted(allowed))
+        raise ValueError(f"{label} is one of {names}")
+    return found
+
+
+def catalog_reference(declared: type) -> str:
+    """The ``reef.plugins.samples:<Name>`` of the catalog class ``declared``."""
+    return f"{CATALOG_MODULE}:{declared.__name__}"
+
+
+def report_samples(
+    records: RecordStore, scenario: str, report: AgentRecord, made: ReportSamples, report_type: type[Report] | None
+) -> tuple[TrajectorySample, ...]:
+    """The samples that ``made`` makes of ``report``, a report of ``scenario``: its set holds the calls of the
+    trajectories that it references, in reference order and each once, then the report. ``ValueError`` for a record
+    that is no report, a call that the scenario no longer keeps, or a sample that is no trajectory."""
+    if report.request_type is not RequestType.REPORT:
+        raise ValueError(
+            f"record {report.agent_record_id!r} is no report: a samples class makes the samples of reports"
+        )
+    calls: dict[str, None] = {}
+    for reference in report.references:
+        trajectory = records.trajectory(scenario, reference)
+        if not trajectory:
+            raise ValueError(
+                f"scenario {scenario!r} keeps no record {reference!r}, which report {report.agent_record_id!r} references"
+            )
+        calls.update(dict.fromkeys(trajectory))
+    read = records.read_many(scenario, list(calls))
+    if len(read) != len(calls):
+        raise ValueError(f"scenario {scenario!r} no longer keeps every call of report {report.agent_record_id!r}")
+    ids = (*calls, report.agent_record_id)
+    candidate = built_set(
+        SetToMake(report.agent_record_id, "report", ids), [*(read[c] for c in calls), report], None, report_type
+    )
+    samples = made.make_samples(candidate).samples
+    if not all(isinstance(sample, TrajectorySample) for sample in samples):
+        raise ValueError(f"{type(made).__name__} makes task samples: register_set keeps trajectories")
+    return tuple(sample for sample in samples if isinstance(sample, TrajectorySample))
+
+
 def register_set(
     dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]
 ) -> dict[str, JsonValue]:
     """Write the trajectories of the records that ``body`` names as a trajectory set of the scenario's owner.
 
-    ``body`` is ``{key, records, title?}``: ``records`` lists 1 to ``MAX_SET_RECORDS`` distinct record IDs of the
-    scenario, and ``title`` is the set's title, the key without one. An inference record gives the trajectory that it
-    ends (``RecordStore.trajectory``); a report gives the trajectory of each inference record that it references,
-    with its ``score`` as the reward. Each trajectory is in the scenario's train split. The result is ``{set,
-    records, trajectory_count}``: the set's name, to pass to ``train``, and the counts.
+    ``body`` is ``{key, records, title?, samples?}``: ``records`` lists 1 to ``MAX_SET_RECORDS`` distinct record IDs
+    of the scenario, and ``title`` is the set's title, the key without one. Without ``samples``, an inference record
+    gives the trajectory that it ends (``RecordStore.trajectory``), and a report gives the trajectory of each inference
+    record that it references, with its ``score`` as the reward. With ``samples`` (``BuiltInSamples``), every record
+    is a report, and a built-in samples class makes the samples of each report, as the samples service makes them
+    for a recipe class: the report's set holds the calls of the trajectories that it references, in reference order,
+    then the report. Each trajectory is in the scenario's train split, with the sample's group when it has one. The
+    result is ``{set, records, trajectory_count, skipped}``: the set's name, to pass to ``train``, the counts, and the
+    reports of which the samples class made no sample (empty without ``samples``).
 
-    The set is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``. Its ``source.request``
-    is the fingerprint of the request (``fingerprint_of``), and its ``source.result`` the result, once every item is
-    written. Each item's ID comes from the set, the record and the trajectory's place in it. So a call with a key
-    whose set exists:
+    The set is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``, whose ``source.request``
+    is the fingerprint of the request (``fingerprint_of``). A request goes through three writes, each safe to send
+    again:
 
-    - with another fingerprint, is refused before it writes anything (``ActionConflictError``);
-    - with a result, answers it, and reads no record: the records may be gone by then;
-    - without one, finishes the call that stopped: it writes the items that the set does not hold yet, and reads only
-      the records whose items are missing.
+    #. Its plan (``SetPlan``), once every record is read and the set's attributes are checked: the fingerprint, the
+       set's name and the result. A refused request writes nothing.
+    #. All its items, in one transaction (``DataStore.create``): the set holds all of them or none.
+    #. The stored set, last.
 
-    A new key reads and checks every record before it writes anything, so a refused request writes nothing. The
+    So a call with a key whose plan or set has another fingerprint is refused before it writes anything
+    (``ActionConflictError``); a call whose set exists answers the plan's result and reads no record, which may be
+    gone by then; and a call whose items exist without the set makes the set, also without reading a record. The
     scenario's lock is not held while records are read and items written, so records keep coming in meanwhile.
     """
-    unknown = sorted(set(body) - {"key", "records", "title"})
+    unknown = sorted(set(body) - {"key", "records", "title", "samples"})
     if unknown:
-        raise ValueError(f"register_set takes key, records and title, not {unknown}")
+        raise ValueError(f"register_set takes key, records, title and samples, not {unknown}")
     listed = body.get("records")
     if not isinstance(listed, list) or not all(isinstance(record_id, str) and record_id for record_id in listed):
         raise ValueError("records lists record IDs")
@@ -144,7 +272,11 @@ def register_set(
         raise ValueError(f"records lists 1 to {MAX_SET_RECORDS} distinct record IDs")
     key = action_key(body.get("key"))
     title = key if body.get("title") is None else require_text(body.get("title"), "title")
-    fingerprint = fingerprint_of({"key": key, "records": list(record_ids), "title": title})
+    built_in = None if body.get("samples") is None else BuiltInSamples.of(body["samples"])
+    request: dict[str, JsonValue] = {"key": key, "records": list(record_ids), "title": title}
+    if built_in is not None:
+        request["samples"] = built_in.document()
+    fingerprint = fingerprint_of(request)
     scenario, run_id = credential.scenario, credential.run_id
     permitted_run(dispatcher, credential, "register_set")
     data = dispatcher.data_store
@@ -161,73 +293,98 @@ def register_set(
         return source
 
     found = data.stored_sets.read(owner, TRAJECTORY_SET, source_key=source_key)
-    written: StoredSet | None = found[0] if found else None
-    held: set[str] = set()
-    if written is not None:
-        source = request_of(written)
-        result = source.get("result")
-        if isinstance(result, dict):
-            return result
-        held = set_item_ids(data, owner, written.name)
+    if found:
+        request_of(found[0])
+    with dispatcher.registry.lock_for(scenario):
+        plan = scenario_rounds(dispatcher, scenario, run_id).set_plan(key)
+    if plan is not None and plan.request != fingerprint:
+        raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
+    if found and plan is not None:
+        # The set is made last: its items and the plan are there.
+        return plan.result()
+    # The items are written in one transaction: either all of a plan's items are in its set, or none is.
+    written = plan is not None and bool(data.query(owner, kind="trajectory", trajectory_set=plan.set_name, limit=1))
+    if plan is None or not written:
+        trajectories, skipped = set_trajectories(dispatcher, scenario, record_ids, built_in)
+        if plan is None:
+            name = found[0].name if found else uuid.uuid4().hex
+            plan = SetPlan(fingerprint, name, len(record_ids), len(trajectories), tuple(skipped))
+            # A title that the set refuses fails here, before the plan or an item is written.
+            check_set_attributes({"title": title, "source": set_source(plan, scenario, run_id, key)})
+            with dispatcher.registry.lock_for(scenario):
+                rounds = scenario_rounds(dispatcher, scenario, run_id)
+                stored = rounds.set_plan(key)
+                if stored is None:
+                    rounds.write_set_plan(key, plan)
+                elif stored.request != fingerprint:
+                    raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
+                else:
+                    plan = stored
+        # The scenario trains on the items: its train split holds them.
+        metadata = {"kind": "trajectory", "scenarios": {scenario: "train"}, "trajectory_sets": [plan.set_name]}
+        data.create(
+            owner,
+            [
+                NewItem(
+                    f"recipe-round/{plan.set_name}/{name}",
+                    trajectory,
+                    metadata if group_id is None else {**metadata, "group_id": group_id},
+                )
+                for name, trajectory, group_id in trajectories
+            ],
+        )
+    made, _ = data.stored_sets.create(
+        owner,
+        TRAJECTORY_SET,
+        name=plan.set_name,
+        source_key=source_key,
+        attributes={"title": title, "source": set_source(plan, scenario, run_id, key)},
+    )
+    # Another call made the set first: it must be of the same request.
+    request_of(made)
+    return plan.result()
 
+
+def set_source(plan: SetPlan, scenario: str, run_id: str, key: str) -> dict[str, JsonValue]:
+    """The ``source`` attribute of the set of ``plan``: where its items come from, and the fingerprint of the request,
+    which another request with the key does not match."""
+    return {"kind": "recipe_round", "scenario": scenario, "run_id": run_id, "key": key, "request": plan.request}
+
+
+def set_trajectories(
+    dispatcher: Dispatcher, scenario: str, record_ids: list[str], built_in: BuiltInSamples | None
+) -> tuple[list[tuple[str, Mapping[str, Any], str | None]], list[str]]:
+    """The trajectories of a ``register_set`` request, each with the name of its item in the set,
+    ``<record>.<index>``, and its group; and the reports of which the samples class made no sample. It reads every
+    record and writes nothing, so a refusal (``ValueError``) leaves no trace."""
     records = dispatcher.registry.require(scenario).records
-    trajectories: list[tuple[str, Mapping[str, Any]]] = []
+    made = None if built_in is None else built_in.build(scenario, dispatcher.stage_environ())
+    trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
+    skipped: list[str] = []
     for record_id in record_ids:
         stored = records.read_for_audit(scenario, record_id)
         if stored is None:
-            # A stopped call wrote this record's items already when the set holds one: the record may be gone since.
-            if written is not None and any(
-                item.startswith(f"recipe-round/{written.name}/{record_id}.") for item in held
-            ):
-                continue
             raise ValueError(f"scenario {scenario!r} keeps no record {record_id!r}")
         record = stored.item
+        if made is not None and built_in is not None:
+            samples = report_samples(records, scenario, record, made, built_in.report_type)
+            if not samples:
+                skipped.append(record_id)
+            trajectories += [
+                (f"{record_id}.{index}", sample.trajectory, sample.group_id) for index, sample in enumerate(samples)
+            ]
+            continue
         score = record.payload.get("score") if record.request_type is RequestType.REPORT else None
         reward = float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else None
         ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
         for index, end in enumerate(ends):
-            name = f"{record_id}.{index}"
-            if written is not None and f"recipe-round/{written.name}/{name}" in held:
-                continue
             calls = records.trajectory(scenario, end)
             if not calls:
                 raise ValueError(f"scenario {scenario!r} keeps no record {end!r}, which {record_id!r} references")
             read = records.read_many(scenario, calls)
-            trajectories.append(
-                (name, make_trajectory((read[call] for call in calls if call in read), reward).trajectory)
-            )
-
-    source = {"kind": "recipe_round", "scenario": scenario, "run_id": run_id, "key": key, "request": fingerprint}
-    if written is None:
-        written, _ = data.stored_sets.create(
-            owner, TRAJECTORY_SET, source_key=source_key, attributes={"title": title, "source": source}
-        )
-        # Another call made the set first: it must be of the same request.
-        request_of(written)
-    # The scenario trains on the items: its train split holds them.
-    metadata = {"kind": "trajectory", "scenarios": {scenario: "train"}, "trajectory_sets": [written.name]}
-    items = [NewItem(f"recipe-round/{written.name}/{name}", trajectory, metadata) for name, trajectory in trajectories]
-    for chunk in batched(items, MAX_QUERY_LIMIT):
-        data.create(owner, list(chunk))
-    result = {
-        "set": written.name,
-        "records": len(record_ids),
-        "trajectory_count": len(held | {item.item_id for item in items}),
-    }
-    data.stored_sets.update(
-        owner, TRAJECTORY_SET, written.name, {"title": title, "source": {**source, "result": result}}
-    )
-    return result
-
-
-def set_item_ids(data: DataStore, owner: str, name: str) -> set[str]:
-    """The IDs of the trajectory items of ``owner`` that the set ``name`` holds."""
-    held: set[str] = set()
-    after = 0
-    while page := data.query(owner, kind="trajectory", trajectory_set=name, after=after, content=False):
-        held.update(item.item_id for item in page)
-        after = page[-1].sequence
-    return held
+            trajectory = make_trajectory((read[call] for call in calls if call in read), reward).trajectory
+            trajectories.append((f"{record_id}.{index}", trajectory, None))
+    return trajectories, skipped
 
 
 def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:

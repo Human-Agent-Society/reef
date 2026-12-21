@@ -251,14 +251,36 @@ Register a trajectory set
 
    **Served by:** `control <services.rst#control>`__
 
-**Request:** ``{"key": "...", "records": [...], "title": "..."}``. ``records`` lists 1 to 1000 distinct record IDs of
-the scenario; ``title`` is optional, and is the key without one. Only ``src`` registers a set.
+**Request:** ``{"key": "...", "records": [...], "title": "...", "samples": {...}}``. ``records`` lists 1 to 1000
+distinct record IDs of the scenario; ``title`` is optional, and is the key without one. Only ``src`` registers a set.
 
-An inference record gives the trajectory that it ends. A report gives the trajectory of each inference record that it
-references, with the report's ``score`` as the reward. Each trajectory is in the scenario's train split.
+Without ``samples``, an inference record gives the trajectory that it ends, and a report gives the trajectory of each
+inference record that it references, with the report's ``score`` as the reward.
 
-**Response:** 200 with ``{"set": ..., "records": ..., "trajectory_count": ...}``: the name of the new trajectory set of
-the scenario's owner, which `Train`_ takes, and the counts. A record that the scenario does not keep returns 400.
+With ``samples``, every record is a report, and a built-in samples class makes the samples of each report, as it
+makes them for a recipe file that names it in ``pipeline.samples``: the report's set holds the calls of the
+trajectories that it references, in reference order, then the report. ``samples`` is ``{"class": ..., "config":
+{...}, "report": ...}``:
+
+- ``class``: one of ``reef.plugins.samples:ReportSamples``, ``SFTSamples``, ``DemonstrationSamples`` (SDFT: the
+  teacher reads the report's demonstration), ``StudentSequenceSamples`` (on-policy distillation: the teacher reads the
+  student's own sequence) and ``ScoredRolloutSamples``, each as ``reef.plugins.samples:<Name>``.
+- ``config``: optional, the class's settings, as ``recipe.samples`` of a recipe file sets them, such as
+  ``{"max_teacher_tokens": 2048}``.
+- ``report``: optional, the report type that parses each report: ``reef.plugins.samples:TeacherContextReport``,
+  ``ScoredRolloutReport`` or ``GridRolloutReport``. ``SFTSamples``, ``DemonstrationSamples`` and
+  ``StudentSequenceSamples`` need ``TeacherContextReport`` or ``GridRolloutReport``: without it, the request returns
+  400.
+
+Control runs no other class. Each trajectory is in the scenario's train split, with its sample's group when it has
+one.
+
+**Response:** 200 with ``{"set": ..., "records": ..., "trajectory_count": ..., "skipped": [...]}``: the name of the
+new trajectory set of the scenario's owner, which `Train`_ takes, the counts, and the reports of which the samples
+class made no sample (empty without ``samples``). The set gets all its trajectories at once or none of them, so a
+call that stopped leaves no half-written set: the same request then finishes it, also when retention removed its
+records since. A record that the scenario does not keep, a record that is no report when ``samples`` is given,
+and a class or config that is not one of the above return 400.
 
 Train
 -----
