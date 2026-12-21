@@ -119,6 +119,7 @@ class ServingLease(LeaseExtender):
                     raise WorkLeaseLostError("the serving worker stopped before startup")
                 started = time.monotonic()
                 self.runtime.set_owner_sequence(self.item.changed_sequence)
+                self.runtime.lease_owns_shutdown = True
                 self.needs_shutdown = True
                 self.runtime.open()
             finally:
@@ -160,8 +161,9 @@ class ServingLease(LeaseExtender):
     def release(self) -> None:
         """Renew through shutdown and finish only after cleanup succeeds.
 
-        A failed stop leaves no background renewal thread. On retry, renew the original claim
-        before starting a temporary extender. A lost claim still needs local cleanup.
+        The service group discards stopped workers. Retry a failed engine close once here while
+        renewal is active. If both attempts fail, leave the claim unfinished and stop renewal.
+        A later explicit stop must validate that claim before renewing it during cleanup.
         """
         renewal: LeaseExtender = self
         if self.done.is_set() and self.needs_shutdown and not self.lease_lost.is_set():
@@ -173,7 +175,11 @@ class ServingLease(LeaseExtender):
                 renewal = LeaseExtender(self.queue, self.item, self.worker_id)
                 renewal.__enter__()
         try:
-            self.shutdown_runtime()
+            try:
+                self.shutdown_runtime()
+            except Exception:
+                logger.warning("retrying shutdown of inference worker %s", self.worker_id, exc_info=True)
+                self.shutdown_runtime()
         finally:
             renewal.stop()
         self.lease_lost.set()

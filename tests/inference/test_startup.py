@@ -659,7 +659,7 @@ def test_idle_lease_loss_closes_admission_before_the_first_open(startup):
 
 
 @pytest.mark.unit
-def test_shutdown_renews_the_claim_and_retries_failed_cleanup(startup, monkeypatch):
+def test_dispatcher_retries_runtime_cleanup_while_renewing_the_claim(startup, monkeypatch):
     control, worker, runtime, _ = startup
     worker.queue.lease_seconds = 3.0
     control.create_scenario("math")
@@ -681,11 +681,32 @@ def test_shutdown_renews_the_claim_and_retries_failed_cleanup(startup, monkeypat
             raise OSError("cleanup interrupted")
 
     monkeypatch.setattr(runtime, "shutdown", shutdown)
-    with pytest.raises(OSError, match="cleanup interrupted"):
-        worker.stop()
-    assert worker.queue.read(owner.item.queue, owner.item.id).state == "running"
-    worker.stop()
+    control.workers.add(worker)
+    control.close()
+    assert worker.owner is None
     assert len(shutdowns) == 2
+
+
+@pytest.mark.unit
+def test_failed_cleanup_leaves_the_claim_unfinished_for_a_later_stop(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    control.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    owner = worker.owner
+    assert owner is not None
+
+    def unavailable():
+        raise OSError("engines unreachable")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(runtime, "shutdown", unavailable)
+        with pytest.raises(OSError, match="engines unreachable"):
+            worker.stop()
+    assert worker.queue.read(owner.item.queue, owner.item.id).state == "running"
+    assert not owner.thread.is_alive()
+    worker.stop()
+    assert runtime.shutdowns == 1
     assert worker.queue.read(owner.item.queue, owner.item.id).state == "finished"
 
 

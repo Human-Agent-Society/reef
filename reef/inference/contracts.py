@@ -437,6 +437,10 @@ class InferenceRuntime(ABC):
       ``release_unreferenced_artifacts``, ``shutdown``.
     - Status: ``serving_adapter_runtime_load_id``, ``adapter_residency_status``.
 
+    The boolean lease_owns_shutdown starts false. Immediately before the serving lease first calls
+    open, it takes permanent responsibility for shutting down this runtime, including partial starts.
+    Service teardown closes admission for all runtimes and shuts down only those it still owns.
+
     The base class owns request admission: ``acquire_inference`` admits one request, ``close_admission`` admits no
     more, and ``inference_admission_status`` reports both. A runtime that never answers requests, or that also closes
     the admission of a runtime it wraps, overrides them.
@@ -450,6 +454,7 @@ class InferenceRuntime(ABC):
         self._base_url = base_url.rstrip("/")
         self.inference_timeout_s = inference_timeout_s
         self._inference_admission = InferenceAdmissionController()
+        self.lease_owns_shutdown = False
 
     # -- Requests
 

@@ -189,7 +189,8 @@ def close_runtimes(
     runtime's admission close, the components, then the runtime's shutdown.
 
     Admission closes first, so that no new request starts. Then the training
-    components close, and then the runtime shuts down. A failed close does not
+    components close, and then the service shuts down a runtime whose lease never took ownership.
+    The lease handles its own cleanup while renewing the claim. A failed close does not
     stop the next one. ``None`` stands for an absent runtime.
     """
     errors: list[BaseException] = []
@@ -203,7 +204,7 @@ def close_runtimes(
             training_component.close()
         except BaseException as exc:
             errors.append(exc)
-    if runtime is not None:
+    if runtime is not None and not runtime.lease_owns_shutdown:
         try:
             runtime.shutdown()
         except BaseException as exc:
