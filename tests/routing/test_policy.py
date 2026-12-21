@@ -952,16 +952,16 @@ def test_another_writer_stops_the_update_closed_without_overwriting_it(case: Pol
     assert case.state()["pending"]["snapshot_version"] != case.startup_version
 
 
-@pytest.mark.parametrize("applied", [False, True])
+@pytest.mark.parametrize("failure", ["before_activation", "after_activation", "final_write"])
 def test_publication_failure_stays_closed_with_the_activated_pair_committed(
-    case: PolicyCase, applied: bool, monkeypatch: pytest.MonkeyPatch
+    case: PolicyCase, failure: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     write_source(case.source, keyword="escalate")
     original = case.control.request
 
-    def lose_reply(action: str | None = None, **kwargs) -> LifecycleStatus:
-        if action == "activate":
-            if applied:
+    def request(action: str | None = None, **kwargs) -> LifecycleStatus:
+        if action == "activate" and failure != "final_write":
+            if failure == "after_activation":
                 original(action, **kwargs)
             raise RoutingControlTimeoutError("activation reply lost")
         if action is None and "control:close" in case.actions:
@@ -969,7 +969,16 @@ def test_publication_failure_stays_closed_with_the_activated_pair_committed(
             case.actions.append("request finished")
         return original(action, **kwargs)
 
-    monkeypatch.setattr(case.control, "request", lose_reply)
+    if failure == "final_write":
+        write = PolicyStateStore.write
+
+        def fail_after_activation(store: PolicyStateStore, state: PolicyState) -> None:
+            if state.pending is None:
+                raise OSError("disk full")
+            write(store, state)
+
+        monkeypatch.setattr(PolicyStateStore, "write", fail_after_activation)
+    monkeypatch.setattr(case.control, "request", request)
     case.control.active_requests = 1
     with pytest.raises(RoutingDeploymentError, match="publication or persistence"):
         reload(case)
