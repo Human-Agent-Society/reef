@@ -15,7 +15,7 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, get_args
 
@@ -54,17 +54,22 @@ class RoundResume:
 
     - ``new_records`` is an integer from 1 and ``after_sequence`` an integer from 0, the append sequence of the
       scenario's newest record when the script asked: the next round opens once at least ``new_records`` records
-      came after it.
+      came after it. ``retained_before`` and ``lost_before`` are integers from 0: the records that the scenario kept,
+      and the count of its records that retention had removed (``RecordLoss.record_count``), when the script asked.
+      Retention removes the oldest records first, so of the records that it removes after the call, the first
+      ``retained_before`` are older ones, and the others came after the call: they count too.
     - ``at`` is a finite positive Unix time in seconds: the next round opens at or after it.
     - ``done`` is the key of a ``train`` action of the run: the next round opens once that training ended, in
       success or failure.
 
-    ``after_sequence`` is None exactly when ``new_records`` is. Purpose: the resume route makes it; the round loop
+    ``after_sequence``, ``retained_before`` and ``lost_before`` are None exactly when ``new_records`` is. Purpose: the resume route makes it; the round loop
     reads it before it opens the next round.
     """
 
     new_records: int | None = None
     after_sequence: int | None = None
+    retained_before: int | None = None
+    lost_before: int | None = None
     at: float | None = None
     done: str | None = None
 
@@ -73,10 +78,11 @@ class RoundResume:
             raise ValueError("resume_when takes exactly one of new_records, at and done")
         if self.new_records is not None and not is_whole(self.new_records, 1):
             raise ValueError("new_records is an integer from 1")
-        if (self.after_sequence is None) != (self.new_records is None):
-            raise RoundStoreError("after_sequence comes with new_records alone")
-        if self.after_sequence is not None and not is_whole(self.after_sequence, 0):
-            raise RoundStoreError("after_sequence is an integer from 0")
+        counts = (self.after_sequence, self.retained_before, self.lost_before)
+        if any((count is None) != (self.new_records is None) for count in counts):
+            raise RoundStoreError("after_sequence, retained_before and lost_before come with new_records alone")
+        if not all(count is None or is_whole(count, 0) for count in counts):
+            raise RoundStoreError("after_sequence, retained_before and lost_before are integers from 0")
         if self.at is not None and (
             isinstance(self.at, bool) or not isinstance(self.at, (int, float)) or not math.isfinite(self.at)
         ):
@@ -88,9 +94,14 @@ class RoundResume:
 
     def document(self) -> dict[str, JsonValue]:
         """The condition as the JSON object that the store keeps and the round route answers: its one condition,
-        with ``after_sequence`` beside ``new_records``."""
+        with the three counts beside ``new_records``."""
         if self.new_records is not None:
-            return {"new_records": self.new_records, "after_sequence": self.after_sequence}
+            return {
+                "new_records": self.new_records,
+                "after_sequence": self.after_sequence,
+                "retained_before": self.retained_before,
+                "lost_before": self.lost_before,
+            }
         if self.at is not None:
             return {"at": self.at}
         return {"done": self.done}
@@ -100,15 +111,16 @@ class RoundResume:
         """The condition of ``document``, an object that ``document`` made."""
         if not isinstance(document, dict):
             raise RoundStoreError("a stored resume condition is an object")
-        new_records, after_sequence, at, done = (
-            document.get("new_records"),
-            document.get("after_sequence"),
-            document.get("at"),
-            document.get("done"),
+        at, done = document.get("at"), document.get("done")
+        new_records, after_sequence, retained_before, lost_before = (
+            None if document.get(name) is None else require_int(document[name])
+            for name in ("new_records", "after_sequence", "retained_before", "lost_before")
         )
         return cls(
-            new_records=None if new_records is None else require_int(new_records),
-            after_sequence=None if after_sequence is None else require_int(after_sequence),
+            new_records=new_records,
+            after_sequence=after_sequence,
+            retained_before=retained_before,
+            lost_before=lost_before,
             at=None if at is None else float(require_number(at)),
             done=optional_text(done),
         )
@@ -120,13 +132,15 @@ class RoundAction:
 
     Values: ``kind`` is an ``ActionKind``. ``fingerprint`` is the SHA-256, as 64 lowercase hexadecimal digits, of the
     canonical JSON of the action's request (``fingerprint_of``). ``result`` is the JSON object that the action
-    answered the first time. Purpose: the action routes store it after the action; a repeat of the key with the same
-    kind and request answers ``result`` without acting again, and one with another kind or request is refused.
+    answered the first time, or None while the key is reserved: the action may have begun to write, and has not
+    answered. Purpose: the action routes reserve the key before the action writes anything, and store the result
+    after it. A repeat of the key with the same kind and request runs a reserved action again or answers ``result``;
+    one with another kind or request is refused, also while the key is reserved.
     """
 
     kind: ActionKind
     fingerprint: str
-    result: dict[str, JsonValue]
+    result: dict[str, JsonValue] | None
 
     def __post_init__(self) -> None:
         if self.kind not in get_args(ActionKind):
@@ -136,14 +150,18 @@ class RoundAction:
 
     def document(self) -> dict[str, JsonValue]:
         """The action as the JSON object that the store keeps."""
-        return {"kind": self.kind, "fingerprint": self.fingerprint, "result": object_copy(self.result)}
+        return {
+            "kind": self.kind,
+            "fingerprint": self.fingerprint,
+            "result": None if self.result is None else object_copy(self.result),
+        }
 
     @classmethod
     def from_document(cls, document: dict[str, JsonValue]) -> RoundAction:
         """The action of ``document``, an object that ``document`` made."""
         kind, result = document["kind"], document["result"]
-        if kind not in get_args(ActionKind) or not isinstance(result, dict):
-            raise RoundStoreError("a stored action has a known kind and an object result")
+        if kind not in get_args(ActionKind) or (result is not None and not isinstance(result, dict)):
+            raise RoundStoreError("a stored action has a known kind, and an object result or none")
         return cls("train" if kind == "train" else "register_set", str(document["fingerprint"]), result)
 
 
@@ -236,7 +254,10 @@ class RecipeRun:
 
     Values: ``run_id`` is 32 lowercase hexadecimal digits. ``source`` is the SHA-256 of the recipe source that holds
     the directory. ``target`` is the non-empty name of the scenario component that the recipe trains (``target`` of
-    its manifest): each candidate of a round is an artifact of it. ``config`` is the manifest's ``config`` with the config that started the run merged in. ``state``
+    its manifest): each candidate of a round is an artifact of it. ``config`` is the manifest's ``config`` with the
+    config that started the run merged in. ``actions`` and ``objectives`` are the manifest's ``permissions.actions``,
+    sorted, and ``permissions.objectives``: the actions that ``src`` may take and the objectives that ``train`` may
+    name. ``state``
     is ``running`` until the run ends: ``finished`` (a script finished it), ``stopped`` (a person stopped it) or
     ``failed``. ``reason`` explains an ended run, and is None while it runs.
     Purpose: ``ScenarioRecipeRuns`` keeps it; the run routes answer it, and the round loop runs the running one.
@@ -248,6 +269,8 @@ class RecipeRun:
     config: dict[str, JsonValue]
     state: RunState = "running"
     reason: str | None = None
+    actions: tuple[str, ...] = ()
+    objectives: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not RUN_ID_PATTERN.fullmatch(self.run_id):
@@ -268,6 +291,8 @@ class RecipeRun:
             "config": object_copy(self.config),
             "state": self.state,
             "reason": self.reason,
+            "actions": list(self.actions),
+            "objectives": list(self.objectives),
         }
 
     @classmethod
@@ -283,6 +308,9 @@ class RecipeRun:
             config=config,
             state=run_state_of(document["state"]),
             reason=optional_text(document["reason"]),
+            # A run of a release before the actions permits none.
+            actions=text_tuple(document.get("actions", [])),
+            objectives=text_tuple(document.get("objectives", [])),
         )
 
 
@@ -325,13 +353,24 @@ class ScenarioRecipeRuns:
         runs = (self.read(key.removeprefix(RUN_KEY_PREFIX)) for key in keys if key.count("/") == 1)
         return [run for run in runs if run is not None]
 
-    def start(self, source: str, target: str, config: dict[str, JsonValue]) -> RecipeRun:
-        """Start a run of the recipe source ``source``, which trains the component ``target``, with ``config``;
-        ``RunConflictError`` while a run runs."""
+    def start(
+        self,
+        source: str,
+        target: str,
+        config: dict[str, JsonValue],
+        *,
+        actions: Iterable[str] = (),
+        objectives: Sequence[str] = (),
+    ) -> RecipeRun:
+        """Start a run of the recipe source ``source``, which trains the component ``target``, with ``config``, and
+        permits ``src`` the ``actions`` and the ``objectives``; ``RunConflictError`` while a run runs."""
         running = self.running()
         if running is not None:
             raise RunConflictError(f"the scenario runs recipe run {running.run_id}: stop it first")
-        return self.write(RecipeRun(uuid.uuid4().hex, source, target, config))
+        run = RecipeRun(
+            uuid.uuid4().hex, source, target, config, actions=tuple(sorted(actions)), objectives=tuple(objectives)
+        )
+        return self.write(run)
 
     def end(self, run: RecipeRun, state: RunState, reason: str) -> RecipeRun:
         """End ``run``, the run that runs, in ``state`` with ``reason``; ``RunConflictError`` for a run that ended."""
@@ -356,6 +395,7 @@ class ScenarioRounds:
 
     def __init__(self, store: TaskStore, run_id: str) -> None:
         self.store = store
+        self.run_id = run_id
         self.prefix = f"{RUN_KEY_PREFIX}{run_id}/"
 
     def current(self) -> RoundRecord | None:
@@ -417,6 +457,10 @@ class ScenarioRounds:
     def write_action(self, key: str, action: RoundAction) -> None:
         """Store ``action`` under ``key``."""
         self.store.write_state_document(key=self.prefix + action_key(key), document=json.dumps(action.document()))
+
+    def release_action(self, key: str) -> None:
+        """Remove the action under ``key``, so the key is new again."""
+        self.store.delete_state_document(key=self.prefix + action_key(key))
 
     def write(self, record: RoundRecord) -> RoundRecord:
         """Store ``record`` as the record of its round, and return it."""
@@ -486,6 +530,13 @@ def action_key(key: str) -> str:
             "an action key is 1 to 128 letters, digits, '.', '_' or '-', and starts with a letter or digit"
         )
     return f"action/{key}"
+
+
+def text_tuple(value: JsonValue) -> tuple[str, ...]:
+    """``value`` as a tuple of strings when it is a list of strings; else ``RoundStoreError``."""
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise RoundStoreError("a stored list of names is a list of strings")
+    return tuple(str(item) for item in value)
 
 
 def is_whole(value: object, minimum: int) -> bool:

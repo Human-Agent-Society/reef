@@ -209,9 +209,18 @@ class RoundLoop(IntervalWorker):
         """Whether the condition ``resume`` of the next round of ``rounds``' run holds now."""
         if resume.at is not None:
             return time.time() >= resume.at
-        if resume.new_records is not None and resume.after_sequence is not None:
-            count = current.records.count(current.name, after_sequence=resume.after_sequence)
-            return count >= resume.new_records
+        if (
+            resume.new_records is not None
+            and resume.after_sequence is not None
+            and resume.retained_before is not None
+            and resume.lost_before is not None
+        ):
+            records = current.records
+            kept = records.count(current.name, after_sequence=resume.after_sequence)
+            # Retention removes the oldest records first: of those it removed since the call, the ones beyond the
+            # records kept then came after the call.
+            removed = records.loss(current.name).record_count - resume.lost_before
+            return kept + max(0, removed - resume.retained_before) >= resume.new_records
         progress = train_action_progress(current, self.queue, rounds, str(resume.done))
         # The resume route checked the key, so a missing action holds back no round.
         return progress is None or progress.ended

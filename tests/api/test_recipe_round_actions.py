@@ -17,6 +17,7 @@ from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
 from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe import Recipe
+from reef.control.recipe.round_store import RoundAction, fingerprint_of
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.storage.data.training_job import TrainingJob
 
@@ -60,7 +61,9 @@ def test_src_registers_records_as_a_set_trains_it_and_proposes_the_artifact(tmp_
             artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
             target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
             with dispatcher.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, target, {})
+                started = scenario_runs(dispatcher, "s").start(
+                    "0" * 64, target, {}, actions=("register_set", "train"), objectives=("sft",)
+                )
                 scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
             src, tests = bearer(started.run_id, "src"), bearer(started.run_id, "tests")
 
@@ -126,7 +129,9 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
             with dispatcher.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {})
+                started = scenario_runs(dispatcher, "s").start(
+                    "0" * 64, "weights", {}, actions=("register_set", "train"), objectives=("sft", "opd")
+                )
                 scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
             for path, body in (
@@ -147,6 +152,63 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
                 assert scenario_rounds(dispatcher, "s", started.run_id).action("k") is None
             unknown = await client.get(f"{ROUND}/train/k", headers=src)
             assert unknown.status == 400
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_an_action_or_objective_that_the_recipe_does_not_permit_is_refused(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            dispatcher.records.accept_record(call("i1", "2+2"))
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("train",))
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+            unlisted = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1"]})
+            assert unlisted.status == 403 and "permissions.actions" in await unlisted.text()
+            objective = await client.post(f"{ROUND}/train", headers=src, json={"key": "k", "objective": "sft"})
+            assert objective.status == 403 and "permissions.objectives" in await objective.text()
+            with dispatcher.registry.lock_for("s"):
+                assert scenario_rounds(dispatcher, "s", started.run_id).action("k") is None
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_reserved_key_refuses_another_request_and_lets_the_same_one_finish(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            for record_id in ("i1", "i2"):
+                dispatcher.records.accept_record(call(record_id, record_id))
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
+                rounds = scenario_rounds(dispatcher, "s", started.run_id)
+                rounds.open(0, 1, None, None)
+                # A first call reserved the key and stopped while it wrote.
+                body = {"key": "k", "records": ["i1"], "title": "k"}
+                rounds.write_action("k", RoundAction("register_set", fingerprint_of(body), None))
+            src = bearer(started.run_id, "src")
+            other = await client.post(f"{ROUND}/sets", headers=src, json={**body, "records": ["i2"]})
+            assert other.status == 409
+            same = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1"]})
+            assert same.status == 200 and (await same.json())["trajectory_count"] == 1
+            with dispatcher.registry.lock_for("s"):
+                assert rounds.action("k").result == await same.json()
 
     try:
         asyncio.run(run())

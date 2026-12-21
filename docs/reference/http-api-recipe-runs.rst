@@ -110,11 +110,13 @@ stage that ended gets 403 ``round_closed``.
 the token's script may not make gets 403 ``round_forbidden``; the service token is no round token and gets the same.
 
 Both scripts read the scenario's records and where a training stands, and set when the next round opens. ``src``
-alone registers trajectory sets and trains. Each of these two actions takes a ``key``, 1 to 128 letters, digits,
-``.``, ``_`` or ``-`` that starts with a letter or a digit. The first result of an action stays under its key for the
-whole run: the same key with the same request answers that result and acts no more, also in a later attempt or
-round, so a script that runs again after a failure can repeat its calls. The same key with another action or another
-request returns 409 ``action_conflict``. A refused action keeps no result.
+alone registers trajectory sets and trains, and only when ``permissions.actions`` of ``recipe.yml`` lists the action
+(else 403 ``round_forbidden``). Each of these two actions takes a ``key``, 1 to 128 letters, digits, ``.``, ``_`` or
+``-`` that starts with a letter or a digit. The first result of an action stays under its key for the whole run: the
+same key with the same request answers that result and acts no more, also in a later attempt or round, so a script
+that runs again after a failure can repeat its calls. The same key with another action or another request returns 409
+``action_conflict``, also while the first call with the key still runs. An action refused before it wrote anything
+keeps no result.
 
 Read the round
 --------------
@@ -264,8 +266,10 @@ Train
 ``[{"name": "<set>"}]``. ``objective`` names a built-in objective of the training backend, such as ``sft``, and goes
 in ``parameters.objective``; ``parameters`` holds the other job parameters. Only ``src`` trains.
 
-The action files a training request of the scenario, as ``POST /reef/train`` does, and returns at once: the job runs
-after the round, and a later round can read its result.
+The action files a training request of the scenario, as ``POST /reef/train`` does, and returns at once. The job
+runs while the round goes on: ``src`` can wait for it (`Read a training`_) and propose its artifact in the same round,
+or end the round and let a later round read its result. ``objective`` must be one of ``permissions.objectives`` of
+``recipe.yml`` (else 403 ``round_forbidden``).
 
 **Response:** 200 with ``{"request_id": ...}``. A request that ``POST /reef/train`` refuses, such as a set that holds
 no trajectory of the scenario, returns 400.
@@ -282,9 +286,10 @@ Read a training
 **Request:** No body. ``key`` names a `Train`_ action of the run.
 
 **Response:** 200 with ``request_id``, ``state``, ``job_id``, ``artifact_id`` and ``error``. ``state`` is ``queued``
-before the request has a job, ``running`` while its job runs, ``finished`` when the job finished and control
-committed its checkpoint, and ``failed`` when the request or its job failed or a person cancelled it; ``error`` says
-why. ``artifact_id`` is the artifact of the job's newest committed checkpoint, the candidate to propose. A key that
+before the request has a job, ``running`` while its job runs, ``finished`` once control committed the job's end,
+after all its checkpoints, and ``failed`` when the request or its job failed or a person cancelled it; ``error`` says
+why. ``artifact_id`` is the artifact of the job's newest committed checkpoint; when the state is ``finished``, the
+artifact of its last checkpoint, the candidate to propose. A key that
 names no train action returns 400.
 
 Set when the next round opens
@@ -299,7 +304,7 @@ Set when the next round opens
 **Request:** exactly one of:
 
 - ``{"new_records": N}``: the next round opens once at least ``N`` (from 1) records came after the scenario's newest
-  record now.
+  record now. Records that retention removed since then count too.
 - ``{"at": T}``: the next round opens at or after the Unix time ``T`` in seconds.
 - ``{"done": "<key>"}``: the next round opens once the training of the `Train`_ action ``key`` ended, in success or
   failure.

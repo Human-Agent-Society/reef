@@ -100,7 +100,13 @@ def start_recipe_run(dispatcher: Dispatcher, scenario: str, body: Mapping[str, J
     except RecipeConfigError as exc:
         raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
     with dispatcher.registry.lock_for(scenario):
-        return scenario_runs(dispatcher, scenario).start(str(body["source"]), manifest.target, manifest.config)
+        return scenario_runs(dispatcher, scenario).start(
+            str(body["source"]),
+            manifest.target,
+            manifest.config,
+            actions=manifest.permissions.actions,
+            objectives=manifest.permissions.objectives,
+        )
 
 
 def stop_recipe_run(dispatcher: Dispatcher, scenario: str, run_id: str) -> RecipeRun:

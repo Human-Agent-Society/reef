@@ -19,6 +19,7 @@ from reef.control.recipe.round_worker import pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.http.auth import RoundCredential
 from reef.core.recipe_rounds.round_values import RoundCheckResult
+from reef.core.records_types import RecordLoss
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.protocol.base import ReefError
@@ -383,6 +384,28 @@ def test_the_next_round_waits_for_its_time_or_the_training_it_names(tmp_path: Pa
             rounds = rounds_of(dispatcher, run)
             rounds.write_action("t", RoundAction("train", "0" * 64, {"request_id": "recipe:round:gone"}))
             rounds.resume_when(rounds.current(), RoundResume(done="t"))
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().round == 1
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_records_that_retention_removed_after_the_call_count_as_new(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        dispatcher.records.accept_record(inference("before", scenario="s", messages=[]))
+        loop.step_scenario("s")
+        recipe_actions.resume_when(dispatcher, src_credential(run), {"new_records": 3})
+        finish_trial(dispatcher, RoundTrialResult(None))
+        loop.step_scenario("s")
+        dispatcher.records.accept_record(inference("after", scenario="s", messages=[]))
+        records = dispatcher.registry.require("s").records
+        # Retention removed two records: the one from before the call, and one that came after it.
+        monkeypatch.setattr(records, "loss", lambda scenario: RecordLoss(record_count=2))
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().round == 0
+        monkeypatch.setattr(records, "loss", lambda scenario: RecordLoss(record_count=3))
         loop.step_scenario("s")
         assert rounds_of(dispatcher, run).current().round == 1
     finally:

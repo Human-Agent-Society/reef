@@ -1,15 +1,15 @@
 """Where the training of a recipe run's ``train`` action stands (RFC #2370 §5).
 
 A ``train`` action files a training request of the scenario, as ``POST /reef/train`` does. Its progress comes from
-three places that Reef keeps anyway: the request's item in the training request queue, the newest job of the
-request in the jobs queue, and the scenario's commits, which name the artifact of each job's committed checkpoints
-(``committed_jobs``). The queues keep an ended item for their retention time; the commits keep the artifact after
-that.
+the scenario's commits (``committed_jobs``): the commit that submits a job names its request, each checkpoint
+commit names the artifact that it published, and the commit of the job's end names its outcome. Control commits a
+job's checkpoints before its end, so the end means that the newest checkpoint is committed. Before a job exists,
+the request's item in the training request queue says whether the request waits or failed. The commits outlive the
+queue items.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -20,7 +20,6 @@ from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE, request_failure
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.train.service.job_queue import scenario_jobs
 
 TrainingState = Literal["queued", "running", "finished", "failed"]
 
@@ -39,14 +38,14 @@ class TrainingProgress:
     Values: ``request_id`` is the non-empty ID of the request. ``state`` is:
 
     - ``queued`` while the request has no job;
-    - ``running`` while its newest job runs, or after the job finished while control has not committed the
-      checkpoint that the job saved;
-    - ``finished`` when the newest job finished and control committed its checkpoints;
-    - ``failed`` when the request or its newest job failed, or a person cancelled either.
+    - ``running`` from the commit that submitted its newest job until the commit of that job's end;
+    - ``finished`` once control committed that the newest job finished, after all its checkpoints;
+    - ``failed`` when the request failed before it had a job, or control committed that the newest job failed,
+      such as when a person cancelled it.
 
     ``job_id`` is the ID of the newest job of the request, or None before it has one. ``artifact_id`` is the artifact
-    of the newest committed checkpoint of that job, or None while it has none; a finished job that saved no
-    checkpoint has none. ``error`` says why the training failed exactly when ``state`` is ``failed``.
+    of the newest committed checkpoint of that job, or None while it has none: when ``state`` is ``finished``, the
+    artifact of the job's last checkpoint, or None for a job that saved none. ``error`` says why the training failed exactly when ``state`` is ``failed``.
 
     Purpose: ``training_progress`` makes it; the ``train`` status route answers it, and the round loop waits on it
     (``RoundResume.done``).
@@ -81,37 +80,28 @@ class TrainingProgress:
 def training_progress(current: Scenario, queue: WorkQueue, request_id: str) -> TrainingProgress | None:
     """The progress of the training request ``request_id`` of ``current``, or None when Reef keeps nothing of it.
 
-    The newest job of the request decides once it has one; before that, the request's item. When the queues no
-    longer keep either, a commit that names the request's artifact says that it finished. The caller holds the
-    scenario's lock.
+    The newest job of the request decides once a commit submitted one; before that, the request's queue item. The
+    caller holds the scenario's lock.
     """
-    jobs = [job for job in scenario_jobs(queue, current.name) if request_of(job) == request_id]
-    artifacts = {
-        job_id: job.artifact_id
+    jobs = [
+        (job_id, job)
         for job_id, job in committed_jobs(current.store.history()).items()
         if job.request_id == request_id
-    }
+    ]
     if jobs:
-        job = jobs[-1]
-        job_id = str(job["id"])
-        artifact_id = artifacts.get(job_id)
-        if job["state"] == "failed":
-            return TrainingProgress(request_id, "failed", job_id, artifact_id, str(job["error"] or "the job failed"))
-        saved = isinstance(job["checkpoints"], list) and bool(job["checkpoints"])
-        if job["state"] == "finished" and (artifact_id is not None or not saved):
-            return TrainingProgress(request_id, "finished", job_id, artifact_id)
-        return TrainingProgress(request_id, "running", job_id, artifact_id)
+        job_id, job = jobs[-1]
+        if job.outcome == "failed":
+            return TrainingProgress(request_id, "failed", job_id, job.artifact_id, job.error or "the job failed")
+        if job.outcome == "finished":
+            return TrainingProgress(request_id, "finished", job_id, job.artifact_id)
+        return TrainingProgress(request_id, "running", job_id, job.artifact_id)
     item = queue.read(TRAINING_REQUESTS_QUEUE, request_id)
-    if item is not None and item.scenario == current.name:
-        failure = request_failure(item)
-        if failure is not None:
-            return TrainingProgress(request_id, "failed", error=failure)
-        return TrainingProgress(request_id, "queued")
-    finished = [(job_id, artifact_id) for job_id, artifact_id in artifacts.items() if artifact_id is not None]
-    if finished:
-        job_id, artifact_id = finished[-1]
-        return TrainingProgress(request_id, "finished", job_id, artifact_id)
-    return None
+    if item is None or item.scenario != current.name:
+        return None
+    failure = request_failure(item)
+    if failure is not None:
+        return TrainingProgress(request_id, "failed", error=failure)
+    return TrainingProgress(request_id, "queued")
 
 
 def train_action_progress(
@@ -122,20 +112,12 @@ def train_action_progress(
     action = rounds.action(key)
     if action is None or action.kind != "train":
         return None
-    request_id = str(action.result["request_id"])
+    # The request's ID follows from the run and the key, also while the action is reserved and has no result yet.
+    request_id = round_request_id(rounds.run_id, key)
     progress = training_progress(current, queue, request_id)
     if progress is None:
         return TrainingProgress(request_id, "failed", error="Reef keeps nothing of this training request any more")
     return progress
-
-
-def request_of(job: Mapping[str, JsonValue]) -> str | None:
-    """The ID of the training request of ``job``, a job as ``job_json`` gives it, or None for an automatic job."""
-    request = job["request"]
-    if not isinstance(request, dict):
-        return None
-    request_id = request.get("id")
-    return request_id if isinstance(request_id, str) else None
 
 
 __all__ = ["TrainingProgress", "round_request_id", "train_action_progress", "training_progress"]
