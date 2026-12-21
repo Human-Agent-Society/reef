@@ -160,7 +160,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
             # Another process runs control: this one loaded the scenario only to make its samples.
             return
         self.publish_and_select(instance)
-        self.work.copy_on_load(instance)
+        self.work.copy_for_owner(instance.name, just_loaded=True)
         self.local_workers.resume(instance)
         if any(component_trainer.trainer.holds_untrained_records() for component_trainer in instance.trainers):
             self.local_workers.wake(instance)

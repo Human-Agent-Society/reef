@@ -84,13 +84,14 @@ class ScenarioWork(StoreChanges):
         self.data_store = data_store
         self.copy_retries: deque[str] = deque()
 
-    def copy_on_load(self, current: Scenario) -> None:
+    def copy_for_owner(self, scenario: str, *, just_loaded: bool) -> None:
         """Request artifact items under the scenario lock. A queue outage must not prevent loading."""
         try:
-            self.copy_loaded_owner(current.name, self.access.registry.storage.read_settings(current.name))
+            settings = self.access.registry.storage.read_settings(scenario)
+            self.finish_owner_copy(scenario, settings, just_loaded=just_loaded)
         except Exception:
-            self.copy_retries.append(current.name)
-            logger.exception("scenario %r: will retry the artifact copy on the next store check", current.name)
+            self.copy_retries.append(scenario)
+            logger.exception("scenario %r: will retry the artifact copy on the next store check", scenario)
 
     def retry_owner_copies(self) -> None:
         """Retry by name so a reload inherits the work. An unloaded scenario retries on its next load."""
@@ -103,16 +104,21 @@ class ScenarioWork(StoreChanges):
                 if not acquired:
                     self.copy_retries.append(name)
                     continue
-                current = registry.get_loaded(name)
-                if current is not None:
-                    self.copy_on_load(current)
+                if registry.get_loaded(name) is not None:
+                    self.copy_for_owner(name, just_loaded=False)
 
-    def copy_loaded_owner(self, scenario: str, settings: ScenarioSettings) -> None:
+    def finish_owner_copy(self, scenario: str, settings: ScenarioSettings, *, just_loaded: bool) -> None:
         """Under the scenario lock, request a copy for the loaded owner and retire its pending step.
 
+        Only a fresh load is known to use the stored owner. A queued retry may refer to an older instance
+        left in place when an owner change failed to reload it.
         A restart between enqueue and the final write can repeat the copy. The data service skips existing items.
         """
-        storage = self.access.registry.storage
+        registry = self.access.registry
+        storage = registry.storage
+        if settings.owner_change_step == "reload" and not just_loaded:
+            registry.reload(scenario)
+            settings = storage.read_settings(scenario)
         if settings.owner_change_step == "reload":
             settings = replace(settings, owner_change_step="copy")
             storage.write_settings(scenario, settings)

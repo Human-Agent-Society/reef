@@ -422,3 +422,21 @@ def test_interrupted_owner_copy_can_retry_after_control_restarts(tmp_path, monke
             second.registry.reload("s")
             failure.undo()
             wait_until(lambda: second.data_store.read("acme", item_id) is not None, timeout_seconds=3)
+
+
+@pytest.mark.integration
+def test_copy_retry_reloads_the_owner_before_copying_after_a_failed_owner_change(tmp_path, monkeypatch):
+    def unavailable(scenario):
+        raise OSError("owner unavailable")
+
+    with dispatcher_for(tmp_path, UploadRecipe()) as dispatcher:
+        # Keep the watcher out until both failures have occurred.
+        with dispatcher.registry.lock_for("s"), monkeypatch.context() as failure:
+            failure.setattr(dispatcher.settings.work, "request_artifact_copy", unavailable)
+            original = dispatcher.registry.get_or_create("s")
+            item_id = f"s/{original.artifacts()[0]['artifact_id']}"
+            failure.setattr(dispatcher.registry, "reload", unavailable)
+            with pytest.raises(OSError, match="owner unavailable"):
+                dispatcher.settings.set_scenario_owner("s", "acme")
+        wait_until(lambda: dispatcher.data_store.read("acme", item_id) is not None, timeout_seconds=3)
+        assert dispatcher.registry.require("s") is not original
