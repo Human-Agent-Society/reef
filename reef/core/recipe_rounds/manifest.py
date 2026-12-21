@@ -9,7 +9,6 @@ writer (``reef.core.recipe_rounds.round_task``) reads it for each round.
 from __future__ import annotations
 
 import json
-import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -20,6 +19,7 @@ import yaml
 from harbor.models.task.config import NetworkMode, PhaseNetworkPolicyConfig
 from pydantic import ValidationError
 
+from reef.core.recipe_rounds.round_values import finite_number
 from reef.protocol.base import JsonValue, ReefError, object_copy
 
 #: The value of ``schema`` that this module reads.
@@ -316,14 +316,9 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
     return manifest
 
 
-def finite_number(value: object) -> bool:
-    """Whether ``value`` is an int or a float, not a bool, and finite."""
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
-
-
 def number(value: object, label: str) -> float:
     """``value`` when it is a finite int or float, not a bool; else ``RecipeManifestError`` naming ``label``."""
-    if not isinstance(value, int | float) or not finite_number(value):
+    if not finite_number(value):
         raise RecipeManifestError(f"{label} is a number")
     return value
 
