@@ -1242,6 +1242,32 @@ def test_a_repository_is_local_when_a_path_or_a_file_url_names_its_directory(tmp
 
 
 @pytest.mark.integration
+def test_discard_all_reclaims_only_weights_unused_by_other_scenarios(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    backend = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
+    first, second = backend("first").contents, backend("second").contents
+    export = tmp_path / "export"
+    export.mkdir()
+    weights = export / "model.safetensors"
+    weights.write_bytes(b"shared")
+    first.store("shared", export)
+    second.store("shared", export)
+    weights.unlink()
+    weights.write_bytes(b"private")
+    first.store("private", export)
+    assert object_bytes(remote) == len(b"shared") + len(b"private")
+
+    first.discard_all()
+
+    assert object_bytes(remote) == len(b"shared")
+    assert (second.materialize("shared") / weights.name).read_bytes() == b"shared"
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("named_by", ["path", "file URL"])
 def test_discarded_content_leaves_no_lfs_object_and_no_copy_on_the_host(
     named_by: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

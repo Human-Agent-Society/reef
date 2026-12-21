@@ -146,9 +146,13 @@ class ArtifactManifest:
 class GitLFSContents(StoredContents):
     """The stored content of one ``GitLFSRepositoryBackend`` (its ``contents``).
 
-    Values: each content is a commit with no parent, which holds the files under ``CONTENT_DIRECTORY``. The ref
-    of the content ``name`` is ``ref_prefix`` and the SHA-256 of ``name``. The content shares the clone
-    ``workspace``, its lock and the snapshot cache with ``backend``.
+    Values: ``backend`` materializes commits from the repository of ``workspace``. The backend supplies its
+    snapshot cache directory ``cache_dir`` and its scenario's moving content ref prefix ``ref_prefix``
+    from the workspace's ref layout. All content writes share the workspace lock with snapshot writes.
+
+    Each nonempty content name maps to the prefix followed by the SHA-256 of its UTF-8 bytes.
+    The ref points to a parentless commit with the files under ``CONTENT_DIRECTORY``. Discard removes
+    the ref and marks any cached commit for a later sweep.
     """
 
     def __init__(

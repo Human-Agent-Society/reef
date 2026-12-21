@@ -204,12 +204,16 @@ def initialize_local_repository(repository: Path, git: GitClient) -> None:
 
 
 class GitWorkspace:
-    """Manage one git working tree shared by scenario backend instances.
+    """The working tree that scenario backends share for checkout and publication.
 
-    ``repository`` names a Git remote or a local repository. A missing local Path starts as a bare
-    repository. ``refs`` names the snapshot and content refs. The client runs Git in ``clone_dir``,
-    the repository subdirectory of the resolved ``work_dir``, with the supplied Git configuration.
-    Workspaces with the same work directory share one process lock for checkout and publication.
+    Values: ``repository`` names a remote or local repository. A missing local Path starts as a bare
+    repository. ``refs`` gives its ref layout. For a local directory or file URL, ``local_repository``
+    names that directory and ``local_objects`` its lfs/objects directory. Otherwise both are None.
+
+    The resolved ``work_dir`` determines the process lock and the clone path ``clone_dir`` below it.
+    The client uses the supplied Git configuration. Initialization and cloning use explicit paths.
+    After ``open_repository``, the client's Git commands use the configured clone by default.
+    Callers hold ``lock`` while opening or changing the shared working tree.
     """
 
     def __init__(
@@ -236,6 +240,7 @@ class GitWorkspace:
             self.lock = WORKSPACE_LOCKS.setdefault(self.work_dir, RLock())
 
     def open_repository(self) -> None:
+        """Clone if needed and configure the commit author, LFS hooks and file attributes."""
         if not (self.clone_dir / ".git").exists():
             if self.clone_dir.exists():
                 shutil.rmtree(self.clone_dir)
