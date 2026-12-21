@@ -23,8 +23,9 @@ as the filing. Each call checks that its round token opens the current round
 from __future__ import annotations
 
 import logging
+import math
 import uuid
-from collections.abc import Hashable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -49,27 +50,24 @@ from reef.control.recipe.round_training import round_request_id, train_action_pr
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.core.plugins import PluginConfigError
-from reef.core.reports.grid_rollout import GridRolloutReport
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.rendering import TeacherRequest
 from reef.core.work.samples import SetToMake
 from reef.protocol.base import JsonValue, require_text
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report, ReportValidationError
 from reef.protocol.samples import TrajectorySample
 from reef.samples.context import PipelineContext
-from reef.samples.distill import DemonstrationSamples, StudentSequenceSamples
-from reef.samples.grid import GridSamples
-from reef.samples.reports import GroupDecision, ReportContext, ReportSamples, report_candidate
+from reef.samples.distill import DemonstrationSamples, StudentSequenceSamples, student_call
+from reef.samples.reports import ReportSamples
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.samples.service.making import built_set
 from reef.samples.sft import SFTSamples
 from reef.storage.data.items import NewItem
 from reef.storage.data.sets import StoredSet, check_set_attributes
 from reef.storage.scenario.records import RecordConflictError, RecordStore
-from reef.train.jobs.base import Jobs
-from reef.train.jobs.grid import SiblingDemonstrationJobData
 
 logger = logging.getLogger(__name__)
 
@@ -85,33 +83,25 @@ BUILT_IN_SAMPLES: dict[str, type[ReportSamples]] = {
         DemonstrationSamples,
         StudentSequenceSamples,
         ScoredRolloutSamples,
-        GridSamples,
     )
 }
 #: The report type that a built-in samples class needs, by the class's name: each report is parsed with it or a
 #: subclass. A class that is not listed reads only a report's score, and takes any report type or none.
 REQUIRED_REPORTS: dict[str, type[Report]] = {
-    **{
-        declared.__name__: TeacherContextReport
-        for declared in (SFTSamples, DemonstrationSamples, StudentSequenceSamples)
-    },
-    GridSamples.__name__: GridRolloutReport,
+    declared.__name__: TeacherContextReport for declared in (SFTSamples, DemonstrationSamples, StudentSequenceSamples)
 }
 #: The report types that a built-in samples class may parse its reports with, by name.
 BUILT_IN_REPORTS: dict[str, type[Report]] = {
-    declared.__name__: declared for declared in (TeacherContextReport, ScoredRolloutReport, GridRolloutReport)
-}
-
-#: The built-in job data classes that ``register_set`` runs on the samples of a set, by name, each with the samples
-#: class that it needs.
-BUILT_IN_JOBS: dict[str, tuple[type[Jobs], type[ReportSamples]]] = {
-    SiblingDemonstrationJobData.__name__: (SiblingDemonstrationJobData, GridSamples),
+    declared.__name__: declared for declared in (TeacherContextReport, ScoredRolloutReport)
 }
 
 #: The most records that one ``register_set`` names.
 MAX_SET_RECORDS = 1000
 #: The longest group that ``register_set`` names for a record, in characters.
 MAX_GROUP_CHARACTERS = 200
+#: The keys of a record object of ``register_set``, and of its teacher request.
+RECORD_KEYS = frozenset({"record", "group", "teacher", "weight"})
+TEACHER_KEYS = frozenset({"messages", "tools", "max_prompt_tokens", "max_tokens"})
 #: The kind of the stored set that ``register_set`` writes.
 TRAJECTORY_SET = "trajectory_set"
 
@@ -162,10 +152,26 @@ def read_records(
 
 
 def read_record(dispatcher: Dispatcher, credential: RoundCredential, record_id: str) -> dict[str, JsonValue] | None:
-    """The record ``record_id`` of the scenario with its payload, as the scenario's record detail gives it, or None."""
+    """The record ``record_id`` of the scenario with its payload, as the scenario's record detail gives it, or None.
+    An inference record also has ``call``: the call as a chat template reads it (``call_view``)."""
     with dispatcher.registry.lock_for(credential.scenario):
         open_round(dispatcher, credential)
-    return dispatcher.records.read_record(credential.scenario, record_id)
+    detail = dispatcher.records.read_record(credential.scenario, record_id)
+    if detail is None or detail.get("request_type") != RequestType.INFERENCE.value:
+        return detail
+    stored = dispatcher.registry.require(credential.scenario).records.read_for_audit(credential.scenario, record_id)
+    return {**detail, "call": None if stored is None else call_view(stored.item)}
+
+
+def call_view(record: AgentRecord) -> dict[str, Any] | None:
+    """The inference record ``record`` as a chat template reads it, as a distillation sample of it has it
+    (``student_call``): ``{messages, tools, reply}``, the request's messages normalized for a chat template, its
+    tools or None, and the text of the reply. None for a record whose response is no reply."""
+    try:
+        call = student_call(make_trajectory([record]))
+    except ValueError:
+        return None
+    return {"messages": call.messages, "tools": call.tools, "reply": call.reply}
 
 
 @dataclass(frozen=True)
@@ -223,47 +229,6 @@ class BuiltInSamples:
             raise ValueError(f"samples.config: {exc}") from exc
 
 
-@dataclass(frozen=True)
-class BuiltInJobs:
-    """A built-in job data class that ``register_set`` runs on all the samples of a set, as a recipe file's
-    ``pipeline.jobs`` runs it on the samples of one job.
-
-    Values: ``jobs_class`` is a class of ``BUILT_IN_JOBS``, which ``reef.plugins.samples`` lists, and ``config`` its
-    config, a JSON object, as ``recipe.jobs`` of a recipe file gives it. Purpose: ``of`` reads it from the ``jobs`` of
-    a ``register_set`` request, whose ``samples`` names the samples class that the job data class needs; ``build``
-    builds it on the samples class that ``register_set`` built.
-    """
-
-    jobs_class: type[Jobs]
-    config: dict[str, JsonValue]
-
-    @classmethod
-    def of(cls, value: JsonValue, samples: BuiltInSamples | None) -> BuiltInJobs:
-        """The built-in class of ``{class, config?}`` for the request's ``samples``; ``ValueError`` for another key
-        or value, or for samples of another class."""
-        if not isinstance(value, dict) or not set(value) <= {"class", "config"} or "class" not in value:
-            raise ValueError("jobs is {class, config?}: a built-in job data class of reef.plugins.samples")
-        config = value.get("config", {})
-        if not isinstance(config, dict):
-            raise ValueError("jobs.config is a JSON object")
-        jobs_class, needed = catalog_class(value["class"], BUILT_IN_JOBS, "jobs.class")
-        if samples is None or not issubclass(samples.samples_class, needed):
-            raise ValueError(f"jobs {jobs_class.__name__} goes with samples {catalog_reference(needed)}")
-        return cls(jobs_class, config)
-
-    def document(self) -> dict[str, JsonValue]:
-        """The request's ``jobs``, with the class by its catalog reference."""
-        return {"class": catalog_reference(self.jobs_class), "config": self.config}
-
-    def build(self, context: PipelineContext, samples: ReportSamples, environ: Mapping[str, str]) -> Jobs:
-        """The job data class of the scenario of ``context`` on ``samples``, built from ``config`` as a recipe file's
-        trainer builds it."""
-        try:
-            return self.jobs_class.from_config(self.config, context=context, samples=samples, environ=environ)
-        except PluginConfigError as exc:
-            raise ValueError(f"jobs.config: {exc}") from exc
-
-
 def catalog_class[T](reference: JsonValue, allowed: Mapping[str, T], label: str) -> T:
     """The class of ``allowed`` that ``reference``, ``reef.plugins.samples:<Name>``, names; ``ValueError`` for
     another reference."""
@@ -282,9 +247,8 @@ def catalog_reference(declared: type) -> str:
 
 def report_samples(
     records: RecordStore, scenario: str, report: AgentRecord, made: ReportSamples, report_type: type[Report] | None
-) -> tuple[ReportContext | None, tuple[TrajectorySample, ...]]:
-    """The report's context and the samples that ``made`` makes of ``report``, a report of ``scenario``: its set holds
-    the calls of the
+) -> tuple[TrajectorySample, ...]:
+    """The samples that ``made`` makes of ``report``, a report of ``scenario``: its set holds the calls of the
     trajectories that it references, in reference order and each once, then the report. ``ValueError`` for a record
     that is no report, or a sample that is no trajectory. A report of which the scenario no longer keeps every call,
     a report that the report type refuses (``ReportValidationError``), and a report that the samples class refuses
@@ -300,28 +264,27 @@ def report_samples(
             logger.info(
                 "register_set skips report %s of %r: its call %s is gone", report.agent_record_id, scenario, reference
             )
-            return None, ()
+            return ()
         calls.update(dict.fromkeys(trajectory))
     read = records.read_many(scenario, list(calls))
     if len(read) != len(calls):
         logger.info("register_set skips report %s of %r: some of its calls are gone", report.agent_record_id, scenario)
-        return None, ()
+        return ()
     ids = (*calls, report.agent_record_id)
     try:
         candidate = built_set(
             SetToMake(report.agent_record_id, "report", ids), [*(read[c] for c in calls), report], None, report_type
         )
-        context = report_candidate(candidate).context
         samples = made.make_samples(candidate).samples
     except (ReportValidationError, ValueError) as exc:
         # The scenario stored a report that the report type refuses, or of which the samples class makes no sample,
         # such as an OPD report with a teacher_context: it trains nothing, as RFC #2370 has a script skip a report
         # that its checks refuse. The request itself stays good.
         logger.info("register_set skips report %s of %r: %s", report.agent_record_id, scenario, exc)
-        return None, ()
+        return ()
     if not all(isinstance(sample, TrajectorySample) for sample in samples):
         raise ValueError(f"{type(made).__name__} makes task samples: register_set keeps trajectories")
-    return context, tuple(sample for sample in samples if isinstance(sample, TrajectorySample))
+    return tuple(sample for sample in samples if isinstance(sample, TrajectorySample))
 
 
 def register_set(
@@ -329,21 +292,18 @@ def register_set(
 ) -> dict[str, JsonValue]:
     """Write the trajectories of the records that ``body`` names as a trajectory set of the scenario's owner.
 
-    ``body`` is ``{key, records, title?, samples?, jobs?}``: ``records`` lists 1 to ``MAX_SET_RECORDS`` distinct
-    records of the scenario, each its ID or ``{record, group}`` (``set_records``), and ``title`` is the set's title,
-    the key without one. A record's ``group`` is the group of each of its trajectories, such as a comparison set of a
-    grouped algorithm: it replaces the group that a samples class gives. Without ``samples``, an inference record gives
-    the trajectory that it ends (``RecordStore.trajectory``), and a report gives the trajectory of each inference
-    record that it references, with its ``score`` as the reward. With ``samples`` (``BuiltInSamples``), every record is
-    a report, and a built-in samples class makes the samples of each report, as the samples service makes them for a
-    recipe class: the report's set holds the calls of the trajectories that it references, in reference order, then the
-    report. The class's grouping then decides which reports train, as the samples stage decides (``grouped_reports``).
-    With ``jobs`` too (``BuiltInJobs``), a built-in job data class makes one job's data of the samples of each group
-    that trains, and the set holds the samples that it returns. Each trajectory is in the scenario's train split, with
-    the sample's group when it has one. The result is ``{set, records, trajectory_count, skipped}``: the set's name, to
-    pass to ``train``, the counts, and the records that give no trajectory: a record or a call that the scenario no
-    longer keeps, as retention removes the oldest records, and, with ``samples``, a report that the report type or the
-    samples class refuses, or that its group does not let train. A set may have no trajectory.
+    ``body`` is ``{key, records, title?, samples?}``: ``records`` lists 1 to ``MAX_SET_RECORDS`` distinct records of
+    the scenario, each its ID or ``{record, group?, teacher?, weight?}`` (``set_records``), and ``title`` is the set's
+    title, the key without one. Without ``samples``, an inference record gives the trajectory that it ends
+    (``RecordStore.trajectory``), and a report gives the trajectory of each inference record that it references, with
+    its ``score`` as the reward. With ``samples`` (``BuiltInSamples``), every record is a report, and a built-in
+    samples class makes the samples of each report, as the samples service makes them for a recipe class: the report's
+    set holds the calls of the trajectories that it references, in reference order, then the report. A record's choice
+    (``RecordChoice``) then applies to each of its trajectories: its group, its teacher request and its weight. Each
+    trajectory is in the scenario's train split, with its group when it has one. The result is ``{set, records,
+    trajectory_count, skipped}``: the set's name, to pass to ``train``, the counts, and the records that give no
+    trajectory: a record or a call that the scenario no longer keeps, as retention removes the oldest records, and,
+    with ``samples``, a report that the report type or the samples class refuses. A set may have no trajectory.
 
     The set is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``, whose ``source.request``
     is the fingerprint of the request (``fingerprint_of``). A request goes through three writes, each safe to send
@@ -359,21 +319,18 @@ def register_set(
     gone by then; and a call whose items exist without the set makes the set, also without reading a record. The
     scenario's lock is not held while records are read and items written, so records keep coming in meanwhile.
     """
-    unknown = sorted(set(body) - {"key", "records", "title", "samples", "jobs"})
+    unknown = sorted(set(body) - {"key", "records", "title", "samples"})
     if unknown:
-        raise ValueError(f"register_set takes key, records, title, samples and jobs, not {unknown}")
-    record_ids, groups = set_records(body.get("records"))
+        raise ValueError(f"register_set takes key, records, title and samples, not {unknown}")
+    record_ids, chosen = set_records(body.get("records"))
     key = action_key(body.get("key"))
     title = key if body.get("title") is None else require_text(body.get("title"), "title")
     built_in = None if body.get("samples") is None else BuiltInSamples.of(body["samples"])
-    built_jobs = None if body.get("jobs") is None else BuiltInJobs.of(body["jobs"], built_in)
     request: dict[str, JsonValue] = {"key": key, "records": list(record_ids), "title": title}
     if built_in is not None:
         request["samples"] = built_in.document()
-    if built_jobs is not None:
-        request["jobs"] = built_jobs.document()
-    if groups:
-        request["groups"] = dict(groups)
+    if chosen:
+        request["chosen"] = {record_id: choice.document() for record_id, choice in chosen.items()}
     fingerprint = fingerprint_of(request)
     scenario, run_id = credential.scenario, credential.run_id
     permitted_run(dispatcher, credential, "register_set")
@@ -406,7 +363,7 @@ def register_set(
         plan.trajectory_count == 0 or bool(data.query(owner, kind="trajectory", trajectory_set=plan.set_name, limit=1))
     )
     if plan is None or not written:
-        trajectories, skipped = set_trajectories(dispatcher, scenario, record_ids, built_in, built_jobs, groups)
+        trajectories, skipped = set_trajectories(dispatcher, scenario, record_ids, built_in, chosen)
         name = plan.set_name if plan is not None else found[0].name if found else uuid.uuid4().hex
         plan = SetPlan(fingerprint, name, len(record_ids), len(trajectories), tuple(skipped))
         # A title that the set refuses fails here, before the plan or an item is written.
@@ -457,31 +414,106 @@ def set_source(plan: SetPlan, scenario: str, run_id: str, key: str) -> dict[str,
     return {"kind": "recipe_round", "scenario": scenario, "run_id": run_id, "key": key, "request": plan.request}
 
 
-def set_records(listed: JsonValue) -> tuple[list[str], dict[str, str]]:
-    """The record IDs of a ``register_set`` request's ``records``, in order, and the group that the request names for
-    each record that it gives as ``{"record": ..., "group": ...}``. ``records`` lists 1 to ``MAX_SET_RECORDS``
-    distinct records, each a record ID or such an object, whose ``group`` is a text of 1 to ``MAX_GROUP_CHARACTERS``
-    characters; ``ValueError`` for another value."""
+@dataclass(frozen=True)
+class RecordChoice:
+    """What a ``register_set`` request names for one of its records besides its ID, for each trajectory that the
+    record gives.
+
+    Values: ``group`` is None or a text of 1 to ``MAX_GROUP_CHARACTERS`` characters: the trajectory's group, such as
+    a comparison set of a grouped algorithm, in place of the group that a samples class gives. ``teacher`` is None or
+    the request that a distillation teacher reads before the student's reply (``TeacherRequest``), in place of the
+    one that a samples class gives. ``weight`` is None or a finite number from 0: the sample's weight in a
+    distillation loss (the training field ``distill_sample_weight``). At least one is not None.
+    Purpose: ``set_records`` reads it from a record ``{record, group?, teacher?, weight?}``, and ``set_trajectories``
+    applies it to the record's trajectories (``applied``). Its ``document`` is part of the request's fingerprint.
+    """
+
+    group: str | None = None
+    teacher: TeacherRequest | None = None
+    weight: float | None = None
+
+    @classmethod
+    def of(cls, entry: Mapping[str, JsonValue]) -> RecordChoice:
+        """The choice of the record object ``entry``; ``ValueError`` for a value that is not one of the above."""
+        group, teacher, weight = entry.get("group"), entry.get("teacher"), entry.get("weight")
+        if group is not None and (not isinstance(group, str) or not 1 <= len(group) <= MAX_GROUP_CHARACTERS):
+            raise ValueError(f"a record's group is a text of 1 to {MAX_GROUP_CHARACTERS} characters")
+        if weight is not None and (
+            isinstance(weight, bool) or not isinstance(weight, int | float) or not math.isfinite(weight) or weight < 0
+        ):
+            raise ValueError("a record's weight is a finite number from 0")
+        request = None if teacher is None else teacher_request(teacher)
+        if group is None and request is None and weight is None:
+            raise ValueError("a record object names a group, a teacher or a weight")
+        return cls(group, request, None if weight is None else float(weight))
+
+    def document(self) -> dict[str, JsonValue]:
+        """The choice as a JSON object, for the request's fingerprint."""
+        document: dict[str, JsonValue] = {}
+        if self.group is not None:
+            document["group"] = self.group
+        if self.teacher is not None:
+            document["teacher"] = self.teacher.as_json()
+        if self.weight is not None:
+            document["weight"] = self.weight
+        return document
+
+    def applied(self, trajectory: Mapping[str, Any], group: str | None) -> tuple[Mapping[str, Any], str | None]:
+        """``trajectory`` of group ``group`` with the choice: its teacher request and weight in its Reef metadata, and
+        the choice's group in place of ``group``."""
+        sample = TrajectorySample(dict(trajectory))
+        if self.teacher is not None:
+            sample = sample.with_metadata(teacher=self.teacher.as_json())
+        if self.weight is not None:
+            sample = sample.with_training(distill_sample_weight=self.weight)
+        return sample.trajectory, group if self.group is None else self.group
+
+
+def teacher_request(value: JsonValue) -> TeacherRequest:
+    """The teacher request of a record object, ``{messages, tools?, max_prompt_tokens?, max_tokens?}``: ``messages``
+    and ``tools`` are lists of objects, and the limits non-negative ints, 0 for none; ``ValueError`` for another
+    value."""
+    if not isinstance(value, dict) or not set(value) <= TEACHER_KEYS:
+        raise ValueError("a record's teacher is {messages, tools?, max_prompt_tokens?, max_tokens?}")
+    messages, tools = value.get("messages"), value.get("tools")
+    if not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages):
+        raise ValueError("a record's teacher messages are a list of objects")
+    if tools is not None and (not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools)):
+        raise ValueError("a record's teacher tools are a list of objects")
+    limits = [value.get("max_prompt_tokens", 0), value.get("max_tokens", 0)]
+    counts = [limit for limit in limits if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 0]
+    if len(counts) != len(limits):
+        raise ValueError("a record's teacher token limits are non-negative ints")
+    return TeacherRequest(
+        [dict(message) for message in messages if isinstance(message, dict)],
+        None if tools is None else [dict(tool) for tool in tools if isinstance(tool, dict)],
+        counts[0],
+        counts[1],
+    )
+
+
+def set_records(listed: JsonValue) -> tuple[list[str], dict[str, RecordChoice]]:
+    """The record IDs of a ``register_set`` request's ``records``, in order, and the choice that the request names
+    for each record that it gives as ``{record, group?, teacher?, weight?}`` (``RecordChoice``). ``records`` lists 1
+    to ``MAX_SET_RECORDS`` distinct records, each a record ID or such an object; ``ValueError`` for another value."""
     if not isinstance(listed, list):
-        raise ValueError("records lists record IDs, or {record, group} objects")
+        raise ValueError("records lists record IDs, or {record, group?, teacher?, weight?} objects")
     record_ids: list[str] = []
-    groups: dict[str, str] = {}
+    chosen: dict[str, RecordChoice] = {}
     for entry in listed:
         if isinstance(entry, str) and entry:
             record_ids.append(entry)
             continue
-        if not isinstance(entry, dict) or set(entry) != {"record", "group"}:
-            raise ValueError("records lists record IDs, or {record, group} objects")
-        record_id, group = entry["record"], entry["group"]
+        if not isinstance(entry, dict) or "record" not in entry or not set(entry) <= RECORD_KEYS:
+            raise ValueError("records lists record IDs, or {record, group?, teacher?, weight?} objects")
+        record_id = entry["record"]
         if not isinstance(record_id, str) or not record_id:
             raise ValueError("a record's record is a record ID")
-        if not isinstance(group, str) or not 1 <= len(group) <= MAX_GROUP_CHARACTERS:
-            raise ValueError(f"a record's group is a text of 1 to {MAX_GROUP_CHARACTERS} characters")
         record_ids.append(record_id)
-        groups[record_id] = group
+        chosen[record_id] = RecordChoice.of(entry)
     if not 1 <= len(record_ids) <= MAX_SET_RECORDS or len(set(record_ids)) != len(record_ids):
         raise ValueError(f"records lists 1 to {MAX_SET_RECORDS} distinct records")
-    return record_ids, groups
+    return record_ids, chosen
 
 
 def set_trajectories(
@@ -489,23 +521,15 @@ def set_trajectories(
     scenario: str,
     record_ids: list[str],
     built_in: BuiltInSamples | None,
-    built_jobs: BuiltInJobs | None = None,
-    groups: Mapping[str, str] | None = None,
+    chosen: Mapping[str, RecordChoice],
 ) -> tuple[list[tuple[str, Mapping[str, Any], str | None]], list[str]]:
     """The trajectories of a ``register_set`` request, each with the name of its item in the set,
-    ``<record>.<index>``, and its group; and the records that give none (``register_set``'s ``skipped``). With
-    ``built_jobs``, the job data class makes one job's data of the samples of each group that trains, and the set
-    holds the samples that it returns, each named by its report. ``groups`` names the group of a record's trajectories,
-    which replaces the group that a samples class gives them. It reads every record and writes nothing, so a refusal
+    ``<record>.<index>``, and its group; and the records that give none (``register_set``'s ``skipped``). A record's
+    choice (``chosen``) applies to each of its trajectories. It reads every record and writes nothing, so a refusal
     (``ValueError``) leaves no trace."""
-    named = groups or {}
     records = dispatcher.registry.require(scenario).records
-    environ = dispatcher.stage_environ()
-    context = None if built_in is None else built_in.context(scenario)
-    made = None if built_in is None or context is None else built_in.build(context, environ)
+    made = None if built_in is None else built_in.build(built_in.context(scenario), dispatcher.stage_environ())
     trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
-    # The samples of each report that has some, and its context, in the order of the request.
-    reports: dict[str, tuple[ReportContext, tuple[TrajectorySample, ...]]] = {}
     skipped: list[str] = []
     for record_id in record_ids:
         stored = records.read_for_audit(scenario, record_id)
@@ -514,81 +538,32 @@ def set_trajectories(
             skipped.append(record_id)
             continue
         record = stored.item
+        given: list[tuple[Mapping[str, Any], str | None]]
         if made is not None and built_in is not None:
-            context_of, samples = report_samples(records, scenario, record, made, built_in.report_type)
-            if context_of is None or not samples:
-                skipped.append(record_id)
-            else:
-                reports[record_id] = (context_of, samples)
-            continue
-        score = record.payload.get("score") if record.request_type is RequestType.REPORT else None
-        reward = float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else None
-        ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
-        ended = [records.trajectory(scenario, end) for end in ends]
-        read = records.read_many(scenario, [call for calls in ended for call in calls])
-        if not all(calls and all(call in read for call in calls) for calls in ended):
-            # A call of the record is gone: the record gives no trajectory rather than a part of one.
+            samples = report_samples(records, scenario, record, made, built_in.report_type)
+            given = [(sample.trajectory, sample.group_id) for sample in samples]
+        else:
+            score = record.payload.get("score") if record.request_type is RequestType.REPORT else None
+            reward = float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else None
+            ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
+            ended = [records.trajectory(scenario, end) for end in ends]
+            read = records.read_many(scenario, [call for calls in ended for call in calls])
+            # A call of the record that is gone leaves the record without a trajectory, rather than with a part of one.
+            complete = all(calls and all(call in read for call in calls) for calls in ended)
+            given = (
+                [(make_trajectory((read[call] for call in calls), reward).trajectory, None) for calls in ended]
+                if complete
+                else []
+            )
+        if not given:
             skipped.append(record_id)
             continue
-        for index, calls in enumerate(ended):
-            trajectory = make_trajectory((read[call] for call in calls), reward).trajectory
-            trajectories.append((f"{record_id}.{index}", trajectory, named.get(record_id)))
-    if made is None or context is None:
-        return trajectories, skipped
-    # The job data class is built, and its config checked, whether or not a report trains.
-    jobs = None if built_jobs is None else built_jobs.build(context, made, environ)
-    units = grouped_reports(made, {record_id: context_of for record_id, (context_of, _) in reports.items()})
-    trained = {record_id for unit in units for record_id in unit}
-    skipped += [record_id for record_id in reports if record_id not in trained]
-    made_samples: list[TrajectorySample] = []
-    for number, unit in enumerate(units):
-        unit_samples = [sample for record_id in unit for sample in reports[record_id][1]]
-        if jobs is not None:
-            # One group is one job's data, as in the stage: a grid step's demonstrations come from its own attempts.
-            job_data = jobs.make_job_data(tuple(unit_samples), f"{scenario}:data:set-{number}")
-            unit_samples = [sample for sample in job_data.samples if isinstance(sample, TrajectorySample)]
-        made_samples += unit_samples
-    # A job data class may leave out samples: a report of which none stays gives no trajectory.
-    kept = {sample.source_agent_record_ids[-1] for sample in made_samples}
-    skipped += [record_id for record_id in reports if record_id in trained and record_id not in kept]
-    # A sample's last source record is its report; the samples of one report keep their order.
-    counts: dict[str, int] = {}
-    for sample in made_samples:
-        report_id = sample.source_agent_record_ids[-1]
-        index = counts[report_id] = counts.get(report_id, -1) + 1
-        trajectories.append((f"{report_id}.{index}", sample.trajectory, named.get(report_id, sample.group_id)))
+        choice = chosen.get(record_id)
+        for index, (trajectory, group) in enumerate(given):
+            if choice is not None:
+                trajectory, group = choice.applied(trajectory, group)
+            trajectories.append((f"{record_id}.{index}", trajectory, group))
     return trajectories, skipped
-
-
-def grouped_reports(made: ReportSamples, contexts: Mapping[str, ReportContext]) -> list[list[str]]:
-    """The reports of ``contexts`` that train, by the grouping of ``made``, as the samples stage groups them, in units
-    that each make one job's data: each ready group, in the order of its first report, then the reports that the
-    grouping places in no group, which train each by itself. A group keeps the first report of each slot, in the order
-    of ``contexts``, and trains only when ``decide`` finds it ready. A group that is incomplete or that ``decide``
-    discards, such as a grid step whose calls name more than one artifact, trains nothing."""
-    grouping = made.grouping
-    alone: list[str] = []
-    groups: dict[Hashable, list[str]] = {}
-    slots: set[tuple[Hashable, Hashable]] = set()
-    for record_id, context in contexts.items():
-        key, slot = grouping.placement(context)
-        if key is None:
-            alone.append(record_id)
-            continue
-        place = (key, record_id if slot is None else slot)
-        if place in slots:
-            # A later report of a slot ends without training, as in the stage.
-            continue
-        slots.add(place)
-        groups.setdefault(key, []).append(record_id)
-    units: list[list[str]] = []
-    for key, members in groups.items():
-        decision = grouping.decide(key, tuple(contexts[record_id] for record_id in members))
-        if decision is GroupDecision.READY:
-            units.append(members)
-        else:
-            logger.info("register_set skips the group %r of %d reports: %s", key, len(members), decision.value)
-    return [*units, alone] if alone else units
 
 
 def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:

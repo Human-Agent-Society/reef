@@ -22,16 +22,25 @@ def reef(tmp_path: Path):
 
 
 def accept_grid(
-    reef: ServedReef, step: int, groups: int, rollouts: int, *, leave_out: int = 0, as_float: bool = False
+    reef: ServedReef,
+    step: int,
+    groups: int,
+    rollouts: int,
+    *,
+    leave_out: int = 0,
+    as_float: bool = False,
+    last_version: str = "v1",
 ) -> None:
-    """The reports of the grid of ``step``, of the version v1, but the last ``leave_out`` ones; one correct attempt
-    per question. With ``as_float``, each report gives its coordinates as integral floats, such as 1.0."""
+    """The reports of the grid of ``step``, but the last ``leave_out`` ones; the version v1 sampled each but the last,
+    which ``last_version`` sampled. One correct attempt per question. With ``as_float``, each report gives its
+    coordinates as integral floats, such as 1.0."""
     places = [(group, rollout) for group in range(groups) for rollout in range(rollouts)]
     for group, rollout in places[: len(places) - leave_out]:
         name = f"{step}-{group}-{rollout}"
         messages = [{"role": "user", "content": f"Question {group}?"}]
         called = inference(f"i{name}", scenario="s", messages=messages, response=REPLY)
-        reef.dispatcher.records.accept_record(replace(called, artifact_id="v1"))
+        version = last_version if (group, rollout) == places[-1] else "v1"
+        reef.dispatcher.records.accept_record(replace(called, artifact_id=version))
         metadata = {"step": step, "group": group, "rollout": rollout}
         if as_float:
             metadata = {name: float(value) for name, value in metadata.items()}
@@ -52,7 +61,7 @@ def test_a_round_trains_the_first_complete_step_and_leaves_an_older_incomplete_o
 
     rounds = scenario_rounds(reef.dispatcher, "s", run_id)
     with reef.dispatcher.registry.lock_for("s"):
-        plan = rounds.set_plan("round-0-grid")
+        plan = rounds.set_plan("round-0-step")
     assert plan is not None and plan.records == 4
     job = reef.wait_for_job()
     assert len(job.samples) == 4
@@ -79,4 +88,18 @@ def test_a_round_without_a_complete_step_waits_for_the_missing_places(reef: Serv
     resume = current_resume(reef, run_id)
     assert resume is not None
     assert (resume.new_records, resume.after_sequence, resume.request_type) == (3, last, "report")
+    assert not reef.batches
+
+
+@pytest.mark.integration
+def test_a_step_of_two_versions_never_trains(reef: ServedReef, tmp_path: Path) -> None:
+    accept_grid(reef, 0, 2, 2, last_version="v2")
+    accept_grid(reef, 1, 2, 2, leave_out=1)
+    last = reef.dispatcher.registry.require("s").records.last_sequence("s")
+    run_id = run_round(tmp_path, reef, "sdpo", {"groups_per_step": 2, "rollouts_per_group": 2})
+
+    # Step 0 is complete, but two versions sampled it: the round waits for step 1's last report.
+    resume = current_resume(reef, run_id)
+    assert resume is not None
+    assert (resume.new_records, resume.after_sequence) == (1, last)
     assert not reef.batches

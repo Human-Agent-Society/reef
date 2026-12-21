@@ -13,12 +13,12 @@ from tests.support.interface_control import MemoryControl, StoredEntry
 from tests.support.recipe_files import SDPO_MOUNT, mounted_recipe, sft_recipe
 from tests.support.trajectories import recorded_trajectory
 
+from recipes.sdpo.report import GridRolloutReport
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.host import SubprocessHost
 from reef.control.recipe.interface import ArtifactMade, RecordArrived, ServedChanged, TimePassed, TrainingRequested
 from reef.control.trainers.pipeline_job_data import grouped
 from reef.core.activation import MadeArtifact
-from reef.core.reports import GridRolloutReport
 from reef.core.training_request import TrainingRequest
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext

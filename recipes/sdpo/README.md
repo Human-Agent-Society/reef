@@ -37,19 +37,28 @@ reef recipe run sdpo-chemistry recipes/sdpo/recipe --model ~/models/Qwen3-8B --c
 `sdpo-config.json` holds the keys of the recipe's `config` to replace, and Slime's job options, such as the `options`
 of the example's `recipe.yaml`: `{"job_parameters": {"options": {"global-batch-size": 256, ...}}}`.
 
-Each round reads the reports after the last job, with each report's place in its step's grid. Once one step holds an
-attempt at each place, the round registers the step's reports, whose teachers read a correct sibling's response, and
-trains `sdpo` on them. The next round proposes the trained artifact, and the recipe, which has no tests, serves it.
-Without a complete step, a round waits for the missing reports. A step trains only when all its calls name one
-artifact and the attempts at each question have one request; Reef leaves out another step. One step is one
-`register_set` request, so a grid holds at most 1000 attempts. `reef recipe status sdpo-chemistry` shows the runs,
-and `reef recipe stop sdpo-chemistry RUN_ID` stops one.
+Each round:
+
+1. Reads the reports after the last job, with each report's place in its step's grid, and each attempt's call as the
+   chat template reads it.
+2. Once one step holds an attempt at each place, checks that one artifact sampled all of them and that the attempts
+   at each question had one request. A step that fails a check never trains.
+3. Writes each attempt's teacher request: the question, then the reply of the first correct sibling without its
+   `<think>` blocks, in the reference's reprompt template. An attempt without a correct sibling (or, when enabled,
+   environment feedback) has the weight 0, and its teacher reads what the student read.
+4. Registers the step's reports with these requests and weights (`register_set`), and trains `sdpo` on them. The next
+   round proposes the trained artifact, and the recipe, which has no tests, serves it.
+
+Without a complete step, a round waits for the missing reports. One step is one `register_set` request, so a grid
+holds at most 1000 attempts. `reef recipe status sdpo-chemistry` shows the runs, and
+`reef recipe stop sdpo-chemistry RUN_ID` stops one.
 
 ## Run the example
 
-The SciKnowEval example still mounts a recipe file of the same built-in classes (`examples/sciknoweval/recipe.yaml`)
-with `reef scenario mount`: its stage counts each commit of the scenario as a training step, and a round that
-serves a new version commits too.
+The SciKnowEval example still mounts a recipe file (`examples/sciknoweval/recipe.yaml`) with `reef scenario
+mount`: it names Reef's `WeightTrainingRecipe` with the classes of this directory, which make the same teacher
+requests. Its stage counts each commit of the scenario as a training step, and a round that serves a new version
+commits too.
 
 ```bash
 hf download Qwen/Qwen3-8B --local-dir ~/models/Qwen3-8B
@@ -76,17 +85,13 @@ for the rest of the vocabulary.
 One complete grid is one job and one optimizer step. An attempt without a correct
 sibling has weight 0, but stays in the step's mean.
 
-Each round of the recipe directory registers a step with these parts, which ship with Reef:
+The recipe directory's script writes each teacher request itself (`recipe/src/run.py`), and Slime's built-in `sdpo`
+algorithm trains each job. The example's recipe file names Reef's `WeightTrainingRecipe` with the classes of this
+directory, which write the same requests:
 
-- the report type `reef.plugins.samples:GridRolloutReport`: a report holds an attempt's score and its place in the
-  grid.
-- the samples class `reef.plugins.samples:GridSamples`: each attempt becomes one sample, and a step trains only as a
-  whole.
-- the job data class `reef.plugins.samples:SiblingDemonstrationJobData`: a correct sibling's response goes into each
-  teacher's request.
-- the objective `sdpo`: Slime's built-in `sdpo` algorithm trains each job.
-
-The example's recipe file names the same parts, with Reef's `WeightTrainingRecipe`.
+- `recipes.sdpo.report:GridRolloutReport`: a report holds an attempt's score and its place in the grid.
+- `recipes.sdpo.samples:GridSamples`: each attempt becomes one sample, and a step trains only as a whole.
+- `recipes.sdpo.jobs:SiblingDemonstrationJobData`: a correct sibling's response goes into each teacher's request.
 
 ## When to use it
 
@@ -104,8 +109,10 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 - `groups_per_step` and `rollouts_per_group`: the grid (32 by 8). The harness must send the same grid, and Slime's
   `global-batch-size` is groups times rollouts: one step, one optimizer step. The grid holds at most 1000 attempts.
 - `max_teacher_prompt_tokens` and `max_teacher_tokens`: the teacher's windows, as below.
-- `jobs_config`: the settings of `SiblingDemonstrationJobData`, as `recipe.jobs` below, such as
-  `success_reward_threshold`.
+- `success_reward_threshold`: the score of a correct attempt (0.5). `allow_own_success_as_demonstration`,
+  `remove_thinking_from_demonstration`, `include_environment_feedback` and
+  `environment_feedback_only_without_solution` choose the demonstration and the environment feedback, as
+  `recipe.jobs` below.
 - `job_parameters`: the parameters of each job. `options` holds Slime's training hyperparameters, and
   `algorithm_options` the options of the `sdpo` algorithm, as below. Without `algorithm_options`, the algorithm's
   defaults apply.
@@ -120,7 +127,7 @@ The example's recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/use
   Sample the next grid after the new artifact serves.
 - `recipe.jobs.success-reward-threshold`: the score of a correct attempt (0.5 by default). `recipe.jobs` also
   chooses the demonstration and the environment feedback
-  ([`SiblingDemonstrationSettings`](../../reef/train/jobs/grid.py)).
+  ([`SiblingDemonstrationSettings`](jobs.py)).
 - `recipe.config.job-parameters.algorithm_options`: the options of the `sdpo` algorithm and its
   [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
   `sdpo-<name>`. SDPO's method is `teacher: self` with `top-k-source: student` and `top-k-distribution: tail`. With
@@ -149,18 +156,16 @@ sdpo/
       Dockerfile         the image of each round: Python and reef-client
     src/
       run.py             one round: propose the finished job's artifact, then train sdpo on the first complete step
+  report.py              GridRolloutReport: an attempt's score and its place in the grid
+  samples.py             GridSamples: one attempt as one sample; a step waits for its complete grid
+  jobs.py                SiblingDemonstrationJobData: one grid as one job, a correct sibling's reply for each teacher
   examples/              deployment files and clients, which Reef does not upload
     sciknoweval/         the Chemistry split of SciKnowEval on Qwen3-8B (a recipe file)
 ```
 
-The code ships with Reef, one file for each service that runs a part:
+`report.py`, `samples.py` and `jobs.py` are the classes of the example's recipe file. The training code ships with
+Reef:
 
-- [`reef/core/reports/grid_rollout.py`](../../reef/core/reports/grid_rollout.py): control, `GridRolloutReport`:
-  `TeacherContextReport` with the attempt's step, group and rollout.
-- [`reef/samples/grid.py`](../../reef/samples/grid.py): samples service, `GridSamples`: one step's reports wait for
-  the complete grid; each attempt is one sample.
-- [`reef/train/jobs/grid.py`](../../reef/train/jobs/grid.py): the data of a job, `SiblingDemonstrationJobData`: one
-  grid, one job; a correct sibling's response goes into the teacher's request.
 - [`reef/train/slime_backend/objectives/sdpo/algorithm.py`](../../reef/train/slime_backend/objectives/sdpo/algorithm.py):
   training service: SDPO's settings; a sample's row holds its teacher sequence and weight.
 - [`reef/train/slime_backend/objectives/sdpo/worker.py`](../../reef/train/slime_backend/objectives/sdpo/worker.py):

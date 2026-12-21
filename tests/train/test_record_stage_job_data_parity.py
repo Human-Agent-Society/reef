@@ -32,6 +32,9 @@ from tests.support.trainers import give_requests
 from tests.support.trajectories import policy_trajectory
 
 from recipes.beta.coral.recipe import CoralRecipe
+from recipes.sdpo.jobs import SiblingDemonstrationJobData
+from recipes.sdpo.report import GridRolloutReport
+from recipes.sdpo.samples import GridSamples
 from recipes.tttd import TTTDGroupedRolloutReport
 from recipes.tttd.recipe import TTTDRecipe
 from reef.control.recipe.stages import PipelineSpec
@@ -39,7 +42,7 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.plugins import NoSettings
-from reef.core.reports import GridRolloutReport, TeacherContextReport
+from reef.core.reports import TeacherContextReport
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
 from reef.protocol.records import AgentRecord, RequestType
@@ -48,13 +51,11 @@ from reef.protocol.samples import Sample, TaskSample, TrajectorySample
 from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamples
-from reef.samples.grid import GridSamples
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs import DistillJobData
-from reef.train.jobs.grid import SiblingDemonstrationJobData
 from reef.train.jobs.traces import TraceJobData
 
 GOLDENS_PATH = Path(__file__).parent / "data" / "record_stage_job_data_goldens.json"
