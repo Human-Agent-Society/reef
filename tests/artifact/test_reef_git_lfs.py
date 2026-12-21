@@ -352,7 +352,7 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
     second = GitLFSRepositoryBackend("scenario", remote, work_dir=work / ".", cache_dir=tmp_path / "cache")
     fetched, release, attempted, second_fetch = Event(), Event(), Event(), Event()
     fetch_version = first._workspace.fetch_version
-    git = second._git_client.git
+    git = second._workspace.client.git
 
     def hold_metadata_fetch(version: str) -> str:
         resolved = fetch_version(version)
@@ -370,7 +370,7 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
         return second.resolve_snapshot(root.revision)
 
     monkeypatch.setattr(first._workspace, "fetch_version", hold_metadata_fetch)
-    monkeypatch.setattr(second._git_client, "git", observe_other_fetch)
+    monkeypatch.setattr(second._workspace.client, "git", observe_other_fetch)
     with ThreadPoolExecutor(max_workers=2) as executor:
         metadata = executor.submit(first.metadata)
         try:
@@ -1234,11 +1234,53 @@ def object_bytes(repository: Path) -> int:
 
 
 @pytest.mark.unit
+def test_forgetting_an_empty_scenario_preserves_the_work_directory(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    clone = work / "existing" / "repository"
+    clone.mkdir(parents=True)
+    backend = GitLFSArtifactBackend(
+        GitLFSRepositoryBackend, tmp_path / "remote", work_dir=work, cache_dir=tmp_path / "cache"
+    )
+
+    with pytest.raises(ValueError, match="scenario must be non-empty"):
+        backend.forget_local_state("")
+
+    assert clone.is_dir()
+
+
+@pytest.mark.unit
 def test_a_repository_is_local_when_a_path_or_a_file_url_names_its_directory(tmp_path: Path) -> None:
     assert local_directory(str(tmp_path)) == tmp_path
     assert local_directory(tmp_path.as_uri()) == tmp_path
     assert local_directory(str(tmp_path / "missing")) is None
+    assert local_directory((tmp_path / "missing").as_uri()) is None
     assert local_directory("https://huggingface.co/org/reef-artifacts") is None
+
+
+@pytest.mark.integration
+def test_discard_all_reclaims_only_weights_unused_by_other_scenarios(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    backend = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
+    first, second = backend("first").contents, backend("second").contents
+    export = tmp_path / "export"
+    export.mkdir()
+    weights = export / "model.safetensors"
+    weights.write_bytes(b"shared")
+    first.store("shared", export)
+    second.store("shared", export)
+    weights.unlink()
+    weights.write_bytes(b"private")
+    first.store("private", export)
+    assert object_bytes(remote) == len(b"shared") + len(b"private")
+
+    first.discard_all()
+
+    assert object_bytes(remote) == len(b"shared")
+    assert (second.materialize("shared") / weights.name).read_bytes() == b"shared"
 
 
 @pytest.mark.integration

@@ -3,8 +3,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import shutil
-import tempfile
 from collections.abc import Collection, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -16,7 +14,6 @@ from reef.artifact.artifact import (
     ArtifactPublicationError,
     ArtifactSourceError,
 )
-from reef.artifact.backend import RepositoryBackend
 from reef.artifact.contents import StoredContents
 from reef.artifact.git_client import GitClient
 from reef.artifact.git_lfs_workspace import (
@@ -43,20 +40,6 @@ def check_tools() -> None:
         git.run(("git", "lfs", "version"), source_error=True)
     except ArtifactSourceError as exc:
         raise ArtifactSourceError(f"{exc}; install the Git LFS system package before starting Reef") from exc
-
-
-def initialize_local_repository(repository: Path, git: GitClient) -> None:
-    repository.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{repository.name}-", dir=repository.parent))
-    try:
-        git.run(("git", "init", "--bare", str(temporary)), source_error=True)
-        try:
-            temporary.rename(repository)
-        except OSError:
-            if not repository.is_dir():
-                raise
-    finally:
-        shutil.rmtree(temporary, ignore_errors=True)
 
 
 def token_config(repository: str, token: str) -> dict[str, str]:
@@ -131,7 +114,7 @@ class ArtifactManifest:
 
     def read(self, version: str, *, local: bool = False) -> Mapping[str, object]:
         raw = (
-            self._workspace.git("show", f"{version}:{MANIFEST_FILE}")
+            self._workspace.client.git("show", f"{version}:{MANIFEST_FILE}")
             if local
             else self._workspace.show_file(version, MANIFEST_FILE)
         )
@@ -149,7 +132,9 @@ class ArtifactManifest:
             parent_revision = manifest_parent(manifest)
             return SnapshotRef(
                 revision=(
-                    self._workspace.git("rev-parse", version) if local else self._workspace.fetch_version(version)
+                    self._workspace.client.git("rev-parse", version)
+                    if local
+                    else self._workspace.fetch_version(version)
                 ),
                 parent_revision=parent_revision,
             )
@@ -160,24 +145,16 @@ class ArtifactManifest:
 class GitLFSContents(StoredContents):
     """The stored content of one ``GitLFSRepositoryBackend`` (its ``contents``).
 
-    Values: each content is a commit with no parent, which holds the files under ``CONTENT_DIRECTORY``. The ref
-    of the content ``name`` is ``ref_prefix`` and the SHA-256 of ``name``. The content shares the clone
-    ``workspace``, its lock and the snapshot cache with ``backend``.
+    Values: ``workspace`` supplies the clone, lock and cache shared with snapshot operations.
+    Its ref layout and scenario determine ``ref_prefix``. Each nonempty content name maps to
+    this prefix followed by the SHA-256 of its UTF-8 bytes. The ref points to a parentless
+    commit with the files under ``CONTENT_DIRECTORY``. Discard removes the ref and marks
+    any cached commit for a later sweep.
     """
 
-    def __init__(
-        self,
-        backend: RepositoryBackend,
-        workspace: GitWorkspace,
-        git_client: GitClient,
-        ref_prefix: str,
-        cache_dir: Path,
-    ) -> None:
-        self.backend = backend
+    def __init__(self, workspace: GitWorkspace) -> None:
         self.workspace = workspace
-        self.git_client = git_client
-        self.ref_prefix = ref_prefix
-        self.cache_dir = cache_dir
+        self.ref_prefix = workspace.refs.contents(workspace.encoded_scenario)
 
     def ref(self, name: str) -> str:
         """The Git ref of the stored content ``name`` of this scenario."""
@@ -227,11 +204,11 @@ class GitLFSContents(StoredContents):
         return commit
 
     def materialize(self, name: str) -> Path:
+        """Check out the commit of ``name`` and return its content directory, even when empty."""
         with self.workspace.lock:
             commit = self.commit(name)
-        path = self.backend.materialize(SnapshotRef(commit, None)).local_path
-        if path is None:
-            raise ArtifactMaterializationError(f"content {name!r} was not made local")
+        path = self.workspace.cache_dir / commit
+        self.workspace.cache_checkout(path, commit)
         # Git keeps no directory for content with no file.
         (path / CONTENT_DIRECTORY).mkdir(exist_ok=True)
         return path / CONTENT_DIRECTORY
@@ -266,12 +243,12 @@ class GitLFSContents(StoredContents):
                 self.workspace.push(*(f":{name}" for name in names[start : start + FETCH_BATCH_COMMITS]))
             self.mark_discarded(stored.values())
         if self.workspace.local_repository is not None:
-            LocalLFSObjects(self.workspace.local_repository).reclaim(self.git_client)
+            LocalLFSObjects(self.workspace.local_repository).reclaim(self.workspace.client)
 
     def mark_discarded(self, commits: Collection[str]) -> None:
         """Write the marker ``<commit>.discarded`` beside each cache entry of the discarded content ``commits``.
         Another process that shares the cache directory can still read the entry, so the discard does not remove
         it: a later sweep does (``GitLFSArtifactBackend.reclaim_discarded``)."""
         for commit in commits:
-            if (self.cache_dir / commit).is_dir():
-                (self.cache_dir / f"{commit}{DISCARDED_SUFFIX}").touch()
+            if (self.workspace.cache_dir / commit).is_dir():
+                (self.workspace.cache_dir / f"{commit}{DISCARDED_SUFFIX}").touch()
