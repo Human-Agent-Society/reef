@@ -87,9 +87,9 @@ def rollout_call_metadata(
 class EvaluationCallReads:
     """Read one evaluation and export the calls and trajectories of its rollouts.
 
-    ``access`` locks scenarios. Results supply the owner and data store. ``queue`` is its work queue.
-    ``results`` lists the rollouts in that queue. The scored rollout processor uses these
-    reads directly. ``EvaluationReads`` adds status and list operations for the HTTP routes.
+    The EvaluationResults in results supplies its ScenarioAccess (access) and WorkQueue (queue).
+    It lists rollouts in that queue and provides the DataAccess used to read stored calls.
+    The scored rollout processor uses these reads directly. ``EvaluationReads`` adds status and list operations for the HTTP routes.
 
     Lookup and export return None for a missing evaluation. An evaluation with no matching
     rollout or call has empty lists and no individual call. Summaries read metadata only.

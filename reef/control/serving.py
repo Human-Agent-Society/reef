@@ -17,9 +17,9 @@ from reef.storage.coordination.served_models import ServedModels
 class ScenarioServing:
     """Read and change what the loaded scenarios of a process serve.
 
-    Values: ``registry`` holds the loaded scenarios and their locks. ``routes`` supplies the traffic weights of
-    each scenario. ``publisher`` writes what a scenario serves to ``served_models``; it is None exactly in a process
-    that does not run control, which can read what a scenario serves but not change it. Each commit
+    Values: ``registry`` holds the loaded scenarios and their locks. The ServedModels in routes supplies
+    each scenario's traffic weights. The optional ServedModelsPublisher (publisher) writes changes.
+    It is absent in processes that do not run control. They can only read the routes. Each commit
     notifies the registry's lifecycle owner.
 
     Purpose: the dispatcher makes one. The scenario API routes, and the activation of an evaluated candidate, call it.

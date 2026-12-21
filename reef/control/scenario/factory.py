@@ -334,6 +334,11 @@ class FixedRecipe(RecipeLoader):
 class ScenarioFactory:
     """Register, assemble, and recover complete scenario instances.
 
+    Dispatcher builds the factory for ScenarioRegistry. The ArtifactBackend in backend_factory
+    opens scenario repositories. The ScenarioStorage in storage holds their records and settings.
+    All instances share one TrainingSlot (training_slot) and ExperimentReportQueue (experiment_reports).
+    The factory uses the supplied queue or creates one for its experiment tracker.
+
     Inference loads each selected snapshot. ``served_models`` supplies the actual serving artifact for training.
     ``live`` holds the runtime, the job components and the data store that the scenarios use; the default has none,
     which fits a recipe that only reads records. ``recipes`` gives each scenario its recipe (``scenario_recipe``);

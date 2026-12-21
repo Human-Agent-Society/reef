@@ -86,7 +86,8 @@ class ScenarioRegistry:
     """In-memory scenario table with factory, per-scenario locks, and the
     single-training-scenario invariant.
 
-    The factory supplies the storage, training slot and report queue for every loaded instance.
+    DispatcherLifecycle supplies a ScenarioFactory (factory). The registry's storage, training_slot
+    and experiment_reports are the factory's ScenarioStorage, TrainingSlot and ExperimentReportQueue.
     The registry owns the scenario dict, per-scenario RLocks, the scenario factory, and the
     training-binding invariant (``TrainingSlot``: at most one training scenario per process, unless the training
     and the runtime share their scenarios). All table access goes through this registry; the dispatcher delegates

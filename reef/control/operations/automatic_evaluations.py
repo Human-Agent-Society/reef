@@ -68,6 +68,9 @@ class AutomaticEvaluations:
     """Evaluates each new artifact with its scenario's settings, cancels superseded automatic evaluations, and
     finishes queue cleanup for those cancels.
 
+    The EvaluationAdmission in admission accepts new evaluations. Its ScenarioAccess, stored as access,
+    supplies the settings store and locks the scenario during catalog reads.
+
     Values: ``automatic_lock`` guards the three maps that follow. Each map's keys are ``(scenario, component)``, and
     its values are sets of evaluation IDs. ``automatic_evaluations`` holds the automatic evaluations that may still
     run. ``pending_cancel_cleanup`` holds the cancelled ones whose queue items may still need a cancel.

@@ -86,9 +86,19 @@ MAX_STOPPED_EVALUATIONS = 1000
 class EvaluationResults:
     """Ends the artifact evaluations of a service's scenarios as their rollouts end.
 
-    Values: ``access`` locks scenarios. Settings and the optional data store supply call reads. ``queue`` is the work
-    queue, which carries the rollouts. ``thread`` runs ``read_results`` between ``open`` and ``close``.
-    ``activations`` records and executes pending activations.
+    The dispatcher supplies ScenarioAccess (access) and the WorkQueue (queue) that carries rollouts.
+    The DataAccess in data uses the same queue, the dispatcher's settings, its optional data store
+    and its image policy. EvaluationCallReads uses it to read stored calls.
+
+    The float work_retention_seconds is the dispatcher's retention interval in seconds at construction.
+    Service settings require a positive, finite interval.
+    For a pending start with missing initial work, start_work_expired compares the evaluation's age
+    with that interval. At or beyond the interval, recovery fails the evaluation because the queue
+    may have removed completed work. Below it, recovery appends the missing work.
+
+    The optional thread runs read_results until the stopped event is set. The due_settles map holds
+    Unix times in seconds by scenario and evaluation ID. Its lock, due_settles_lock, also guards
+    the EvaluationActivations instance (activations), which uses access and the dispatcher's serving service.
 
     Purpose: ``ArtifactEvaluations`` holds one: it lists an evaluation's rollouts (``rollouts``) and ends an
     evaluation whose rollouts ended before it was stored (``settle``). At ``open``, it fails the evaluations whose

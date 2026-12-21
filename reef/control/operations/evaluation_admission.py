@@ -60,8 +60,10 @@ class EvaluationAdmission:
     Purpose: ``accept`` is the one entry point. ``ArtifactEvaluations.start`` and
     ``AutomaticEvaluations.evaluate_new`` call it, and ``ArtifactEvaluations.configure`` calls ``checked``.
 
-    Values: ``candidates`` reads task owners. ``access`` locks scenarios. ``results`` settles each accepted
-    evaluation. ``sources`` reads the harness tree of an artifact item. ``task_sandbox_provider`` is the deployment's
+    The ScenarioCandidates in candidates reads task owners. The EvaluationResults in results settles
+    each accepted evaluation. Its ScenarioAccess (access) and WorkQueue (queue) are also this
+    admission service's access and queue.
+    ``sources`` reads the harness tree of an artifact item. ``task_sandbox_provider`` is the deployment's
     ``sandbox.tasks.provider``: the sandbox of each evaluation whose settings name none.
     ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
     on e2b runs a trial only from its task's prepared templates (``EvaluationRollout.requires_prepared_templates``).

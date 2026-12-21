@@ -103,8 +103,9 @@ class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
 class ArtifactEvaluations:
     """Accepts and queues the artifact evaluations of a service's scenarios, and changes them.
 
-    Values: ``access`` locks scenarios and ``settings`` applies evaluation settings. ``queue`` is the dispatcher's work queue, which carries the rollouts
-    to the evaluation service's workers. ``new_artifacts`` reports the new artifacts that Reef evaluates with each
+    The dispatcher supplies ScenarioAccess (access) to lock scenarios and DispatcherSettings
+    (settings) to apply evaluation settings. Its WorkQueue (queue) carries rollouts to evaluation workers.
+    ``new_artifacts`` reports the new artifacts that Reef evaluates with each
     scenario's settings, or is None for no automatic evaluation.
     ``admission`` checks and queues each new evaluation. It holds the deployment's settings for them:
     ``task_sandbox_provider``, ``sources``, ``requires_prepared_templates`` and ``pin_task_files``.

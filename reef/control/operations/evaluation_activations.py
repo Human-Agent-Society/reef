@@ -24,7 +24,8 @@ class EvaluationActivations:
     """Tracks pending and retried artifact activations for one ``EvaluationResults`` instance.
 
     Values:
-    - ``access`` locks and lists scenarios. ``serving`` activates the selected artifact.
+    - The ScenarioAccess in access locks and lists scenarios. The ScenarioServing in serving activates
+      the selected artifact. EvaluationResults supplies both from one dispatcher.
     - ``due_settles_lock``: ``threading.Lock`` shared with ``EvaluationResults``; guards all five mutable fields below.
     - ``due_activations``: dict (may be empty) mapping ``(scenario, component, artifact_id)`` to
       ``(request, tries, due_at, order, commit_number)`` where ``request.component == component``,
