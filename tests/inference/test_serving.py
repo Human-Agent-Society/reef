@@ -332,6 +332,21 @@ def test_shutdown_closes_admission_and_the_service_that_owns_the_engines(engines
     assert serving.inference_admission_status["open"] is False
 
 
+def test_shutdown_closes_engines_after_version_initialization_fails(engines, monkeypatch):
+    service = Service()
+    serving = AdapterServingRuntime(ServiceEngines(engines, service), Handler(), adapter_capacity=1)
+
+    def fail_version(version):
+        raise OSError("version unavailable")
+
+    monkeypatch.setattr(engines, "initialize_version", fail_version)
+    with pytest.raises(OSError, match="version unavailable"):
+        serving.open()
+    serving.shutdown()
+    serving.shutdown()
+    assert service.closed == 1
+
+
 def test_full_weights_load_under_a_new_version_and_the_same_artifact_loads_nothing(engines, tmp_path):
     serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="Qwen/Qwen3-8B"))
     initial = serving.base_version
@@ -861,6 +876,28 @@ def test_a_shutdown_shuts_every_group_down_and_starts_no_group_after_it(tmp_path
         serving.activate_checkpoint(a, scenario="other")
     with pytest.raises(ReefError, match="shut down"):
         serving.open()
+
+
+def test_shutdown_retries_only_groups_that_failed_to_close(tmp_path, monkeypatch):
+    serving = opened(EngineGroupsRuntime(GroupLauncher()))
+    a, b, _ = checkpoints(tmp_path)
+    serving.activate_checkpoint(a, scenario="math")
+    serving.activate_checkpoint(b, scenario="code")
+    first, second = serving.groups.values()
+    attempts = []
+
+    def interrupted():
+        attempts.append("first")
+        if attempts.count("first") == 1:
+            raise OSError("close interrupted")
+
+    monkeypatch.setattr(first.engines, "close", interrupted)
+    monkeypatch.setattr(second.engines, "close", lambda: attempts.append("second"))
+    with pytest.raises(OSError, match="close interrupted"):
+        serving.shutdown()
+    assert attempts == ["first", "second"]
+    serving.shutdown()
+    assert attempts == ["first", "second", "first"]
 
 
 def test_only_a_runtime_that_answers_from_any_artifact_has_unlimited_artifact_capacity():

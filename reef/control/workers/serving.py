@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
@@ -66,8 +65,14 @@ class ServingLease(LeaseExtender):
     """Renew one inference owner's work lease and stop its runtime after lease loss.
 
     ``runtime`` is the owner's runtime. ``stopped`` stops its serving worker.
-    Only an inference-owner item is accepted. A lost lease ends ownership permanently for this runtime instance.
-    Engine calls already in progress must still return before their thread can stop.
+    The runtime lock serializes startup and shutdown. ``opened`` records a successful open.
+    The opening event covers each startup attempt under the lock. The worker stops renewal when it
+    starts draining during an open, so a stalled opener cannot extend its claim past the lease interval.
+    The opener cleans up on return. Otherwise renewal continues through normal runtime shutdown.
+    Only inference-owner work is accepted. A lost lease prevents further opens and closes admission
+    even before the first open. The service owns an untouched runtime. The lease sets needs_shutdown
+    before calling open. It clears the flag after shutdown succeeds or the receiver confirms
+    another owner has taken over. Other failures leave cleanup pending, even after a partial open.
     """
 
     def __init__(
@@ -78,12 +83,120 @@ class ServingLease(LeaseExtender):
         super().__init__(queue, item, worker_id)
         self.runtime = runtime
         self.stopped = stopped
+        self.needs_shutdown = False
+        self.opening = threading.Event()
+        self.opened = False
+        self.runtime_lock = threading.RLock()
+
+    @classmethod
+    def acquire(
+        cls, queue: WorkQueue, worker_id: str, runtime: InferenceRuntime, stopped: threading.Event
+    ) -> ServingLease | None:
+        """Start renewal of the shared inference claim, or return None while another worker holds it."""
+        queue.request(
+            INFERENCE_OWNER_QUEUE, "inference", INFERENCE_OWNER_QUEUE, INFERENCE_OWNER_QUEUE, EmptyMessage().to_json()
+        )
+        item = queue.take(INFERENCE_OWNER_QUEUE, worker_id, [INFERENCE_OWNER_QUEUE])
+        if item is None:
+            return None
+        queue.start(INFERENCE_OWNER_QUEUE, item.id, worker_id, claim=item)
+        owner = cls(queue, item, worker_id, runtime, stopped)
+        owner.__enter__()
+        logger.info("inference worker %s holds runtime ownership", worker_id)
+        return owner
+
+    def open_runtime(self) -> None:
+        """Open once across serving slots. A partial open can be retried until ownership ends."""
+        with self.runtime_lock:
+            if self.lease_lost.is_set() or self.stopped.is_set():
+                raise WorkLeaseLostError("the serving worker has no runtime ownership")
+            if self.opened:
+                return
+            self.opening.set()
+            try:
+                # Stop may have begun before it could see the opening event.
+                if self.stopped.is_set():
+                    raise WorkLeaseLostError("the serving worker stopped before startup")
+                started = time.monotonic()
+                self.runtime.set_owner_sequence(self.item.changed_sequence)
+                self.runtime.lease_owns_shutdown = True
+                self.needs_shutdown = True
+                self.runtime.open()
+            finally:
+                self.opening.clear()
+                if self.stopped.is_set() or self.lease_lost.is_set():
+                    self.shutdown_runtime()
+            if self.stopped.is_set() or self.lease_lost.is_set():
+                raise WorkLeaseLostError("inference ownership ended during runtime startup")
+            self.opened = True
+            logger.info("opened the inference runtime in %.1f s", time.monotonic() - started)
+
+    def shutdown_runtime(self) -> None:
+        """Fence admission on loss and close engines started by this lease. A failed shutdown can retry."""
+        if self.lease_lost.is_set():
+            self.runtime.close_admission()
+        with self.runtime_lock:
+            if self.needs_shutdown:
+                try:
+                    self.runtime.shutdown()
+                except InferenceOwnerLostError:
+                    # This receiver will never accept another command from the superseded owner.
+                    self.lease_lost.set()
+                    self.stopped.set()
+                    self.runtime.close_admission()
+                self.needs_shutdown = False
+
+    def fence(self) -> None:
+        """Stop renewal and shut down when the receiver has accepted a newer owner."""
+        self.stopped.set()
+        self.stop()
+        if self.lease_lost.is_set():
+            return
+        self.lease_lost.set()
+        try:
+            self.shutdown_runtime()
+        except Exception:
+            logger.exception("cleanup of the superseded inference owner failed")
+
+    def release(self) -> None:
+        """Renew through shutdown and finish only after cleanup succeeds.
+
+        The service group discards stopped workers. Retry a failed engine close once here while
+        renewal is active. If both attempts fail, leave the claim unfinished and stop renewal.
+        A later explicit stop must validate that claim before renewing it during cleanup.
+        """
+        renewal: LeaseExtender = self
+        if self.done.is_set() and self.needs_shutdown and not self.lease_lost.is_set():
+            try:
+                self.queue.extend_lease(self.item.queue, self.item.id, self.worker_id, claim=self.item)
+            except WorkLeaseLostError:
+                self.lease_lost.set()
+            else:
+                renewal = LeaseExtender(self.queue, self.item, self.worker_id)
+                renewal.__enter__()
+        try:
+            try:
+                self.shutdown_runtime()
+            except Exception:
+                logger.warning("retrying shutdown of inference worker %s", self.worker_id, exc_info=True)
+                self.shutdown_runtime()
+        finally:
+            renewal.stop()
+        self.lease_lost.set()
+        try:
+            self.queue.finish(
+                INFERENCE_OWNER_QUEUE, self.item.id, self.worker_id, EmptyMessage().to_json(), claim=self.item
+            )
+        except WorkLeaseLostError:
+            logger.info("inference worker %s no longer holds the claim after cleanup", self.worker_id)
+            return
+        logger.info("inference worker %s released runtime ownership", self.worker_id)
 
     def run(self) -> None:
         super().run()
         if self.lease_lost.is_set():
             self.stopped.set()
-            self.runtime.shutdown()
+            self.shutdown_runtime()
 
 
 class QueueStartupReporter(StartupReporter):
@@ -140,8 +253,7 @@ class ServingWorker(QueueWorker):
     a URL that the runtime does not serve (``InferenceRuntime.handler_for``), such as one of a stopped stack, goes
     before the runtime opens. The owner offers the other routes to the runtime after it opens
     (``InferenceRuntime.adopt``). ``owner`` is None before ownership. ``recovered`` becomes true after the
-    recovery. ``open_attempted`` becomes true before the first call that opens the runtime, and ``opened`` after a
-    call that opened it: ``stop`` also shuts down a runtime that opened in part. ``release_due`` is whether a
+    recovery. The lease owns runtime startup and shutdown. ``release_due`` is whether a
     serving work ran since the runtime last released what no route uses
     (``InferenceRuntime.release_unreferenced_artifacts``). ``activated`` maps each scenario to the artifact that
     this worker activated for it last, until the worker stops the endpoint that serves that artifact for the scenario.
@@ -176,10 +288,6 @@ class ServingWorker(QueueWorker):
         self.requests = coordination.serving_requests
         self.local_artifact_dir = local_artifact_dir
         self.stop_delay_seconds = CACHE_SECONDS + (300.0 if runtime is None else runtime.inference_timeout_s)
-        self.open_attempted = False
-        self.opened = False
-        # Slots open the runtime once.
-        self.open_lock = threading.Lock()
         self.owner: ServingLease | None = None
         self.recovered = False
         self.release_due = False
@@ -197,23 +305,17 @@ class ServingWorker(QueueWorker):
         self.repositories: dict[str, Repository] = {}
         self.repositories_lock = threading.Lock()
 
+    def begin_stop(self) -> None:
+        """Prevent new work and stop extending a stalled startup before waiting for worker threads."""
+        super().begin_stop()
+        owner = self.owner
+        if owner is not None and owner.opening.is_set():
+            owner.done.set()
+
     def stop(self) -> None:
         super().stop()
         if self.owner is not None:
-            try:
-                if not self.owner.lease_lost.is_set() and self.open_attempted:
-                    self.owner.runtime.shutdown()
-            finally:
-                self.owner.stop()
-            with contextlib.suppress(WorkLeaseLostError):
-                self.queue.finish(
-                    INFERENCE_OWNER_QUEUE,
-                    self.owner.item.id,
-                    self.worker_id,
-                    EmptyMessage().to_json(),
-                    claim=self.owner.item,
-                )
-            logger.info("inference worker %s released runtime ownership", self.worker_id)
+            self.owner.release()
             self.owner = None
         self.repositories.clear()
 
@@ -225,21 +327,8 @@ class ServingWorker(QueueWorker):
             if runtime is None or not runtime.serves_requests:
                 return False
             self.requeue_expired()
-            self.queue.request(
-                INFERENCE_OWNER_QUEUE,
-                "inference",
-                INFERENCE_OWNER_QUEUE,
-                INFERENCE_OWNER_QUEUE,
-                EmptyMessage().to_json(),
-            )
-            item = self.queue.take(INFERENCE_OWNER_QUEUE, self.worker_id, [INFERENCE_OWNER_QUEUE])
-            if item is None:
-                return False
-            self.queue.start(INFERENCE_OWNER_QUEUE, item.id, self.worker_id, claim=item)
-            self.owner = ServingLease(self.queue, item, self.worker_id, runtime, self.stopped)
-            self.owner.__enter__()
-            logger.info("inference worker %s holds runtime ownership", self.worker_id)
-        if self.owner.lease_lost.is_set():
+            self.owner = ServingLease.acquire(self.queue, self.worker_id, runtime, self.stopped)
+        if self.owner is None or self.owner.lease_lost.is_set():
             return False
         if not self.recovered:
             previous = tuple(self.routes.all_served())
@@ -268,7 +357,7 @@ class ServingWorker(QueueWorker):
                 )
             )
         # With one serving slot, each work ran to its end in this thread, so none runs now.
-        if self.release_due and self.opened and self.owner.runtime.serving_slots == 1:
+        if self.release_due and self.owner.opened and self.owner.runtime.serving_slots == 1:
             self.release_unreferenced(self.owner.runtime)
         return super().run_once()
 
@@ -285,16 +374,6 @@ class ServingWorker(QueueWorker):
             raise self.receiver_ownership_lost() from exc
         self.release_due = False
 
-    def open_runtime(self, runtime: InferenceRuntime) -> None:
-        started = time.monotonic()
-        if self.owner is None or self.owner.lease_lost.is_set():
-            raise WorkLeaseLostError("the serving worker has no runtime ownership")
-        runtime.set_owner_sequence(self.owner.item.changed_sequence)
-        self.open_attempted = True
-        runtime.open()
-        self.opened = True
-        logger.info("opened the inference runtime in %.1f s", time.monotonic() - started)
-
     def adopted(self, previous: tuple[ServedArtifact, ...]) -> tuple[ServedArtifact, ...]:
         """Open the owner's runtime and return the routes of ``previous`` whose engines it took over. A runtime that
         does not open takes over none: the routes go, and the first serving opens it again."""
@@ -302,7 +381,7 @@ class ServingWorker(QueueWorker):
             raise WorkLeaseLostError("the serving worker has no runtime ownership")
         runtime = self.owner.runtime
         try:
-            self.open_runtime(runtime)
+            self.owner.open_runtime()
         except InferenceOwnerLostError as exc:
             raise self.receiver_ownership_lost() from exc
         except Exception:
@@ -348,24 +427,17 @@ class ServingWorker(QueueWorker):
         """
         self.stopped.set()
         if self.owner is not None:
-            self.owner.stop()
-            self.owner.lease_lost.set()
-            try:
-                self.owner.runtime.shutdown()
-            except Exception:
-                logger.exception("cleanup of the superseded inference owner failed")
+            self.owner.fence()
         return WorkLeaseLostError("the inference receiver accepted a newer owner")
 
     def serve_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
         """Activate, publish or retire the selection while this worker retains runtime ownership."""
         if self.stopped.is_set():
             raise WorkerStoppedError
-        runtime = self.live.runtime
-        if runtime is None:
-            raise ValueError("the process has no inference runtime")
         owner = self.owner
         if owner is None or owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost runtime ownership")
+        runtime = owner.runtime
         requester = None
         if item.kind == SERVE_ARTIFACT_KIND and (rollout := candidate_rollout(item.id)) is not None:
             rollout_id, attempt = rollout
@@ -377,9 +449,7 @@ class ServingWorker(QueueWorker):
             requester = RequestingAttempt(self.queue, SERVING_QUEUE, item.id, item.scenario, item.attempt_count)
             if requester.stopped():
                 raise WorkLeaseLostError("the evaluation start ended")
-        with self.open_lock:
-            if not self.opened:
-                self.open_runtime(runtime)
+        owner.open_runtime()
         if lease_lost.is_set() or owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost its lease")
         if item.kind != SERVE_ARTIFACT_KIND:
@@ -589,15 +659,12 @@ class ServingWorker(QueueWorker):
     def repository(self, scenario: str) -> Repository:
         """The repository of ``scenario``, which this worker keeps while its backend stays. Slots share it."""
         with self.repositories_lock:
-            return self.repository_of(scenario)
-
-    def repository_of(self, scenario: str) -> Repository:
-        backend = self.backends(scenario)
-        repository = self.repositories.get(scenario)
-        if repository is None or repository.backend is not backend:
-            repository = Repository(backend, backend.current(), local_dir=self.local_artifact_dir)
-            self.repositories[scenario] = repository
-        return repository
+            backend = self.backends(scenario)
+            repository = self.repositories.get(scenario)
+            if repository is None or repository.backend is not backend:
+                repository = Repository(backend, backend.current(), local_dir=self.local_artifact_dir)
+                self.repositories[scenario] = repository
+            return repository
 
     def serve_artifact(
         self, scenario: str, candidate: ServeArtifactRequest, runtime: InferenceRuntime

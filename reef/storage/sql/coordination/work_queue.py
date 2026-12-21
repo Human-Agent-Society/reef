@@ -46,7 +46,12 @@ from reef.core.work.queue import (
 )
 from reef.protocol.base import JsonValue, ReefError, canonical_json, require_text
 from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError, WorkQueue, clock
-from reef.storage.sql.coordination.database import WORK_SEQUENCE, CoordinationDatabase, TransactionCoordinationDatabase
+from reef.storage.sql.coordination.database import (
+    WORK_SEQUENCE,
+    CoordinationDatabase,
+    SequenceCounter,
+    TransactionCoordinationDatabase,
+)
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkQueueBase, item_from_row, queue_operation
@@ -526,17 +531,28 @@ class SQLWorkQueue(SQLWorkQueueBase):
         moment = clock(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, claim=claim)
-            return self.write_item(
-                connection,
-                counter,
-                item,
-                moment,
-                state="finished",
-                result=dict(result),
-                worker_id=None,
-                lease_expires_at=None,
-                ended_at=moment,
-            )
+            return self.finish_item(connection, counter, item, moment, result)
+
+    def finish_item(
+        self,
+        connection: Connection,
+        counter: SequenceCounter,
+        item: WorkItem,
+        moment: float,
+        result: Mapping[str, JsonValue],
+    ) -> WorkItem:
+        """Finish an item in its caller's transaction after the caller has checked its claim or created it."""
+        return self.write_item(
+            connection,
+            counter,
+            item,
+            moment,
+            state="finished",
+            result=dict(result),
+            worker_id=None,
+            lease_expires_at=None,
+            ended_at=moment,
+        )
 
     @queue_operation
     def fail(

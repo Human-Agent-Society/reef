@@ -612,6 +612,128 @@ def test_owner_lease_loss_stops_the_runtime_and_prevents_reacquisition(startup):
 
 
 @pytest.mark.unit
+def test_a_stalled_start_cannot_keep_renewing_after_the_worker_drain_deadline(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    control.create_scenario("math")
+    worker.queue.lease_seconds = 3.0
+    opening, resume, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def stalled_open():
+        opening.set()
+        assert resume.wait(15)
+
+    monkeypatch.setattr(runtime, "open", stalled_open)
+    monkeypatch.setattr(runtime, "shutdown", closed.set)
+    worker.start()
+    try:
+        assert opening.wait(5)
+        assert not worker.drain(0)
+        owner = worker.owner
+        assert owner is not None
+        owner.thread.join(timeout=3)
+        assert not owner.thread.is_alive()
+        assert not closed.is_set()
+        after_expiry = time.time() + worker.queue.lease_seconds + 1
+        worker.queue.maintenance.requeue_expired(now=after_expiry)
+        replacement = take_inference_owner(worker.queue, "replacement", now=after_expiry)
+        assert replacement.changed_sequence > owner.item.changed_sequence
+    finally:
+        resume.set()
+        worker.stop()
+    assert closed.is_set()
+    assert not control.coordination.served_models.read_scenario("math")
+
+
+@pytest.mark.unit
+def test_idle_lease_loss_closes_admission_before_the_first_open(startup):
+    _, worker, runtime, _ = startup
+    worker.queue.lease_seconds = 3.0
+    worker.run_once()
+    owner = worker.owner
+    assert owner is not None
+    worker.queue.cancel(owner.item.queue, owner.item.id, "test takeover")
+    assert owner.lease_lost.wait(10)
+    owner.stop()
+    assert runtime.inference_admission_status["open"] is False
+    assert runtime.opens == 0 and runtime.shutdowns == 0
+
+
+@pytest.mark.unit
+def test_dispatcher_retries_runtime_cleanup_while_renewing_the_claim(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    worker.queue.lease_seconds = 3.0
+    control.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    owner = worker.owner
+    assert owner is not None
+    shutdowns = []
+
+    def shutdown():
+        shutdowns.append(time.monotonic())
+        claim = worker.queue.read(owner.item.queue, owner.item.id)
+        wait_until(
+            lambda: worker.queue.read(owner.item.queue, owner.item.id).lease_expires_at > claim.lease_expires_at,
+            timeout_seconds=2.5,
+            message="the owner stopped renewing during shutdown",
+        )
+        if len(shutdowns) == 1:
+            raise OSError("cleanup interrupted")
+
+    monkeypatch.setattr(runtime, "shutdown", shutdown)
+    control.workers.add(worker)
+    control.close()
+    assert worker.owner is None
+    assert len(shutdowns) == 2
+
+
+@pytest.mark.unit
+def test_failed_cleanup_leaves_the_claim_unfinished_for_a_later_stop(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    control.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    owner = worker.owner
+    assert owner is not None
+
+    def unavailable():
+        raise OSError("engines unreachable")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(runtime, "shutdown", unavailable)
+        with pytest.raises(OSError, match="engines unreachable"):
+            worker.stop()
+    assert worker.queue.read(owner.item.queue, owner.item.id).state == "running"
+    assert not owner.thread.is_alive()
+    worker.stop()
+    assert runtime.shutdowns == 1
+    assert worker.queue.read(owner.item.queue, owner.item.id).state == "finished"
+
+
+@pytest.mark.unit
+def test_owner_loss_during_open_closes_the_started_runtime_before_any_activation(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    control.coordination.work_queue.lease_seconds = 3.0
+    control.create_scenario("math")
+    runtime.release.set()
+    events = []
+
+    def open_during_takeover():
+        owner = worker.owner
+        assert owner is not None
+        worker.queue.cancel(owner.item.queue, owner.item.id, "test takeover")
+        assert worker.stopped.wait(30)
+        events.append("opened")
+
+    monkeypatch.setattr(runtime, "open", open_during_takeover)
+    monkeypatch.setattr(runtime, "shutdown", lambda: events.append("shutdown"))
+    assert worker.run_once()
+    worker.stop()
+    assert events == ["opened", "shutdown"]
+    assert not control.coordination.served_models.read_scenario("math")
+
+
+@pytest.mark.unit
 def test_receiver_ownership_loss_preserves_the_selection_even_when_cleanup_is_fenced(startup, monkeypatch):
     control, worker, runtime = startup[:3]
     control.create_scenario("math")
@@ -627,6 +749,8 @@ def test_receiver_ownership_loss_preserves_the_selection_even_when_cleanup_is_fe
     assert item.attempt_count == 1
     assert worker.owner.lease_lost.is_set() and worker.stopped.is_set()
     assert not worker.run_once()
+    worker.stop()
+    assert worker.owner is None
 
 
 @pytest.mark.unit
@@ -662,7 +786,7 @@ def test_a_stop_shuts_down_a_runtime_whose_open_failed(startup, monkeypatch):
     monkeypatch.setattr(runtime, "open", refuse_open)
     assert worker.run_once()
     # The failed open can have started engines, so the stop shuts down the runtime that never opened.
-    assert not worker.opened and runtime.shutdowns == 0
+    assert runtime.shutdowns == 0
     worker.stop()
     assert runtime.shutdowns == 1
 
