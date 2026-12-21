@@ -131,6 +131,11 @@ class ServedModelsPublisher(IntervalWorker):
             raise RuntimeError("the publisher released the control lease, so it does not start again")
         super().start()
 
+    def begin_stop(self) -> None:
+        """Do nothing: the publisher renews the control lease until ``stop``, while the other workers of the
+        process drain."""
+        return
+
     def stop(self) -> None:
         """End the thread, then release the control lease that this instance holds."""
         super().stop()

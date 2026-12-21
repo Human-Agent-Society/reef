@@ -328,7 +328,7 @@ def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> No
 
 
 @pytest.mark.unit
-def test_a_stopped_publisher_released_its_lease_and_does_not_start_again() -> None:
+def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_start_again() -> None:
     store = coordination()
     lease = store.control_lease.acquire("control-1", now=99.0)
     publisher = ServedModelsPublisher(
@@ -339,7 +339,11 @@ def test_a_stopped_publisher_released_its_lease_and_does_not_start_again() -> No
         instance_id="control-1",
         stop_delay_seconds=CACHE_SECONDS + 10,
     )
+    publisher.start()
+    # The other workers of the process drain after begin_stop: the publisher's thread still runs its rounds.
+    publisher.begin_stop()
+    assert not publisher.stopped.is_set() and publisher.thread.is_alive()
     publisher.stop()
-    assert not publisher.held
+    assert not publisher.held and publisher.thread is None
     with pytest.raises(RuntimeError, match="released the control lease"):
         publisher.start()

@@ -85,6 +85,11 @@ class EndedWorkSweeper(IntervalWorker):
         if self.deletions is not None:
             self.deletions.stop()
 
+    def stop(self) -> None:
+        """End the wait of a running cleanup, then end the thread and wait for it."""
+        self.begin_stop()
+        super().stop()
+
     def run_round(self) -> None:
         """One round of the thread: one ``sweep``."""
         self.sweep()

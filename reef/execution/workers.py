@@ -168,8 +168,10 @@ class IntervalWorker(ServiceWorker):
         self.woken.set()
 
     def stop(self) -> None:
-        """End the thread after its current round, and wait for it."""
-        self.begin_stop()
+        """End the thread after its current round, and wait for it. A subclass whose ``begin_stop`` does more
+        calls it first."""
+        self.stopped.set()
+        self.woken.set()
         if self.thread is not None:
             self.thread.join()
             self.thread = None
