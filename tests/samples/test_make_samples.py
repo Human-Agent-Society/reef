@@ -11,9 +11,8 @@ from dataclasses import replace
 import pytest
 from tests.support.conversations import conversation
 from tests.support.interface_control import MemoryControl
+from tests.support.scored_runs import PassingRuns, ScoreReport
 
-from recipes.minimal.report import RunReport
-from recipes.minimal.samples import PassedRuns
 from reef.config.layout import class_reference
 from reef.control.recipe.channel import RecipeHostError
 from reef.control.recipe.classic import ClassicRecipe
@@ -110,7 +109,7 @@ def storage():
     ("samples_class", "config", "report_type"),
     [
         (ReportSamples, {}, None),
-        (PassedRuns, {"min_score": 0.5}, class_reference(RunReport)),
+        (PassingRuns, {"min_score": 0.5}, class_reference(ScoreReport)),
         (TrajectorySamples, {}, None),
     ],
 )
@@ -121,7 +120,7 @@ def test_the_service_makes_the_samples_that_the_stage_made_from_the_record_ids(
     records = [call("i1"), report("r1", "i1", 0.9), call("i2"), report("r2", "i2", 0.7)]
     for record in records:
         session.records.append(record)
-    context = PipelineContext("math", report_type=RunReport if report_type else None)
+    context = PipelineContext("math", report_type=ScoreReport if report_type else None)
     units = stage_units(samples_class.from_config(config, context=context, environ={}), records)
     assert units, "the stage made sets ready"
     queue = memory_coordination().work_queue
@@ -145,7 +144,7 @@ def test_the_service_makes_the_samples_that_the_stage_made_from_the_record_ids(
     ("samples_class", "config", "report_type"),
     [
         (ReportSamples, {}, None),
-        (PassedRuns, {"min_score": 0.5}, class_reference(RunReport)),
+        (PassingRuns, {"min_score": 0.5}, class_reference(ScoreReport)),
         (TrajectorySamples, {}, None),
     ],
 )
@@ -156,7 +155,7 @@ def test_a_sample_worker_makes_the_samples_that_the_service_makes_in_its_own_pro
     records = [call("i1"), report("r1", "i1", 0.9), call("i2"), report("r2", "i2", 0.7), call("i3")]
     for record in records:
         session.records.append(record)
-    context = PipelineContext("math", report_type=RunReport if report_type else None)
+    context = PipelineContext("math", report_type=ScoreReport if report_type else None)
     units = stage_units(samples_class.from_config(config, context=context, environ={}), records[:4])
     work = work_of(units, samples_class, config, report_type)
     # A set whose record is gone is missing in both.
@@ -226,9 +225,9 @@ def test_a_set_that_the_class_skips_and_a_set_whose_record_is_gone_make_no_sampl
     work = SampleWork(
         "weights",
         "",
-        class_reference(PassedRuns),
+        class_reference(PassingRuns),
         {"min_score": 0.5},
-        class_reference(RunReport),
+        class_reference(ScoreReport),
         (SetToMake("r1", "report", ("i1", "r1")), SetToMake("r9", "report", ("i9", "r9"))),
     )
 
@@ -274,9 +273,9 @@ def test_sample_work_reads_back_what_it_wrote():
     work = SampleWork(
         "weights",
         "weights",
-        "recipes.minimal.samples:PassedRuns",
+        "tests.support.scored_runs:PassingRuns",
         {"min_score": 0.5},
-        "recipes.minimal.report:RunReport",
+        "tests.support.scored_runs:ScoreReport",
         (SetToMake("r1", "report", ("i1", "r1")), SetToMake("i2", "trajectory", ("i1b", "i2"), "i3")),
     )
     assert SampleWork.from_json(work.to_json()) == work
@@ -336,7 +335,7 @@ class QueuedRecipe:
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("samples_class", "config", "report_type"),
-    [(ReportSamples, {}, None), (PassedRuns, {"min_score": 0.5}, RunReport), (TrajectorySamples, {}, None)],
+    [(ReportSamples, {}, None), (PassingRuns, {"min_score": 0.5}, ScoreReport), (TrajectorySamples, {}, None)],
 )
 def test_a_stage_that_sends_its_sets_takes_in_the_samples_that_the_service_made(
     storage, samples_class, config, report_type

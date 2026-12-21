@@ -38,8 +38,9 @@ here of `SFT <../user-guide/recipes/sft.rst>`__, whose page has the whole file:
            num-rollout: 100000000
            lr: 1e-5
 
-For complete files, see the `minimal recipe's deployment file <../../recipes/minimal/examples/slime/serve.yaml>`__
-and its `recipe file <../../recipes/minimal/examples/slime/recipe.yaml>`__.
+For a complete deployment file, see the `minimal recipe's <../../recipes/minimal/examples/slime/serve.yaml>`__. The
+minimal recipe is a recipe directory: its rounds give each job the Slime options of its `config.json
+<../../recipes/minimal/examples/slime/config.json>`__, in ``job_parameters.options``.
 
 Set Slime's options
 -------------------

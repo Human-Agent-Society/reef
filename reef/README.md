@@ -26,7 +26,8 @@ protocol definitions within Reef.
 
 - **`config/`**: the deployment configuration: its settings, and reading and resolving the file. It is fixed once `reef serve`
   starts.
-- **`deploy/`**: runs `reef serve`, which reads the config and starts the processes.
+- **`deploy/`**: runs `reef serve`, which reads the config and starts the processes, and the commands that act on a
+  running Reef: `reef scenario mount`, and `reef recipe run|status|stop`, which runs a recipe directory on a scenario.
   - `routing/`: commands for a deployment that uses Semantic Router.
   - `server/`: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
     `service_contracts.py` describes each service and its queues; the services reference is generated from it.

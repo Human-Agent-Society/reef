@@ -83,9 +83,9 @@ The report
 
 A client pulls the served tree, runs a training task with it through Reef, and reports the run. Control parses the
 report with ``ScoredRolloutReport`` (`scored_rollout.py <../../reef/core/reports/scored_rollout.py>`__), a class that
-Reef has. Like ``RunReport`` of ``minimal``, it has one required field, ``score``, so control refuses a report
-without a score (400). The report's ``references`` name the model calls of the run
-(`The report <../developer-guide/write-a-recipe.rst#the-report>`__).
+Reef has. Like the report class of `The report <../developer-guide/write-a-recipe.rst#the-report>`__, it has one
+required field, ``score``, so control refuses a report without a score (400). The report's ``references`` name the
+model calls of the run.
 
 The samples
 -----------

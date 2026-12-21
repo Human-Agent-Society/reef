@@ -17,11 +17,13 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath
 
 from reef.control.recipe.sources import RecipeSourceError, RecipeSources, unpack_source
 from reef.core.http.auth import RoundCredential, RoundPhase, round_token_for
+from reef.core.http.public import ROUND
 from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTaskError, write_round_task
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
@@ -78,6 +80,12 @@ def unpack_carry(text: str | None, carry: Iterable[PurePosixPath], directory: Pa
         archive.extractall(directory, filter="data")
     copies = {path: directory / str(path).lstrip("/") for path in allowed}
     return {path: copy for path, copy in copies.items() if copy.exists()}
+
+
+def round_routes_url(recipe_api_url: str, scenario: str) -> str:
+    """The base URL of the round routes of ``scenario`` at control's ``recipe_api_url``: what a round's scripts get
+    as ``REEF_RECIPE_API_URL``, so they need not know their scenario's name."""
+    return recipe_api_url.rstrip("/") + ROUND.format(scenario=urllib.parse.quote(scenario, safe=""))
 
 
 class RoundTrialWorker(QueueWorker):
@@ -175,7 +183,9 @@ class RoundTrialWorker(QueueWorker):
                     recipe,
                     manifest,
                     self.context(manifest, work),
-                    RoundNetwork(self.recipe_api_url, restricted=self.environment != "docker"),
+                    RoundNetwork(
+                        round_routes_url(self.recipe_api_url, scenario), restricted=self.environment != "docker"
+                    ),
                     root / "task",
                     carried,
                 )

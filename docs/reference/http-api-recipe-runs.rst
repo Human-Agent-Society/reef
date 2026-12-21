@@ -46,6 +46,11 @@ Start a recipe run
 directory, with ``recipe.yml`` at its top: upload it first with ``PUT /reef/recipe-sources/{sha256}``. ``config``,
 optional, replaces keys of the manifest's ``config``, key by key. Only the service token starts a run.
 
+``reef recipe run SCENARIO DIRECTORY`` does all of it from a recipe directory on disk: it checks ``recipe.yml``,
+uploads the directory, creates the scenario when it does not exist (``--model`` names a new scenario's model), and
+starts the run, with ``--config`` as a JSON object or ``@PATH`` of a JSON file. ``reef recipe status`` and
+``reef recipe stop`` read and stop the runs.
+
 Control reads and checks ``recipe.yml`` and imports nothing from the directory: the target must be a component of
 the deployment, and each objective that ``permissions`` allows must be a built-in of the backend that trains the
 target (else 400): an algorithm of the training backend for ``weights``, a method of the harness backend for
@@ -100,7 +105,9 @@ The round routes
 ----------------
 
 The scripts of a round call these routes. Each script gets a round token and the base URL of these routes in its
-environment (``REEF_RECIPE_TOKEN`` and ``REEF_RECIPE_API_URL``). A round token opens only the routes of its own
+environment (``REEF_RECIPE_TOKEN``, and ``REEF_RECIPE_API_URL``, the base URL of the round routes of the run's
+scenario, such as ``https://reef.example.com/reef/scenarios/demo/rounds/v1``). The helper ``reef_client.recipe`` of
+the ``reef-client`` package reads both and calls the routes. A round token opens only the routes of its own
 scenario, only while its run runs, its round and attempt are the current ones and the round runs the token's
 script. The round's ``stage`` is ``src`` while ``src`` runs, then ``tests``, then ``decided``; a token of a run or a
 stage that ended gets 403 ``round_closed``.

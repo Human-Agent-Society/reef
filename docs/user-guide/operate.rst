@@ -65,11 +65,14 @@ Over HTTP, send the recipe in ``recipe`` of
 
    curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" \
      -H "Content-Type: application/json" \
-     -d '{"recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe", "jobs": {"job-samples": 4}}}' \
+     -d '{"recipe": {"implementation": "reef.plugins.samples:WeightTrainingRecipe", "jobs": {"job-samples": 4}}}' \
      "$REEF_URL/reef/scenarios/demo/update"
 
 ``{"recipe": null}`` unmounts the recipe: the scenario keeps its records and trains nothing.
 `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ gives every key and check.
+
+A recipe directory, such as ``minimal``, is not mounted: ``reef recipe run demo <directory>`` starts it on the
+scenario, and ``reef recipe stop`` stops it (`Write a recipe <../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
 
 Hold new versions back
 ----------------------

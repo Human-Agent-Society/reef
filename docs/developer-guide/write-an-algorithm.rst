@@ -4,8 +4,8 @@ Write an algorithm
 A recipe chooses which runs to train on. A weight algorithm decides how those runs affect the model.
 Here you will use the score of each run as its advantage in Tinker's importance-sampling loss.
 
-Start with a `development checkout <../contributing/development.rst#setup>`__ and the
-`minimal recipe <write-a-recipe.rst>`__. The local test needs no GPU.
+Start with a `development checkout <../contributing/development.rst#setup>`__ and `recipe classes
+<write-a-recipe.rst#recipe-classes>`__: the test names its algorithm in a recipe class. The local test needs no GPU.
 To train a model, use a deployment with the matching `training backend <../reference/configuration-training.rst>`__.
 
 Your algorithm reads `JobData <../reference/python-protocols.rst#training>`__ from ``reef.protocol.training``.

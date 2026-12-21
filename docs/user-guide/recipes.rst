@@ -7,7 +7,9 @@ Choose a recipe by the feedback you have and what you want to improve.
 - An **algorithm** decides how a job changes the model weights or the harness.
 
 Start with a recipe below or `choose an algorithm <#algorithms>`__ and use its example.
-`The recipe file <recipes/recipe-file.rst>`__ selects the recipe and its settings for one scenario.
+`The recipe file <recipes/recipe-file.rst>`__ selects the recipe and its settings for one scenario. ``minimal`` is a
+recipe directory instead: ``reef recipe run`` starts it on a scenario
+(`Write a recipe <../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
 A weight recipe can set ``recipe.config.job-parameters.objective``.
 A harness recipe can set ``recipe.config.evolution.method``. A recipe class can also select the algorithm.
 
@@ -27,10 +29,10 @@ Recipes
      - Algorithm
      - Needs in ``serve.yaml``
    * - `minimal <../../recipes/minimal/README.md>`__
-     - A reported run that passes your check is one sample. Each new version serves at once. The template for a new
-       recipe.
+     - A recipe directory. A round trains on the reported runs that pass your check, and the next round serves the
+       new version. The template for a new recipe.
      - ``sft``
-     - ``training.backend``: Slime or Tinker
+     - ``training.backend``: Slime or Tinker; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `TTT-Discover <../../recipes/tttd/README.md>`__
      - The scored attempts at one hard problem form a grid of groups. One complete grid is one job. In the
        Guidance-TTT example, a guide model trains and the executor stays frozen.
@@ -162,7 +164,7 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
 
 ``recipe.implementation`` in the recipe file names the recipe class:
 
-- A recipe with a class of its own (minimal, TTT-Discover, OpenClaw-RL, CORAL TTT, Reefine) names it, such as
+- A recipe with a class of its own (TTT-Discover, OpenClaw-RL, CORAL TTT, Reefine) names it, such as
   ``recipes.tttd.recipe:TTTDRecipe``.
 - A weight algorithm without a recipe of its own names ``reef.plugins.samples:WeightTrainingRecipe``. Its recipe file
   names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__ and the

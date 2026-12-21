@@ -162,12 +162,13 @@ python3 -c "import reef; print(reef.__version__)"
 
 ## 🔧 使用 Reef
 
-训练时，Reef 还要读取两个文件。部署文件（`serve.yaml`）设置 Reef 运行什么：GPU、训练后端和存储。recipe 文件（`recipe.yaml`）
-设置一个 scenario 如何学习，并指定该 scenario 的模型；你在 Reef 运行时把它挂载到 scenario 上。[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
+训练时，Reef 还要读取两样东西。部署文件（`serve.yaml`）设置 Reef 运行什么：GPU、训练后端和存储。recipe 设置一个
+scenario 如何学习；你在 Reef 运行时在 scenario 上启动它。recipe 可以是 scenario 挂载的 recipe 文件（`recipe.yaml`），
+也可以是 Reef 按轮次运行的 recipe 目录。[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
 
-最小的示例是 `minimal` recipe，见
-[`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) 和
-[`recipe.yaml`](recipes/minimal/examples/slime/recipe.yaml)。在两张 GPU 上，于
+最小的示例是 `minimal` recipe，它是 [`recipes/minimal/`](recipes/minimal/README.md) 中的一个 recipe 目录，部署文件是
+[`examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml)。recipe 的每一轮都在一个 Docker 容器中运行。
+在两张 GPU 上，于
 [Reef GPU 镜像](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)中启动该部署。
 `REEF_MINIMAL_STATE_DIR` 是它的状态、日志和 checkpoint 所在的目录：
 
@@ -177,15 +178,16 @@ export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
 reef serve -c recipes/minimal/examples/slime/serve.yaml
 ```
 
-在第二个终端中，`/healthz` 有响应后，把该 recipe 挂载到 scenario `demo` 上：
+在第二个终端中，`/healthz` 有响应后，在 scenario `demo` 上运行该 recipe；该 scenario 部署并训练 `--model` 指定的模型：
 
 ```bash
 export REEF_TOKEN=reef-local
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
-reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
+reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
+  --config @recipes/minimal/examples/slime/config.json
 ```
 
-[使用 Reef](docs/user-guide/use-reef.rst) 用这个示例走完整个循环，使用两张 GPU 或一个 Tinker key：启动 Reef、挂载
+[使用 Reef](docs/user-guide/use-reef.rst) 用这个示例走完整个循环，使用两张 GPU 或一个 Tinker key：启动 Reef、运行
 recipe、调用模型、为每次运行发送 report，并看到新版本上线。
 
 ### 改为进化 harness
@@ -222,14 +224,14 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 - recipe 和示例位于本仓库的 [`recipes/`](recipes/) cookbook 中，不随 wheel 发布。
   [完整目录](https://reefinfra.ai/docs/user-guide/recipes/)列出了全部 recipe 和算法，包括 beta 版本。
 - 从 [Python 协议](docs/reference/python-protocols.rst)开始，无需启动服务即可试用 `reef.protocol`。
-  你可以基于 [`recipes/minimal/`](recipes/minimal/) [编写 recipe](docs/developer-guide/write-a-recipe.rst)或
+  你可以复制 recipe 目录 [`recipes/minimal/`](recipes/minimal/) 来[编写 recipe](docs/developer-guide/write-a-recipe.rst)或
   [编写算法](docs/developer-guide/write-an-algorithm.rst)。
 
 **Recipes**
 
 | Recipe | 任务类型 | recipe 决定什么 | 算法 |
 |---|---|---|---|
-| [minimal](recipes/minimal/README.md) | 所有任务类型 | 一次通过你的检查的已报告运行就是一个样本。每个新版本立即上线。 | `sft` |
+| [minimal](recipes/minimal/README.md) | 所有任务类型 | 一个 recipe 目录。一轮在通过你的检查的已报告运行上训练，下一轮让新版本上线。 | `sft` |
 | [TTT-Discover](https://reefinfra.ai/docs/user-guide/recipes/tttd/) | 开放式发现 | 对一个问题的已评分尝试组成一个分组网格。一个完整的网格就是一个 job。 | `tttd` |
 | [OpenClaw-RL](https://reefinfra.ai/docs/user-guide/recipes/openclawrl/) | 从使用中在线学习 | 一个评判模型根据每一轮之后发生的内容为该轮打分。每个已评判的轮次就是一个样本。 | `openclawrl` |
 
@@ -271,7 +273,7 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 请先阅读 [Reef 如何工作](docs/getting-started/concepts.rst)。然后，六篇核心指南覆盖从第一次调用到生产部署：
 
 1. [使用 Reef](docs/user-guide/use-reef.rst)：一个工作负载走完整个循环，从一次模型调用到训练出并上线的新版本。
-2. [编写 recipe](docs/developer-guide/write-a-recipe.rst)：定义你自己的 recipe：你编写 report 和 samples 两个类，并指定它使用的 algorithm 和 evaluation。
+2. [编写 recipe](docs/developer-guide/write-a-recipe.rst)：定义你自己的 recipe 目录：它的 manifest、镜像和每轮运行的脚本；以及 recipe 类的各个类。
 3. [进化模型](docs/user-guide/evolve-your-model.rst)：以 SDFT 算法为例，讲权重 recipe 文件选择的各个类。
 4. [进化 harness](docs/user-guide/evolve-your-harness.rst)：以 GEPA 方法为例，讲 harness recipe 文件选择的各个类。
 5. [接入 agent](docs/user-guide/connect-an-agent.rst)：任意 OpenAI 兼容客户端、Python 客户端，或 Claude Code、Codex、OpenCode、pi 等 coding agent。

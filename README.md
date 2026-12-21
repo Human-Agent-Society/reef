@@ -171,13 +171,14 @@ python3 -c "import reef; print(reef.__version__)"
 
 ## 🔧 Using Reef
 
-To train, Reef reads two more files. The deployment file (`serve.yaml`) says what Reef runs: the GPUs, the training
-backend and the storage. The recipe file (`recipe.yaml`) says how one scenario learns and names the scenario's model;
-you mount it on a scenario while Reef runs. [How Reef works](docs/getting-started/concepts.rst) explains these ideas in five minutes.
+To train, Reef reads two more things. The deployment file (`serve.yaml`) says what Reef runs: the GPUs, the training
+backend and the storage. The recipe says how one scenario learns; you start it on a scenario while Reef runs. A recipe
+is a recipe file (`recipe.yaml`) that a scenario mounts, or a recipe directory that Reef runs in rounds.
+[How Reef works](docs/getting-started/concepts.rst) explains these ideas in five minutes.
 
-The smallest example is the `minimal` recipe, in
-[`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) and
-[`recipe.yaml`](recipes/minimal/examples/slime/recipe.yaml). On two GPUs, in the
+The smallest example is the `minimal` recipe, a recipe directory in [`recipes/minimal/`](recipes/minimal/README.md),
+with the deployment file [`examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml). Each round of the
+recipe runs in a Docker container. On two GPUs, in the
 [Reef GPU image](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), start the
 deployment. `REEF_MINIMAL_STATE_DIR` is the directory of its state, logs and checkpoints:
 
@@ -187,16 +188,18 @@ export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
 reef serve -c recipes/minimal/examples/slime/serve.yaml
 ```
 
-In a second terminal, when `/healthz` answers, mount the recipe on the scenario `demo`:
+In a second terminal, when `/healthz` answers, run the recipe on the scenario `demo`, which serves and trains the
+model of `--model`:
 
 ```bash
 export REEF_TOKEN=reef-local
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
-reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
+reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
+  --config @recipes/minimal/examples/slime/config.json
 ```
 
 [Use Reef](docs/user-guide/use-reef.rst) runs this example through the whole loop, on two GPUs or with a Tinker key:
-start Reef, mount the recipe, call the model, report on each run, and see a new version serve.
+start Reef, run the recipe, call the model, report on each run, and see a new version serve.
 
 ### Evolve a harness instead
 
@@ -239,14 +242,14 @@ names one: `job-parameters.objective` for weights, and `evolution.method` for a 
   wheel. The [full catalog](https://reefinfra.ai/docs/user-guide/recipes/) lists every recipe and algorithm, the beta
   ones included.
 - Start with [Python protocols](docs/reference/python-protocols.rst) to try `reef.protocol` without a server.
-  Use [`recipes/minimal/`](recipes/minimal/) to [write a recipe](docs/developer-guide/write-a-recipe.rst) or
+  Copy the recipe directory [`recipes/minimal/`](recipes/minimal/) to [write a recipe](docs/developer-guide/write-a-recipe.rst) or
   [write an algorithm](docs/developer-guide/write-an-algorithm.rst).
 
 **Recipes**
 
 | Recipe | Task type | What the recipe decides | Algorithm |
 |---|---|---|---|
-| [minimal](recipes/minimal/README.md) | Every task type | A reported run that passes your check is one sample. Each new version serves at once. | `sft` |
+| [minimal](recipes/minimal/README.md) | Every task type | A recipe directory. A round trains on the reported runs that pass your check, and the next round serves the new version. | `sft` |
 | [TTT-Discover](https://reefinfra.ai/docs/user-guide/recipes/tttd/) | Open-ended discovery | The scored attempts at one problem form a grid of groups. One complete grid is one job. | `tttd` |
 | [OpenClaw-RL](https://reefinfra.ai/docs/user-guide/recipes/openclawrl/) | Online learning from usage | A judge model scores each turn from what follows it. Each judged turn is one sample. | `openclawrl` |
 
@@ -290,7 +293,7 @@ Read [How Reef works](docs/getting-started/concepts.rst) first. Then six guides 
 production:
 
 1. [Use Reef](docs/user-guide/use-reef.rst): one workload through the whole loop, from a model call to a trained version that serves.
-2. [Write a recipe](docs/developer-guide/write-a-recipe.rst): define your own recipe: the report and samples classes that you write, and the algorithm and evaluation that it names.
+2. [Write a recipe](docs/developer-guide/write-a-recipe.rst): define your own recipe directory: its manifest, its image and the script of its rounds; and the classes of a recipe class.
 3. [Evolve a model](docs/user-guide/evolve-your-model.rst): the classes that a weight recipe file names, with the SDFT algorithm.
 4. [Evolve a harness](docs/user-guide/evolve-your-harness.rst): the classes that a harness recipe file names, with the GEPA method.
 5. [Connect an agent](docs/user-guide/connect-an-agent.rst): any OpenAI-compatible client, the Python client, or a coding agent such as Claude Code, Codex, OpenCode or pi.

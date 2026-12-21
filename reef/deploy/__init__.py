@@ -16,6 +16,8 @@ Module responsibilities (the configuration itself, its settings, loading and lay
     process / guard: Worker process lifecycle and remote-owner cleanup.
     server: Builds the selected service or the combined application from resolved settings.
     orchestrator: Launch coordination and supervision. ``service_process`` is the Reef server's entrypoint.
+    scenario_cli / recipe_cli: ``reef scenario mount`` and ``reef recipe run|status|stop``, which act on a running
+        Reef over HTTP.
 
 Shared type conversion lives in ``reef.core.config``; native argument encoding
 lives in ``reef.execution.executor.arguments``. Import those owners directly.

@@ -37,16 +37,20 @@ Discovery covers every user-facing deployment under ``recipes`` and
 ``tutorials``.  A new example that selects ``training.backend: slime`` is
 therefore part of this contract automatically. A deployment file holds no
 recipe: each example's recipe is in the recipe file beside it
-(``recipe_file_of``), which the checks mount as a scenario mounts it.
+(``recipe_file_of``), which the checks mount as a scenario mounts it. The example
+of a recipe directory has no recipe file: the checks mount the job parameters of
+its rounds instead (``recipe_file_for``).
 """
 
 from __future__ import annotations
 
 import argparse
 import importlib.machinery
+import json
 import os
 import re
 import sys
+import tempfile
 import types
 from dataclasses import asdict
 from pathlib import Path
@@ -97,6 +101,43 @@ def _discover_example_deployments() -> list[Path]:
 
 
 EXAMPLE_DEPLOYMENTS = _discover_example_deployments()
+
+
+#: The recipe files that ``recipe_file_for`` writes; they last as long as the test process.
+RECIPE_FILES = tempfile.TemporaryDirectory(prefix="reef-config-test-recipes-")
+
+
+def recipe_file_for(config_path: Path) -> Path:
+    """The recipe file that the checks mount on the example deployment ``config_path``.
+
+    It is the recipe file beside the deployment (``recipe_file_of``), also when that file does not exist. A
+    deployment below a recipe directory (``recipe.yml``) runs that directory with ``reef recipe run``, and has no
+    recipe file: each round trains with the objective of ``permissions.objectives`` and the job parameters of the
+    run's ``config.job_parameters``, the manifest's config with ``config.json`` beside the deployment over it. So the
+    recipe file is Reef's generic weight recipe with these job parameters.
+    """
+    from reef.core.recipe_rounds.manifest import read_recipe_manifest
+
+    beside = recipe_file_of(config_path)
+    # A cookbook recipe keeps its recipe directory in recipe/, beside the examples/ of its deployments.
+    directory = next(
+        (parent / "recipe" for parent in config_path.parents if (parent / "recipe" / "recipe.yml").is_file()), None
+    )
+    if beside.is_file() or directory is None:
+        return beside
+    manifest = read_recipe_manifest(directory)
+    run_config = config_path.with_name("config.json")
+    config = {**manifest.config, **(json.loads(run_config.read_text()) if run_config.is_file() else {})}
+    (objective,) = manifest.permissions.objectives
+    recipe = {
+        "recipe": {
+            "implementation": "reef.plugins.samples:WeightTrainingRecipe",
+            "config": {"job-parameters": {**config["job_parameters"], "objective": objective}},
+        }
+    }
+    path = Path(RECIPE_FILES.name) / f"{_config_id(config_path).replace('/', '-')}.recipe.yaml"
+    path.write_text(yaml.safe_dump(recipe), encoding="utf-8")
+    return path
 
 
 def _config_id(path: Path) -> str:
@@ -370,7 +411,7 @@ def _parse_config(config_path: Path):
     from reef.train.slime_backend.reef_adapters.training_job.storage import retention_options
 
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
-        config = mounted_deployment(config_path)
+        config = mounted_deployment(config_path, recipe_file_for(config_path))
     _set_test_endpoints(config)
     tokens, recipe, family = _slime_tokens(config)
     spec = resolve_loss_family(family)
@@ -541,10 +582,11 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
         for resolved in _resolved_strings(config, service):
             assert "${" not in resolved, f"{config_path} leaves an unresolved service value: {resolved!r}"
 
-    # The deployment file holds no recipe; a deployment that trains weights has a recipe file, which loads with the
-    # deployment's settings as a scenario that mounts it loads it.
+    # The deployment file holds no recipe; a deployment that trains weights has a recipe file, or a recipe
+    # directory's job parameters (recipe_file_for), which loads with the deployment's settings as a scenario that
+    # mounts it loads it.
     assert "recipe" not in config["reef"]
-    recipe_file = recipe_file_of(config_path)
+    recipe_file = recipe_file_for(config_path)
     assert recipe_file.is_file() or settings.training_backend is None, f"{config_path} trains with no recipe file"
     if recipe_file.is_file():
         with patch.dict(os.environ, _CONFIG_ENV, clear=False):
@@ -605,8 +647,9 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
     validate_training_worker_environment(
         args, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"} if documented else {}
     )
+    recipe_file = recipe_file_for(config_path)
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
-        job_parameters = mounted_deployment(config_path)["reef"].get("job_parameters", {})
+        job_parameters = mounted_deployment(config_path, recipe_file)["reef"].get("job_parameters", {})
     if "harbor" in job_parameters:
         from reef.train.slime_backend.rollouts import check_task_job_options
 

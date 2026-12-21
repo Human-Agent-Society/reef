@@ -2,10 +2,13 @@
 
 ## What belongs in `recipes/`
 
-`recipes/` holds two kinds of directory, and the Reef wheel ships neither:
+`recipes/` holds three kinds of directory, and the Reef wheel ships none:
 
+- **A recipe directory** (RFC #2370): `recipe.yml`, `environment/Dockerfile`, the `src/` script of each round,
+  optionally `tests/`, and its examples. Reef runs it on a scenario in rounds. `minimal/` is one.
 - **A recipe package**: a recipe class, the control classes that only it uses, and its examples. A recipe is
-  control's part of learning: what a report becomes, when a job starts, and which version serves.
+  control's part of learning: what a report becomes, when a job starts, and which version serves. The other recipes
+  still use this form, until they move to recipe directories.
 - **The examples of an algorithm**: `README.md` and `examples/`, with no Python package of the algorithm. The
   algorithm is a built-in of its training backend, in `reef/train/<backend>/`.
 
@@ -16,9 +19,12 @@ A training algorithm, such as a loss on Slime or Tinker or a harness evolution m
 
 ## A new recipe
 
-Copy `recipes/minimal/`. [Write a recipe](../docs/developer-guide/write-a-recipe.rst)
-gives the parts of a recipe, how to test it, and the layout of its package. The recipe class names the algorithm of
-its jobs: a built-in by its name, such as `"sft"`.
+Copy `recipes/minimal/`. A cookbook recipe keeps its recipe directory in `recipe/` (`recipe.yml`,
+`environment/`, `src/` and optional `tests/`), which `reef recipe run` uploads, and its `README.md` and `examples/`
+beside it, which Reef does not upload. [Write a recipe](../docs/developer-guide/write-a-recipe.rst)
+gives the parts of a recipe directory, how to test it, and how to run it. Its `recipe.yml` lists the built-in
+objectives that its rounds may train, such as `sft`, in `permissions.objectives`. The same page describes the recipe
+classes of the other recipes.
 
 ## A new training algorithm
 
@@ -79,7 +85,8 @@ better.
 The settings that a reader sets or changes, each with one line, in two lists:
 
 Recipe file (`recipe.yaml`): the keys that a scenario mounts, such as `model`, `recipe.samples`, `recipe.jobs`,
-`recipe.algorithm`, `recipe.config`, `pipeline` and `activation`.
+`recipe.algorithm`, `recipe.config`, `pipeline` and `activation`. For a recipe directory, the keys of `config` in
+`recipe.yml`, which `--config` of `reef recipe run` changes, instead.
 
 Deployment file (`serve.yaml`): the keys that `reef serve` reads, such as `training.options`, `teacher`,
 `inference` and `harness`.
