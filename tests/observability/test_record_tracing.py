@@ -7,6 +7,7 @@ import time
 
 import pytest
 from tests.support.artifact_versions import ImportingComponent, finished_jobs
+from tests.support.conversations import conversation
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import live_objects
@@ -404,7 +405,8 @@ def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_
     tmp_path, observer_type
 ) -> None:
     observer = observer_type()
-    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer)
+    second = _CapturingObserver()
+    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer, second)
     store = storage.open("math")
     try:
         first = store.records.append_result(token_inference("i1"))
@@ -432,6 +434,21 @@ def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_
     assert [commit.commit_number for commit in observer.committed] == [1]
     assert observer.committed[0].consumed_ids == frozenset({"i1", "r1"})
     assert observer.closed
+    assert second.accepted == observer.accepted
+    assert second.committed == [recorded]
+    assert second.closed
+
+
+@pytest.mark.unit
+def test_observed_records_preserve_the_trajectory_used_to_validate_reports(tmp_path) -> None:
+    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), _CapturingObserver())
+    store = storage.open("math")
+    try:
+        store.records.append_many([conversation("first", 1), conversation("last", 2)])
+        assert store.records.trajectory("math", "last") == ("first", "last")
+    finally:
+        store.close()
+        storage.close()
 
 
 @pytest.mark.unit

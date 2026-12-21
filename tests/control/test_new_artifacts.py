@@ -21,8 +21,10 @@ from reef.core.evaluation import (
 from reef.core.snapshot import SnapshotRef
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.evaluations import EvaluationRecipeCall, StoredEvaluation
+from reef.storage.scenario.evaluations import EvaluationRecipeCall, EvaluationStore, StoredEvaluation
 from reef.storage.scenario.observer import ObservedScenarioStorage
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 FINISHED_RESULT = PolicyEvaluation(
@@ -75,7 +77,7 @@ def automatic_settings(supersede_older: bool) -> dict[str, object]:
     ).to_json()
 
 
-class EvaluationStore:
+class StubEvaluationStore:
     """The evaluation store of one scenario. ``by_id`` maps each evaluation ID to its stored evaluation; a test
     changes it to change what the store reads."""
 
@@ -95,14 +97,16 @@ class EvaluationStore:
         return tuple(self.by_id[evaluation_id] for evaluation_id in evaluation_ids if evaluation_id in self.by_id)
 
 
-def evaluation_store(*evaluations: StoredEvaluation) -> EvaluationStore:
-    return EvaluationStore({item.evaluation_id: item for item in evaluations})
+def evaluation_store(*evaluations: StoredEvaluation) -> StubEvaluationStore:
+    return StubEvaluationStore({item.evaluation_id: item for item in evaluations})
 
 
 class LockedScenario:
     """The scenario that ``StubDispatcher.locked_scenario`` yields: its evaluation store and its artifact rows."""
 
-    def __init__(self, evaluations: EvaluationStore | None = None, artifact_rows: tuple[dict, ...] = ()) -> None:
+    def __init__(
+        self, evaluations: EvaluationStore | StubEvaluationStore | None = None, artifact_rows: tuple[dict, ...] = ()
+    ) -> None:
         self.store = SimpleNamespace(evaluations=evaluations)
         self.artifact_catalog = SimpleNamespace(artifact_rows=lambda: artifact_rows)
 
@@ -250,37 +254,52 @@ def test_supersede_older_settings_round_trip_and_validation() -> None:
 
 
 @pytest.mark.parametrize("supersede_older", [False, True])
-def test_evaluate_new_supersedes_only_older_automatic_same_component(monkeypatch, supersede_older: bool) -> None:
-    older_queued = stored_evaluation("old-q", 1.0)
-    older_running_auto = stored_evaluation("old-run-auto", 2.0, state="running")
-    older_running_manual = stored_evaluation("old-run-manual", 3.0, state="running")
-    older_recipe = stored_evaluation("old-recipe", 4.0, recipe_call=EvaluationRecipeCall("trainer", "call-1"))
-    older_other_component = stored_evaluation("old-other", 5.0, component="harness")
-    newest = stored_evaluation("new", 10.0)
-    store = evaluation_store(
-        newest, older_other_component, older_recipe, older_running_manual, older_running_auto, older_queued
-    )
-    dispatcher = StubDispatcher(LockedScenario(store, (NEW_ARTIFACT_ROW,)), automatic_settings(supersede_older))
-    evaluations = ArtifactEvaluations(dispatcher)  # type: ignore[arg-type]
-    # Simulate an automatic evaluation started earlier by this same instance that is now running.
-    evaluations.automatic.automatic_evaluations[("s", "model")] = {"old-run-auto"}
-    cancelled: list[str] = []
-    monkeypatch.setattr(evaluations.admission, "accept", lambda scenario, artifact_id, settings, state: newest)
-    monkeypatch.setattr(evaluations, "cancel", lambda scenario, eval_id: cancelled.append(eval_id))
+def test_evaluate_new_supersedes_only_older_automatic_same_component(
+    tmp_path, monkeypatch, supersede_older: bool
+) -> None:
+    with (
+        contextlib.closing(SQLiteScenarioStorage(tmp_path / "records")) as storage,
+        contextlib.closing(SQLiteCoordinationDatabase(None)) as database,
+    ):
+        store = storage.open("s").evaluations
+        for item in (
+            stored_evaluation("old-q", 1.0),
+            stored_evaluation("old-run-auto", 2.0, state="running"),
+            stored_evaluation("old-run-manual", 3.0, state="running"),
+            stored_evaluation("old-recipe", 4.0, recipe_call=EvaluationRecipeCall("trainer", "call-1")),
+            stored_evaluation("old-other", 5.0, component="harness"),
+            stored_evaluation("new", 10.0),
+        ):
+            store.create(
+                evaluation_id=item.evaluation_id,
+                owner=item.owner,
+                request=item.request,
+                created_at=item.created_at,
+                state=item.state,
+                recipe_call=item.recipe_call,
+            )
+        dispatcher = StubDispatcher(
+            LockedScenario(store, (NEW_ARTIFACT_ROW,)), automatic_settings(supersede_older), SQLWorkQueue(database)
+        )
+        evaluations = ArtifactEvaluations(dispatcher)  # type: ignore[arg-type]
+        evaluations.automatic.automatic_evaluations[("s", "model")] = {"old-run-auto"}
+        newest = store.read("new")
+        assert newest is not None
+        monkeypatch.setattr(evaluations.admission, "accept", lambda scenario, artifact_id, settings, state: newest)
 
-    result = evaluations.automatic.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
-    assert result is newest
-    if supersede_older:
-        assert cancelled == ["old-run-auto", "old-q"]
-    else:
-        assert cancelled == []
+        assert evaluations.automatic.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2")) == newest
+        cancelled = {item.evaluation_id for item in store.newest() if item.stop_reason == "cancelled"}
+        assert cancelled == ({"old-run-auto", "old-q"} if supersede_older else set())
+        assert len(store.active()) == 6 - len(cancelled)
 
 
 def test_evaluate_new_does_not_cancel_older_when_accept_fails(monkeypatch) -> None:
     dispatcher = StubDispatcher(LockedScenario(artifact_rows=(NEW_ARTIFACT_ROW,)), automatic_settings(True))
     evaluations = ArtifactEvaluations(dispatcher)  # type: ignore[arg-type]
     cancelled: list[str] = []
-    monkeypatch.setattr(evaluations, "cancel", lambda scenario, eval_id: cancelled.append(eval_id))
+    monkeypatch.setattr(
+        evaluations.results, "cancel_active", lambda scenario, store, eval_id: cancelled.append(eval_id)
+    )
 
     def fail_accept(*args, **kwargs):
         raise ValueError("invalid request")
@@ -304,12 +323,12 @@ def test_evaluate_new_continues_cancelling_when_one_cancel_fails(monkeypatch) ->
     monkeypatch.setattr(evaluations.admission, "accept", lambda scenario, artifact_id, settings, state: newest)
     attempted: list[str] = []
 
-    def flaky_cancel(scenario: str, eval_id: str) -> None:
+    def flaky_cancel(scenario: str, store: StubEvaluationStore, eval_id: str) -> None:
         attempted.append(eval_id)
         if eval_id == "old-2":
             raise RuntimeError("transient cancel failure")
 
-    monkeypatch.setattr(evaluations, "cancel", flaky_cancel)
+    monkeypatch.setattr(evaluations.results, "cancel_active", flaky_cancel)
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
     assert attempted == ["old-2", "old-1"]
     assert evaluations.automatic.automatic_evaluations[("s", "model")] == {"new", "old-2"}
@@ -344,7 +363,7 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
 
     artifact_rows = (NEW_ARTIFACT_ROW, {"artifact_id": "art:next", "snapshot": SnapshotRef("storage:3", None)})
     dispatcher = StubDispatcher(
-        LockedScenario(EvaluationStore(by_id), artifact_rows), automatic_settings(False), queue
+        LockedScenario(StubEvaluationStore(by_id), artifact_rows), automatic_settings(False), queue
     )
     evaluations = ArtifactEvaluations(dispatcher)  # type: ignore[arg-type]
     evaluations.automatic.automatic_evaluations[("s", "model")] = {"ended-auto", "active-auto"}
@@ -358,12 +377,12 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     next_eval = stored_evaluation("next", 301.0, state="queued")
     by_id[next_eval.evaluation_id] = next_eval
 
-    def partial_cancel(scenario: str, eval_id: str) -> None:
+    def partial_cancel(scenario: str, store: StubEvaluationStore, eval_id: str) -> None:
         if eval_id == "active-auto":
             by_id[eval_id] = stored_evaluation(eval_id, 2.0, state="failed", stop_reason="cancelled")
             raise RuntimeError("cancel_items failed mid-way")
 
-    monkeypatch.setattr(evaluations, "cancel", partial_cancel)
+    monkeypatch.setattr(evaluations.results, "cancel_active", partial_cancel)
     monkeypatch.setattr(evaluations.results, "rollouts", lambda eid, s, payload=False: (SimpleNamespace(id="r1"),))
     monkeypatch.setattr(evaluations.results, "templates", lambda eid, s, payload=False: {})
     monkeypatch.setattr(evaluations.results, "clear_wait_marks", lambda s, eid, err: None)
@@ -373,7 +392,7 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
 
     # 3. Next automatic evaluation retries remaining cleanup for failed/cancelled active-auto.
     monkeypatch.setattr(evaluations.admission, "accept", lambda scenario, artifact_id, settings, state: next_eval)
-    monkeypatch.setattr(evaluations, "cancel", lambda scenario, eval_id: None)
+    monkeypatch.setattr(evaluations.results, "cancel_active", lambda scenario, store, eval_id: None)
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
     assert ("s", "model") not in evaluations.automatic.pending_cancel_cleanup
     assert queue.cancelled_items == [("evaluations", ["r1"])]
@@ -384,7 +403,9 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     evaluations.automatic.automatic_evaluations[("s", "model")] = {"active-auto"}
     evaluations.automatic.pending_cancel_cleanup[("s", "model")] = {"active-auto"}
     cancelled_calls: list[str] = []
-    monkeypatch.setattr(evaluations, "cancel", lambda scenario, eval_id: cancelled_calls.append(eval_id))
+    monkeypatch.setattr(
+        evaluations.results, "cancel_active", lambda scenario, store, eval_id: cancelled_calls.append(eval_id)
+    )
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
     assert cancelled_calls == []
     assert ("s", "model") not in evaluations.automatic.pending_cancel_cleanup
@@ -412,7 +433,9 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     evaluations.automatic.automatic_evaluations[("s", "model")] = {"active-auto"}
     evaluations.automatic.unresolved_cancels[("s", "model")] = {"active-auto"}
     retried_cancels: list[str] = []
-    monkeypatch.setattr(evaluations, "cancel", lambda scenario, eval_id: retried_cancels.append(eval_id))
+    monkeypatch.setattr(
+        evaluations.results, "cancel_active", lambda scenario, store, eval_id: retried_cancels.append(eval_id)
+    )
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
     assert retried_cancels == ["active-auto"]
     assert ("s", "model") not in evaluations.automatic.unresolved_cancels
@@ -458,7 +481,7 @@ def test_supersede_does_not_restore_released_automatic_evaluation(monkeypatch: p
         evaluations.automatic.release_automatic_ownership(scenario, component, "released-active")
         return set(), set()
 
-    def cancel_with_release_and_failure(scenario: str, eval_id: str) -> None:
+    def cancel_with_release_and_failure(scenario: str, store: StubEvaluationStore, eval_id: str) -> None:
         if eval_id == "released-failing":
             evaluations.automatic.release_automatic_ownership(scenario, "model", eval_id)
             raise RuntimeError("cancel failed after release")
@@ -467,7 +490,7 @@ def test_supersede_does_not_restore_released_automatic_evaluation(monkeypatch: p
         raise AssertionError(f"unexpected cancel for {eval_id}")
 
     monkeypatch.setattr(evaluations.automatic, "retry_pending_cancel_cleanup", release_during_cleanup)
-    monkeypatch.setattr(evaluations, "cancel", cancel_with_release_and_failure)
+    monkeypatch.setattr(evaluations.results, "cancel_active", cancel_with_release_and_failure)
 
     evaluations.automatic.supersede_older_automatic("s", newest)
 

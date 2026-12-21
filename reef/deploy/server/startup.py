@@ -351,10 +351,9 @@ def build_dispatcher(
         )
         # Record tracing observes storage events; the storage closes the observer with itself.
         record_observer = build_record_observer(settings.tracing_config, environ=env)
-        if record_observer is not None:
-            scenario_storage = ObservedScenarioStorage(scenario_storage, record_observer)
-        if new_artifacts is not None:
-            scenario_storage = ObservedScenarioStorage(scenario_storage, new_artifacts)
+        observers = tuple(observer for observer in (record_observer, new_artifacts) if observer is not None)
+        if observers:
+            scenario_storage = ObservedScenarioStorage(scenario_storage, *observers)
         # The inference path and the data service append and read records without opening a scenario.
         record_storage = scenario_storage
         # Each scenario's session reads its training samples from the data store.
