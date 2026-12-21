@@ -11,7 +11,9 @@ import shutil
 import socket
 import subprocess
 import tarfile
+import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -677,6 +679,30 @@ def test_relay_python_checks_the_cached_build_for_the_container_platform(
         uv_runtime.relay_python_archive("amd64", False, tmp_path / "cache")
     with pytest.raises(UvRuntimeError, match="riscv64"):
         uv_runtime.relay_python_archive("riscv64", False, tmp_path / "cache")
+
+
+def test_a_relay_download_does_not_block_a_cached_uv_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started, resume = threading.Event(), threading.Event()
+    published = tmp_path / "uv.tar.gz"
+    published.write_bytes(b"uv")
+    monkeypatch.setitem(UV_BUILDS, "x86_64", UvBuild(published.as_uri(), hashlib.sha256(b"uv").hexdigest()))
+    cached = uv_archive("x86_64", tmp_path)
+    monkeypatch.setitem(uv_runtime.PYTHON_DIGESTS, ("x86_64", "gnu"), hashlib.sha256(b"python").hexdigest())
+
+    def download(url: str, timeout: float) -> io.BytesIO:
+        started.set()
+        assert resume.wait(10)
+        return io.BytesIO(b"python")
+
+    monkeypatch.setattr("urllib.request.urlopen", download)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        relay = pool.submit(uv_runtime.relay_python_archive, "x86_64", False, tmp_path)
+        try:
+            assert started.wait(5)
+            assert pool.submit(uv_archive, "x86_64", tmp_path).result(timeout=3) == cached
+        finally:
+            resume.set()
+        assert relay.result().read_bytes() == b"python"
 
 
 def test_a_uv_archive_is_the_checked_download_of_the_pinned_version_and_is_downloaded_once(

@@ -6,6 +6,7 @@ A task without Python can then start the relay with no network access.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
@@ -62,8 +63,8 @@ UV_BUILDS = {
 }
 #: The architecture of a build by the name that ``uname -m`` prints.
 MACHINES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
-#: One download at a time: the rollouts of an evaluation start together and ask for the same build.
-download_lock = threading.Lock()
+#: One lock per pinned digest. A Python download must not delay a different runtime.
+download_locks: dict[str, threading.Lock] = {}
 
 
 def uv_build_name(version: str, machine: str) -> str:
@@ -115,12 +116,11 @@ def relay_python_archive(machine: str, musl: bool, cache: Path) -> Path:
 
 def checked_archive(url: str, sha256: str, archive: Path) -> Path:
     """Download once on the host and publish only a complete archive with the pinned digest."""
-    with download_lock:
-        if archive.is_file():
-            with archive.open("rb") as cached:
-                if hashlib.file_digest(cached, "sha256").hexdigest() == sha256:
-                    return archive
-            archive.unlink(missing_ok=True)
+    with download_locks.setdefault(sha256, threading.Lock()):
+        # Other processes share the cache. Replace a damaged entry only after verifying its replacement.
+        with contextlib.suppress(FileNotFoundError), archive.open("rb") as cached:
+            if hashlib.file_digest(cached, "sha256").hexdigest() == sha256:
+                return archive
         archive.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="runtime-download-", dir=archive.parent) as work:
             published = Path(work) / archive.name
