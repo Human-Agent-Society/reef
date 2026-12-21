@@ -344,7 +344,7 @@ class GeneratedTaskStage(ReportStage):
             None if context.task_reads is None else context.task_reads.open(TASK_STORE_NAME)
         )
         #: The results of task jobs that the stage asks control to save (``take_task_results``), in order.
-        self.results_to_save: list[TaskRolloutResult] = []
+        self.results_to_save: dict[str, TaskRolloutResult] = {}
         #: The samples of published train tasks that the stage asks control to store (``take_published_tasks``):
         #: control reads their files.
         self.published_to_store: list[TaskToStore] = []
@@ -369,6 +369,7 @@ class GeneratedTaskStage(ReportStage):
         #: How often each train task trains, and when a round has room (``GeneratedTaskSettings.task_training``).
         self.task_training = settings.task_training(self.scenario, self.task_store)
         self.last_error = ""
+        self.store_error = ""
         self.next_round = 0
         self.completed_rounds = 0
         #: Whether the task store holds an incomplete generation, which the next round finishes. The stage reads it
@@ -392,8 +393,8 @@ class GeneratedTaskStage(ReportStage):
         # Reloading a running round would count its persisted tasks again when its outcome arrives.
         if self.running_round is None:
             self.started = False
-        self.last_error = f"the stage cannot read its task store: {error}"
-        logger.warning("scenario %r: %s", self.scenario, self.last_error)
+        self.store_error = f"the stage cannot read its task store: {error}"
+        logger.warning("scenario %r: %s", self.scenario, self.store_error)
 
     def start(self) -> bool:
         """Read what the stage needs from its task store, as at a process start: the next generation, the complete
@@ -431,13 +432,13 @@ class GeneratedTaskStage(ReportStage):
         # A trained task without a result waits for the end of its task job (job_ended).
         self.deliver_at_first_advance = self.deliver_at_first_advance or deliverable
         self.started = True
-        self.last_error = ""
+        self.store_error = ""
         return True
 
     def take_task_results(self) -> tuple[TaskRolloutResult, ...]:
         """The results of task jobs that the stage saved since the last call, in order, for control to write to the
         task store; they are not given again."""
-        results = tuple(self.results_to_save)
+        results = tuple(self.results_to_save.values())
         self.results_to_save.clear()
         return results
 
@@ -713,6 +714,7 @@ class GeneratedTaskStage(ReportStage):
                 )
                 continue
             self.generation_in_flight = None
+            self.store_error = ""
             if isinstance(outcome, Failed):
                 self.last_error = f"{outcome.receipt} did not finish; see the service log"
                 logger.error("generated-task %s failed on scenario %r", outcome.receipt, self.scenario)
@@ -771,7 +773,7 @@ class GeneratedTaskStage(ReportStage):
                 "next": self.next_round,
                 "completed": self.completed_rounds,
                 "of": self.rounds,
-                "last_error": self.last_error,
+                "last_error": self.store_error or self.last_error,
                 "ended": self.ended_generations,
             },
             **self.task_training.status(),
@@ -792,6 +794,7 @@ class GeneratedTaskStage(ReportStage):
         while self.waiting_job_ends:
             self.end_job(self.waiting_job_ends[0])
             self.waiting_job_ends.popleft()
+            self.store_error = ""
 
     def end_job(self, outcome: JobOutcome) -> None:
         """Give a result for each task of the uses that the end ends (``TaskTraining.ended_uses``) and that has none:
@@ -812,13 +815,13 @@ class GeneratedTaskStage(ReportStage):
             uses = self.task_training.ended_uses(outcome.job_id, rewards, items, self.trainer)
             saved = rollout_results(store)
             for use in uses:
-                if use.task_name in saved:
+                if use.task_name in saved or use.task_name in self.results_to_save:
                     continue
                 if use.rewards:
-                    self.results_to_save.append(TaskRolloutResult(use.task_name, use.rewards))
+                    self.results_to_save[use.task_name] = TaskRolloutResult(use.task_name, use.rewards)
                 else:
-                    self.results_to_save.append(
-                        TaskRolloutResult(use.task_name, error=error, infrastructure_failure=True)
+                    self.results_to_save[use.task_name] = TaskRolloutResult(
+                        use.task_name, error=error, infrastructure_failure=True
                     )
                 self.unfinished.discard(use.task_name)
             following = self.task_training.reuse_tasks(uses, items, self.trainer)

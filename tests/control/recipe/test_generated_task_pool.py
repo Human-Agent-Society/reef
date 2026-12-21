@@ -218,7 +218,8 @@ def test_a_failed_job_returns_its_tasks_with_uses_that_have_no_rewards(tmp_path:
 
 
 @pytest.mark.unit
-def test_queued_job_ends_count_each_use_once_after_the_store_recovers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("capacity", [0, 2])
+def test_queued_job_ends_count_each_use_once_after_the_store_recovers(tmp_path: Path, capacity: int) -> None:
     reads = FailingTaskReads(scenario_session(tmp_path)[0].tasks)
     reads.failing[0] = False
     stages = pool_pipeline(
@@ -226,8 +227,7 @@ def test_queued_job_ends_count_each_use_once_after_the_store_recovers(tmp_path: 
         ScriptedGenerator([generated(0, 0, 1)]),
         task_reads=reads,
         job_samples=1,
-        pool_capacity=2,
-        review_interval=0,
+        pool_capacity=capacity,
     )
     assert submit(stages) == [TASK_A] and submit(stages) == [TASK_B]
     reads.failing[0] = True
@@ -235,12 +235,18 @@ def test_queued_job_ends_count_each_use_once_after_the_store_recovers(tmp_path: 
     stages.job_ended(finished_job("second", {TASK_B: (0.0,)}))
     reads.failing[0] = False
     look_until_ready(stages)
-    uses = task_uses(task_store(stages).documents())
-    assert {name: [use.job_id for use in found] for name, found in uses.items()} == {
-        TASK_A: ["first"],
-        TASK_B: ["second"],
-    }
-    assert waiting(stages) == [TASK_A, TASK_B]
+    saved = rollout_results(task_store(stages))
+    assert saved[TASK_A].rollout_rewards == (1.0,)
+    assert saved[TASK_B].rollout_rewards == (0.0,)
+    if capacity:
+        uses = task_uses(task_store(stages).documents())
+        assert {name: [use.job_id for use in found] for name, found in uses.items()} == {
+            TASK_A: ["first"],
+            TASK_B: ["second"],
+        }
+        assert waiting(stages) == [TASK_A, TASK_B]
+    else:
+        assert waiting(stages) == []
     stages.close()
 
 
