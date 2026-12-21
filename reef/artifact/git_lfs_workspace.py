@@ -189,29 +189,47 @@ HUB_REFS = RefLayout("refs/heads/reef/", "refs/tags/reef/")
 REF_LAYOUTS = {"reef": REEF_REFS, "branches-and-tags": HUB_REFS}
 
 
+def initialize_local_repository(repository: Path, git: GitClient) -> None:
+    repository.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix=f".{repository.name}-", dir=repository.parent))
+    try:
+        git.run(("git", "init", "--bare", str(temporary)), source_error=True)
+        try:
+            temporary.rename(repository)
+        except OSError:
+            if not repository.is_dir():
+                raise
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+
+
 class GitWorkspace:
     """Manage one git working tree shared by scenario backend instances.
 
-    The workspace owns the Git client for its clone. Backends that use the
-    same work directory share a process lock for checkout and publication.
+    ``repository`` names a Git remote or a local repository. A missing local Path starts as a bare
+    repository. ``refs`` names the snapshot and content refs. The client runs Git in ``clone_dir``,
+    the repository subdirectory of the resolved ``work_dir``, with the supplied Git configuration.
+    Workspaces with the same work directory share one process lock for checkout and publication.
     """
 
     def __init__(
         self,
         *,
-        repository: str,
+        repository: str | Path,
         work_dir: Path,
-        git_client: GitClient,
+        git_config: Mapping[str, str] | None,
         refs: RefLayout,
     ) -> None:
-        self.repository = repository
+        self.repository = str(repository)
         self.refs = refs
         # Git resolves GIT_INDEX_FILE against the subprocess's working directory.
         self.work_dir = Path(work_dir).resolve()
         self.clone_dir = self.work_dir / "repository"
-        self.client = git_client
+        self.client = GitClient(self.clone_dir, git_config)
+        if isinstance(repository, Path) and not repository.exists():
+            initialize_local_repository(repository, self.client)
         #: The repository's directory when it is local (``local_directory``), else None.
-        self.local_repository = local_directory(repository)
+        self.local_repository = local_directory(self.repository)
         #: The LFS object directory of a local repository, else None.
         self.local_objects = None if self.local_repository is None else self.local_repository / "lfs" / "objects"
         with WORKSPACE_LOCKS_LOCK:

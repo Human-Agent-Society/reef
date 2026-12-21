@@ -32,7 +32,6 @@ from reef.artifact.git_lfs_contents import (
     ArtifactManifest,
     GitLFSContents,
     check_tools,
-    initialize_local_repository,
     manifest_metadata,
     materialized_metadata,
     token_config,
@@ -91,15 +90,11 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         self.cache_dir = Path(cache_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        git_client = GitClient(self.work_dir / "repository", git_config)
-        local_repository = repository if isinstance(repository, Path) else None
-        if local_repository is not None and not local_repository.exists():
-            initialize_local_repository(local_repository, git_client)
         self.repository = str(repository)
         self._workspace = GitWorkspace(
-            repository=self.repository,
+            repository=repository,
             work_dir=self.work_dir,
-            git_client=git_client,
+            git_config=git_config,
             refs=refs,
         )
         self._manifest = ArtifactManifest(self._workspace)

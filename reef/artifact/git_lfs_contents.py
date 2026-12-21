@@ -3,8 +3,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import shutil
-import tempfile
 from collections.abc import Collection, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -43,20 +41,6 @@ def check_tools() -> None:
         git.run(("git", "lfs", "version"), source_error=True)
     except ArtifactSourceError as exc:
         raise ArtifactSourceError(f"{exc}; install the Git LFS system package before starting Reef") from exc
-
-
-def initialize_local_repository(repository: Path, git: GitClient) -> None:
-    repository.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{repository.name}-", dir=repository.parent))
-    try:
-        git.run(("git", "init", "--bare", str(temporary)), source_error=True)
-        try:
-            temporary.rename(repository)
-        except OSError:
-            if not repository.is_dir():
-                raise
-    finally:
-        shutil.rmtree(temporary, ignore_errors=True)
 
 
 def token_config(repository: str, token: str) -> dict[str, str]:
