@@ -73,11 +73,12 @@ from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
 from reef.core.work.queue import WorkItem
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
 from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints
-from reef.evaluation.service.harnesses import TreeHarness, require_isolation, resolve_package
+from reef.evaluation.service.harnesses import TreeHarness, resolve_package
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
+from reef.execution.sandbox.task_environment import package_source
 from reef.execution.workers import (
     ItemAttemptFailedError,
     ItemDeferredError,
@@ -537,8 +538,7 @@ class EvaluationRolloutWorker(QueueWorker):
             if rollout.agent is not None and rollout.agent.get("name") == PACKAGE:
                 try:
                     owner = self.endpoints.task_owner(rollout)
-                    if rollout.sandbox == "e2b":
-                        require_isolation()
+                    if package_source(rollout.sandbox) == "workspace":
                         args = rollout.agent.get("kwargs")
                         if (
                             not owner
@@ -574,9 +574,7 @@ class EvaluationRolloutWorker(QueueWorker):
                 self.endpoints.open(rollout, served) as endpoint,
             ):
                 runner = self.rollout_runner(effective, endpoint, Path(work), task_directory, prepared_images, calls)
-                if services is not None and rollout.sandbox == "e2b":
-                    runner.application_services = services
-                elif services is not None:
+                if services is not None:
                     overlay_path = Path(work) / "services.yaml"
                     overlay_path.write_text(json.dumps(services), encoding="utf-8")
                     runner.application_overlay = overlay_path

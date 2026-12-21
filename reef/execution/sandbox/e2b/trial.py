@@ -256,6 +256,12 @@ class E2BTrialEnvironment(E2BEnvironment):
                 raise TemplateNotPreparedError(f"no prepared image for the environment at {self.environment_dir}")
         self._template_name += self.template_alias_suffix()
 
+    @classmethod
+    def validate_harbor_package(cls, *, compose: bool) -> None:
+        """The prepared-template path starts a single image. Compose deployments override this check."""
+        if compose:
+            raise ValueError("this environment requires a single-container Harbor package")
+
     def template_alias_suffix(self) -> str:
         """What the template alias of this environment ends with, after Harbor's template name. Harbor builds the
         template from the task's image when it has one; then the Dockerfile is not read, and the suffix is empty."""

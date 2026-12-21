@@ -1,6 +1,6 @@
-"""Match a workspace upload to a read-only Harbor release installed by the deployment.
+"""Authorize a Harbor release from the workspace or a read-only deployment catalog.
 
-Work contains a workspace scope, a release digest and, for isolated trials, an item ID. Only
+Work contains a workspace scope, a release digest and, for workspace sources, an item ID. Only
 the deployment selects the source reader, sandbox and agent class. Each worker verifies its copy.
 """
 

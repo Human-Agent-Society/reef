@@ -49,7 +49,7 @@ def test_recheck_the_grant_before_every_attempt(tmp_path: Path, monkeypatch: pyt
     (root / "compose.yaml").write_text(json.dumps({"services": {"index": {"image": IMAGE}}}))
     release = tmp_path / scope_of("owner") / directory_checksum(root)[7:]
     shutil.copytree(root, release)
-    agent = package_agent(DirectoryFiles(root), "owner")
+    agent = package_agent(DirectoryFiles(root), "owner", "docker")
     task = tmp_path / "task.toml"
     task.write_text('schema_version = "1.4"')
     with pytest.raises(ValueError, match="separate verifier"):
@@ -57,7 +57,7 @@ def test_recheck_the_grant_before_every_attempt(tmp_path: Path, monkeypatch: pyt
     task.write_text('schema_version = "1.4"\n[verifier]\nenvironment_mode = "separate"')
     with pytest.raises(ValueError, match="workspace"):
         resolve_package(agent, "another", "docker", tmp_path)
-    with pytest.raises(ValueError, match="Docker"):
+    with pytest.raises(ValueError, match="does not authorize"):
         resolve_package(agent, "owner", "modal", tmp_path)
     (release / "agent.json").write_text("{}")
     with pytest.raises(ValueError, match="changed"):
@@ -131,9 +131,12 @@ def test_managed_backend_does_not_fall_back_to_catalog(tmp_path: Path, monkeypat
     monkeypatch.setenv("REEF_HARBOR_RELEASES", str(tmp_path))
     monkeypatch.delenv("REEF_E2B_TRIAL_ENVIRONMENT", raising=False)
     agent = {"kwargs": {"scope": scope_of("test"), "release": "sha256:" + "a" * 64}}
-    with pytest.raises(ValueError, match="does not support isolated"):
+    with pytest.raises(ValueError, match="does not authorize"):
         resolve_package(agent, "test", "e2b", tmp_path)
-    monkeypatch.setattr("reef.evaluation.service.harnesses.require_isolation", lambda: None)
+    monkeypatch.setenv("REEF_HARBOR_PACKAGE_SOURCES", '{"e2b":"workspace"}')
+    with pytest.raises(ValueError, match="no longer authorized"):
+        resolve_package(agent, "test", "e2b", tmp_path)
+    agent["kwargs"]["item"] = "upload"
     with pytest.raises(ValueError, match="missing isolated Harbor package"):
         resolve_package(agent, "test", "e2b", tmp_path)
 
@@ -157,3 +160,39 @@ def test_no_yaml_aliases_in_application_services(tmp_path: Path) -> None:
     (tmp_path / "compose.yml").write_text(f"services:\n  one: &s {{image: {IMAGE}}}\n  two: *s")
     with pytest.raises(ValueError, match="aliases"):
         overlay(tmp_path)
+
+
+def test_package_preflight_uses_the_selected_harbor_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.execution.sandbox.task_environment import package_needs_overlay, package_source
+
+    monkeypatch.setenv("REEF_HARBOR_PACKAGE_SOURCES", '{"docker":"workspace","e2b":"catalog"}')
+    assert package_source("docker") == "workspace"
+    assert package_source("e2b") == "catalog"
+    with pytest.raises(ValueError, match="does not authorize"):
+        package_source("modal")
+    monkeypatch.delenv("REEF_E2B_TRIAL_ENVIRONMENT", raising=False)
+    assert not package_needs_overlay("e2b", compose=False)
+    with pytest.raises(ValueError, match="single-container"):
+        package_needs_overlay("e2b", compose=True)
+    monkeypatch.setenv("REEF_E2B_TRIAL_ENVIRONMENT", "harbor.environments.e2b:E2BEnvironment")
+    assert package_needs_overlay("e2b", compose=True)
+    for invalid in ('{"docker":true}', '{"docker":"any"}', '{"docker":"workspace","docker":"catalog"}'):
+        monkeypatch.setenv("REEF_HARBOR_PACKAGE_SOURCES", invalid)
+        with pytest.raises(ValueError):
+            package_source("docker")
+
+
+def test_standalone_acp_requires_offline_execution() -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from harbor.models.task.config import NetworkMode, NetworkPolicy
+
+    from reef.harness.harbor.release_agent import ReleaseAgent
+
+    environment = Mock(extra_docker_compose_paths=[], set_network_policy=AsyncMock())
+    asyncio.run(ReleaseAgent.require_offline(environment))
+    environment.set_network_policy.assert_awaited_once_with(NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
+    environment.set_network_policy.side_effect = ValueError("no network isolation")
+    with pytest.raises(ValueError, match="no network isolation"):
+        asyncio.run(ReleaseAgent.require_offline(environment))
