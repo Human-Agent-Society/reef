@@ -98,12 +98,7 @@ class ItemReads:
             before=before,
         )
         items = self.database.items_table
-        # Without content, read only the columns of the metadata: content_json can be large.
-        columns = (
-            (items,)
-            if content
-            else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
-        )
+        columns = self.database.stored_item_columns(content=content)
         source, sequence, conditions = self.filtered(owner, kind, scenario, origin, request_type, after)
         statement = select(*columns).select_from(source).where(*conditions)
         if group is not None:
