@@ -34,7 +34,7 @@ from reef.core.config import (
     parse_config_values,
 )
 from reef.core.errors import DeployConfigError
-from reef.core.plugins import PluginConfigError, PluginReference
+from reef.core.plugins import PluginConfigError, PluginReference, class_reference
 from reef.evaluation.activation import EvaluationActivation, activation_setting
 from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings
 from reef.inference.registry import RuntimeFactory
@@ -342,11 +342,6 @@ def translate_references(config: dict[str, Any], arguments: tuple[ConfigArgument
 
 
 _EXECUTION_ROLES = ("training", "rollout", "evolution", "generator")
-
-
-def class_reference(declared: type) -> str:
-    """The ``package.module:ClassName`` of the class ``declared``."""
-    return f"{declared.__module__}:{declared.__qualname__}"
 
 
 def named_stages(pipeline: object, recipe_type: type[Recipe]) -> dict[str, Any]:

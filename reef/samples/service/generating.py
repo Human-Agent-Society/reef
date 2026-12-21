@@ -22,7 +22,7 @@ import logging
 import uuid
 from collections.abc import Mapping
 
-from reef.core.plugins import import_plugin_class
+from reef.core.plugins import class_reference, import_plugin_class
 from reef.core.work.samples import (
     GENERATE_TASKS_KIND,
     GENERATE_TASKS_KIND_CONTRACT,
@@ -51,7 +51,6 @@ from reef.samples.generated_tasks.training import TASK_STORE_NAME, published_tra
 from reef.samples.service.making import (
     SampleSources,
     ScenarioStores,
-    class_reference,
     read_records,
     trainer_context,
     trainer_task_storage,

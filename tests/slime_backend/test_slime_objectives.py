@@ -11,10 +11,10 @@ from tests.support.grouped_pg import PgAlgorithm
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
 
-from reef.core.plugins import PluginConfigError
+from reef.core.plugins import PluginConfigError, class_reference
 from reef.protocol.training.job_data import JobData
 from reef.train.entropic_advantages import adaptive_entropic_advantages
-from reef.train.objectives import TrainingSignal, class_reference
+from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import (
