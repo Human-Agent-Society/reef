@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 
-def strict_json_object(data: bytes) -> dict[str, object]:
+def strict_json_object(data: bytes | str) -> dict[str, object]:
     """Decode one JSON object, refusing repeated keys and non-finite numbers.
 
     Raises:

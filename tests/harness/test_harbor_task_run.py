@@ -257,6 +257,18 @@ def test_an_instruction_that_starts_with_a_dash_reaches_the_agent_after_the_end_
     assert " -- '- You are given a state dictionary.' </dev/null" in environment.commands[-2]
 
 
+def test_dependency_directory_precedes_the_adapters_own_path(tmp_path: Path) -> None:
+    descriptor = get_adapter("opencode")
+    options = adapter_agent_kwargs(descriptor, descriptor.install, tmp_path / "files", 60.0)
+    options["env"] = {"PATH": "/custom bin:/usr/bin"}
+    agent = AdapterAgent(tmp_path, **options)
+    environment = RecordingEnvironment()
+    asyncio.run(agent.run("Play.", environment, AgentContext()))
+    command = next(command for command in environment.commands if '"$agent" run' in command)
+    assert f"env 'PATH={DEP_DIR}:/custom bin:/usr/bin'" in command
+    assert agent.env == options["env"]
+
+
 def test_an_agent_that_reads_its_task_from_stdin_gets_an_instruction_longer_than_an_argument_may_be(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -380,6 +392,10 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
     [
         b'{"deps":"rg"}',
         '{"deps":["rg"]}'.encode("utf-16"),
+        '{"deps":["rg"]}'.encode("utf-16-le"),
+        '{"deps":["rg"]}'.encode("utf-16-be"),
+        '{"deps":["rg"]}'.encode("utf-32-le"),
+        '{"deps":["rg"]}'.encode("utf-32-be"),
         b'{"deps":[{}]}',
         b'{"deps":["rg","rg"]}',
         b'{"deps":["/tmp/rg"]}',
@@ -426,6 +442,10 @@ def test_dependency_upload_uses_the_sandbox_cpu_and_checks_the_cache(
     with pytest.raises(ValueError, match="cached rg"):
         asyncio.run(install_deps(sandbox, ["rg"]))
     assert calls == ["arm"]
+    recovered = RecordingEnvironment(platform="aarch64")
+    asyncio.run(install_deps(recovered, ["rg"]))
+    assert recovered.uploads == {f"{DEP_DIR}/rg": "linux"}
+    assert calls == ["arm", "arm"]
     with pytest.raises(ValueError, match="SHA-256"):
         asyncio.run(install_deps(RecordingEnvironment(), ["rg"]))
     with pytest.raises(ValueError, match="architecture"):

@@ -53,7 +53,7 @@ def artifact_deps(data: bytes) -> tuple[str, ...]:
     """Read the optional companion file shared by trees, profiles and application releases."""
     if len(data) > 4096:
         raise ValueError(f"{DEP_MANIFEST} exceeds 4 KiB")
-    raw = strict_json_object(data.decode("utf-8-sig").encode())
+    raw = strict_json_object(data.decode("utf-8-sig"))
     if raw.keys() != {"deps"}:
         raise ValueError(f"{DEP_MANIFEST} requires only the deps field")
     return dependency_names(raw["deps"])

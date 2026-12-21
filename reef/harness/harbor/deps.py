@@ -31,6 +31,7 @@ def dependency_binary(name: str, cpu: str) -> Path:
     with download_lock:
         if target.is_file():
             if hashlib.sha256(target.read_bytes()).hexdigest() != build.binary_sha256:
+                target.unlink(missing_ok=True)
                 raise ValueError(f"wrong SHA-256 for cached {name} on Linux {cpu}")
             return target
         with urllib.request.urlopen(build.url, timeout=120) as response:
