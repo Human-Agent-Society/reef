@@ -15,14 +15,19 @@ export GUIDANCE_MODEL_PATH="${GUIDANCE_MODEL_PATH:-$PWD/work/models/${GUIDANCE_M
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 export GUIDANCE_STATE_DIR="$(python3 -c 'from pathlib import Path; import os; print(Path(os.environ["GUIDANCE_STATE_DIR"]).resolve())')"
 export GUIDANCE_MODEL_PATH="$(python3 -c 'from pathlib import Path; import os; print(Path(os.environ["GUIDANCE_MODEL_PATH"]).resolve())')"
+export REEF_INFERENCE_HOST="${REEF_INFERENCE_HOST:-$(hostname -I | awk '{print $1}')}"
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,$REEF_INFERENCE_HOST"
+# Resolve the deployment on the host. The standalone harness receives only the client connection.
+{
+    IFS= read -r -d '' service_url
+    IFS= read -r -d '' token
+} < <(python3 service_connection.py "$GUIDANCE_CONFIG")
 # Reject grid mismatches before downloading weights or starting GPU workers.
 python3 -c 'from harness.config import RunConfig; RunConfig.load().validate_state()'
 mkdir -p "$GUIDANCE_STATE_DIR"
 if [ ! -f "$GUIDANCE_MODEL_PATH/config.json" ]; then
     hf download "$GUIDANCE_MODEL" --local-dir "$GUIDANCE_MODEL_PATH"
 fi
-export REEF_INFERENCE_HOST="${REEF_INFERENCE_HOST:-$(hostname -I | awk '{print $1}')}"
-export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,$REEF_INFERENCE_HOST"
 python3 -m reef serve -c "$GUIDANCE_CONFIG" > "$GUIDANCE_STATE_DIR/reef.log" 2>&1 &
 reef_pid=$!
 cleanup() {
@@ -30,7 +35,6 @@ cleanup() {
     wait "$reef_pid" 2>/dev/null || true
 }
 trap cleanup EXIT
-service_url="$(python3 -c 'from harness.config import RunConfig; print(RunConfig.load().service_url)')"
 ready_deadline=$((SECONDS + 3600))
 while ! curl -sf "$service_url/healthz" > /dev/null; do
     if ! kill -0 "$reef_pid" 2>/dev/null || (( SECONDS >= ready_deadline )); then
@@ -42,6 +46,5 @@ while ! curl -sf "$service_url/healthz" > /dev/null; do
 done
 # The task's scenario runs the TTT-Discover recipe of GUIDANCE_RECIPE, with the token of the stack file.
 scenario="$(python3 -c 'from harness.config import RunConfig; print(RunConfig.load().scenario)')"
-token="$(python3 -c 'from harness.config import RunConfig; print(RunConfig.load().token)')"
 python3 -m reef scenario mount "$scenario" "$GUIDANCE_RECIPE" --url "$service_url" --token "$token"
-python3 run.py
+GUIDANCE_SERVICE_URL="$service_url" GUIDANCE_SERVICE_TOKEN="$token" python3 run.py

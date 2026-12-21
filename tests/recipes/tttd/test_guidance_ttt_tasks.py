@@ -237,25 +237,21 @@ def test_rejected_bootstrap_never_creates_an_archive(judge_endpoint, monkeypatch
 
 @pytest.mark.parametrize(
     ("tokens", "expected"),
-    [
-        (None, ""),
-        ([], ""),
-        (["", " first ", "next"], "first"),
-        (["${EMPTY_TOKEN}", "${TEST_TOKEN}", "backup"], "expanded"),
-    ],
+    [(None, b""), ([], b""), (["${EMPTY_TOKEN}", "${TEST_TOKEN:?}", "backup"], b"expanded")],
 )
-def test_client_uses_the_first_nonempty_service_token(tmp_path, monkeypatch, tokens, expected):
+def test_launcher_resolves_service_references_and_credentials(tmp_path, monkeypatch, tokens, expected):
     config = yaml.safe_load((EXAMPLE_DIR / "serve.yaml").read_text())
-    monkeypatch.delenv("EMPTY_TOKEN", raising=False)
-    monkeypatch.setenv("TEST_TOKEN", " expanded ")
+    config["reef"]["port"] = "${training.ready_timeout}"
     if tokens is None:
         config["reef"].pop("tokens")
     else:
         config["reef"]["tokens"] = tokens
     path = tmp_path / "serve.yaml"
     path.write_text(yaml.safe_dump(config))
-    monkeypatch.setenv("GUIDANCE_CONFIG", str(path))
-    assert RunConfig.load().token == expected
+    monkeypatch.delenv("EMPTY_TOKEN", raising=False)
+    monkeypatch.setenv("TEST_TOKEN", " expanded ")
+    connection = subprocess.check_output([sys.executable, EXAMPLE_DIR / "service_connection.py", path])
+    assert connection == b"http://127.0.0.1:3600\0" + expected + b"\0"
 
 
 def test_configuration_rejects_grid_mismatch_before_startup(tmp_path, monkeypatch):
