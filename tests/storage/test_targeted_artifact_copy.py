@@ -1,7 +1,5 @@
 """Tests for targeted artifact copy requests and full repair pass compatibility."""
 
-import contextlib
-from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -54,7 +52,7 @@ def test_request_artifact_copy_uses_distinct_serial_keys_for_targeted_ids() -> N
     assert payloads[2] == {"artifact_ids": ["a2"]}
 
 
-def test_copy_scenario_artifacts_filters_before_read_many() -> None:
+def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monkeypatch) -> None:
     rows = [
         {"artifact_id": "a1", "component": "model"},
         {"artifact_id": "a2", "component": "model"},
@@ -88,35 +86,25 @@ def test_copy_scenario_artifacts_filters_before_read_many() -> None:
         def resolve_artifact(self, artifact_id: str, component: str):
             return None, SimpleNamespace(ref=artifact_id)
 
-    data_store = Store()
-
-    class Dispatcher:
-        record_storage = SimpleNamespace(read_settings=lambda scenario: SimpleNamespace(owner="owner"))
-        live = SimpleNamespace(options={}, training_facts=None, harness_facts=None)
-        queue = None
-        data_store_ref = data_store
-
-        @contextlib.contextmanager
-        def locked_scenario(self, scenario: str) -> Iterator[Current]:
-            yield Current()
-
-    dispatcher = Dispatcher()
-    dispatcher.data_store = data_store  # type: ignore[attr-defined]
+    dispatcher = idle_dispatcher
+    monkeypatch.setattr(dispatcher, "data_store", Store())
+    monkeypatch.setattr(dispatcher.record_storage, "read_settings", lambda scenario: SimpleNamespace(owner="owner"))
+    monkeypatch.setattr(dispatcher.registry, "require", lambda scenario: Current())
 
     # Targeted copy reads and creates only a2.
-    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("a2",)) == 1  # type: ignore[arg-type]
+    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("a2",)) == 1
     assert read_calls == [["scen/a2"]]
     assert created_ids == ["scen/a2"]
 
     # Missing target ID exits before calling read_many.
     read_calls.clear()
     created_ids.clear()
-    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("missing",)) == 0  # type: ignore[arg-type]
+    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("missing",)) == 0
     assert read_calls == []
     assert created_ids == []
 
     # Legacy empty payload runs full repair pass through ArtifactCopy.run.
-    job = ArtifactCopy(dispatcher)  # type: ignore[arg-type]
+    job = ArtifactCopy(dispatcher)
     item = WorkItem(
         "data", "c:1", "scen", ARTIFACT_COPY_KIND, {}, state="running", worker_id="w", lease_expires_at=10.0
     )
@@ -124,7 +112,7 @@ def test_copy_scenario_artifacts_filters_before_read_many() -> None:
     assert read_calls == [["scen/a1", "scen/a2", "scen/a3"]]
     assert created_ids == ["scen/a1", "scen/a2", "scen/a3"]
     # Second copy where create reports inserted=False must count 0 newly stored items.
-    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("a2",)) == 0  # type: ignore[arg-type]
+    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("a2",)) == 0
 
 
 def test_artifact_copy_request_normalizes_duplicates_and_http_admission_key() -> None:
