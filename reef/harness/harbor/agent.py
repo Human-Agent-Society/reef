@@ -46,6 +46,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.harbor import bridge_client
 from reef.harness.harbor.agent_bundle import BUNDLE_PREFIX, ContainerLibc, agent_bundle, agent_cache_directory
+from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, install_deps
 from reef.harness.harbor.node_runtime import (
     PLATFORM_COMMAND,
     node_archive,
@@ -173,10 +174,20 @@ class BridgedAgent(BaseInstalledAgent):
     """An installed agent with a loopback tunnel to the trial's capture proxy.
 
     Values: ``bridge_port`` is the proxy port on the worker or None for direct access.
-    Purpose: share the relay and its lifetime between adapter trees and local ACP releases.
+    The deps tuple holds the supported command names requested by the adapter and artifact.
+    Purpose: share dependency setup and the relay between adapter trees and local ACP releases.
     """
 
     bridge_port: int | None
+
+    def __init__(self, *args: Any, deps: Sequence[str] = (), **kwargs: Any) -> None:
+        self.deps = tuple(deps)
+        super().__init__(*args, **kwargs)
+
+    @override
+    async def setup(self, environment: BaseEnvironment) -> None:
+        await install_deps(environment, self.deps)
+        await super().setup(environment)
 
     async def relay_python(self, environment: BaseEnvironment) -> str:
         """Return the sandbox Python for the relay. An agent that installs Python can override this."""
@@ -529,7 +540,6 @@ class AdapterAgent(BridgedAgent):
         arguments = " ".join(
             shlex.quote(token.replace("{root}", CONTAINER_ROOT).replace("{task}", instruction)) for token in argv
         )
-        assignments = " ".join(shlex.quote(f"{name}={value}") for name, value in self.env.items())
         # The agent resolves from the user's own home before the run environment moves HOME to the root. uv keeps
         # its cache and Pythons there too, so the program's dependencies install once per container.
         if self.install_kind == "git":
@@ -541,6 +551,13 @@ class AdapterAgent(BridgedAgent):
             )
         else:
             find_agent = f'{NPM_AGENT_PATH} && agent="$(command -v {shlex.quote(self.binary)})"'
+        env = dict(self.env)
+        if self.deps:
+            if "PATH" in env:
+                env["PATH"] = f"{DEP_DIR}:{env['PATH']}"
+            else:
+                find_agent += f" && {DEP_PATH}"
+        assignments = " ".join(shlex.quote(f"{name}={value}") for name, value in env.items())
         command = f'{find_agent} && env {assignments} "$agent" {arguments} <{stdin}'
         async with self.bridged(environment):
             result = await environment.exec(command=command, timeout_sec=int(self.timeout_s))

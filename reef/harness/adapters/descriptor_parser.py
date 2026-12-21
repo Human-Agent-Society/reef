@@ -32,6 +32,7 @@ from reef.harness.adapters.descriptor import (
 )
 from reef.harness.adapters.matchers import KeyDefault, parse_matcher, select
 from reef.harness.adapters.parts import TreeLayoutError, layout_from_evolve
+from reef.harness.deps import dependency_names
 
 
 def require_str(data: Mapping[str, Any], key: str, where: str) -> str:
@@ -128,7 +129,12 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         execution_validator = validator_class()
     model_binding = parse_model_binding(data.get("model"), config_targets, where)
     layer = parse_layer(run.get("layer"), where)
+    try:
+        deps = dependency_names(data.get("deps", []))
+    except ValueError as exc:
+        raise DescriptorError(f"{where} {exc}") from exc
     return AdapterDescriptor(
+        deps=deps,
         name=name,
         binary=require_str(data, "binary", where),
         argv=argv,

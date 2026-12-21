@@ -26,6 +26,7 @@ from reef.evaluation.harness.scoring import verifier_reward
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import RenderError
+from reef.harness.deps import DEP_BUILDS, DependencyBuild, artifact_deps
 from reef.harness.harbor.agent import (
     CONTAINER_INSTRUCTION,
     CONTAINER_ROOT,
@@ -38,6 +39,7 @@ from reef.harness.harbor.agent import (
     task_mcp_overlays,
 )
 from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle
+from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, dependency_binary, install_deps
 from reef.harness.harbor.node_runtime import (
     NODE_BUILDS,
     PLATFORM_COMMAND,
@@ -255,6 +257,18 @@ def test_an_instruction_that_starts_with_a_dash_reaches_the_agent_after_the_end_
     assert " -- '- You are given a state dictionary.' </dev/null" in environment.commands[-2]
 
 
+def test_dependency_directory_precedes_the_adapters_own_path(tmp_path: Path) -> None:
+    descriptor = get_adapter("opencode")
+    options = adapter_agent_kwargs(descriptor, descriptor.install, tmp_path / "files", 60.0)
+    options["env"] = {"PATH": "/custom bin:/usr/bin"}
+    agent = AdapterAgent(tmp_path, **options)
+    environment = RecordingEnvironment()
+    asyncio.run(agent.run("Play.", environment, AgentContext()))
+    command = next(command for command in environment.commands if '"$agent" run' in command)
+    assert f"env 'PATH={DEP_DIR}:/custom bin:/usr/bin'" in command
+    assert agent.env == options["env"]
+
+
 def test_an_agent_that_reads_its_task_from_stdin_gets_an_instruction_longer_than_an_argument_may_be(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -270,6 +284,7 @@ def test_an_agent_that_reads_its_task_from_stdin_gets_an_instruction_longer_than
     instruction = "- Decompile this.\n" + "PUSH1 0x80\n" * 15000
     asyncio.run(agent.run(instruction, environment, AgentContext()))
     command = next(command for command in environment.commands if '"$agent" run' in command)
+    assert DEP_PATH in command
     assert environment.uploads[CONTAINER_INSTRUCTION] == instruction
     assert command.endswith(f'"$agent" run --format json --auto -- <{CONTAINER_INSTRUCTION}') and len(command) < 4096
     position = environment.commands.index(command)
@@ -372,18 +387,98 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
     assert "reef-node.tar.gz -C" not in install and "npm rebuild --global --prefix=/opt/reef/npm" in install
 
 
-def test_the_agent_bundle_adds_opencodes_commands_and_pis_mcp_sdk(
+@pytest.mark.parametrize(
+    "value",
+    [
+        b'{"deps":"rg"}',
+        '{"deps":["rg"]}'.encode("utf-16"),
+        '{"deps":["rg"]}'.encode("utf-16-le"),
+        '{"deps":["rg"]}'.encode("utf-16-be"),
+        '{"deps":["rg"]}'.encode("utf-32-le"),
+        '{"deps":["rg"]}'.encode("utf-32-be"),
+        b'{"deps":[{}]}',
+        b'{"deps":["rg","rg"]}',
+        b'{"deps":["/tmp/rg"]}',
+        b'{"deps":["rg"],"install":"anything"}',
+        b'{"deps":[],"deps":["rg"]}',
+        b" " * 4097,
+    ],
+)
+def test_artifact_deps_refuse_untrusted_install_instructions(value: bytes) -> None:
+    with pytest.raises(ValueError):
+        artifact_deps(value)
+
+
+def test_dependency_upload_uses_the_sandbox_cpu_and_checks_the_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        member = tarfile.TarInfo("bin/rg")
+        member.size = 5
+        tar.addfile(member, io.BytesIO(b"linux"))
+    data = archive.getvalue()
+    calls = []
+
+    def download(url, timeout):
+        calls.append(url)
+        return io.BytesIO(data)
+
+    monkeypatch.setattr("urllib.request.urlopen", download)
+    monkeypatch.setitem(
+        DEP_BUILDS["rg"],
+        "arm64",
+        DependencyBuild("arm", hashlib.sha256(data).hexdigest(), "bin/rg", hashlib.sha256(b"linux").hexdigest()),
+    )
+    sandbox = RecordingEnvironment(platform="aarch64")
+    asyncio.run(install_deps(sandbox, []))
+    assert not sandbox.commands
+    asyncio.run(install_deps(sandbox, ["rg"]))
+    assert sandbox.uploads == {f"{DEP_DIR}/rg": "linux"}
+    assert f"chmod 755 {DEP_DIR}/rg" in sandbox.commands
+    assert dependency_binary("rg", "arm64").read_bytes() == b"linux"
+    dependency_binary("rg", "arm64").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="cached rg"):
+        asyncio.run(install_deps(sandbox, ["rg"]))
+    assert calls == ["arm"]
+    recovered = RecordingEnvironment(platform="aarch64")
+    asyncio.run(install_deps(recovered, ["rg"]))
+    assert recovered.uploads == {f"{DEP_DIR}/rg": "linux"}
+    assert calls == ["arm", "arm"]
+    with pytest.raises(ValueError, match="SHA-256"):
+        asyncio.run(install_deps(RecordingEnvironment(), ["rg"]))
+    with pytest.raises(ValueError, match="architecture"):
+        asyncio.run(install_deps(RecordingEnvironment(platform="unknown"), ["rg"]))
+    with pytest.raises(ValueError, match="supported commands"):
+        asyncio.run(install_deps(sandbox, ["rg; exit"]))
+
+
+def test_the_agent_bundle_keeps_pis_mcp_sdk_and_leaves_rg_to_harbor_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[object, ...]]
 ) -> None:
     monkeypatch.setattr("reef.harness.harbor.agent.node_archive", lambda name, cache: tmp_path / "node.tar.gz")
     (tmp_path / "node.tar.gz").write_text("node")
+
+    def binary(name: str, cpu: str) -> Path:
+        assert (name, cpu) == ("rg", "x64")
+        path = tmp_path / "rg"
+        path.write_text("linux")
+        return path
+
+    monkeypatch.setattr("reef.harness.harbor.deps.dependency_binary", binary)
     for name in ("opencode", "pi"):
         adapter = get_adapter(name)
-        agent = AdapterAgent(tmp_path / name, **adapter_agent_kwargs(adapter, adapter.install, tmp_path / "f", 60.0))
-        asyncio.run(agent.install(RecordingEnvironment()))
+        deps = ("rg",) if name == "opencode" else ()
+        options = adapter_agent_kwargs(adapter, adapter.install, tmp_path / "f", 60.0, deps=deps)
+        assert options["deps"] == list(deps)
+        agent = AdapterAgent(tmp_path / name, **options)
+        sandbox = RecordingEnvironment()
+        asyncio.run(agent.setup(sandbox))
+        assert (f"{DEP_DIR}/rg" in sandbox.uploads) == (name == "opencode")
     opencode, pi = get_adapter("opencode").install, get_adapter("pi").install
     assert agent_bundles == [
-        (opencode.package, opencode.version, "x64", "glibc", opencode.packages, opencode.commands),
+        (opencode.package, opencode.version, "x64", "glibc"),
         (pi.package, pi.version, "x64", "glibc", ("@modelcontextprotocol/sdk@1.32.3",), {}),
     ]
 

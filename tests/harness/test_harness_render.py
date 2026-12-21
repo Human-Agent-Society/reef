@@ -1196,13 +1196,21 @@ def test_an_npm_install_alone_adds_packages_and_commands(tmp_path, adapter: str,
         load_descriptor(write_descriptor(tmp_path, data))
 
 
-def test_opencodes_install_adds_rg_from_the_static_build_of_the_containers_cpu() -> None:
-    # Its skill, glob and grep tools run rg and download it when the PATH has none. claude and codex ship their own.
-    install = get_adapter("opencode").install
-    assert install is not None and install.packages == ("@vscode/ripgrep@1.18.0",)
-    assert install.commands == {
-        "rg": "lib/node_modules/@vscode/ripgrep/node_modules/@vscode/ripgrep-linux-{cpu}/bin/rg"
-    }
+def test_opencode_requests_rg_separately_from_its_npm_package() -> None:
+    descriptor = get_adapter("opencode")
+    assert descriptor.deps == ("rg",)
+    assert descriptor.install is not None
+    assert not descriptor.install.packages and not descriptor.install.commands
+
+
+@pytest.mark.parametrize("adapter", ["python", "hermes", "pi"])
+def test_deps_do_not_depend_on_the_install_kind(tmp_path, adapter: str) -> None:
+    data = descriptor_data(adapter)
+    data["deps"] = ["rg"]
+    assert load_descriptor(write_descriptor(tmp_path, data)).deps == ("rg",)
+    data["deps"] = ["../rg"]
+    with pytest.raises(DescriptorError, match="supported commands"):
+        load_descriptor(write_descriptor(tmp_path, data))
 
 
 def test_claude_and_opencode_declare_how_to_continue_a_session(tmp_path) -> None:

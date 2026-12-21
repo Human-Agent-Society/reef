@@ -73,7 +73,7 @@ from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
 from reef.core.work.queue import WorkItem
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
 from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints
-from reef.evaluation.service.harnesses import TreeHarness, resolve_package
+from reef.evaluation.service.harnesses import TreeHarness, release_pin, resolve_package
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.prepared_images import TaskImages
@@ -547,8 +547,9 @@ class EvaluationRolloutWorker(QueueWorker):
                             or args.get("scope") != scope_of(owner)
                         ):
                             raise ValueError("the application workspace changed")
-                        item, digest = args.get("item"), args.get("release")
-                        if not isinstance(item, str) or not isinstance(digest, str):
+                        item = args.get("item")
+                        digest, _ = release_pin(args.get("release"))
+                        if not isinstance(item, str):
                             raise ValueError("a managed package requires a pinned item")
                         files = self.endpoints.package_files(owner, item)
                         resources.enter_context(bind_release(owner, digest, files))

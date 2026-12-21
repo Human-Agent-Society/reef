@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -65,6 +66,98 @@ def test_recheck_the_grant_before_every_attempt(tmp_path: Path, monkeypatch: pyt
     shutil.rmtree(release)
     with pytest.raises(ValueError, match="not approved"):
         resolve_package(agent, "owner", "docker", tmp_path)
+
+
+def test_package_dependency_pin_preserves_legacy_file_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REEF_HARBOR_RELEASES", str(tmp_path))
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "agent.json").write_text('{"name":"terminus-2"}')
+    (root / "compose.yaml").write_text(json.dumps({"services": {"index": {"image": IMAGE}}}))
+    (tmp_path / "task.toml").write_text('schema_version = "1.4"\n[verifier]\nenvironment_mode = "separate"')
+    files = DirectoryFiles(root)
+    manifest = root / "reef-deps.json"
+    manifest.write_text("ordinary application data")
+    digest = directory_checksum(root)
+    shutil.copytree(root, tmp_path / scope_of("owner") / digest[7:])
+    legacy = package_agent(files, "owner", "docker")
+    assert legacy["kwargs"]["release"] == digest
+    agent, _ = resolve_package(legacy, "owner", "docker", tmp_path)
+    assert agent["name"] == "terminus-2" and "deps" not in agent["kwargs"]
+    with pytest.raises(ValueError):
+        package_agent(files, "owner", "docker", deps_manifest=True)
+
+    manifest.write_text('{"deps":["rg"]}')
+    digest = directory_checksum(root)
+    shutil.copytree(root, tmp_path / scope_of("owner") / digest[7:])
+    pinned = package_agent(files, "owner", "docker", deps_manifest=True)
+    # Old workers require a string here and must not accept a dependency-bearing pin.
+    assert pinned["kwargs"]["release"] == {"digest": digest, "deps": ["rg"]}
+    for _ in range(2):
+        agent, _ = resolve_package(pinned, "owner", "docker", tmp_path)
+        assert agent["kwargs"]["deps"] == ["rg"]
+    manifest.write_text('{"deps":[]}')
+    other = directory_checksum(root)
+    shutil.copytree(root, tmp_path / scope_of("owner") / other[7:])
+    pinned["kwargs"]["release"]["digest"] = other
+    with pytest.raises(ValueError, match="pinned dependencies differ"):
+        resolve_package(pinned, "owner", "docker", tmp_path)
+    pinned["kwargs"]["release"]["deps"] = []
+    with pytest.raises(ValueError, match="invalid pinned"):
+        resolve_package(pinned, "owner", "docker", tmp_path)
+
+
+def test_acp_launcher_adds_dependencies_to_the_project_path(tmp_path: Path) -> None:
+    from harbor.models.agent.acp_source import AcpSourceManifest
+
+    from reef.harness.harbor.deps import DEP_PATH
+    from reef.harness.harbor.release_agent import ReleaseAgent
+
+    manifest = AcpSourceManifest.model_validate(
+        {
+            "schema_version": 1,
+            "id": "reader",
+            "version": "1",
+            "protocol": "acp",
+            "runtime": {"kind": "python-uv", "python": "3.12", "entrypoint": ["reader"]},
+        }
+    )
+    agent = ReleaseAgent(
+        logs_dir=tmp_path,
+        scope=scope_of("test"),
+        release="sha256:" + "a" * 64,
+        evaluated_model="model",
+        capture_url="http://127.0.0.1:1234",
+        deps=["rg"],
+    )
+    script = agent._build_source_launcher_script(manifest, PurePosixPath("/project"))
+    assert script.index(DEP_PATH) < script.index("exec reader")
+    assert "OPENAI_MODEL=model" in script and "/project/.venv/bin:$PATH" in script
+
+
+def test_terminus_sets_the_dependency_path_after_the_login_shell_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from harbor.agents.terminus_2 import Terminus2
+
+    from reef.harness.harbor import terminus
+    from reef.harness.harbor.deps import DEP_PATH
+
+    terminal = AsyncMock()
+    install = AsyncMock()
+
+    async def start(agent, environment):
+        install.assert_awaited_once_with(environment, ("rg",))
+        agent._session = terminal
+
+    monkeypatch.setattr(terminus, "install_deps", install)
+    monkeypatch.setattr(Terminus2, "setup", start)
+    agent = object.__new__(terminus.Terminus2WithDeps)
+    agent.options = agent.parse_options({"deps": ["rg"]})
+    asyncio.run(agent.setup(AsyncMock()))
+    terminal.send_keys.assert_awaited_once_with([DEP_PATH, "Enter"], block=True)
 
 
 def test_inline_config_cannot_select_the_internal_release_agent() -> None:
@@ -183,7 +276,6 @@ def test_package_preflight_uses_the_selected_harbor_environment(monkeypatch: pyt
 
 
 def test_standalone_acp_requires_offline_execution() -> None:
-    import asyncio
     from unittest.mock import AsyncMock, Mock
 
     from harbor.models.task.config import NetworkMode, NetworkPolicy
