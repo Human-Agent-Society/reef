@@ -214,7 +214,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         self.supported_training_modes = self.facts.training_modes
         #: Sample listing, trainability checks, and request validation for this pipeline.
         self.sample_reads = PipelineReads(self)
-        #: Recipe event dispatch, decision execution, and state persistence for this pipeline.
+        #: Execute recipe decisions and persist recipe state.
         self.decisions = PipelineDecisions(self)
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)
@@ -305,7 +305,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         self.consumed_requests: set[str] = set()
 
         #: The job data handed out (``build_job_data``) until the trainer acknowledges or releases it.
-        self.job_data = PipelineJobData(self, self.scenario, self.facts, self.held, self.trained_sample_ids)
+        self.job_data = PipelineJobData(self)
 
         self.set_training_mode(context.training_mode)
 
@@ -558,8 +558,15 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         return not served.artifact_ids or self.store.judged_commit(self.staleness_rule) >= served.commit_number
 
     def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
-        """Give ``event`` to the recipe through ``decisions`` and return every decision."""
-        return self.decisions.give(event)
+        """Finish pending writes, give the recipe fresh reads for ``event``, and return its decisions.
+
+        Carry out the decisions in order. The caller handles any ``StartJob``.
+        """
+        self.decisions.retry_task_writes()
+        self.queries.forget()
+        decisions = self.recipe.handle(event, self.queries)
+        self.decisions.carry_out(decisions)
+        return decisions
 
     def check_lease(self) -> None:
         """Raise ``WorkLeaseLostError`` when the worker of the selection that runs now no longer holds it, before a
