@@ -14,7 +14,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from threading import RLock
+from threading import Condition, RLock
 
 from sqlalchemy import Column, Float, ForeignKey, Integer, MetaData, String, Table, Text, create_engine, func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -129,41 +129,65 @@ class PostgresRecordDatabase:
     def schema(self) -> str:
         return self._schema
 
-    def active_storage_id(self, name: str) -> str | None:
-        """The active generation of a store name, or ``None`` when the name has none."""
+    def read_settings(self, name: str) -> ScenarioSettings:
+        """Read the active generation and its settings in one snapshot. Missing or archived names use defaults."""
         key = hashlib.sha256(name.encode("utf-8")).hexdigest()
         with self.transaction(read_only=True) as connection:
             storage_id = connection.execute(
-                select(self._stores.c.storage_id).where(self._stores.c.active_key == key)
+                select(self._stores.c.storage_id).where(self._stores.c.active_key == key, self._stores.c.name == name)
             ).scalar_one_or_none()
-        return None if storage_id is None else str(storage_id)
+            if storage_id is None:
+                return ScenarioSettings()
+            settings = ScopedTable(self.settings_table, {"storage_id": str(storage_id)})
+            return SQLScenarioDatabase.read_settings_in(connection, settings)
+
+    def lock_generation(self, connection: Connection, name: str) -> tuple[str, str | None]:
+        """Lock this schema's name until commit. Return the active key and the current ID, if any."""
+        # No row exists at first open. Both creators and archivers must serialize before checking for one.
+        digest = hashlib.sha256(f"reef-record-generation:{self.schema}:{name}".encode()).digest()
+        lock_id = int.from_bytes(digest[:8], "big", signed=True)
+        connection.execute(select(func.pg_advisory_xact_lock(lock_id)))
+        key = hashlib.sha256(name.encode("utf-8")).hexdigest()
+        active = connection.execute(
+            select(self._stores.c.name, self._stores.c.storage_id).where(self._stores.c.active_key == key)
+            # FOR KEY SHARE conflicts with archive changing the unique key, but permits record writes.
+            .with_for_update(read=True, key_share=True)
+        ).one_or_none()
+        if active is None:
+            return key, None
+        if active.name != name:
+            raise ReefError("record store name hash collision")
+        return key, str(active.storage_id)
 
     def storage_id(self, name: str) -> str:
         """Open or create a named store generation, safely across connections. ``ScenarioDeletedError`` for a name
         with no active generation and an archived one: a deleted scenario is not opened again."""
         if not isinstance(name, str) or not name:
             raise ValueError("record store name must be a non-empty string")
-        key = hashlib.sha256(name.encode("utf-8")).hexdigest()
         with self.transaction() as connection:
-            active = connection.execute(select(self._stores.c.storage_id).where(self._stores.c.active_key == key))
-            if active.first() is None:
-                # A name whose generation was archived is a deleted scenario: its ID is never used again.
-                archived = connection.execute(
-                    select(self._stores.c.storage_id)
-                    .where(self._stores.c.name == name, self._stores.c.active_key.is_(None))
-                    .limit(1)
-                ).first()
-                if archived is not None:
-                    raise ScenarioDeletedError(f"scenario {name!r} was deleted, and its storage is archived")
-            connection.execute(
+            key, active = self.lock_generation(connection, name)
+            if active is not None:
+                return active
+            archived = connection.execute(
+                select(self._stores.c.storage_id)
+                .where(self._stores.c.name == name, self._stores.c.active_key.is_(None))
+                .limit(1)
+            ).first()
+            if archived is not None:
+                raise ScenarioDeletedError(f"scenario {name!r} was deleted, and its storage is archived")
+            created = connection.scalar(
                 insert(self._stores)
                 .values(storage_id=uuid.uuid4().hex, active_key=key, name=name)
                 .on_conflict_do_nothing(index_elements=[self._stores.c.active_key])
+                .returning(self._stores.c.storage_id)
             )
-            row = connection.execute(select(self._stores).where(self._stores.c.active_key == key)).mappings().one()
-            if row["name"] != name:
-                raise ReefError("record store name hash collision")
-            return str(row["storage_id"])
+            if created is not None:
+                return str(created)
+            # Older workers can win the insert without taking the advisory lock.
+            _, winner = self.lock_generation(connection, name)
+            if winner is None:
+                raise ScenarioDeletedError(f"scenario {name!r} was deleted, and its storage is archived")
+            return winner
 
     @contextmanager
     def transaction(self, *, read_only: bool = False) -> Iterator[Connection]:
@@ -181,17 +205,15 @@ class PostgresRecordDatabase:
         """Serialize writers before sequence allocation and reject archived sessions."""
         statement = select(self._stores.c.active_key).where(self._stores.c.storage_id == storage_id)
         if write:
-            statement = statement.with_for_update()
+            # FOR NO KEY UPDATE serializes sequence allocation without blocking a generation lookup.
+            statement = statement.with_for_update(key_share=True)
         if connection.execute(statement).scalar_one_or_none() is None:
             raise RuntimeError("PostgreSQL record store has been archived")
 
     def archive(self, name: str) -> str | None:
         """Retire a generation while preserving its records and retry receipts."""
-        key = hashlib.sha256(name.encode("utf-8")).hexdigest()
         with self.transaction() as connection:
-            storage_id = connection.execute(
-                select(self._stores.c.storage_id).where(self._stores.c.active_key == key).with_for_update()
-            ).scalar_one_or_none()
+            _, storage_id = self.lock_generation(connection, name)
             if storage_id is not None:
                 connection.execute(
                     self._stores.update()
@@ -305,7 +327,9 @@ class PostgresScenarioStorage(ScenarioStorage):
     default is a ``LocalTaskFileStore`` in ``directory/task-files``. ``data`` is the data store. The default is a
     ``PostgresDataStore`` in the schema ``<schema>_data`` of the same database, so that two record schemas do not
     share records; the storage closes a default data store with itself.
-    Deployment assembly gives its data store.
+    Deployment assembly gives its data store. Each name in busy_scenarios has one factory operation in progress.
+    The condition protects this set and the closing and closed flags. Close stops admission, waits for the set
+    to empty and releases the shared resources once. Operations on different names may run concurrently.
     """
 
     def __init__(
@@ -321,8 +345,10 @@ class PostgresScenarioStorage(ScenarioStorage):
         self._directory.mkdir(parents=True, exist_ok=True)
         self._database = PostgresRecordDatabase(database_url, schema=schema)
         self._schema = schema
-        self._lock = RLock()
-        self._closed = False
+        self.condition = Condition()
+        self.busy_scenarios: set[str] = set()
+        self.closing = False
+        self.closed = False
         self.task_files = LocalTaskFileStore(self._directory / "task-files") if task_files is None else task_files
         self._owns_data = data is None
         try:
@@ -337,9 +363,24 @@ class PostgresScenarioStorage(ScenarioStorage):
     def durable(self) -> bool:
         return True
 
+    @contextmanager
+    def operation(self, scenario: str) -> Iterator[None]:
+        """Reserve this name without holding the factory lock during database or file operations."""
+        with self.condition:
+            while scenario in self.busy_scenarios and not self.closing:
+                self.condition.wait()
+            if self.closing:
+                raise RuntimeError("scenario storage is closed")
+            self.busy_scenarios.add(scenario)
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.busy_scenarios.remove(scenario)
+                self.condition.notify_all()
+
     def open(self, scenario: str) -> CommitHistoryScenarioStore:
-        with self._lock:
-            self._ensure_open()
+        with self.operation(scenario):
             database = PostgresScenarioDatabase(self._database, name=scenario)
             try:
                 owner = database.read_settings().owner or scenario
@@ -358,23 +399,16 @@ class PostgresScenarioStorage(ScenarioStorage):
                 raise
 
     def read_settings(self, scenario: str) -> ScenarioSettings:
-        with self._lock:
-            self._ensure_open()
-            if self._database.active_storage_id(scenario) is None:
-                return ScenarioSettings()
-            with closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
-                return database.read_settings()
+        with self.operation(scenario):
+            return self._database.read_settings(scenario)
 
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
-        with self._lock:
-            self._ensure_open()
-            with closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
-                database.write_settings(settings)
+        with self.operation(scenario), closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
+            database.write_settings(settings)
 
     def archive(self, scenario: str) -> tuple[str, ...]:
-        with self._lock:
-            self._ensure_open()
-            self.data.delete_scenario(self.read_settings(scenario).owner or scenario, scenario)
+        with self.operation(scenario):
+            self.data.delete_scenario(self._database.read_settings(scenario).owner or scenario, scenario)
             storage_id = self._database.archive(scenario)
             archived_files = self.task_files.archive(scenario)
             if storage_id is None:
@@ -382,9 +416,13 @@ class PostgresScenarioStorage(ScenarioStorage):
             return (f"postgres://{self._schema}/record-store/{storage_id}", *archived_files)
 
     def close(self) -> None:
-        with self._lock:
-            if not self._closed:
-                self._closed = True
+        with self.condition:
+            self.closing = True
+            self.condition.notify_all()
+            while self.busy_scenarios:
+                self.condition.wait()
+            if not self.closed:
+                self.closed = True
                 try:
                     self._database.close()
                     if self._owns_data:
@@ -392,7 +430,3 @@ class PostgresScenarioStorage(ScenarioStorage):
                         self.data.close()
                 finally:
                     self.task_files.close()
-
-    def _ensure_open(self) -> None:
-        if self._closed:
-            raise RuntimeError("scenario storage is closed")

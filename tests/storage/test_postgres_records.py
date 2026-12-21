@@ -1,11 +1,14 @@
 """Real PostgreSQL coverage for the dialect and deployment lifecycle boundaries."""
 
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
-from threading import Barrier
+from threading import Barrier, Event
+from time import monotonic, sleep
 
 import pytest
+from sqlalchemy import Connection, func, select, text
 
 from reef.config.layout import translate_layout
 from reef.config.loading import load_config
@@ -16,8 +19,10 @@ from reef.core.snapshot import SnapshotRef
 from reef.deploy.server.startup import build_dispatcher
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import ItemRecordStore
+from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.postgres import PostgresRecordDatabase, PostgresScenarioStorage
 from reef.storage.sql.setup import postgres_url
 
@@ -38,11 +43,13 @@ def test_concurrent_database_initialization(postgres_config):
 
     def initialize():
         barrier.wait(timeout=5)
-        PostgresRecordDatabase(url, schema=schema).close()
+        with closing(PostgresRecordDatabase(url, schema=schema)) as database:
+            barrier.wait(timeout=5)
+            return database.storage_id("math")
 
     with ThreadPoolExecutor(2) as pool:
-        for result in [pool.submit(initialize) for _ in range(2)]:
-            result.result()
+        first, second = pool.submit(initialize), pool.submit(initialize)
+        assert first.result() == second.result()
 
 
 def test_schema_version_and_database_close(postgres_config):
@@ -197,3 +204,122 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
                 scenario.records.append(record())
         finally:
             dispatcher.close()
+
+
+def wait_for_blocked_session(connection: Connection, blocker: int) -> int:
+    """Return a session waiting for blocker while the test holds a transaction open."""
+    deadline = monotonic() + 5
+    while True:
+        connection.execute(select(func.pg_stat_clear_snapshot()))
+        waiting = connection.scalar(
+            text("SELECT pid FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))"), {"pid": blocker}
+        )
+        if waiting is not None:
+            return int(waiting)
+        assert monotonic() < deadline, "no database session blocked on the held transaction"
+        sleep(0.01)
+
+
+def test_open_waiting_for_archive_cannot_recreate_a_deleted_scenario(postgres_config, tmp_path):
+    url, schema = postgres_config
+    with (
+        closing(PostgresRecordDatabase(url, schema=schema)) as database,
+        closing(PostgresRecordDatabase(url, schema=f"{schema}_data")) as independent,
+        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as factory,
+        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as reader,
+        ThreadPoolExecutor(3) as pool,
+    ):
+        storage_id = database.storage_id("math")
+        factory.write_settings("math", ScenarioSettings(owner="acme"))
+        with database.transaction() as connection:
+            # Hold the generation so archive cannot finish before the opener arrives.
+            database.check_store(connection, storage_id, write=True)
+            blocker = connection.scalar(select(func.pg_backend_pid()))
+            archive = pool.submit(database.archive, "math")
+            archiver = wait_for_blocked_session(connection, blocker)
+            opening = pool.submit(factory.open, "math")
+            wait_for_blocked_session(connection, archiver)
+            other = pool.submit(independent.storage_id, "math")
+            assert other.result(timeout=5) == independent.storage_id("math")
+            # A same-name wait in one factory must not block its other scenarios.
+            unrelated = pool.submit(factory.open, "science")
+            with closing(unrelated.result(timeout=5)):
+                assert factory.read_settings("science") == ScenarioSettings()
+            # A read sees the committed owner without trying to open the generation behind the archive.
+            assert pool.submit(reader.read_settings, "math").result(timeout=5).owner == "acme"
+        assert archive.result(timeout=5) == storage_id
+        with pytest.raises(ScenarioDeletedError):
+            opening.result(timeout=5)
+        assert reader.read_settings("math") == ScenarioSettings()
+        with pytest.raises(ScenarioDeletedError):
+            database.storage_id("math")
+
+
+def test_first_open_reuses_generation_inserted_without_an_advisory_lock(postgres_config):
+    url, schema = postgres_config
+    with closing(PostgresRecordDatabase(url, schema=schema)) as database, ThreadPoolExecutor(1) as pool:
+        with database.transaction() as connection:
+            # A worker from before the upgrade relies only on the unique active key.
+            stores = database.settings_table.metadata.tables[f"{schema}.record_store"]
+            storage_id = "a" * 32
+            connection.execute(
+                stores.insert().values(
+                    storage_id=storage_id, active_key=hashlib.sha256(b"math").hexdigest(), name="math"
+                )
+            )
+            opening = pool.submit(database.storage_id, "math")
+            wait_for_blocked_session(connection, connection.scalar(select(func.pg_backend_pid())))
+        assert opening.result(timeout=5) == storage_id
+
+
+def test_open_can_read_the_active_generation_during_a_record_write(postgres_config):
+    url, schema = postgres_config
+    with closing(PostgresRecordDatabase(url, schema=schema)) as database, ThreadPoolExecutor(1) as pool:
+        storage_id = database.storage_id("math")
+        with database.transaction() as connection:
+            database.check_store(connection, storage_id, write=True)
+            assert pool.submit(database.storage_id, "math").result(timeout=5) == storage_id
+
+
+def test_close_drains_the_active_name_and_rejects_waiting_and_new_work(postgres_config, tmp_path):
+    class TaskFiles(LocalTaskFileStore):
+        """A local task store that counts calls to verify factory shutdown.
+
+        Each instance starts with a nonnegative integer close_count of zero. Each close call, including
+        a repeated call, increments it once before performing the normal LocalTaskFileStore cleanup.
+        """
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.close_count = 0
+
+        def close(self) -> None:
+            self.close_count += 1
+            super().close()
+
+    files = TaskFiles()
+    url, schema = postgres_config
+    started = Event()
+
+    def read_settings():
+        # Close cannot take this condition until the blocked reader releases it in wait().
+        with factory.condition:
+            started.set()
+            return factory.read_settings("math")
+
+    with (
+        closing(PostgresScenarioStorage(url, tmp_path, schema=schema, task_files=files)) as factory,
+        ThreadPoolExecutor(2) as pool,
+    ):
+        with factory.operation("math"):
+            waiting = pool.submit(read_settings)
+            assert started.wait(timeout=5)
+            shutdown = pool.submit(factory.close)
+            with pytest.raises(RuntimeError, match="scenario storage is closed"):
+                waiting.result(timeout=5)
+            with pytest.raises(RuntimeError, match="scenario storage is closed"):
+                factory.open("science")
+            assert not shutdown.done()
+            assert files.close_count == 0
+        shutdown.result(timeout=5)
+    assert files.close_count == 1
