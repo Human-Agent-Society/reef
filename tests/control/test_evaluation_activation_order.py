@@ -138,11 +138,14 @@ class FakeScenario:
 class ActivationScenario:
     """Record activation attempts and simulate ``CommitPendingError``.
 
-    Values: ``scenario`` is the only loaded scenario, ``activated`` lists every
-    ``(scenario, artifact_id, component)`` call in invocation order, and ``pending_on`` holds artifact IDs whose
-    next activation raises ``CommitPendingError`` once (removing the ID from ``pending_on``).
+    The tests give EvaluationActivations and EvaluationResults one FakeScenario (scenario).
+    The access namespace exposes locked and registry.list. For the scenario's name, access.locked
+    yields that same instance. The registry lists only {"scenario": scenario.name}.
+    The serving namespace binds activate to record_activation on this double.
 
-    Purpose: verifies ``EvaluationResults`` ordering, retries, and supersession behavior in isolation.
+    The activated list records every (scenario name, artifact ID, optional component) in call order.
+    The pending_on set holds artifact IDs whose next activation removes the ID and raises
+    CommitPendingError. Other attempts update the component's active commit when its number is known.
     """
 
     def __init__(self, scenario: FakeScenario) -> None:
@@ -594,16 +597,21 @@ def test_activate_checks_active_commit_under_scenario_lock() -> None:
     observed_depth_on_activate: list[int] = []
 
     class TrackingScenario(ActivationScenario):
-        """``ActivationScenario`` subclass recording scenario-lock nesting depth during ``serving.activate``."""
+        """Use the same scenario and record the lock depth before each activation.
+
+        The enclosing test counts active locked contexts in lock_depth and collects the depths
+        in observed_depth_on_activate. Leaving a context restores its previous depth even on failure.
+        """
 
         @contextlib.contextmanager
         def locked(self, name: str) -> Iterator[FakeScenario]:
             nonlocal lock_depth
-            lock_depth += 1
-            try:
-                yield self.scenario
-            finally:
-                lock_depth -= 1
+            with super().locked(name) as current:
+                lock_depth += 1
+                try:
+                    yield current
+                finally:
+                    lock_depth -= 1
 
         def record_activation(self, scenario: str, artifact_id: str, component: str | None) -> None:
             observed_depth_on_activate.append(lock_depth)
