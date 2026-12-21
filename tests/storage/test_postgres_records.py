@@ -276,9 +276,15 @@ def test_open_can_read_the_active_generation_during_a_record_write(postgres_conf
 
 def test_close_drains_the_active_name_and_rejects_waiting_and_new_work(postgres_config, tmp_path):
     class TaskFiles(LocalTaskFileStore):
-        """Count every close of the temporary task directory owned by this factory."""
+        """A local task store that counts calls to verify factory shutdown.
 
-        close_count = 0
+        Each instance starts with a nonnegative integer close_count of zero. Each close call, including
+        a repeated call, increments it once before performing the normal LocalTaskFileStore cleanup.
+        """
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.close_count = 0
 
         def close(self) -> None:
             self.close_count += 1
