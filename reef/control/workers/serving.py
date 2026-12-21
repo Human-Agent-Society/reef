@@ -69,7 +69,8 @@ class ServingLease(LeaseExtender):
     The runtime lock serializes startup and shutdown. ``opened`` records a successful open.
     ``needs_shutdown`` is true from the first open attempt until shutdown starts, including partial starts.
     Only an inference-owner item is accepted. A lost lease ends ownership permanently for this runtime instance.
-    Engine calls already in progress must still return before their thread can stop.
+    Release and lease loss prevent further opens. If startup still holds the lock, its thread
+    shuts down the runtime when startup ends. Returning the claim does not wait for startup.
     """
 
     def __init__(
@@ -103,26 +104,35 @@ class ServingLease(LeaseExtender):
 
     def open_runtime(self) -> None:
         """Open once across serving slots. A partial open can be retried until ownership ends."""
-        with self.runtime_lock:
+        try:
+            with self.runtime_lock:
+                if self.lease_lost.is_set():
+                    raise WorkLeaseLostError("the serving worker has no runtime ownership")
+                if self.opened:
+                    return
+                started = time.monotonic()
+                self.runtime.set_owner_sequence(self.item.changed_sequence)
+                self.needs_shutdown = True
+                self.runtime.open()
+                if self.lease_lost.is_set():
+                    raise WorkLeaseLostError("inference ownership ended during runtime startup")
+                self.opened = True
+                logger.info("opened the inference runtime in %.1f s", time.monotonic() - started)
+        finally:
+            # Check after unlocking so a racing shutdown cannot miss the handoff.
             if self.lease_lost.is_set():
-                raise WorkLeaseLostError("the serving worker has no runtime ownership")
-            if self.opened:
-                return
-            started = time.monotonic()
-            self.runtime.set_owner_sequence(self.item.changed_sequence)
-            self.needs_shutdown = True
-            self.runtime.open()
-            if self.lease_lost.is_set():
-                raise WorkLeaseLostError("inference ownership ended during runtime startup")
-            self.opened = True
-            logger.info("opened the inference runtime in %.1f s", time.monotonic() - started)
+                self.shutdown_runtime()
 
     def shutdown_runtime(self) -> None:
-        """Wait for a partial open to finish and shut down once, even when stop races lease loss."""
-        with self.runtime_lock:
+        """Shut down once, leaving cleanup to the opener if it still holds the lock."""
+        if not self.runtime_lock.acquire(blocking=False):
+            return
+        try:
             if self.needs_shutdown:
                 self.needs_shutdown = False
                 self.runtime.shutdown()
+        finally:
+            self.runtime_lock.release()
 
     def fence(self) -> None:
         """Stop renewal and shut down when the receiver has accepted a newer owner."""
@@ -137,11 +147,10 @@ class ServingLease(LeaseExtender):
             logger.exception("cleanup of the superseded inference owner failed")
 
     def release(self) -> None:
-        """Shut down any partially or fully opened runtime before returning its claim."""
-        try:
-            self.shutdown_runtime()
-        finally:
-            self.stop()
+        """End ownership and return the claim even if the runtime is still opening."""
+        self.stop()
+        self.lease_lost.set()
+        self.shutdown_runtime()
         with contextlib.suppress(WorkLeaseLostError):
             self.queue.finish(
                 INFERENCE_OWNER_QUEUE, self.item.id, self.worker_id, EmptyMessage().to_json(), claim=self.item

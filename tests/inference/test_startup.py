@@ -612,6 +612,35 @@ def test_owner_lease_loss_stops_the_runtime_and_prevents_reacquisition(startup):
 
 
 @pytest.mark.unit
+def test_stop_returns_the_claim_while_runtime_startup_is_stalled(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    worker.run_once()
+    owner = worker.owner
+    assert owner is not None
+    opening, resume, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def stalled_open():
+        opening.set()
+        assert resume.wait(10)
+
+    monkeypatch.setattr(runtime, "open", stalled_open)
+    monkeypatch.setattr(runtime, "shutdown", closed.set)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        started = pool.submit(owner.open_runtime)
+        try:
+            assert opening.wait(5)
+            pool.submit(worker.stop).result(timeout=2)
+            assert not closed.is_set()
+            replacement = take_inference_owner(control.coordination.work_queue, "replacement")
+            assert replacement.changed_sequence > owner.item.changed_sequence
+        finally:
+            resume.set()
+        with pytest.raises(WorkLeaseLostError):
+            started.result(timeout=5)
+    assert closed.is_set()
+
+
+@pytest.mark.unit
 def test_owner_loss_during_open_closes_the_started_runtime_before_any_activation(startup, monkeypatch):
     control, worker, runtime, _ = startup
     control.coordination.work_queue.lease_seconds = 3.0
