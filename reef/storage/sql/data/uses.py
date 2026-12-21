@@ -104,7 +104,7 @@ class SQLItemUses(ItemUses):
             .limit(limit)
         )
         if excluding_origin is not None:
-            statement = statement.where(~uses.c.item_id.startswith(f"{excluding_origin}/", autoescape=True))
+            statement = statement.where(~self.database.use_has_id_prefix(f"{excluding_origin}/"))
         with self.database.transaction(read_only=True, segment_access="read" if content else None) as connection:
             found = connection.execute(statement).mappings().all()
             stored = self.database.stored_items(connection, owner, found, content=content)
