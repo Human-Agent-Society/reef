@@ -44,6 +44,8 @@ Starts an evaluation.
        (integer 1–1000), ``temperature`` (number 0–2) and ``enable_summarize`` (boolean). Reef supplies the
        model and endpoint and stores the resolved agent in each rollout. Omit ``env`` and ``config``.
        Uploaded code, imports, credentials and service definitions are unsupported.
+       Items marked with ``metadata.harbor_package`` store source files for inspection only. Reef refuses
+       evaluation and runtime import of those items before it opens their files, even if an adapter is set.
 
        For a tree item, the adapter installs with npm, uv or git and fits the runtime's dialect. Optional
        ``env`` holds shell variables without ``${`` (``REEF_CONTEXT_WINDOW``,

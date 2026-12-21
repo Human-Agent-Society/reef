@@ -3217,6 +3217,35 @@ def test_a_model_artifact_is_evaluated_with_a_harness_tree_from_an_artifact_item
 
 
 @pytest.mark.integration
+def test_a_stored_harbor_package_is_not_a_runnable_profile(tmp_path: Path) -> None:
+    """Refuse both operations before opening a package, even if its metadata also claims a known adapter."""
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+
+    async def run() -> None:
+        server, _ = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            store = DataAccess.of(dispatcher).require_store()
+            for adapter in ({}, {"adapter": "harbor"}):
+                item_id = "upload-source" if not adapter else "upload-conflict"
+                source = NewItem(
+                    item_id,
+                    {"source_uri": (tmp_path / "unopened").as_uri() + "/", "kind": "harness", "component": None},
+                    {"kind": "artifact", "harbor_package": {"services": 2}, **adapter},
+                )
+                store.create("s", [source])
+                reference = {"item": item_id}
+                for action, request in (
+                    ("artifacts", reference),
+                    ("evaluations", {"artifact_id": artifact_id, "harness": reference}),
+                ):
+                    response = await client.post(f"/reef/scenarios/s/{action}", headers=AUTH, json=request)
+                    assert response.status == 400 and "storage only" in await response.text()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
 def test_an_uploaded_harbor_item_uses_the_existing_agent_rollout(tmp_path: Path) -> None:
     """Keep the item in the request and snapshot its bound config in the rollout, without a tree."""
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
