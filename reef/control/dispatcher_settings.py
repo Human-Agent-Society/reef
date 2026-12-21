@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager
 from dataclasses import replace
 from typing import Any
 
 from reef.control import ingest
+from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -19,6 +19,7 @@ from reef.control.workers.training import LocalTrainingWorkers
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.core.work.data import check_owner
+from reef.evaluation.activation import activation_setting, scenario_activation_reference
 from reef.protocol.base import ReefError
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.store import DataStore
@@ -27,24 +28,20 @@ from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 
 
 class DispatcherSettingsHost(ABC):
-    """Dispatcher attributes and lifecycle hooks required by ``DispatcherSettings``."""
+    """Supply the services that read and change one deployment's scenario settings.
+
+    ``access`` locks instances in ``registry``, whose settings live in ``storage``.
+    Serving and local workers use those same instances. The data store and publisher are
+    optional. Copy and sample requests apply to the named scenario in this deployment.
+    """
 
     registry: ScenarioRegistry
+    access: ScenarioAccess
     storage: ScenarioStorage
     serving: ScenarioServing
     data_store: DataStore | None
     publisher: ServedModelsPublisher | None
     local_workers: LocalTrainingWorkers
-
-    @abstractmethod
-    def has_scenario(self, scenario: str) -> bool:
-        raise NotImplementedError
-
-    @abstractmethod
-    def locked_scenario(
-        self, scenario: str, *, wait_for_newest_commit: bool = True
-    ) -> AbstractContextManager[Scenario]:
-        raise NotImplementedError
 
     @abstractmethod
     def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
@@ -94,7 +91,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
 
         A scenario that the data sync has not opened yet has the owner with its own name.
         """
-        if not self.dispatcher.has_scenario(scenario):
+        if not self.dispatcher.registry.has(scenario):
             return None
         return self.dispatcher.storage.read_settings(scenario).owner or scenario
 
@@ -107,7 +104,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
         ``ScenarioNotFoundError`` for a scenario that does not exist.
         """
         check_owner(owner)
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.dispatcher.access.locked(scenario) as current:
             settings = self.dispatcher.storage.read_settings(scenario)
             if settings.owner == owner:
                 return
@@ -122,7 +119,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
 
     def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
         """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``)."""
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.dispatcher.access.locked(scenario) as current:
             ingest.check_use(current, trajectories, train_tasks)
 
     def sync_items(self, owner: str, scenarios: Iterable[str]) -> None:
@@ -151,25 +148,58 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 component_trainer.trainer.data.read_new_records()
 
     def set_evaluation_and_activation(
-        self, scenario: str, *, artifact_evaluation: Mapping[str, object] | None, activation: object
+        self,
+        scenario: str,
+        *,
+        artifact_evaluation: Mapping[str, object] | None,
+        activation: object,
     ) -> Mapping[str, object] | None:
-        """Store how Reef evaluates and activates each new artifact of ``scenario``; see
-        :meth:`ScenarioRegistry.set_evaluation_and_activation`."""
-        return self.dispatcher.registry.settings.set_evaluation_and_activation(
-            scenario, artifact_evaluation=artifact_evaluation, activation=activation
+        """Store how Reef evaluates and activates each new artifact of an existing scenario, together.
+
+        ``artifact_evaluation`` is the checked ``ArtifactEvaluationSettings`` as JSON, or None to evaluate none.
+        ``activation`` is the scenario's own rule, a built-in rule in the mapping form, or None to follow the
+        deployment's rule. Return the rule as stored. Raise ``PluginConfigError`` for an ``activation`` that names
+        no built-in rule. Raise ``ValueError`` when the rule that would apply is ``evaluated`` and
+        ``artifact_evaluation`` is None, because then no new artifact activates. A refused pair stores nothing.
+        The loaded instance applies the rule to the artifacts that training makes from now on.
+        """
+        stored_activation = (
+            None if activation is None else activation_setting(scenario_activation_reference(activation))
         )
+        with self.dispatcher.registry.lock_for(scenario):
+            current = self.dispatcher.registry.require(scenario)
+            settings = replace(
+                self.dispatcher.storage.read_settings(scenario),
+                artifact_evaluation=artifact_evaluation,
+                activation=stored_activation,
+            )
+            rule = self.dispatcher.registry.activation_rule(scenario, settings)
+            if artifact_evaluation is None and rule.reads_scores():
+                raise ValueError(
+                    "the evaluated activation activates an artifact only after its evaluation: "
+                    "set artifact_evaluation, or select another activation"
+                )
+            self.dispatcher.storage.write_settings(scenario, settings)
+            current.set_activation_rule(rule)
+        return stored_activation
 
     def set_serving_config(self, scenario: str, update: Mapping[str, object]) -> dict[str, Any]:
-        """Change the serving config of ``scenario`` by ``update`` (``ScenarioRegistry.set_serving_config``) and
-        queue a serving request that carries it, so inference applies it without an activation. Return the stored
+        """Validate and store the serving configuration under the scenario lock.
+
+        Queue a serving request so inference applies it without an activation. Return the stored
         ``serving_config`` and the ``effective_serving_config``."""
         with self.dispatcher.registry.lock_for(scenario):
-            current = self.dispatcher.registry.settings.set_serving_config(scenario, update)
+            current = self.dispatcher.registry.require(scenario)
+            settings = self.dispatcher.storage.read_settings(scenario)
+            config = settings.serving_config.updated(update)
+            effective = current.effective_serving_config(config)
+            self.dispatcher.storage.write_settings(scenario, replace(settings, serving_config=config))
+            current.set_serving_config(config)
             if self.dispatcher.publisher is not None:
                 self.dispatcher.publisher.publish(current)
             return {
                 "serving_config": current.serving_config.to_json(),
-                "effective_serving_config": current.effective_serving_config(current.serving_config),
+                "effective_serving_config": effective,
             }
 
     def set_samples_config(self, scenario: str, config: object) -> dict[str, Any]:
@@ -178,12 +208,12 @@ class DispatcherSettings(ItemSync, ScenarioUses):
         ``ValueError`` for a config that is not an object of objects by component, or that the registry refuses."""
         if not isinstance(config, Mapping):
             raise ValueError("samples_config must map component names to objects")
-        current = self.dispatcher.registry.settings.set_samples_config(scenario, config)
+        current = self.dispatcher.registry.set_samples_config(scenario, config)
         return {"samples_config": current.samples_config}
 
     def stored_settings(self, scenario: str) -> ScenarioSettings:
         """The settings stored for ``scenario``; defaults when none are stored."""
-        return self.dispatcher.registry.settings.stored_settings(scenario)
+        return self.dispatcher.storage.read_settings(scenario)
 
     def scenario_settings(self, scenario: str) -> dict[str, Any]:
         """The settings of an existing scenario as JSON, for ``GET /reef/scenarios/{scenario}/settings``.
@@ -204,8 +234,8 @@ class DispatcherSettings(ItemSync, ScenarioUses):
         request's ``parameters`` merge into. A kind that the recipe gives none is left out. Raise
         ``ScenarioNotFoundError`` for an unknown scenario.
         """
-        with self.dispatcher.locked_scenario(scenario) as current:
-            settings = self.dispatcher.registry.settings.stored_settings(scenario)
+        with self.dispatcher.access.locked(scenario) as current:
+            settings = self.dispatcher.storage.read_settings(scenario)
             try:
                 effective_serving = current.effective_serving_config(settings.serving_config)
             except ValueError:
@@ -220,7 +250,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 "training_mode": current.training_mode,
                 "artifact_evaluation": settings.artifact_evaluation,
                 "activation": settings.activation,
-                "effective_activation": self.dispatcher.registry.settings.effective_activation(scenario, settings),
+                "effective_activation": self.dispatcher.registry.effective_activation(scenario, settings),
                 "serving_config": settings.serving_config.to_json(),
                 "effective_serving_config": effective_serving,
                 "served": self.dispatcher.serving.served_mapping(current),

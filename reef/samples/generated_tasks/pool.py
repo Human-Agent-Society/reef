@@ -284,8 +284,9 @@ class TrainingPool(TaskTraining):
         self.tasks = published_train_tasks(self.store)
 
     def read_documents(self) -> None:
-        """Read ``uses``, ``retired`` and ``reviews`` from the store again."""
-        documents = self.store.documents()
+        """Include documents queued by earlier job ends that control has yet to write."""
+        documents = dict(self.store.documents())
+        documents.update(self.documents)
         self.uses = {name: list(found) for name, found in task_uses(documents).items()}
         self.retired = retired_tasks(documents)
         self.reviews = list(pool_reviews(documents))

@@ -3,25 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
+from functools import partial
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
 from reef.core.http import remote
-from reef.core.http.remote import ENGINE_GROUP_NAME, ENGINE_GROUPS_PATH, OWNER_SEQUENCE_HEADER
+from reef.core.http.remote import ENGINE_GROUPS_PATH
 from reef.core.http.wire import SERVED_MODEL_HEADER
 from reef.inference.http import HOP_BY_HOP_HEADERS
 from reef.inference.remote.config import require_no_external_kv_cache
 from reef.inference.remote.engine_group import EngineGroup
 from reef.inference.remote.pins import generation_stopped
-from reef.inference.remote.server_weights import RemoteInferenceControlHost, RemoteInferenceWeights
+from reef.inference.remote.server_control import EngineControl, authorize, control_call
+from reef.inference.remote.server_weights import RemoteInferenceWeights
 
 logger = logging.getLogger(__name__)
 
@@ -29,22 +29,20 @@ logger = logging.getLogger(__name__)
 FORWARD_EXCLUDED_HEADERS = HOP_BY_HOP_HEADERS | {"host", "authorization"}
 #: Largest inference request body; weight uploads stream and are not bound by it.
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
-#: Longest wait, in seconds, of a pinned or owner-fenced control call for an earlier one.
-CONTROL_WAIT_S = 30.0
 
 
-class RemoteInferenceServer(RemoteInferenceControlHost):
+class RemoteInferenceServer:
     """Serve this host's engine groups to one Reef control plane over HTTP.
 
-    Values: ``control_token`` and ``inference_token`` are different non-empty
+    Values: ``control.token`` and ``inference_token`` are different non-empty
     strings; ``engine`` is the non-empty name of the one inference backend this
-    component may start, fixed when the component starts; ``work_dir`` holds
+    component may start, fixed when the component starts; ``weights.work_dir`` holds
     the uploaded weight files. ``num_gpus`` is None, which leaves the GPUs of the engine groups to Ray, or the
-    positive number of GPUs that all engine groups hold together. ``groups`` maps each group name that a control
-    route named to its ``EngineGroup``. ``shared_filesystem`` is True
+    positive number of GPUs that all engine groups hold together. ``control.groups`` maps each group name that a control
+    route named to its ``EngineGroup``. ``weights.shared_filesystem`` is True
     when the component sees the control plane's files at the same paths: then
     a full-weight load may name a directory instead of uploading it.
-    ``owner_sequence`` is the greatest positive serving-owner sequence accepted by this process, initially zero.
+    ``control.owner_sequence`` is the greatest positive serving-owner sequence accepted by this process, initially zero.
     Older owners cannot mutate any engines; the mark survives engine restarts but not a component restart.
     ``session`` forwards requests of groups without pinning. ``pinned_session`` forwards every admitted pinned
     request, on connections that close after
@@ -53,13 +51,13 @@ class RemoteInferenceServer(RemoteInferenceControlHost):
     ``open_session``, and closed when the component shuts down.
 
     The routes of a group are under its URL, ``ENGINE_GROUPS_PATH/<group>`` (``engine_group_url``). Routes under
-    ``CONTROL_PATH`` of a group or of the component need ``Authorization: Bearer <control_token>``;
+    ``CONTROL_PATH`` of a group or of the component need ``Authorization: Bearer <control.token>``;
     every other path of a group is forwarded to the group's engines and needs the inference token.
     A group's ``PUT engines`` starts ``engine`` with the input that the control plane
     sends, replacing the group's running engines, and refuses any other backend name. It answers 409 when
     ``num_gpus`` is set and the other groups leave fewer GPUs free than the start asks for. The group's
     other control routes call its engines' ``InferenceBackend``, one at a time.
-    ``PUT weights`` loads an uploaded tar, or, with ``shared_filesystem`` and
+    ``PUT weights`` loads an uploaded tar, or, with ``weights.shared_filesystem`` and
     full weights, the directory that its ``path`` query names, in place.
     ``instance_id`` names this process: ``PUT engines``, a group's ``GET health`` and the component's
     ``GET groups`` report it, so the control plane sees a restarted component, which runs no
@@ -83,109 +81,24 @@ class RemoteInferenceServer(RemoteInferenceControlHost):
     ) -> None:
         if not engine:
             raise ValueError("the remote inference component needs the engine backend it may start")
-        if not control_token or not inference_token or control_token == inference_token:
+        if not isinstance(inference_token, str) or not inference_token or control_token == inference_token:
             raise ValueError("the remote inference component needs two different non-empty tokens")
         if num_gpus is not None and (isinstance(num_gpus, bool) or not isinstance(num_gpus, int) or num_gpus <= 0):
             raise ValueError("the GPU count of a remote inference component must be a positive int")
         self.engine = engine
-        self.control_token = control_token
+        self.control = EngineControl(control_token)
         self.inference_token = inference_token
-        self.work_dir = work_dir
         self.num_gpus = num_gpus
-        self.shared_filesystem = shared_filesystem
-        self.groups: dict[str, EngineGroup] = {}
         self.session: ClientSession | None = None
         self.pinned_session: ClientSession | None = None
         self.instance_id = uuid4().hex
-        self.owner_sequence = 0
-        self.weights = RemoteInferenceWeights(self)
+        self.weights = RemoteInferenceWeights(self.control, work_dir, shared_filesystem)
 
     def free_gpus(self, group: EngineGroup) -> int | None:
         """The GPUs that the groups other than ``group`` leave free, or None when ``num_gpus`` is None."""
         if self.num_gpus is None:
             return None
-        return self.num_gpus - sum(other.reserved_gpus for other in self.groups.values() if other is not group)
-
-    def check_owner(self, request: web.Request, group: EngineGroup | None, *, required: bool = False) -> None:
-        """Fence delayed calls before waits and again before mutation, using the durable owner take sequence.
-
-        ``group`` is the group that the request names, or None for a component route. A new high mark
-        immediately closes the admission of every pinned group. Its owner must restart/reload before publishing
-        routes. The mark lives with the component; a component restart loses it. Resetting the coordination store
-        requires a component restart because its sequence may then be below this high mark.
-        """
-        value = request.headers.get(OWNER_SEQUENCE_HEADER)
-        if value is None and not (required or (group is not None and group.pins.enabled)):
-            return
-        try:
-            sequence = remote.owner_sequence(value)
-        except ValueError as exc:
-            raise web.HTTPPreconditionFailed(text=str(exc)) from exc
-        if sequence < self.owner_sequence:
-            raise web.HTTPPreconditionFailed(text="the inference owner has been superseded")
-        if sequence > self.owner_sequence:
-            self.owner_sequence = sequence
-            for pinned in self.groups.values():
-                if pinned.pins.enabled:
-                    pinned.pins.quarantine()
-
-    async def control_call[
-        **P, T
-    ](self, group: EngineGroup, function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-        """Keep a blocking control operation of ``group`` inside its caller's lock even if the handler is cancelled."""
-        return await self._control_call(group, function, args, kwargs, mutates=True)
-
-    async def _control_call[
-        T
-    ](
-        self,
-        group: EngineGroup,
-        function: Callable[..., T],
-        args: tuple[Any, ...],
-        kwargs: Mapping[str, Any],
-        *,
-        mutates: bool,
-    ) -> T:
-        """Run ``function(*args, **kwargs)`` in a worker thread, quarantining on cancel only when ``mutates`` is True."""
-        task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-        cancelled = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-                if mutates and group.pins.enabled:
-                    group.pins.quarantine()
-            except Exception:
-                break
-        if cancelled:
-            # Retrieve a thread exception without allowing another mutation to overtake the thread.
-            with suppress(Exception):
-                task.result()
-            raise asyncio.CancelledError
-        return task.result()
-
-    @asynccontextmanager
-    async def control_lock(self, request: web.Request, group: EngineGroup) -> AsyncIterator[None]:
-        """Bound waiting callers while an earlier mutation of ``group`` retains exclusive ownership of its thread.
-
-        A timed-out waiter cannot kill or overtake that mutation. Health remains readable; an indefinitely
-        wedged native call requires operator recovery of the component, not an unsafe overlapping restart.
-        """
-        try:
-            if group.pins.enabled or OWNER_SEQUENCE_HEADER in request.headers:
-                await asyncio.wait_for(group.lock.acquire(), min(CONTROL_WAIT_S, group.pins.drain_timeout_s))
-            else:
-                await group.lock.acquire()
-        except TimeoutError as exc:
-            raise web.HTTPServiceUnavailable(
-                text="an earlier control operation is still running", headers={"Retry-After": "1"}
-            ) from exc
-        try:
-            self.check_owner(request, group)
-            yield
-        finally:
-            group.lock.release()
+        return self.num_gpus - sum(other.reserved_gpus for other in self.control.groups.values() if other is not group)
 
     def application(self) -> web.Application:
         app = web.Application(client_max_size=MAX_REQUEST_BYTES, middlewares=[self.report_errors])
@@ -211,7 +124,7 @@ class RemoteInferenceServer(RemoteInferenceControlHost):
     # -- Lifecycle
 
     async def open_session(self, app: web.Application) -> None:
-        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.weights.work_dir.mkdir(parents=True, exist_ok=True)
         # No limit on connections: the engines queue the requests that they cannot run yet. aiohttp's default of 100
         # connections for a session would hold the next request here, where no engine sees it and its timeout runs.
         self.session = ClientSession(
@@ -222,10 +135,10 @@ class RemoteInferenceServer(RemoteInferenceControlHost):
         )
 
     async def close_application(self, app: web.Application) -> None:
-        for group in self.groups.values():
+        for group in self.control.groups.values():
             await group.pins.interrupt()
             async with group.lock:
-                await self.control_call(group, group.stop_stack)
+                await control_call(group, group.stop_stack)
                 group.settle_reserved_gpus()
         if self.session is not None:
             await self.session.close()
@@ -248,25 +161,11 @@ class RemoteInferenceServer(RemoteInferenceControlHost):
                 raise
             return web.json_response({"error": f"{type(exc).__name__}: {exc}"}, status=500)
 
-    def authorize(self, request: web.Request, token: str) -> None:
-        if not hmac.compare_digest(request.headers.get("Authorization", ""), f"Bearer {token}"):
-            raise web.HTTPUnauthorized(text="invalid or missing bearer token")
-
-    def control_group(self, request: web.Request) -> EngineGroup:
-        """The group that an authorized control request names, made when no route named it before."""
-        name = request.match_info["group"]
-        if not ENGINE_GROUP_NAME.fullmatch(name):
-            raise web.HTTPNotFound(text=f"engine group name {name!r} must match {ENGINE_GROUP_NAME.pattern}")
-        group = self.groups.get(name)
-        if group is None:
-            group = self.groups[name] = EngineGroup(name)
-        return group
-
     async def list_groups(self, request: web.Request) -> web.StreamResponse:
         """Report this process, its GPU count, the GPUs that are free, and each group's GPUs and engines."""
-        self.authorize(request, self.control_token)
-        self.check_owner(request, None)
-        reserved = sum(group.reserved_gpus for group in self.groups.values())
+        authorize(request, self.control.token)
+        self.control.check_owner(request, None)
+        reserved = sum(group.reserved_gpus for group in self.control.groups.values())
         return web.json_response(
             {
                 "instance": self.instance_id,
@@ -274,15 +173,13 @@ class RemoteInferenceServer(RemoteInferenceControlHost):
                 "free_gpus": None if self.num_gpus is None else self.num_gpus - reserved,
                 "groups": [
                     {"name": group.name, "num_gpus": group.reserved_gpus, "engines": group.backend is not None}
-                    for group in sorted(self.groups.values(), key=lambda group: group.name)
+                    for group in sorted(self.control.groups.values(), key=lambda group: group.name)
                 ],
             }
         )
 
     async def start_engines(self, request: web.Request) -> web.StreamResponse:
-        self.authorize(request, self.control_token)
-        group = self.control_group(request)
-        self.check_owner(request, group)
+        group = self.control.authorized_group(request)
         body = await request.json()
         try:
             start = remote.EngineStart.from_json(body, engine=self.engine, pinned=group.pins.enabled)
@@ -300,8 +197,8 @@ class RemoteInferenceServer(RemoteInferenceControlHost):
                 require_no_external_kv_cache(backend_name, config)
             except ValueError as exc:
                 raise web.HTTPBadRequest(text=str(exc)) from exc
-        self.check_owner(request, group, required=pinning)
-        async with self.control_lock(request, group):
+        self.control.check_owner(request, group, required=pinning)
+        async with self.control.lock(request, group):
             if group.pins.enabled and not pinning:
                 # A pinned start can finish while this request waits for the lock.
                 raise web.HTTPConflict(text="restart the component before disabling request pinning")
@@ -317,15 +214,15 @@ class RemoteInferenceServer(RemoteInferenceControlHost):
             group.reserved_gpus = num_gpus
             try:
                 await group.pins.interrupt()
-                self.check_owner(request, group, required=pinning)
+                self.control.check_owner(request, group, required=pinning)
                 if pinning:
                     # Only a pinned start checked these values. Pinning stays on until the component restarts.
                     group.pins.enabled = True
                     group.pins.layout = start.weight_layout
                     group.pins.drain_timeout_s = start.drain_timeout_s
                 try:
-                    await self.control_call(group, group.start_stack, backend_name, config, num_gpus)
-                    self.check_owner(request, group)
+                    await control_call(group, partial(group.start_stack, backend_name, config, num_gpus))
+                    self.control.check_owner(request, group)
                     group.pins.reset()
                 except BaseException:
                     group.pins.quarantine()
@@ -336,15 +233,13 @@ class RemoteInferenceServer(RemoteInferenceControlHost):
         return web.json_response({"ok": True, "instance": self.instance_id, "request_pinning": pinning})
 
     async def stop_engines(self, request: web.Request) -> web.StreamResponse:
-        self.authorize(request, self.control_token)
-        group = self.control_group(request)
-        self.check_owner(request, group)
-        async with self.control_lock(request, group):
+        group = self.control.authorized_group(request)
+        async with self.control.lock(request, group):
             await group.pins.interrupt()
-            self.check_owner(request, group)
+            self.control.check_owner(request, group)
             try:
-                await self.control_call(group, group.stop_stack)
-                self.check_owner(request, group)
+                await control_call(group, group.stop_stack)
+                self.control.check_owner(request, group)
                 group.pins.reset()
             except BaseException:
                 group.pins.quarantine()
@@ -355,9 +250,7 @@ class RemoteInferenceServer(RemoteInferenceControlHost):
 
     async def health(self, request: web.Request) -> web.StreamResponse:
         """Report this process and whether the group's engines run; raise for failed engines, not for busy ones."""
-        self.authorize(request, self.control_token)
-        group = self.control_group(request)
-        self.check_owner(request, group)
+        group = self.control.authorized_group(request)
         service = group.service
         if service is not None:
             try:
@@ -376,19 +269,17 @@ class RemoteInferenceServer(RemoteInferenceControlHost):
         )
 
     async def runtime_load_ids(self, request: web.Request) -> web.StreamResponse:
-        self.authorize(request, self.control_token)
-        group = self.control_group(request)
-        self.check_owner(request, group)
-        async with self.control_lock(request, group):
-            versions = await self._control_call(group, group.running_backend().runtime_load_ids, (), {}, mutates=False)
+        group = self.control.authorized_group(request)
+        async with self.control.lock(request, group):
+            versions = await control_call(group, group.running_backend().runtime_load_ids, mutates=False)
         return web.json_response({"runtime_load_ids": [str(version) for version in versions]})
 
     # -- Inference requests
 
     async def forward(self, request: web.Request) -> web.StreamResponse:
         """Forward an inference request to the engines of the group that its path names, under the rest of the path."""
-        self.authorize(request, self.inference_token)
-        group = self.groups.get(request.match_info["group"])
+        authorize(request, self.inference_token)
+        group = self.control.groups.get(request.match_info["group"])
         if group is None:
             raise web.HTTPServiceUnavailable(text="no engines are running")
         pins = group.pins

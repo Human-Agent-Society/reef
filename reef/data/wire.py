@@ -1,4 +1,4 @@
-"""Data signs and authenticates private claims. Resource codecs live in reef.core.http.data."""
+"""Resource path checks, revision conflicts and private claims shared by Data clients and handlers."""
 
 import hashlib
 import hmac
@@ -7,7 +7,18 @@ import re
 from reef.core.http.data import CLAIM_FIELDS, closed_fields, integer_value, object_value, task_incarnation
 from reef.core.work.queue import HELD_STATES, WorkItem
 from reef.protocol.base import JsonValue, canonical_json, require_text
-from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError
+
+
+class RevisionConflictError(WorkConflictError):
+    """The resource still exists, but a concurrent write changed its revision."""
+
+
+def check_path_identifier(value: str, name: str) -> None:
+    """Reject identifiers whose dot segments a URL parser or reverse proxy can normalize."""
+    require_text(value, name)
+    if any(segment in (".", "..") for segment in value.replace("\\", "/").split("/")):
+        raise ValueError(f"{name} must not contain dot path segments")
 
 
 def claim_token(item: WorkItem, secret: str, attempt: int, worker_id: str) -> str:
@@ -66,4 +77,11 @@ def verify_claim(item: WorkItem, claim: object, secret: str) -> None:
         raise WorkLeaseLostError("task claim no longer owns the current attempt")
 
 
-__all__ = ["claim_for", "claim_token", "verify_claim", "verify_log_claim"]
+__all__ = [
+    "RevisionConflictError",
+    "check_path_identifier",
+    "claim_for",
+    "claim_token",
+    "verify_claim",
+    "verify_log_claim",
+]

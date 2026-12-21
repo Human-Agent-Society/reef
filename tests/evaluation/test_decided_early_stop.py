@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, cast
@@ -593,13 +594,14 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
         sandbox="docker",
         stop_when_decided=True,
     )
+    now = time.time()
     stored = StoredEvaluation(
         evaluation_id=evaluation_id,
         owner="owner-1",
         request=request,
         state="failed",
-        created_at=0.0,
-        finished_at=1.0,
+        created_at=now,
+        finished_at=now,
         error=CANCELLED_ERROR,
         stop_reason="cancelled",
     )
@@ -638,13 +640,13 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
     )
     dispatcher = SimpleNamespace(
         queue=queue,
+        work_retention_seconds=3600,
         locked_scenario=lambda name: FakeLockedContext(scenario),
         has_scenario=lambda name: True,
     )
     results = EvaluationResults(cast(Dispatcher, dispatcher))
     evaluations = evaluations_over(dispatcher, results)
     evaluations.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
-    evaluations.results.finisher.start_work_expired = lambda s: False  # type: ignore[method-assign]
 
     resumed = evaluations.resume("s1", evaluation_id)
     assert resumed is not None and resumed.state == "running"
@@ -664,13 +666,13 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
         )
         fail_dispatcher = SimpleNamespace(
             queue=fail_queue,
+            work_retention_seconds=3600,
             locked_scenario=lambda name, sc=fail_scenario: FakeLockedContext(sc),
             has_scenario=lambda name: True,
         )
         fail_results = EvaluationResults(cast(Dispatcher, fail_dispatcher))
         fail_evals = evaluations_over(fail_dispatcher, fail_results)
         fail_evals.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
-        fail_evals.results.finisher.start_work_expired = lambda s: False  # type: ignore[method-assign]
 
         if failure is None:
             fail_queue.write_metadata = lambda *args, **kwargs: None

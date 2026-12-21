@@ -6,13 +6,12 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from contextlib import AbstractContextManager
 from threading import Lock
 from typing import Any
 
 from reef.control.candidates import ScenarioCandidates
 from reef.control.recipe.round_store import scenario_recipe_runs
-from reef.control.scenario.factory import ModelStart
+from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_errors import TrainingErrors
@@ -34,12 +33,16 @@ PRELOAD_RETRY_SECONDS = 30.0
 
 
 class DispatcherLifecycleHost(ABC):
-    """Dispatcher attributes and hooks that ``DispatcherLifecycle`` requires.
+    """Supply the services that manage loaded scenarios in one dispatcher.
 
-    ``Dispatcher`` supplies every concrete attribute and hook below. Purpose: ``Dispatcher`` implements this contract for its collaborator.
+    ``access`` locks instances in ``registry``. Candidates, training errors, local workers and
+    the work queue belong to the same deployment. The retention lock serializes pruning.
+    The data store, publisher and sweeper are absent when their services are unavailable.
+    ``idle_unload_check_seconds`` gives the interval between idle checks.
     """
 
     registry: ScenarioRegistry
+    access: ScenarioAccess
     services: ServiceSet
     queue: WorkQueue
     data_store: DataStore | None
@@ -50,18 +53,6 @@ class DispatcherLifecycleHost(ABC):
     publisher: ServedModelsPublisher | None
     sweeper: EndedWorkSweeper | None
     idle_unload_check_seconds: float
-
-    @abstractmethod
-    def get_or_create_scenario(
-        self, scenario: str, start: ModelStart | None = None, *, allow_implicit_creation: bool | None = None
-    ) -> Scenario | None:
-        raise NotImplementedError
-
-    @abstractmethod
-    def locked_scenario(
-        self, scenario: str, *, wait_for_newest_commit: bool = True
-    ) -> AbstractContextManager[Scenario]:
-        raise NotImplementedError
 
     @abstractmethod
     def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
@@ -191,7 +182,7 @@ class DispatcherLifecycle(ScenarioLifecycle):
         its newest commit (``locked_scenario``), which can be a new instance. Call it without the scenario's lock."""
         if self.dispatcher.services.runs_control:
             return current
-        with self.dispatcher.locked_scenario(current.name) as newest:
+        with self.dispatcher.access.locked(current.name) as newest:
             return newest
 
     def scenario_reloaded(self, instance: Scenario) -> None:
@@ -288,7 +279,7 @@ class DispatcherLifecycle(ScenarioLifecycle):
             for scenario in pending:
                 try:
                     # A retry loads a scenario that still exists; it never creates one that a person deleted since.
-                    current = self.dispatcher.get_or_create_scenario(
+                    current = self.dispatcher.registry.get_or_create(
                         scenario, allow_implicit_creation=False if retry else None
                     )
                     if current is not None:

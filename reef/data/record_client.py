@@ -10,7 +10,7 @@ from reef.core.http.data import object_value
 from reef.core.http.records import record_from_json
 from reef.core.http.resources import data_path
 from reef.core.messages import read_bool
-from reef.data.client import RemoteWorkQueue
+from reef.data.http_client import DataClient
 from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.coordination.work_queue import WorkConflictError
@@ -18,20 +18,20 @@ from reef.storage.scenario.records import RecordAccess, RecordConflictError
 
 
 class RemoteRecords(RecordAccess):
-    """Record operations over an authenticated ``RemoteWorkQueue`` HTTP client.
+    """Record operations over an authenticated ``DataClient`` HTTP client.
 
     Values contain the transport of one service identity and deployment. Each write sends the original record
     IDs and timestamps. Data deduplicates identical IDs and content, including retries after a lost response.
     Control retains scenario creation and consumer wakeup; this adapter only persists and reads records.
     """
 
-    def __init__(self, queue: RemoteWorkQueue) -> None:
-        self.queue = queue
+    def __init__(self, http: DataClient) -> None:
+        self.http = http
 
     def append(self, item: AgentRecord) -> tuple[AgentRecord, bool]:
         """Persist ``item``, returning the stored receipt and whether Data inserted it."""
         try:
-            response = self.queue.request_json(
+            response = self.http.request_json(
                 "POST", data_path("records", "append"), {"record": item.to_json()}, missing_ok=True
             )
         except WorkConflictError as error:
@@ -46,7 +46,7 @@ class RemoteRecords(RecordAccess):
         if not items:
             raise ValueError("a record batch must not be empty")
         try:
-            response = self.queue.request_json(
+            response = self.http.request_json(
                 "POST",
                 data_path("records", "append-batch"),
                 {"records": [item.to_json() for item in items]},
@@ -68,7 +68,7 @@ class RemoteRecords(RecordAccess):
             raise ValueError("record_id must be a nonempty string")
         # Percent-encode dots too: an opaque receipt must never become a URL path traversal.
         encoded_id = quote(record_id, safe="").replace(".", "%2E")
-        response = self.queue.request_json(
+        response = self.http.request_json(
             "GET", data_path("records", "read", encoded_id), params={"scenario": scenario}, missing_ok=True
         )
         return None if response is None else object_value(response.get("record"), "record detail")
@@ -80,7 +80,7 @@ class RemoteRecords(RecordAccess):
         params: dict[str, str | int] = {"scenario": scenario, "after_sequence": after_sequence, "limit": limit}
         if request_type is not None:
             params["request_type"] = request_type.value
-        response = self.queue.request_json("GET", data_path("records", "list"), params=params, missing_ok=True)
+        response = self.http.request_json("GET", data_path("records", "list"), params=params, missing_ok=True)
         if response is None:
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         fields = object_value(response, "record page")

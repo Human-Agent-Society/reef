@@ -35,7 +35,6 @@ from reef.core.work.catalog import CONTRACTS
 from reef.core.work.evaluation import EVALUATIONS_QUEUE
 from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.data.assignments import worker_operation
-from reef.data.client import RevisionConflictError
 from reef.data.records import record_operation
 from reef.data.serving import serving_operation
 from reef.data.tasks import (
@@ -49,7 +48,7 @@ from reef.data.tasks import (
     submit_task,
     task_list,
 )
-from reef.data.wire import claim_for
+from reef.data.wire import RevisionConflictError, claim_for
 from reef.execution.workers import SERVICE_NAMES
 from reef.protocol.base import JsonValue, ReefError, canonical_json, require_text
 from reef.storage.coordination.served_models import ControlLeaseConflictError

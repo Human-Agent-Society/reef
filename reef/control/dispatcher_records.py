@@ -5,11 +5,10 @@ from __future__ import annotations
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from contextlib import AbstractContextManager
 from typing import Any
 
 from reef.control import ingest
-from reef.control.scenario.factory import ModelStart
+from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.live_objects import LiveObjects, refuses_images
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -28,26 +27,20 @@ from reef.train.service.job_queue import cancel_request_jobs
 
 
 class DispatcherRecordsHost(ABC):
-    """Dispatcher attributes and lifecycle hooks required by ``DispatcherRecords``."""
+    """Supply record storage and sample requests for one dispatcher.
+
+    ``access`` locks instances in ``registry``. The registry and record queries use the same
+    scenario storage. The queue, live objects and local workers belong to this deployment.
+    ``record_access`` is absent when the deployment has no separate record reader.
+    """
 
     live: LiveObjects
     registry: ScenarioRegistry
+    access: ScenarioAccess
     storage: ScenarioStorage
     queue: WorkQueue
     record_access: RecordAccess | None
     local_workers: LocalTrainingWorkers
-
-    @abstractmethod
-    def get_or_create_scenario(
-        self, scenario: str, start: ModelStart | None = None, *, allow_implicit_creation: bool | None = None
-    ) -> Scenario | None:
-        raise NotImplementedError
-
-    @abstractmethod
-    def locked_scenario(
-        self, scenario: str, *, wait_for_newest_commit: bool = True
-    ) -> AbstractContextManager[Scenario]:
-        raise NotImplementedError
 
     @abstractmethod
     def request_samples(self, current: Scenario, trigger: str) -> None:
@@ -103,7 +96,7 @@ class DispatcherRecords:
     def accept_record(self, item: AgentRecord) -> AgentRecord:
         self.check_record_images((item,))
         with self.dispatcher.registry.lock_for(item.scenario):
-            current = self.dispatcher.get_or_create_scenario(item.scenario)
+            current = self.dispatcher.registry.get_or_create(item.scenario)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {item.scenario!r}")
             if self.dispatcher.record_access is not None:
@@ -138,9 +131,7 @@ class DispatcherRecords:
         that wakes the workers after it holds the scenario's lock around both, so the scenario cannot unload as idle
         in between (``accept_request``)."""
         with self.dispatcher.registry.lock_for(scenario):
-            current = self.dispatcher.get_or_create_scenario(scenario, allow_implicit_creation=False)
-            if current is None:
-                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            current = self.dispatcher.registry.require(scenario)
             samples = self.dispatcher.storage.sample_store(scenario, current.store)
             return ingest.file_request(current, request_id, payload, samples)
 
@@ -159,7 +150,7 @@ class DispatcherRecords:
         cancelled (``cancel_request_jobs``). Return None when the scenario has no such request. The scenario must
         exist.
         """
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.dispatcher.access.locked(scenario) as current:
             item = None if current.training_requests is None else current.training_requests.cancel(request_id)
             if item is None:
                 return None
@@ -187,7 +178,7 @@ class DispatcherRecords:
             raise ValueError("a record batch must contain records from one scenario")
         self.check_record_images(items)
         with self.dispatcher.registry.lock_for(scenario):
-            current = self.dispatcher.get_or_create_scenario(scenario)
+            current = self.dispatcher.registry.get_or_create(scenario)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             if self.dispatcher.record_access is not None:
@@ -200,7 +191,7 @@ class DispatcherRecords:
 
     def stored_samples(self, scenario: str, *, after_sequence: int, limit: int) -> tuple[StoredSample, ...]:
         """The scenario's stored samples after ``after_sequence``, at most ``limit``, in arrival order."""
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.dispatcher.access.locked(scenario) as current:
             samples = self.dispatcher.storage.sample_store(scenario, current.store)
             return () if samples is None else samples.page(after_sequence=after_sequence, limit=limit)
 
@@ -209,13 +200,13 @@ class DispatcherRecords:
     ) -> tuple[ListedSample, ...]:
         """The listing of the scenario's stored samples after ``after_sequence``, at most ``limit``, only ``kind``'s
         if given, without content."""
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.dispatcher.access.locked(scenario) as current:
             samples = self.dispatcher.storage.sample_store(scenario, current.store)
             return () if samples is None else samples.listing(after_sequence=after_sequence, limit=limit, kind=kind)
 
     def listed_imported_tasks(self, scenario: str) -> tuple[ListedSample, ...]:
         """The listing of the scenario's imported tasks in the order they arrived, each with its train counts."""
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.dispatcher.access.locked(scenario) as current:
             samples = self.dispatcher.storage.sample_store(scenario, current.store)
             return () if samples is None else samples.listed_imported_tasks()
 

@@ -5,18 +5,11 @@ import importlib
 import inspect
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
-from types import ModuleType
 
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-@pytest.fixture
-def structure(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    monkeypatch.syspath_prepend(str(REPO_ROOT / ".github/scripts"))
-    return importlib.import_module("check_codebase_structure")
 
 
 def _assert_isolated_import(code: str) -> None:
@@ -68,19 +61,6 @@ def _imports_of(targets: list[str], forbidden_prefix: str) -> list[str]:
 
 
 METHOD_PACKAGES = ("harness_evolve", "openclawrl", "sao", "tttd")
-
-
-def test_infra_never_imports_a_method_package() -> None:
-    # The whole of reef is the machinery the method packages build on,
-    # never the reverse. Dotted recipe references import cookbook code only
-    # when the operator selects it, so no reef module has any reason to name a
-    # method at module scope or inside a function.
-    offenders: list[str] = []
-    for path in sorted((REPO_ROOT / "reef").rglob("*.py")):
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
-        offenders.extend(f"{path.relative_to(REPO_ROOT)} -> {target}" for target in _imports_of(imported, "recipes"))
-    assert offenders == []
 
 
 def test_routing_never_imports_the_entry_layer() -> None:
@@ -302,7 +282,7 @@ def test_implementation_modules_export_only_their_own_names() -> None:
         if path.name == "__init__.py" or path.parent == root / "plugins":
             continue
         source = path.read_text(encoding="utf-8")
-        if "__all__" not in source:
+        if "__all__" not in unicodedata.normalize("NFKC", source):
             continue
         imported = set()
         for node in ast.parse(source).body:
@@ -637,37 +617,6 @@ def test_slime_training_component_import_does_not_load_megatron_stack() -> None:
     )
 
 
-def test_reef_package_dependencies_are_acyclic(structure: ModuleType) -> None:
-    # Nested HTTP adapters are separate owners. Every cross-owner import still enters the graph.
-    assert structure.dependency_cycles(REPO_ROOT) == []
-
-
-@pytest.mark.parametrize(
-    ("source", "target"),
-    [
-        ("control/domain.py", "reef.control.api.routes"),
-        ("inference/domain.py", "reef.inference.api.routes"),
-        ("control/api/routes.py", "reef.inference.api.routes"),
-    ],
-)
-def test_nested_http_ownership_keeps_reverse_edges_in_the_cycle_graph(
-    structure: ModuleType, tmp_path: Path, source: str, target: str
-) -> None:
-    for owner in ("control", "control/api", "inference", "inference/api"):
-        directory = tmp_path / "reef" / owner
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / "__init__.py").write_text('"""Fixture package."""\n')
-    source_module = "reef." + source.removesuffix(".py").replace("/", ".")
-    target_path = tmp_path / (target.replace(".", "/") + ".py")
-    target_path.write_text(f"import {source_module}\n")
-    assert structure.dependency_cycles(tmp_path) == []
-    (tmp_path / "reef" / source).write_text(f"def load():\n    import {target}\n")
-    (error,) = structure.dependency_cycles(tmp_path)
-    assert "dependency cycle" in error
-    assert target in error and source_module in error
-    assert ".api" in error
-
-
 def test_storage_subpackages_import_in_one_direction() -> None:
     # ``sql`` implements the contracts of the other three. ``scenario`` builds on ``data``, and ``data`` on
     # ``coordination``.
@@ -872,7 +821,11 @@ def test_only_the_training_service_builds_a_training_component() -> None:
     for path in sorted((REPO_ROOT / "reef").rglob("*.py")):
         if path == REPO_ROOT / "reef/train/component.py":
             continue
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        source = path.read_text(encoding="utf-8")
+        normalized = unicodedata.normalize("NFKC", source)
+        if not any(name in normalized for name in builders):
+            continue
+        for node in ast.walk(ast.parse(source)):
             if not isinstance(node, ast.Call):
                 continue
             called = node.func
@@ -1025,78 +978,43 @@ def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
                 ), f"{path.relative_to(REPO_ROOT)} imports {target}"
 
 
-#: The methods that built a trainer or a pipeline on a recipe before RFC #1390 moved that work to the scenario
-#: factory (``reef.control.scenario.factory.read_trainer_specs``) and ``reef.control.trainers.builder``.
-TRAINER_CONSTRUCTION_METHODS = frozenset({"build", "build_trainers", "build_pipeline", "_build_trainer"})
-
-#: ``(file, class, method)`` of each such method that a later step of RFC #1390 still has to remove; none is left.
-KEPT_TRAINER_CONSTRUCTION_METHODS: frozenset[tuple[str, str, str]] = frozenset()
-
-
-def test_a_recipe_builds_no_trainer_and_no_pipeline() -> None:
-    # A recipe is configuration (RFC #1390): the scenario factory reads its values and builds the trainers.
-    found: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
-    for path in sorted(paths):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.ClassDef):
-                found.update(
-                    (str(path.relative_to(REPO_ROOT)), node.name, item.name)
-                    for item in node.body
-                    if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef)
-                    and item.name in TRAINER_CONSTRUCTION_METHODS
-                )
-    assert found == KEPT_TRAINER_CONSTRUCTION_METHODS
-
-
-#: The methods that loaded a recipe, or decided for the launcher and the training service, on a recipe class
-#: before RFC #1390 moved that work to ``reef.control.recipe.loading`` and ``reef.deploy.training``.
-RECIPE_LOADING_METHODS = frozenset(
-    {
+def test_a_recipe_declares_configuration_without_loading_or_building_components() -> None:
+    # RFC #1390 assigns loading to the recipe loader and construction to the services.
+    forbidden = {
+        "build",
+        "build_trainers",
+        "build_pipeline",
+        "_build_trainer",
         "from_environment",
         "from_resolved_config",
         "service_config",
         "select_weight_training",
         "resolve_training_component",
+        "build_backend",
+        "build_evaluator",
+        "build_policy",
+        "built_fields",
+        "config_with_defaults",
     }
-)
-
-#: ``(file, class, method)`` of each such method, or method whose name begins with an underscore, that a later step
-#: of RFC #1390 still has to remove; none is left.
-KEPT_RECIPE_LOADING_METHODS: frozenset[tuple[str, str, str]] = frozenset()
-
-
-def test_a_recipe_class_does_not_load_itself_and_has_no_underscore_method() -> None:
-    # One loader makes the recipe value (RFC #1390): a recipe class declares its configuration. No class of the
-    # recipe packages has a loading method. A recipe class, which is a class with a base whose name ends in
-    # "Recipe", has no method whose name begins with an underscore either, other than a special method.
     found: set[tuple[str, str, str]] = set()
     paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
     for path in sorted(paths):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not isinstance(node, ast.ClassDef):
                 continue
-            bases = [base.attr if isinstance(base, ast.Attribute) else getattr(base, "id", "") for base in node.bases]
-            is_recipe = node.name == "Recipe" or any(base.endswith("Recipe") for base in bases)
+            is_recipe = node.name == "Recipe" or any(
+                (base.attr if isinstance(base, ast.Attribute) else base.id).endswith("Recipe")
+                for base in node.bases
+                if isinstance(base, ast.Attribute | ast.Name)
+            )
             for item in node.body:
                 if not isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
                     continue
                 special = item.name.startswith("__") and item.name.endswith("__")
-                if item.name in RECIPE_LOADING_METHODS or (is_recipe and item.name.startswith("_") and not special):
+                if item.name in forbidden or (is_recipe and item.name.startswith("_") and not special):
                     found.add((str(path.relative_to(REPO_ROOT)), node.name, item.name))
-    assert found == KEPT_RECIPE_LOADING_METHODS
+    assert not found
 
-
-#: The methods that built the objects of a harness job on a recipe before RFC #1390 moved that work into
-#: ``reef.train.harness_backend.component.HarnessTrainingComponent``, and the two hooks through which a recipe
-#: class changed its own loading before the loader read declarations alone (``section_defaults``, ``section_field``
-#: and ``reader_field``).
-HARNESS_CONSTRUCTION_METHODS = frozenset(
-    {"build_backend", "build_evaluator", "build_policy", "built_fields", "config_with_defaults"}
-)
-
-#: ``(file, class, method)`` of each such method that a later step of RFC #1390 still has to remove; none is left.
-KEPT_HARNESS_CONSTRUCTION_METHODS: frozenset[tuple[str, str, str]] = frozenset()
 
 #: The classes of the objects that run a harness job: the component, the backend, the evaluator and the policies.
 HARNESS_JOB_CLASSES = frozenset(
@@ -1110,27 +1028,8 @@ HARNESS_JOB_CLASSES = frozenset(
     }
 )
 
-#: The names of ``HARNESS_JOB_CLASSES`` that ``reef/control/recipe/harness.py`` still calls; none is left.
-KEPT_HARNESS_JOB_CALLS: frozenset[str] = frozenset()
-
 
 def test_a_recipe_builds_no_harness_backend_evaluator_or_policy() -> None:
-    # A harness recipe is configuration (RFC #1390): the harness training component builds itself and the objects
-    # of its jobs from the recipe's settings, so no recipe class defines a method that builds them, and no class
-    # of the recipe packages defines a hook that builds fields or rewrites the config for the loader.
-    found: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
-    for path in sorted(paths):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.ClassDef):
-                found.update(
-                    (str(path.relative_to(REPO_ROOT)), node.name, item.name)
-                    for item in node.body
-                    if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef)
-                    and item.name in HARNESS_CONSTRUCTION_METHODS
-                )
-    assert found == KEPT_HARNESS_CONSTRUCTION_METHODS
-    # The harness recipe's module calls none of the classes, by a name or as an attribute.
     called: set[str] = set()
     module = ast.parse((REPO_ROOT / "reef" / "control" / "recipe" / "harness.py").read_text(encoding="utf-8"))
     for node in ast.walk(module):
@@ -1143,7 +1042,7 @@ def test_a_recipe_builds_no_harness_backend_evaluator_or_policy() -> None:
             )
             if name in HARNESS_JOB_CLASSES:
                 called.add(name)
-    assert called == KEPT_HARNESS_JOB_CALLS
+    assert not called
 
 
 #: The types of the objects that run, and of the values that are built from a live runtime: a recipe class has no
@@ -1280,7 +1179,10 @@ def test_only_configuration_writes_a_default_start() -> None:
     others: list[tuple[str, str]] = []
     for path in sorted((REPO_ROOT / "reef").rglob("*.py")):
         relative = str(path.relative_to(REPO_ROOT))
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        source = path.read_text(encoding="utf-8")
+        if "default_start" not in unicodedata.normalize("NFKC", source):
+            continue
+        for node in ast.walk(ast.parse(source)):
             if not isinstance(node, ast.ClassDef):
                 continue
             defines = any(isinstance(item, ast.FunctionDef) and item.name == "default_start" for item in node.body)

@@ -50,7 +50,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from typing import Any
@@ -231,6 +231,8 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         self.generations: GenerationRequests | None = None
         #: The jobs that ``generations`` refused, because it was closed; ``produce`` gives them back as failed.
         self.refused_jobs: list[str] = []
+        #: Call outcomes taken from a batch that the recipe has yet to handle, in delivery order.
+        self.pending_calls: deque[CallFinished] = deque()
         #: The runner of the recipe's generated-task samples class on the scenario's task store, which control opens,
         #: without a generator: it saves the stage's results and reads its tasks (``task_runner``); None until first
         #: used.
@@ -710,6 +712,11 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
 
     # ------------------------------------------------------ record selection step
 
+    def deliver_pending_calls(self) -> None:
+        """Deliver each outcome once. If a task write fails, keep the rest of the batch for the next selection."""
+        while self.pending_calls:
+            self.give(self.pending_calls.popleft())
+
     def produce(self) -> bool:
         """Give the recipe the ends of the work that ``start_work`` started, then the time, and queue what it asks for.
 
@@ -726,6 +733,8 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         training request that the pipeline read. The trainer's record selection calls it
         (``Trainer.produce_samples``); ``advance`` only reads the sample store.
         """
+        self.decisions.retry_task_writes()
+        self.deliver_pending_calls()
         if self.sample_sets is not None:
             made = self.sample_sets.take_results()
             if made:
@@ -735,14 +744,15 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         # A refused job ends as a job that did not finish.
         for outcome in [*ended, *(Failed(receipt) for receipt in refused)]:
             if isinstance(outcome, Failed):
-                self.give(
+                self.pending_calls.append(
                     CallFinished(outcome.receipt, error=f"{outcome.receipt} did not finish; see the service log")
                 )
             else:
-                self.give(CallFinished(outcome.receipt, result=outcome_to_json(outcome)))
+                self.pending_calls.append(CallFinished(outcome.receipt, result=outcome_to_json(outcome)))
+        self.deliver_pending_calls()
         if self.recipe_calls is not None:
-            for finished in self.recipe_calls.take(self.scenario, self.store.trainer):
-                self.give(finished)
+            self.pending_calls.extend(self.recipe_calls.take(self.scenario, self.store.trainer))
+            self.deliver_pending_calls()
         self.give(TimePassed(time.time()))
         if self.sample_sets is not None:
             self.sample_sets.flush()

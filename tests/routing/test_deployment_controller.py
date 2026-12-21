@@ -118,7 +118,7 @@ def test_recovery_publishes_a_changed_runtime_hash_before_reopening(case: Contro
     committed = case.controller.committed_policy()
     case.management.active = case.management.generated = "8" * 64
     case.controller.policy_store.write(PolicyState(replace(committed, runtime_hash="8" * 64)))
-    case.controller.lifecycle.recover("router-failure")
+    case.controller.recover("router-failure")
     assert case.control.publications[-1]["router_config_hash"] == "8" * 64
     assert case.control.publications[-1]["snapshot_version"] == "snapshot-one"
     assert case.actions.index("control:activate") < case.actions.index("control:open")
@@ -175,7 +175,7 @@ def test_repeated_readiness_failures_count_as_router_failure(case: ControllerCas
 
 def test_late_old_container_event_does_not_restart_replacement(case: ControllerCase) -> None:
     opened(case)
-    case.controller.lifecycle.recover("first-failure")
+    case.controller.recover("first-failure")
     case.runtime.streams[-1].pending.append(ContainerEvent("router-0", "die"))
     case.controller.tick()
     assert case.controller.restart_count == 1
@@ -183,10 +183,10 @@ def test_late_old_container_event_does_not_restart_replacement(case: ControllerC
 
 def test_restart_budget_never_resets_between_successful_recoveries(case: ControllerCase) -> None:
     opened(case)
-    case.controller.lifecycle.recover("first-failure")
-    case.controller.lifecycle.recover("second-failure")
+    case.controller.recover("first-failure")
+    case.controller.recover("second-failure")
     with pytest.raises(RoutingDeploymentError, match="budget"):
-        case.controller.lifecycle.recover("third-failure")
+        case.controller.recover("third-failure")
     assert case.controller.restart_count == 2
     assert case.actions.count("start") == 2
 
@@ -194,7 +194,7 @@ def test_restart_budget_never_resets_between_successful_recoveries(case: Control
 def test_unknown_mutation_is_not_retried(case: ControllerCase) -> None:
     case.runtime.start_error = ContainerCommandError("unknown create", outcome_unknown=True)
     with pytest.raises(RoutingDeploymentError, match="unknown"):
-        case.controller.lifecycle.recover("router-failure")
+        case.controller.recover("router-failure")
     assert case.controller.restart_count == 1
     assert case.actions.count("start") == 1
     assert "control:open" not in case.actions
@@ -203,7 +203,7 @@ def test_unknown_mutation_is_not_retried(case: ControllerCase) -> None:
 def test_pending_record_finalization_blocks_recovery(case: ControllerCase) -> None:
     case.control.pending_writes = 1
     with pytest.raises(RoutingDeploymentError, match="finalization"):
-        case.controller.lifecycle.recover("router-failure")
+        case.controller.recover("router-failure")
     assert "start" not in case.actions
     assert "control:open" not in case.actions
 
@@ -211,7 +211,7 @@ def test_pending_record_finalization_blocks_recovery(case: ControllerCase) -> No
 def test_drain_waits_for_admitted_requests_then_forces_them(case: ControllerCase) -> None:
     case.control.active_requests = 1
     started = time.monotonic()
-    case.controller.lifecycle.drain(recovery=False)
+    case.controller.drain(recovery=False)
     # The admitted request (an upload counts) outlasts the drain window, so a second close cancels it.
     assert case.actions.count("control:close") == 2
     assert case.controller.state == "finalizing"
@@ -255,10 +255,10 @@ def test_a_drain_read_that_outlasts_the_drain_phase_moves_on_to_the_forced_close
     if phase_left:
         # Three attempts failed while the drain had time: the child is not answering.
         with pytest.raises(RoutingControlTimeoutError):
-            case.controller.lifecycle.drain(recovery=False)
+            case.controller.drain(recovery=False)
         assert case.actions.count("control:close") == 1
     else:
-        case.controller.lifecycle.drain(recovery=False)
+        case.controller.drain(recovery=False)
         assert case.actions.count("control:close") == 2 and case.controller.state == "finalizing"
         assert case.control.active_requests == 0
     assert len(timed_out) == 1 and timed_out[0] is not None
@@ -435,12 +435,10 @@ def test_reconnect_readiness_keeps_the_configured_deadline(
     case: ControllerCase, monkeypatch: pytest.MonkeyPatch, ready_timeout_seconds: float
 ) -> None:
     import reef.routing.managed.deployment_controller as controller_module
-    import reef.routing.managed.deployment_controller_shutdown as shutdown_module
 
     opened(case)
     clock = SteppingClock()
     monkeypatch.setattr(controller_module, "time", clock)
-    monkeypatch.setattr(shutdown_module, "time", clock)
     case.controller.policy = replace(case.controller.policy, ready_timeout_seconds=ready_timeout_seconds)
     original_request = case.control.request
     open_deadlines: list[float | None] = []
@@ -480,12 +478,10 @@ def test_a_late_open_reply_is_drained_again_before_the_next_recovery_removes_sr(
     case: ControllerCase, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     import reef.routing.managed.deployment_controller as controller_module
-    import reef.routing.managed.deployment_controller_shutdown as shutdown_module
 
     opened(case)
     clock = SteppingClock()
     monkeypatch.setattr(controller_module, "time", clock)
-    monkeypatch.setattr(shutdown_module, "time", clock)
     # Long enough for several status reads before the forced close; the stepping clock makes it instant.
     case.controller.policy = replace(case.controller.policy, drain_timeout_seconds=1)
     original_request, original_remove = case.control.request, case.runtime.remove
@@ -533,9 +529,9 @@ def test_a_late_open_reply_is_drained_again_before_the_next_recovery_removes_sr(
     if outcome.startswith("unfinished"):
         # The finalization deadline passes with work left, which prohibits another removal.
         with pytest.raises(RoutingDeploymentError, match="recovery prohibited"):
-            case.controller.lifecycle.recover("router-failure")
+            case.controller.recover("router-failure")
     else:
-        case.controller.lifecycle.recover("router-failure")
+        case.controller.recover("router-failure")
     # The first attempt removes SR while REEF is closed and idle; after the late OPEN, only a drained REEF may.
     expected = [(False, 0, 0), (False, 0, 0)] if outcome == "finished" else [(False, 0, 0)]
     assert removals == expected
@@ -735,7 +731,7 @@ def test_immediately_failed_reconnection_cannot_reopen(case: ControllerCase) -> 
 def test_fatal_generation_mismatch_is_not_counted_as_retryable_readiness(case: ControllerCase) -> None:
     case.control.generation = "stale-generation"
     with pytest.raises(RoutingDeploymentError, match="mismatch"):
-        case.controller.lifecycle.recover("router-failure")
+        case.controller.recover("router-failure")
     assert case.actions.count("start") == 0
     assert "control:open" not in case.actions
 
@@ -954,7 +950,7 @@ def test_a_failed_image_build_fails_preparation_before_any_resource_changes(
 def test_recovery_restarts_the_frozen_generation_without_resolving_an_image(case: ControllerCase) -> None:
     opened(case)
     case.controller.semantic_router_image = "sha256:" + "c" * 64
-    case.controller.lifecycle.recover("router-failure")
+    case.controller.recover("router-failure")
     assert "start" in case.actions and "control:open" in case.actions
     assert "resolve" not in case.actions and case.runtime.resolutions == []
 
@@ -962,7 +958,7 @@ def test_recovery_restarts_the_frozen_generation_without_resolving_an_image(case
 def test_readiness_failure_consumes_budget_even_without_opening(case: ControllerCase) -> None:
     case.runtime.healthy_after_start = False
     with pytest.raises(RoutingDeploymentError, match="budget"):
-        case.controller.lifecycle.recover("router-failure")
+        case.controller.recover("router-failure")
     assert case.controller.restart_count == 2
     assert case.actions.count("start") == 2
     assert "control:open" not in case.actions
@@ -975,7 +971,7 @@ def test_unexpected_drain_error_still_removes_containers_and_stops_child(
     def fail_drain(*, recovery: bool) -> None:
         raise failure
 
-    monkeypatch.setattr(case.controller.lifecycle, "drain", fail_drain)
+    monkeypatch.setattr(case.controller, "drain", fail_drain)
     case.controller.shutdown()
     assert case.controller.failed and case.controller.cleanup_complete
     assert "remove" in case.actions and "control:stop" in case.actions
@@ -1003,14 +999,14 @@ def test_child_loss_during_recovery_does_not_spend_second_restart(
 
     monkeypatch.setattr(case.runtime, "start", lose_child)
     with pytest.raises(RoutingDeploymentError, match="REEF lifecycle unavailable"):
-        case.controller.lifecycle.recover("router-failure")
+        case.controller.recover("router-failure")
     assert case.actions.count("start") == 1
     assert "control:open" not in case.actions
 
 
 def test_operator_stop_during_recovery_is_not_a_failure(case: ControllerCase) -> None:
     case.management.stop_on_ready = case.controller
-    case.controller.lifecycle.recover("router-failure")
+    case.controller.recover("router-failure")
     assert case.controller.stop_requested
     assert not case.controller.failed
     assert "control:open" not in case.actions

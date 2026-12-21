@@ -176,7 +176,7 @@ def test_artifact_copy_request_normalizes_duplicates_and_http_admission_key() ->
         check_owner("scen/id:a1")
 
     # Dot-segment IDs are percent-encoded; very long IDs stay within the 1024-char HTTP limit.
-    from reef.data.client import check_path_identifier
+    from reef.data.wire import check_path_identifier
 
     dot_key = artifact_copy_key("scen", ("a/../b",))
     check_path_identifier(dot_key, "ordering_key")

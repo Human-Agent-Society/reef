@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import typing
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / ".github" / "scripts"))
 import check_plugin_reference as reference
+from check_codebase_structure import imported_modules
 
 import reef.protocol
 
@@ -83,6 +85,24 @@ def test_a_kind_names_base_classes_that_a_plugin_implements(path: Path) -> None:
         assert inspect.getdoc(value), f"{name} has no docstring"
 
 
+def imports_public_catalog(source: str, package: str) -> bool:
+    """Check internal imports against the public catalogs, including relative imports."""
+    normalized = unicodedata.normalize("NFKC", source)
+    if "plugins" not in normalized and "assembly" not in normalized:
+        return False
+    return any(
+        module in ("reef.plugins", "reef.assembly") or module.startswith(("reef.plugins.", "reef.assembly."))
+        for module in imported_modules(ast.parse(source), package)
+    )
+
+
+@pytest.mark.unit
+def test_catalog_imports_use_python_identifier_spelling() -> None:
+    assert imports_public_catalog("import reef.\uff50lugins.data_store", "reef.control")
+    assert imports_public_catalog("from ..\uff41ssembly import build", "reef.control")
+    assert not imports_public_catalog("from reef.core.plugins import PluginSettings", "reef.control")
+
+
 @pytest.mark.unit
 def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
     # reef.plugins and reef.assembly are for code outside Reef. Reef's own code imports from the defining module.
@@ -94,18 +114,16 @@ def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
         check=True,
         timeout=60,
     )
+    # The Git index can still name a module removed from the working tree.
+    names = [name for name in listed.stdout.split("\0") if name and (REPO_ROOT / name).is_file()]
+    assert len(names) > 100
     importers = []
-    for name in filter(None, listed.stdout.split("\0")):
+    for name in names:
         if name.startswith(("reef/plugins/", "reef/assembly/")):
             continue
-        tree = ast.parse((REPO_ROOT / name).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            modules = [node.module or ""] if isinstance(node, ast.ImportFrom) else []
-            modules += [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
-            public = ("reef.plugins", "reef.assembly")
-            if any(module in public or module.startswith("reef.plugins.") for module in modules):
-                importers.append(name)
-    assert len(listed.stdout.split("\0")) > 100
+        source = (REPO_ROOT / name).read_text(encoding="utf-8")
+        if imports_public_catalog(source, ".".join(Path(name).parent.parts)):
+            importers.append(name)
     assert importers == []
 
 

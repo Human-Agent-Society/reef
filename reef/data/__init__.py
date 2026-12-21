@@ -6,8 +6,8 @@ its identifier and operation selectors. ``tasks``, ``assignments``, ``serving`` 
 handle business requests. ``wire`` signs and verifies worker credentials.
 Data also serves recipe snapshots and admits commands for Control on the public scenario routes.
 
-``transport`` selects the local store or the HTTP clients at startup. ``client``,
-``record_client`` and ``serving_client`` send requests to Data. ``worker`` executes
+``transport`` selects local storage or HTTP at startup. ``http_client`` handles authentication and retries.
+``client``, ``record_client`` and ``serving_client`` send requests to Data. ``worker`` executes
 artifact copies, imports and exports.
 Storage contracts and SQL implementations live under ``reef.storage``.
 

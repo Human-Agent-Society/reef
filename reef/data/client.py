@@ -6,70 +6,43 @@ The server's clock is authoritative; the inherited ``now`` arguments do not over
 
 from __future__ import annotations
 
-import math
 import threading
-import time
-import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from ipaddress import ip_address
+from itertools import pairwise
 from typing import ClassVar, Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import httpx
 
 from reef.core.http.data import CLAIM_FIELDS, log_line, parse_log_line, task_incarnation, utc_time, work_item
-from reef.core.http.resources import RESOURCES, ROOT, Resource, data_path
-from reef.core.values import strict_json_object
+from reef.core.http.resources import RESOURCES, Resource, data_path
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
-from reef.data.client_reads import RemoteQueueReadTransport, RemoteWorkQueueReads
-from reef.protocol.base import JsonValue, ReefError, require_text
-from reef.storage.coordination.served_models import ControlLeaseConflictError
+from reef.core.work.training import JOBS_QUEUE
+from reef.data.http_client import DataClient, RemoteQueueSizeError
+from reef.data.wire import RevisionConflictError, check_path_identifier
+from reef.protocol.base import JsonValue, require_integer
 from reef.storage.coordination.work_queue import (
     FairGroup,
-    WorkConflictError,
     WorkLeaseLostError,
     WorkLogs,
     WorkMaintenance,
     WorkQueue,
+    check_id_prefix,
     check_log_page,
+    check_page,
+    check_prefix_state_counts,
+    check_states,
 )
 
 #: Completed attempts retain their credentials for late diagnostic flushes, within this bounded cache.
 MAX_CACHED_CLAIMS = 4096
+#: Bound read requests before adapting them to the server's JSON size limit.
+READ_PAGE_SIZE = 200
 
 
-def check_path_identifier(value: str, name: str) -> None:
-    """Reject identifiers whose dot segments a URL parser or reverse proxy can normalize."""
-    require_text(value, name)
-    if any(segment in (".", "..") for segment in value.replace("\\", "/").split("/")):
-        raise ValueError(f"{name} must not contain dot path segments")
-
-
-def loopback_host(host: str) -> bool:
-    """Allow plaintext credentials only for localhost and literal loopback addresses."""
-    if host == "localhost":
-        return True
-    try:
-        return ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-class RevisionConflictError(WorkConflictError):
-    """The resource still exists, but a concurrent write changed its revision."""
-
-
-class RemoteQueueUnavailableError(ReefError, OSError):
-    """The Data Service cannot answer after the bounded transport retries."""
-
-
-class RemoteQueueSizeError(ReefError, ValueError):
-    """An HTTP 413 rejects a queue request or response exceeding the server's size limit."""
-
-
-class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
+class RemoteWorkQueue(WorkQueue):
     """A synchronous, thread-safe HTTP implementation of every work queue operation.
 
     Values: ``url`` is an absolute HTTP(S) origin with an optional literal base path and no credentials, query or
@@ -85,10 +58,6 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
     """
 
     unavailable_errors: ClassVar[tuple[type[Exception], ...]] = (OSError, httpx.TransportError)
-    size_error: ClassVar[type[Exception]] = RemoteQueueSizeError
-
-    def check_identifier(self, value: str, name: str) -> None:
-        check_path_identifier(value, name)
 
     def __init__(
         self,
@@ -105,197 +74,25 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         super().__init__(lease_seconds=lease_seconds, max_attempts=max_attempts, default_attempts=default_attempts)
-        require_text(url, "Data Service URL")
-        parsed = urlsplit(url)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or any(character in url for character in ("?", "#", "\\", "%"))
-            or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in url)
-            or parsed.netloc.endswith(":")
-            or parsed.port == 0
-            or "//" in parsed.path
-            or any(segment in (".", "..") for segment in parsed.path.split("/"))
-        ):
-            raise ValueError("the Data Service URL must be an unambiguous HTTP(S) origin and literal base path")
-        if parsed.scheme == "http" and not loopback_host(parsed.hostname):
-            raise ValueError("the Data Service URL requires HTTPS outside loopback")
-        require_text(token, "token")
-        require_text(deployment, "deployment")
-        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-            raise ValueError("timeout_seconds must be positive and finite")
-        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
-            raise ValueError("retries must be a nonnegative integer")
-        self.base_url = url.rstrip("/") + ROOT
-        self.retries = retries
+        self.http = DataClient(
+            url,
+            token=token,
+            deployment=deployment,
+            timeout_seconds=timeout_seconds,
+            retries=retries,
+            transport=transport,
+        )
         self.lock_queue = lock_queue
         self.claim_lock = threading.Lock()
         self.claims: OrderedDict[tuple[str, str, int, int, str], dict[str, object]] = OrderedDict()
-        self.close_lock = threading.Lock()
-        self.closed = False
-        self.client = httpx.Client(
-            headers={"Authorization": f"Bearer {token}", "X-Reef-Deployment": deployment},
-            timeout=httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds)),
-            trust_env=False,
-            follow_redirects=False,
-            transport=transport,
-        )
-        self.reads = RemoteWorkQueueReads(self)
         self.logs = RemoteWorkLogs(self)
         self.maintenance = RemoteWorkMaintenance(self)
 
-    def read(self, queue: str, item_id: str) -> WorkItem | None:
-        return self.reads.read(queue, item_id)
-
-    @contextmanager
-    def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
-        with self.reads.locked_item(queue, item_id) as item:
-            yield item
-
-    def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
-        return self.reads.read_items(queue, item_ids, payload=payload)
-
-    def read_pages(
-        self,
-        queue: str,
-        action: Literal["search", "changes"],
-        filters: Mapping[str, object],
-        *,
-        after_sequence: int = 0,
-        limit: int | None = None,
-    ) -> tuple[WorkItem, ...]:
-        return self.reads.read_pages(
-            queue,
-            action,
-            filters,
-            after_sequence=after_sequence,
-            limit=limit,
-        )
-
-    def read_changes(self, queue: str, after_sequence: int, *, limit: int = 1000) -> tuple[WorkItem, ...]:
-        return self.reads.read_changes(queue, after_sequence, limit=limit)
-
-    def items(
-        self,
-        queue: str,
-        *,
-        scenario: str | None = None,
-        kind: str | None = None,
-        id_prefix: str | None = None,
-        states: Collection[str] | None = None,
-        payload: bool = True,
-    ) -> tuple[WorkItem, ...]:
-        return self.reads.items(
-            queue,
-            scenario=scenario,
-            kind=kind,
-            id_prefix=id_prefix,
-            states=states,
-            payload=payload,
-        )
-
-    def prefix_state_counts(
-        self,
-        queue: str,
-        *,
-        scenario: str,
-        kind: str,
-        id_prefix: str,
-        marker: str,
-    ) -> dict[str, tuple[int, str, bool]]:
-        return self.reads.prefix_state_counts(
-            queue,
-            scenario=scenario,
-            kind=kind,
-            id_prefix=id_prefix,
-            marker=marker,
-        )
-
-    def page(
-        self,
-        queue: str,
-        *,
-        scenario: str,
-        state: str | None = None,
-        before_sequence: int | None = None,
-        limit: int = 50,
-        kind: str | None = None,
-    ) -> tuple[WorkItem, ...]:
-        return self.reads.page(
-            queue,
-            scenario=scenario,
-            state=state,
-            before_sequence=before_sequence,
-            limit=limit,
-            kind=kind,
-        )
-
-    def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:
-        return self.reads.counts(queue, scenario=scenario, kind=kind)
-
     def close(self) -> None:
         """Release this client's connections once; the separately owned local queue remains open."""
-        with self.close_lock:
-            if not self.closed:
-                self.closed = True
-                self.client.close()
-                with self.claim_lock:
-                    self.claims.clear()
-
-    def request_json(
-        self,
-        method: str,
-        path: str,
-        body: Mapping[str, object] | None = None,
-        *,
-        params: Mapping[str, str | int] | None = None,
-        missing_ok: bool = False,
-    ) -> dict[str, object] | None:
-        """Read one JSON response, retrying transient failures with an unchanged idempotency key."""
-        headers = {"Idempotency-Key": uuid.uuid4().hex} if method != "GET" else {}
-        for retry in range(self.retries + 1):
-            try:
-                response = self.client.request(method, self.base_url + path, json=body, params=params, headers=headers)
-            except httpx.TransportError as error:
-                if retry == self.retries:
-                    raise RemoteQueueUnavailableError("the Data Service did not answer the queue request") from error
-                time.sleep(min(0.1 * 2**retry, 1.0))
-                continue
-            if response.status_code in (429, 502, 503, 504):
-                if retry == self.retries:
-                    raise RemoteQueueUnavailableError(f"the Data Service returned HTTP {response.status_code}")
-                time.sleep(min(0.1 * 2**retry, 1.0))
-                continue
-            if response.status_code == 413:
-                raise RemoteQueueSizeError("the queue request or response exceeds the server's size limit")
-            try:
-                value = strict_json_object(response.content)
-            except ValueError as error:
-                raise RemoteQueueUnavailableError("the Data Service returned an invalid JSON object") from error
-            if response.is_success:
-                return value
-            problem = value.get("error")
-            fields = problem if isinstance(problem, dict) else {}
-            if response.status_code == 404 and missing_ok and fields.get("code") == "not_found":
-                return None
-            message = fields.get("message")
-            detail = message if isinstance(message, str) else f"queue request failed with HTTP {response.status_code}"
-            if fields.get("code") == "lease_lost":
-                raise WorkLeaseLostError(detail)
-            if response.status_code == 409 and fields.get("code") == "control_lease_lost":
-                raise ControlLeaseConflictError(detail)
-            if response.status_code == 409 and fields.get("code") == "revision_conflict":
-                raise RevisionConflictError(detail)
-            if response.status_code == 409:
-                raise WorkConflictError(detail)
-            if response.status_code in (400, 422):
-                raise ValueError(detail)
-            if response.status_code in (401, 403):
-                raise PermissionError(detail)
-            raise RemoteQueueUnavailableError(detail)
-        raise RemoteQueueUnavailableError("the Data Service did not answer the queue request")
+        self.http.close()
+        with self.claim_lock:
+            self.claims.clear()
 
     def resource(self, queue: str) -> Resource:
         """The registered domain resource for this queue; unknown queues have no HTTP fallback."""
@@ -339,6 +136,205 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
             raise ValueError(f"the queue response must contain {field}, a list")
         return tuple(self.response_item(item) for item in value[field])
 
+    def read(self, queue: str, item_id: str) -> WorkItem | None:
+        value = self.http.request_json("GET", self.item_path(queue, item_id), missing_ok=True)
+        return None if value is None else self.response_item(value)
+
+    @contextmanager
+    def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
+        if queue != JOBS_QUEUE or self.lock_queue is None:
+            raise ValueError("locked_item requires an explicitly configured local training jobs queue")
+        with self.lock_queue.locked_item(queue, item_id) as item:
+            yield item
+
+    def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
+        path = self.collection_path(queue, "read-batch")
+        for item_id in item_ids:
+            check_path_identifier(item_id, "item_id")
+        pending = deque(
+            list(item_ids[start : start + READ_PAGE_SIZE]) for start in range(0, len(item_ids), READ_PAGE_SIZE)
+        )
+        found: list[WorkItem] = []
+        while pending:
+            batch = pending.popleft()
+            try:
+                value = self.http.request_json(
+                    "POST",
+                    path,
+                    {"ids": batch, "payload": payload},
+                )
+            except RemoteQueueSizeError:
+                if len(batch) == 1:
+                    raise
+                middle = len(batch) // 2
+                pending.appendleft(batch[middle:])
+                pending.appendleft(batch[:middle])
+                continue
+            found.extend(self.response_items(value))
+        return tuple(found)
+
+    def read_pages(
+        self,
+        queue: str,
+        action: Literal["search", "changes"],
+        filters: Mapping[str, object],
+        *,
+        after_sequence: int = 0,
+        limit: int | None = None,
+    ) -> tuple[WorkItem, ...]:
+        """Read ordered live pages, reducing oversized responses without advancing their cursor."""
+        found: list[WorkItem] = []
+        changes: OrderedDict[str, WorkItem] = OrderedDict()
+        page_size = READ_PAGE_SIZE
+        while True:
+            count = len(changes) if action == "changes" else len(found)
+            if limit is not None and count >= limit:
+                break
+            page_limit = page_size if limit is None else min(page_size, limit - count)
+            try:
+                value = self.http.request_json(
+                    "POST",
+                    self.collection_path(queue, action),
+                    {**filters, "after_sequence": after_sequence, "limit": page_limit},
+                )
+            except RemoteQueueSizeError:
+                if page_limit == 1:
+                    raise
+                page_size = max(1, page_limit // 2)
+                continue
+            page = self.response_items(value)
+            has_more = value.get("has_more", False) if value is not None else False
+            if not isinstance(has_more, bool):
+                raise ValueError("the queue page has_more must be a boolean")
+            if len(page) > page_limit:
+                raise ValueError("the queue page exceeds its requested limit")
+            sequences = [item.changed_sequence if action == "changes" else item.created_sequence for item in page]
+            if sequences and (
+                sequences[0] <= after_sequence or any(left >= right for left, right in pairwise(sequences))
+            ):
+                raise ValueError("the queue page sequence must strictly advance")
+            if action == "changes":
+                # Sequences strictly advance, so each new version belongs at the end.
+                for item in page:
+                    changes[item.id] = item
+                    changes.move_to_end(item.id)
+            else:
+                found.extend(page)
+            if not has_more:
+                break
+            if not sequences:
+                raise ValueError("an empty queue page cannot have more items")
+            after_sequence = sequences[-1]
+        return tuple(changes.values()) if action == "changes" else tuple(found)
+
+    def read_changes(self, queue: str, after_sequence: int, *, limit: int = 1000) -> tuple[WorkItem, ...]:
+        require_integer(limit, "limit", minimum=1)
+        return self.read_pages(queue, "changes", {}, after_sequence=after_sequence, limit=limit)
+
+    def items(
+        self,
+        queue: str,
+        *,
+        scenario: str | None = None,
+        kind: str | None = None,
+        id_prefix: str | None = None,
+        states: Collection[str] | None = None,
+        payload: bool = True,
+    ) -> tuple[WorkItem, ...]:
+        if id_prefix is not None:
+            check_id_prefix(id_prefix)
+        body: dict[str, JsonValue] = {
+            "scenario": scenario,
+            "operation": None if kind is None else self.resource(queue).operation(kind),
+            "id_prefix": id_prefix,
+            "payload": payload,
+        }
+        if states is not None:
+            # Omit the field when unfiltered so older servers remain compatible.
+            body["states"] = list(check_states(states))
+        return self.read_pages(queue, "search", body)
+
+    def prefix_state_counts(
+        self,
+        queue: str,
+        *,
+        scenario: str,
+        kind: str,
+        id_prefix: str,
+        marker: str,
+    ) -> dict[str, tuple[int, str, bool]]:
+        check_prefix_state_counts(queue, scenario, kind, id_prefix, marker)
+        value = self.http.request_json(
+            "POST",
+            self.collection_path(queue, "prefix-state-counts"),
+            {
+                "scenario": scenario,
+                "operation": self.resource(queue).operation(kind),
+                "id_prefix": id_prefix,
+                "marker": marker,
+            },
+        )
+        entries = None if value is None else value.get("counts")
+        if not isinstance(entries, dict):
+            raise ValueError("the prefix count response must contain counts")
+        counts: dict[str, tuple[int, str, bool]] = {}
+        for state, entry in entries.items():
+            if (
+                not isinstance(entry, list)
+                or len(entry) != 3
+                or type(entry[0]) is not int
+                or entry[0] < 0
+                or not isinstance(entry[1], str)
+                or not isinstance(entry[2], bool)
+            ):
+                raise ValueError("a prefix count must be [count, greatest ID, marked]")
+            counts[state] = (entry[0], entry[1], entry[2])
+        return counts
+
+    def page(
+        self,
+        queue: str,
+        *,
+        scenario: str,
+        state: str | None = None,
+        before_sequence: int | None = None,
+        limit: int = 50,
+        kind: str | None = None,
+    ) -> tuple[WorkItem, ...]:
+        check_page(state, before_sequence, limit)
+        return self.response_items(
+            self.http.request_json(
+                "POST",
+                self.collection_path(queue, "page"),
+                {
+                    "scenario": scenario,
+                    "state": state,
+                    "before_sequence": before_sequence,
+                    "limit": limit,
+                    "operation": None if kind is None else self.resource(queue).operation(kind),
+                },
+            )
+        )
+
+    def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:
+        value = self.http.request_json(
+            "POST",
+            self.collection_path(queue, "counts"),
+            {
+                "scenario": scenario,
+                "operation": None if kind is None else self.resource(queue).operation(kind),
+            },
+        )
+        entries = None if value is None else value.get("counts")
+        if not isinstance(entries, dict):
+            raise ValueError("the count response must contain counts")
+        counts: dict[str, int] = {}
+        for state, count in entries.items():
+            if type(count) is not int or count < 0:
+                raise ValueError("work state counts must be nonnegative integers")
+            counts[state] = count
+        return counts
+
     def held_claim(
         self,
         queue: str,
@@ -381,7 +377,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
             available_at=work.available_at,
             max_attempts=self.attempts_allowed(work.queue),
         )
-        return self.response_item(self.request_json("POST", path, body))
+        return self.response_item(self.http.request_json("POST", path, body))
 
     def request(
         self,
@@ -404,7 +400,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
             available_at=available_at,
             max_attempts=self.attempts_allowed(queue),
         )
-        return self.response_item(self.request_json("POST", path, body))
+        return self.response_item(self.http.request_json("POST", path, body))
 
     def response_count(self, value: object) -> int:
         """Read the nonnegative integer count of a bulk mutation."""
@@ -433,7 +429,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
         }
         if fair_group is not None:
             body["fair_group"] = fair_group
-        value = self.request_json("POST", self.collection_path(queue, "claims"), body)
+        value = self.http.request_json("POST", self.collection_path(queue, "claims"), body)
         items = self.response_items(value, "assignments")
         return items[0] if items else None
 
@@ -448,7 +444,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
     ) -> WorkItem:
         _, credential = self.held_claim(queue, item_id, worker_id, claim)
         return self.response_item(
-            self.request_json(
+            self.http.request_json(
                 "POST",
                 self.item_path(queue, item_id, "heartbeat"),
                 {
@@ -469,7 +465,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
     ) -> WorkItem:
         _, credential = self.held_claim(queue, item_id, worker_id, claim)
         return self.response_item(
-            self.request_json("POST", self.item_path(queue, item_id, "start"), {"claim": credential})
+            self.http.request_json("POST", self.item_path(queue, item_id, "start"), {"claim": credential})
         )
 
     def append_progress(
@@ -486,7 +482,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
     ) -> WorkItem:
         item, credential = self.held_claim(queue, item_id, worker_id, claim, attempt)
         return self.response_item(
-            self.request_json(
+            self.http.request_json(
                 "POST",
                 self.item_path(queue, item_id, "progress"),
                 {
@@ -510,7 +506,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
     ) -> WorkItem:
         _, credential = self.held_claim(queue, item_id, worker_id, claim)
         return self.response_item(
-            self.request_json(
+            self.http.request_json(
                 "POST",
                 self.item_path(queue, item_id, "complete"),
                 {
@@ -546,7 +542,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
             body["available_at"] = utc_time(available_at)
         if requeue_at_back:
             body["requeue_at_back"] = True
-        return self.response_item(self.request_json("POST", self.item_path(queue, item_id, "fail"), body))
+        return self.response_item(self.http.request_json("POST", self.item_path(queue, item_id, "fail"), body))
 
     def give_back(
         self,
@@ -574,13 +570,13 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
         }
         if available_at is not None:
             body["available_at"] = utc_time(available_at)
-        return self.response_item(self.request_json("POST", self.item_path(queue, item_id, "release"), body))
+        return self.response_item(self.http.request_json("POST", self.item_path(queue, item_id, "release"), body))
 
     def cancel(self, queue: str, item_id: str, error: str) -> WorkItem | None:
         item = self.read(queue, item_id)
         if item is None:
             return None
-        value = self.request_json(
+        value = self.http.request_json(
             "POST",
             self.item_path(queue, item_id, "cancel"),
             {
@@ -595,7 +591,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
         for item_id in item_ids:
             check_path_identifier(item_id, "item_id")
         return self.response_count(
-            self.request_json(
+            self.http.request_json(
                 "POST",
                 self.collection_path(queue, "cancel-batch"),
                 {
@@ -615,7 +611,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
         item = self.read(queue, item_id)
         if item is None:
             return None
-        value = self.request_json(
+        value = self.http.request_json(
             "POST",
             self.item_path(queue, item_id, "failure-annotation"),
             {
@@ -639,7 +635,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
         item = self.read(queue, item_id)
         if item is None:
             return None
-        value = self.request_json(
+        value = self.http.request_json(
             "POST",
             self.item_path(queue, item_id, "retry"),
             {
@@ -682,7 +678,7 @@ class RemoteWorkQueue(WorkQueue, RemoteQueueReadTransport):
         path = self.item_path(queue, item_id, "metadata")
         for retry in range(4):
             try:
-                answer = self.request_json("POST", path, body, missing_ok=lease is None)
+                answer = self.http.request_json("POST", path, body, missing_ok=lease is None)
                 return None if answer is None else self.response_item(answer)
             except RevisionConflictError:
                 if lease is not None or retry == 3:
@@ -735,7 +731,7 @@ class RemoteWorkLogs(WorkLogs):
         if len(matches) != 1:
             raise WorkLeaseLostError("this client has no unique credential for the logged attempt")
         for start in range(0, len(lines), 500):
-            self.work_queue.request_json(
+            self.work_queue.http.request_json(
                 "POST",
                 self.work_queue.item_path(queue, item_id, "logs"),
                 {
@@ -759,7 +755,7 @@ class RemoteWorkLogs(WorkLogs):
         item = self.work_queue.read(queue, item_id)
         if item is None:
             return ()
-        value = self.work_queue.request_json(
+        value = self.work_queue.http.request_json(
             "GET",
             self.work_queue.item_path(queue, item_id, "read-logs"),
             params={
@@ -793,13 +789,13 @@ class RemoteWorkMaintenance(WorkMaintenance):
     def requeue_expired(self, *, now: float | None = None) -> tuple[WorkItem, ...]:
         recovered: list[WorkItem] = []
         while True:
-            page = self.work_queue.request_json("POST", data_path("maintenance", "requeue-expired"), {})
+            page = self.work_queue.http.request_json("POST", data_path("maintenance", "requeue-expired"), {})
             recovered.extend(self.work_queue.response_items(page))
             if page is None or page.get("has_more") is not True:
                 return tuple(recovered)
 
     def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
-        value = self.work_queue.request_json(
+        value = self.work_queue.http.request_json(
             "POST",
             data_path("maintenance", "retention"),
             {
@@ -811,10 +807,7 @@ class RemoteWorkMaintenance(WorkMaintenance):
 
 
 __all__ = [
-    "RemoteQueueSizeError",
-    "RemoteQueueUnavailableError",
     "RemoteWorkLogs",
     "RemoteWorkMaintenance",
     "RemoteWorkQueue",
-    "RevisionConflictError",
 ]

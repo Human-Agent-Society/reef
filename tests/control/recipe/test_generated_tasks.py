@@ -1084,10 +1084,12 @@ def decoded_bytes(records: RecordStore, scenario: str) -> int:
 
 
 @pytest.mark.integration
-def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(tmp_path: Path) -> None:
-    # Twelve pages of calls (``TrainerData.read_records`` reads 256 records at a time). Each call resends its session's
-    # calls before it, so a call body is about 20 KB in memory.
-    session_count, call_count = 384, 8
+def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Keep twelve pages of calls plus their reports. Short pages limit the cost of tracing decoded bodies.
+    page_size, call_count = 64, 8
+    session_count = 12 * page_size // call_count
     scenario_store, _ = scenario_session(tmp_path)
     for index in range(session_count):
         calls = source_calls(f"s{index}", call_count, filler="x" * 2000)
@@ -1095,6 +1097,7 @@ def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(tmp_path:
     all_bodies = decoded_bytes(scenario_store.records, "tasks")
     worker = DeferredGenerations()
     trainer, _ = replaying_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
+    monkeypatch.setattr(trainer, "_DATA_READ_BATCH_SIZE", page_size)
     tracemalloc.start()
     try:
         before = tracemalloc.get_traced_memory()[0]
@@ -1833,6 +1836,23 @@ def test_a_retry_wait_that_passed_is_no_longer_due(tmp_path: Path, monkeypatch: 
     p.close()
 
 
+def test_a_finished_generation_waits_for_store_reads_to_recover(tmp_path: Path) -> None:
+    reads = FailingTaskReads(scenario_session(tmp_path)[0].tasks)
+    reads.failing[0] = False
+    generator = ScriptedGenerator([generated(0, 0, 1)])
+    pipeline, _ = rounds(tmp_path, generator, task_reads=reads, rounds=1)
+    advance_stage(pipeline, 1.0)
+    assert len(generator.requests) == 1
+    reads.failing[0] = True
+    advance_stage(pipeline, 2.0)
+    reads.failing[0] = False
+    assert looked(pipeline)
+    assert pipeline.status()["task_generation"]["completed"] == 1
+    assert not pipeline.background_jobs_running()
+    assert len(generator.requests) == 1
+    pipeline.close()
+
+
 def test_a_stage_whose_store_cannot_be_read_loads_waits_and_starts_when_the_reads_come_back(tmp_path: Path) -> None:
     session, _ = scenario_session(tmp_path)
     reads = FailingTaskReads(session.tasks)
@@ -1850,6 +1870,11 @@ def test_a_stage_whose_store_cannot_be_read_loads_waits_and_starts_when_the_read
     reads.failing[0] = True
     p.job_ended(finished_job("job", dict.fromkeys(names, (1.0, 0.0))))
     assert unfinished(p) == 2
+    # A status read recovers before the job can finish. A second outage must leave it pending.
+    reads.failing[0] = False
+    assert p.status()["task_generation"]["last_error"] == ""
+    reads.failing[0] = True
+    p.ready(BATCH_SIZE)
     reads.failing[0] = False
     looked(p)
     assert unfinished(p) == 0

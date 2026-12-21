@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 from reef.protocol.training.job_data import JobData
+from reef.samples.generated_tasks.training import task_sample_prefix
 from reef.storage.scenario.commits import CommitRecord
+from reef.storage.scenario.samples import consumed_sample_id
 from reef.train.types import PreparedCommit, TrainingCommit
 
 
@@ -96,7 +98,9 @@ class CommittedJob:
     published, or None while the job published none. ``outcome`` is ``finished`` or ``failed`` once control
     committed the job's end, and None before: control commits each checkpoint of a job before its end, so a job with
     an outcome has its newest checkpoint committed. ``error`` is the non-empty error of a failed job, and None
-    otherwise.
+    otherwise. ``generated_tasks`` contains the non-empty task names of the generated samples the submission
+    consumed, without their pool use indices. It is empty for
+    other samples or when no submission is available.
 
     Purpose: ``committed_jobs`` reads them from a trainer's commit records; the trainer gives the recipe the values of
     a job with the job's end (``JobEnded``), and a recipe round reads where its training stands
@@ -107,6 +111,23 @@ class CommittedJob:
     artifact_id: str | None = None
     outcome: Literal["finished", "failed"] | None = None
     error: str | None = None
+    generated_tasks: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        for value in (self.request_id, self.artifact_id):
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError("job request and artifact IDs must be non-empty strings or None")
+        if self.outcome not in (None, "finished", "failed"):
+            raise ValueError("a committed job outcome must be finished, failed or None")
+        if self.outcome == "failed":
+            if not isinstance(self.error, str) or not self.error:
+                raise ValueError("a failed job needs a non-empty error")
+        elif self.error is not None:
+            raise ValueError("only a failed job has an error")
+        if not isinstance(self.generated_tasks, frozenset) or any(
+            not isinstance(name, str) or not name for name in self.generated_tasks
+        ):
+            raise ValueError("generated tasks must be a frozenset of non-empty names")
 
 
 def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
@@ -126,6 +147,12 @@ def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
         artifact_id = None
         if artifact_ids:
             artifact_id = artifact_ids[record.component] if record.component else next(iter(artifact_ids.values()))
+        tasks = known.generated_tasks
+        if record.consumed_ids and not tasks:
+            prefix = consumed_sample_id(task_sample_prefix(record.scenario, record.component or ""))
+            tasks = frozenset(
+                item.removeprefix(prefix).partition("@")[0] for item in record.consumed_ids if item.startswith(prefix)
+            )
         # The commit of a job's end names its outcome (``JobLoop.end``); the others name ``submitted`` or
         # ``checkpoint``.
         event = (record.metrics or {}).get("training_job")
@@ -142,6 +169,7 @@ def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
             artifact_id or known.artifact_id,
             outcome,
             error,
+            tasks,
         )
     return jobs
 

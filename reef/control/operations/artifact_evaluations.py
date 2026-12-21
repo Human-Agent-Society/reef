@@ -30,14 +30,13 @@ import hashlib
 import json
 import logging
 import threading
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import cast
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.automatic_evaluations import AutomaticEvaluations, AutomaticEvaluationsHost, NewArtifacts
+from reef.control.operations.automatic_evaluations import AutomaticEvaluations, NewArtifacts
 from reef.control.operations.evaluation_admission import EvaluationAdmission
 from reef.control.operations.evaluation_progress import (
     CANCELLED_ERROR,
@@ -64,7 +63,6 @@ from reef.core.work.evaluation import (
     RETRY_STOP_REASON_METADATA,
     RETRY_WAIT_METADATA,
     item_position,
-    preparation_id,
     rollout_item_id,
     rollout_of,
 )
@@ -101,7 +99,7 @@ class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
     """
 
 
-class ArtifactEvaluations(AutomaticEvaluationsHost):
+class ArtifactEvaluations:
     """Accepts and queues the artifact evaluations of a service's scenarios, and changes them.
 
     Values: ``dispatcher`` holds the scenarios. ``queue`` is the dispatcher's work queue, which carries the rollouts
@@ -147,14 +145,17 @@ class ArtifactEvaluations(AutomaticEvaluationsHost):
             requires_prepared_templates=requires_prepared_templates,
             pin_task_files=pin_task_files,
         )
-        self.automatic = AutomaticEvaluations(self, self.admission)
+        self.automatic = AutomaticEvaluations(self.admission)
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
         self.results.open()
         if self.new_artifacts is not None and self.reader is None:
             self.reader = threading.Thread(
-                target=self.automatic.read_new_artifacts, name="reef-new-artifacts", daemon=True
+                target=self.automatic.read_new_artifacts,
+                args=(self.new_artifacts,),
+                name="reef-new-artifacts",
+                daemon=True,
             )
             self.reader.start()
 
@@ -236,7 +237,7 @@ class ArtifactEvaluations(AutomaticEvaluationsHost):
                 stored, first_work_json = previous
                 if first_work_json is None or stored.state not in ("queued", "running"):
                     return stored
-                stored = self.results.finisher.publish_start(evaluations, stored, first_work_json)
+                stored = self.results.publish_start(evaluations, stored, first_work_json)
         self.results.settle(scenario, stored.evaluation_id)
         return stored
 
@@ -252,23 +253,7 @@ class ArtifactEvaluations(AutomaticEvaluationsHost):
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state in ("finished", "failed"):
                 return stored
-            # ``settle`` adds rollouts under this lock and adds none to a failed evaluation, so the listed rollouts
-            # are all that it will ever have.
-            # Stop the dedicated start even when it has not admitted a single rollout yet.
-            self.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
-            cancelled = current.store.evaluations.fail(
-                evaluation_id, error=CANCELLED_ERROR, finished_at=time.time(), stop_reason="cancelled"
-            )
-            # Only the IDs, the states and the metadata are read here, so the payloads stay in the store.
-            items = self.results.rollouts(evaluation_id, scenario, payload=False)
-            templates = self.results.templates(evaluation_id, scenario, payload=False)
-            self.queue.cancel_items(
-                EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], CANCELLED_ERROR
-            )
-            # A waiting rollout keeps the error of its last attempt; one parked for capacity is cancelled.
-            self.results.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
-            self.results.keep_progress(scenario, current.store.evaluations, cancelled)
-        return cancelled
+            return self.results.cancel_active(scenario, current.store.evaluations, evaluation_id)
 
     def retry(
         self,
@@ -402,7 +387,7 @@ class ArtifactEvaluations(AutomaticEvaluationsHost):
                 and not items
                 and not templates
                 and (not ended or evaluation_stop_reason(stored) == "cancelled")
-                and not self.results.finisher.start_work_expired(stored)
+                and not self.results.start_work_expired(stored)
                 else None
             )
             if ended and (
