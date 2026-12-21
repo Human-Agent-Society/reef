@@ -214,7 +214,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         self.supported_training_modes = self.facts.training_modes
         #: Sample listing, trainability checks, and request validation for this pipeline.
         self.sample_reads = PipelineReads(self)
-        #: Recipe event dispatch, decision execution, and state persistence for this pipeline.
+        #: Execute recipe decisions and persist recipe state.
         self.decisions = PipelineDecisions(self)
         #: The reads that the pipeline answers for its recipe.
         self.queries = PipelineQueries(self)

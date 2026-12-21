@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -24,7 +25,9 @@ from reef.control.trainers.pipeline_job_data import PipelineJobData
 from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import TrajectorySample
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.samples import ListedSample
+from reef.storage.sql.data.store import SQLiteDataStore
 
 VALID_SPLITS = frozenset({"train", "eval"})
 
@@ -452,25 +455,29 @@ def test_build_job_data_keeps_no_reservation_when_request_read_fails(batches: bo
         ListedSample(1, "s1", "trajectory", "d1", "train", {}, "model", "g1", None, False),
         ListedSample(2, "s2", "trajectory", "d2", "train", {}, "model", "g1", None, False),
     ]
-    contents = {
-        "s1": FakeStored(1, "s1", "train", {"body": "one"}),
-        "s2": FakeStored(2, "s2", "train", {"body": "two"}),
-    }
-    store = RecordingStore(listings, contents)
-    reads = RecordingStore.read
+    sample = TrajectorySample(
+        {"schema_version": "ATIF-v1.7", "agent": {"name": "a"}, "steps": [{"source": "user", "message": "hi"}]},
+        group_id="g1",
+    )
 
-    def fail_once(sample_ids: Sequence[str]) -> tuple[FakeStored, ...]:
-        if len(store.read_calls) == 0:
-            store.read_calls.append(list(sample_ids))
-            raise ConnectionError("sample store unavailable")
-        return reads(store, sample_ids)
+    class RequestStore(RecordingStore):
+        """A store whose first sample read fails before any job data can be written."""
 
-    def write_batches(data_id: str, plan_batches: Any) -> Any:
-        return [plan_batches.read_batch(index) for index in range(plan_batches.batch_count)]
+        def __init__(self, data: SQLiteDataStore) -> None:
+            super().__init__(
+                listings, {"s1": FakeStored(1, "s1", "train", sample), "s2": FakeStored(2, "s2", "train", sample)}
+            )
+            self.data = data
 
-    store.read = fail_once  # type: ignore[method-assign]
-    store.identity_digest = lambda sample_ids: "digest"  # type: ignore[attr-defined]
-    store.data = SimpleNamespace(job_directories=SimpleNamespace(write_batches=write_batches))  # type: ignore[attr-defined]
+        def identity_digest(self, sample_ids: Sequence[str]) -> str:
+            return "digest"
+
+        def read(self, sample_ids: Sequence[str]) -> tuple[FakeStored, ...]:
+            if not self.read_calls:
+                self.read_calls.append(list(sample_ids))
+                raise ConnectionError("sample store unavailable")
+            return super().read(sample_ids)
+
     request = TrainingRequest("train s1", "", "", id="r1", samples=("s1",))
 
     def plan_request(event: Any, queries: PipelineQueries) -> tuple[StartJob, ...]:
@@ -479,29 +486,34 @@ def test_build_job_data_keeps_no_reservation_when_request_read_fails(batches: bo
         plan = JobPlan((JobPlanEntry("s1"),))
         return (StartJob(plan, {"objective": "sft"}, request_id=event.request.id),)
 
-    pipeline = make_pipeline(store)
-    pipeline.facts = SimpleNamespace(  # type: ignore[assignment]
-        accepts_trajectories=True,
-        accepts_imported_tasks=True,
-        buffer_size=None,
-        builds_job_data_in_batches=batches,
-        reads_requests=False,
-    )
-    pipeline.recipe = SimpleNamespace(
-        trains_upload=lambda sample_id, sample: True,
-        automatic_job_samples=lambda queries: [],
-        status=dict,
-        handle=plan_request,
-    )
-    pipeline.training_requests = {"r1": request}
-    pipeline.takes_request = {"r1": True}
+    with closing(SQLiteDataStore(None, LocalTaskFileStore())) as data:
+        pipeline = make_pipeline(RequestStore(data))
+        pipeline.facts = SimpleNamespace(  # type: ignore[assignment]
+            accepts_trajectories=True,
+            accepts_imported_tasks=True,
+            buffer_size=None,
+            builds_job_data_in_batches=batches,
+            reads_requests=False,
+        )
+        pipeline.recipe = SimpleNamespace(
+            trains_upload=lambda sample_id, sample: True,
+            automatic_job_samples=lambda queries: [],
+            status=dict,
+            handle=plan_request,
+        )
+        pipeline.training_requests = {"r1": request}
+        pipeline.takes_request = {"r1": True}
 
-    with pytest.raises(ConnectionError, match="sample store unavailable"):
-        pipeline.build_job_data(None)
-    assert pipeline.job_data.pending is None
-    assert pipeline.job_data.reserved_sample_ids == ()
-    assert pipeline.job_data.parameters == {}
-    # The samples of the failed read are untrained again, and an automatic job can take them.
-    assert [summary.sample_id for summary in pipeline.queries.untrained()] == ["s1", "s2"]
-    automatic = StartJob(JobPlan((JobPlanEntry("s1"),)))
-    pipeline.job_data.check_plan(automatic, JobSlotFree("s:data:2", 1))
+        with pytest.raises(ConnectionError, match="sample store unavailable"):
+            pipeline.build_job_data(None)
+        assert pipeline.job_data.pending is None
+        assert pipeline.job_data.reserved_sample_ids == ()
+        assert pipeline.job_data.parameters == {}
+        # The samples of the failed read are untrained again, and an automatic job can take them.
+        assert [summary.sample_id for summary in pipeline.queries.untrained()] == ["s1", "s2"]
+        automatic = StartJob(JobPlan((JobPlanEntry("s1"),)))
+        pipeline.job_data.check_plan(automatic, JobSlotFree("s:data:2", 1))
+
+        retried = pipeline.build_job_data(None)
+        assert retried.sample_count == 1
+        assert retried.samples == (() if batches else (sample,))
