@@ -76,7 +76,7 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
 
     async def run() -> None:
         # No worker runs: the test takes each rollout and ends it.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {
@@ -165,7 +165,7 @@ def test_a_resume_can_change_max_concurrent_rollouts(tmp_path: Path, limit: int 
 
     async def run() -> None:
         # No worker runs: the test takes each rollout and ends it.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {
@@ -221,7 +221,7 @@ def test_a_retry_of_an_evaluation_that_too_many_failures_stopped_runs_on(tmp_pat
         return item
 
     async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {
@@ -265,7 +265,7 @@ def test_after_a_failure_stop_a_retry_runs_the_failed_rollouts_and_a_resume_the_
                 queue.fail(EVALUATIONS_QUEUE, item.id, "w", error, retryable=False)
 
     async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {
@@ -309,7 +309,7 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
     queue = dispatcher.queue
 
     async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {
@@ -872,7 +872,7 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
 
     async def run() -> None:
         # No worker runs: the test takes and ends each rollout itself, 12 rollouts of 2 tasks, 2 at once.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {
@@ -1197,7 +1197,7 @@ def test_a_request_that_the_scenario_cannot_run_is_refused_before_any_rollout(tm
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
 
     async def run() -> None:
-        app = create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher))
+        app = create_app(dispatcher, tokens=TOKEN)
         async with TestClient(TestServer(app)) as client:
             artifact_id = await created(client, tmp_path, "add")
             agent = {"name": "terminus-2"}

@@ -138,14 +138,14 @@ def test_request_recovers_durable_scenario_without_resubmission(
 @pytest.mark.unit
 def test_different_scenarios_do_not_share_a_creation_lock(monkeypatch) -> None:
     dispatcher = build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
-    load_or_create = dispatcher.registry._scenario_factory.load_or_create
+    load_or_create = dispatcher.registry.factory.load_or_create
     entered = Barrier(2)
 
     def load_or_create_together(scenario, start):
         entered.wait(timeout=2)
         return load_or_create(scenario, start)
 
-    monkeypatch.setattr(dispatcher.registry._scenario_factory, "load_or_create", load_or_create_together)
+    monkeypatch.setattr(dispatcher.registry.factory, "load_or_create", load_or_create_together)
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures = (

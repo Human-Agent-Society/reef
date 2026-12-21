@@ -6,10 +6,12 @@ import contextlib
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 
 import pytest
 
+from reef.control.operations.evaluation_activations import EvaluationActivations
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe.interface import Activate
 from reef.core.artifact_selection import ArtifactSelection
@@ -96,7 +98,7 @@ class FakeScenario:
     positive creation commit number, ``active_by_component`` maps each component name (or ``None``) to its active
     artifact's positive creation commit number, and ``store.evaluations`` references ``evaluations``.
 
-    Purpose: supplies commit-number metadata to ``EvaluationResults`` under ``FakeDispatcher.locked_scenario``.
+    Purpose: supplies commit-number metadata to ``EvaluationResults`` under ``ActivationScenario.locked``.
     """
 
     def __init__(
@@ -133,22 +135,38 @@ class FakeScenario:
         return self.active_by_component.get(component)
 
 
-class FakeDispatcher:
-    """In-memory dispatcher double recording activation calls and simulating ``CommitPendingError``.
+class ActivationScenario:
+    """Record activation attempts and simulate ``CommitPendingError``.
 
-    Values: ``scenario`` is the single scenario managed by this dispatcher, ``activated`` lists every
-    ``(scenario, artifact_id, component)`` call in invocation order, and ``pending_on`` holds artifact IDs whose
-    next activation raises ``CommitPendingError`` once (removing the ID from ``pending_on``).
+    The tests give EvaluationActivations and EvaluationResults one FakeScenario (scenario).
+    The access namespace exposes locked and registry.list. For the scenario's name, access.locked
+    yields that same instance. The registry lists only {"scenario": scenario.name}.
+    The serving namespace shares access.registry and binds activate to record_activation on this double.
 
-    Purpose: verifies ``EvaluationResults`` ordering, retries, and supersession behavior in isolation.
+    The activated list records every (scenario name, artifact ID, optional component) in call order.
+    The pending_on set holds artifact IDs whose next activation removes the ID and raises
+    CommitPendingError. Other attempts update the component's active commit when its number is known.
     """
 
     def __init__(self, scenario: FakeScenario) -> None:
         self.scenario = scenario
-        self.queue = SimpleNamespace(items=lambda *args, **kwargs: (), read_items=lambda *args, **kwargs: {})
+        self.access = SimpleNamespace(locked=self.locked, registry=SimpleNamespace(list=self.list))
         self.activated: list[tuple[str, str, str | None]] = []
         self.pending_on: set[str] = set()
-        self.serving = SimpleNamespace(activate=self.record_activation)
+        self.serving = SimpleNamespace(registry=self.access.registry, activate=self.record_activation)
+
+    def results(self) -> EvaluationResults:
+        """Settle evaluations with the same scenario and serving operations used for activation."""
+        control = SimpleNamespace(
+            access=self.access,
+            serving=self.serving,
+            queue=SimpleNamespace(items=lambda *args, **kwargs: (), read_items=lambda *args, **kwargs: {}),
+            work_retention_seconds=3600,
+            live=SimpleNamespace(training_facts=None),
+            settings=None,
+            data_store=None,
+        )
+        return EvaluationResults(control)
 
     def record_activation(self, scenario: str, artifact_id: str, component: str | None) -> None:
         """Append the call to ``activated``; raise ``CommitPendingError`` once if ``artifact_id`` is in ``pending_on``."""
@@ -160,11 +178,11 @@ class FakeDispatcher:
         if commit is not None:
             self.scenario.active_by_component[component] = commit
 
-    def list_scenarios(self) -> list[dict[str, str]]:
+    def list(self) -> list[dict[str, str]]:
         return [{"scenario": self.scenario.name}]
 
     @contextlib.contextmanager
-    def locked_scenario(self, name: str) -> Iterator[FakeScenario]:
+    def locked(self, name: str) -> Iterator[FakeScenario]:
         assert name == self.scenario.name
         yield self.scenario
 
@@ -192,8 +210,8 @@ def test_older_commit_finishing_later_does_not_replace_newer_commit() -> None:
         {},
         evaluations,
     )
-    dispatcher = FakeDispatcher(scenario)
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = ActivationScenario(scenario)
+    results = target.results()
 
     # Commit 2 finishes and activates first.
     req2 = make_request("a2")
@@ -208,7 +226,7 @@ def test_older_commit_finishing_later_does_not_replace_newer_commit() -> None:
     results.activations.remember_activation_commit("s", req1, 1)
     results.activations.activate("s", req1)
 
-    assert dispatcher.activated == [("s", "a2", "weights")]
+    assert target.activated == [("s", "a2", "weights")]
     assert ("ev1", False) in evaluations.finished_flags
 
 
@@ -221,35 +239,35 @@ def test_older_commit_activation_does_not_supersede_newer_waiting_commit() -> No
         {},
         evaluations,
     )
-    dispatcher = FakeDispatcher(scenario)
-    dispatcher.pending_on.add("a2")
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = ActivationScenario(scenario)
+    target.pending_on.add("a2")
+    activations = EvaluationActivations(target.access, target.serving, Lock())
 
     req1 = make_request("a1")
     req2 = make_request("a2")
     # Commit 2 finishes earlier (finished_at=100) and waits on CommitPendingError.
     evaluations.pending["ev2"] = FakePending("ev2", 100.0, req2)
-    results.activations.remember_pending_activation("s", req2, "ev2", 100.0)
-    results.activations.remember_activation_commit("s", req2, 2)
-    results.activations.activate("s", req2)
-    assert ("s", "weights", "a2") in results.activations.due_activations
+    activations.remember_pending_activation("s", req2, "ev2", 100.0)
+    activations.remember_activation_commit("s", req2, 2)
+    activations.activate("s", req2)
+    assert ("s", "weights", "a2") in activations.due_activations
 
     # Commit 1 finishes later (finished_at=200) and activates immediately.
     evaluations.pending["ev1"] = FakePending("ev1", 200.0, req1)
-    results.activations.remember_pending_activation("s", req1, "ev1", 200.0)
-    results.activations.remember_activation_commit("s", req1, 1)
-    results.activations.activate("s", req1)
+    activations.remember_pending_activation("s", req1, "ev1", 200.0)
+    activations.remember_activation_commit("s", req1, 1)
+    activations.activate("s", req1)
 
     # Commit 2 must remain queued and its durable marker must stay pending.
-    assert ("s", "weights", "a2") in results.activations.due_activations
+    assert ("s", "weights", "a2") in activations.due_activations
     assert "ev2" in evaluations.pending
     assert "ev1" not in evaluations.pending
 
     # Retrying commit 2 activates it cleanly.
-    retry = results.activations.due_activations.pop(("s", "weights", "a2"))
-    results.activations.remember_activation_commit("s", retry[0], retry[4])
-    results.activations.activate("s", retry[0], tries=retry[1], order=retry[3])
-    assert dispatcher.activated == [("s", "a2", "weights"), ("s", "a1", "weights"), ("s", "a2", "weights")]
+    retry = activations.due_activations.pop(("s", "weights", "a2"))
+    activations.remember_activation_commit("s", retry[0], retry[4])
+    activations.activate("s", retry[0], tries=retry[1], order=retry[3])
+    assert target.activated == [("s", "a2", "weights"), ("s", "a1", "weights"), ("s", "a2", "weights")]
     assert "ev2" not in evaluations.pending
 
 
@@ -262,25 +280,25 @@ def test_newer_commit_activation_supersedes_older_waiting_commit() -> None:
         {},
         evaluations,
     )
-    dispatcher = FakeDispatcher(scenario)
-    dispatcher.pending_on.add("a1")
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = ActivationScenario(scenario)
+    target.pending_on.add("a1")
+    activations = EvaluationActivations(target.access, target.serving, Lock())
 
     req1 = make_request("a1")
     req2 = make_request("a2")
     evaluations.pending["ev1"] = FakePending("ev1", 200.0, req1)
-    results.activations.remember_pending_activation("s", req1, "ev1", 200.0)
-    results.activations.remember_activation_commit("s", req1, 1)
-    results.activations.activate("s", req1)
-    assert ("s", "weights", "a1") in results.activations.due_activations
+    activations.remember_pending_activation("s", req1, "ev1", 200.0)
+    activations.remember_activation_commit("s", req1, 1)
+    activations.activate("s", req1)
+    assert ("s", "weights", "a1") in activations.due_activations
 
     # Even with an earlier finished_at, commit 2 supersedes commit 1.
     evaluations.pending["ev2"] = FakePending("ev2", 100.0, req2)
-    results.activations.remember_pending_activation("s", req2, "ev2", 100.0)
-    results.activations.remember_activation_commit("s", req2, 2)
-    results.activations.activate("s", req2)
+    activations.remember_pending_activation("s", req2, "ev2", 100.0)
+    activations.remember_activation_commit("s", req2, 2)
+    activations.activate("s", req2)
 
-    assert results.activations.due_activations == {}
+    assert activations.due_activations == {}
     assert evaluations.pending == {}
 
 
@@ -293,8 +311,8 @@ def test_commit_order_is_independent_per_component() -> None:
         {"weights": 2, "harness": 1},
         evaluations,
     )
-    dispatcher = FakeDispatcher(scenario)
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = ActivationScenario(scenario)
+    results = target.results()
 
     req_w = make_request("w2", "weights")
     results.activations.remember_activation_commit("s", req_w, 2)
@@ -304,7 +322,7 @@ def test_commit_order_is_independent_per_component() -> None:
     results.activations.remember_activation_commit("s", req_h, 3)
     results.activations.activate("s", req_h)
 
-    assert dispatcher.activated == [("s", "w2", "weights"), ("s", "h3", "harness")]
+    assert target.activated == [("s", "w2", "weights"), ("s", "h3", "harness")]
 
 
 @pytest.mark.unit
@@ -316,16 +334,16 @@ def test_reconcile_pending_activations_activates_newest_commit_first() -> None:
         {},
         evaluations,
     )
-    dispatcher = FakeDispatcher(scenario)
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = ActivationScenario(scenario)
+    activations = EvaluationActivations(target.access, target.serving, Lock())
 
     # Commit 1 has a newer finished_at than commit 2.
     evaluations.pending["ev1"] = FakePending("ev1", 500.0, make_request("a1"))
     evaluations.pending["ev2"] = FakePending("ev2", 100.0, make_request("a2"))
 
-    results.activations.reconcile_pending_activations()
+    activations.reconcile_pending_activations()
 
-    assert dispatcher.activated == [("s", "a2", "weights")]
+    assert target.activated == [("s", "a2", "weights")]
     assert evaluations.pending == {}
 
 
@@ -415,8 +433,8 @@ def test_rollback_allows_intermediate_commit_activation() -> None:
         {},
         evaluations,
     )
-    dispatcher = FakeDispatcher(scenario)
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = ActivationScenario(scenario)
+    results = target.results()
 
     # Commit 3 activates first.
     req3 = make_request("a3")
@@ -431,7 +449,7 @@ def test_rollback_allows_intermediate_commit_activation() -> None:
     assert results.end(scenario, "ev2", req2, result=passing_result(), error=None) is True  # type: ignore[arg-type]
     results.activations.activate("s", req2)
 
-    assert dispatcher.activated == [("s", "a3", "weights"), ("s", "a2", "weights")]
+    assert target.activated == [("s", "a3", "weights"), ("s", "a2", "weights")]
     assert "ev2" not in evaluations.pending
 
 
@@ -444,29 +462,29 @@ def test_known_commit_activation_suppresses_older_unknown_commit_retry() -> None
         {},
         evaluations,
     )
-    dispatcher = FakeDispatcher(scenario)
-    dispatcher.pending_on.add("a0")
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = ActivationScenario(scenario)
+    target.pending_on.add("a0")
+    activations = EvaluationActivations(target.access, target.serving, Lock())
 
     req0 = make_request("a0")
     req2 = make_request("a2")
     evaluations.pending["ev0"] = FakePending("ev0", 100.0, req0)
-    results.activations.remember_pending_activation("s", req0, "ev0", 100.0)
-    results.activations.activate("s", req0)
-    assert ("s", "weights", "a0") in results.activations.due_activations
-    retry0 = results.activations.due_activations.pop(("s", "weights", "a0"))
+    activations.remember_pending_activation("s", req0, "ev0", 100.0)
+    activations.activate("s", req0)
+    assert ("s", "weights", "a0") in activations.due_activations
+    retry0 = activations.due_activations.pop(("s", "weights", "a0"))
 
     # Known-commit B (order 2) activates in the same batch before A's retry runs.
     evaluations.pending["ev2"] = FakePending("ev2", 200.0, req2)
-    results.activations.remember_pending_activation("s", req2, "ev2", 200.0)
-    results.activations.remember_activation_commit("s", req2, 2)
-    results.activations.activate("s", req2)
+    activations.remember_pending_activation("s", req2, "ev2", 200.0)
+    activations.remember_activation_commit("s", req2, 2)
+    activations.activate("s", req2)
     scenario.active_by_component["weights"] = 2
 
     # Retrying older unknown-commit A (order 1) must be suppressed by activated_orders.
-    results.activations.activate_due(("s", "weights", "a0"), retry0)
+    activations.activate_due(("s", "weights", "a0"), retry0)
 
-    assert dispatcher.activated == [("s", "a0", "weights"), ("s", "a2", "weights")]
+    assert target.activated == [("s", "a0", "weights"), ("s", "a2", "weights")]
     assert evaluations.pending == {}
 
 
@@ -479,18 +497,18 @@ def test_reconcile_preserves_finish_time_order_for_mixed_known_and_unknown_commi
         {},
         evaluations,
     )
-    dispatcher = FakeDispatcher(scenario)
-    dispatcher.pending_on.add("a2")
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = ActivationScenario(scenario)
+    target.pending_on.add("a2")
+    activations = EvaluationActivations(target.access, target.serving, Lock())
 
     # Unknown-commit root A finished earlier (100); known-commit candidate B finished later (200).
     evaluations.pending["ev0"] = FakePending("ev0", 100.0, make_request("a0"))
     evaluations.pending["ev2"] = FakePending("ev2", 200.0, make_request("a2"))
 
-    results.activations.reconcile_pending_activations()
+    activations.reconcile_pending_activations()
 
-    assert dispatcher.activated == [("s", "a0", "weights"), ("s", "a2", "weights")]
-    assert ("s", "weights", "a2") in results.activations.due_activations
+    assert target.activated == [("s", "a0", "weights"), ("s", "a2", "weights")]
+    assert ("s", "weights", "a2") in activations.due_activations
     assert "ev2" in evaluations.pending
     assert "ev0" not in evaluations.pending
 
@@ -504,22 +522,22 @@ def test_activate_due_requeues_newer_commit_on_marker_read_failure() -> None:
         {},
         evaluations,
     )
-    dispatcher = FakeDispatcher(scenario)
-    dispatcher.pending_on.add("a2")
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = ActivationScenario(scenario)
+    target.pending_on.add("a2")
+    activations = EvaluationActivations(target.access, target.serving, Lock())
 
     # Commit 2 finishes first (order 1) and waits on CommitPendingError.
     req2 = make_request("a2")
     evaluations.pending["ev2"] = FakePending("ev2", 100.0, req2)
-    results.activations.remember_pending_activation("s", req2, "ev2", 100.0)
-    results.activations.remember_activation_commit("s", req2, 2)
-    results.activations.activate("s", req2)
-    retry2 = results.activations.due_activations.pop(("s", "weights", "a2"))
+    activations.remember_pending_activation("s", req2, "ev2", 100.0)
+    activations.remember_activation_commit("s", req2, 2)
+    activations.activate("s", req2)
+    retry2 = activations.due_activations.pop(("s", "weights", "a2"))
 
     # Commit 1 finishes later (order 2) and activates, advancing activated_orders past order 1.
     req1 = make_request("a1")
-    results.activations.remember_activation_commit("s", req1, 1)
-    results.activations.activate("s", req1)
+    activations.remember_activation_commit("s", req1, 1)
+    activations.activate("s", req1)
     scenario.active_by_component["weights"] = 1
 
     # Simulate a temporary marker-read failure when validating commit 2's retry.
@@ -527,9 +545,9 @@ def test_activate_due_requeues_newer_commit_on_marker_read_failure() -> None:
         raise RuntimeError("transient read error")
 
     evaluations.pending_activations = fail_read  # type: ignore[method-assign]
-    results.activations.activate_due(("s", "weights", "a2"), retry2)
+    activations.activate_due(("s", "weights", "a2"), retry2)
 
-    assert ("s", "weights", "a2") in results.activations.due_activations
+    assert ("s", "weights", "a2") in activations.due_activations
 
 
 @pytest.mark.unit
@@ -541,29 +559,29 @@ def test_detached_retry_after_later_promotion_and_restore_is_dropped() -> None:
         {},
         evaluations,
     )
-    dispatcher = FakeDispatcher(scenario)
-    dispatcher.pending_on.add("a2")
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = ActivationScenario(scenario)
+    target.pending_on.add("a2")
+    activations = EvaluationActivations(target.access, target.serving, Lock())
 
     req2 = make_request("a2")
     evaluations.pending["ev2"] = FakePending("ev2", 100.0, req2)
-    results.activations.remember_pending_activation("s", req2, "ev2", 100.0)
-    results.activations.remember_activation_commit("s", req2, 2)
-    results.activations.activate("s", req2)
-    detached_retry = results.activations.due_activations.pop(("s", "weights", "a2"))
+    activations.remember_pending_activation("s", req2, "ev2", 100.0)
+    activations.remember_activation_commit("s", req2, 2)
+    activations.activate("s", req2)
+    detached_retry = activations.due_activations.pop(("s", "weights", "a2"))
 
     # Later evaluation promotes a2 (advancing activated_orders and clearing tracked markers).
     evaluations.pending["ev2-later"] = FakePending("ev2-later", 200.0, req2)
-    results.activations.remember_pending_activation("s", req2, "ev2-later", 200.0)
-    results.activations.remember_activation_commit("s", req2, 2)
-    results.activations.activate("s", req2)
+    activations.remember_pending_activation("s", req2, "ev2-later", 200.0)
+    activations.remember_activation_commit("s", req2, 2)
+    activations.activate("s", req2)
     # Operator restores commit 1 before detached_retry runs.
     scenario.active_by_component["weights"] = 1
-    before = list(dispatcher.activated)
+    before = list(target.activated)
 
-    results.activations.activate_due(("s", "weights", "a2"), detached_retry)
+    activations.activate_due(("s", "weights", "a2"), detached_retry)
 
-    assert dispatcher.activated == before
+    assert target.activated == before
 
 
 @pytest.mark.unit
@@ -578,28 +596,33 @@ def test_activate_checks_active_commit_under_scenario_lock() -> None:
     lock_depth = 0
     observed_depth_on_activate: list[int] = []
 
-    class TrackingDispatcher(FakeDispatcher):
-        """``FakeDispatcher`` subclass recording scenario-lock nesting depth during ``serving.activate``."""
+    class TrackingScenario(ActivationScenario):
+        """Use the same scenario and record the lock depth before each activation.
+
+        The enclosing test counts active locked contexts in lock_depth and collects the depths
+        in observed_depth_on_activate. Leaving a context restores its previous depth even on failure.
+        """
 
         @contextlib.contextmanager
-        def locked_scenario(self, name: str) -> Iterator[FakeScenario]:
+        def locked(self, name: str) -> Iterator[FakeScenario]:
             nonlocal lock_depth
-            lock_depth += 1
-            try:
-                yield self.scenario
-            finally:
-                lock_depth -= 1
+            with super().locked(name) as current:
+                lock_depth += 1
+                try:
+                    yield current
+                finally:
+                    lock_depth -= 1
 
         def record_activation(self, scenario: str, artifact_id: str, component: str | None) -> None:
             observed_depth_on_activate.append(lock_depth)
             super().record_activation(scenario, artifact_id, component)
 
-    dispatcher = TrackingDispatcher(scenario)
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = TrackingScenario(scenario)
+    activations = EvaluationActivations(target.access, target.serving, Lock())
 
     req2 = make_request("a2")
-    results.activations.remember_activation_commit("s", req2, 2)
-    results.activations.activate("s", req2)
+    activations.remember_activation_commit("s", req2, 2)
+    activations.activate("s", req2)
 
     assert observed_depth_on_activate == [1]
     assert lock_depth == 0
@@ -614,11 +637,11 @@ def test_delayed_supersession_cleanup_skips_after_restore() -> None:
         {"weights": 1},
         evaluations,
     )
-    dispatcher = FakeDispatcher(scenario)
-    results = EvaluationResults(dispatcher)  # type: ignore[arg-type]
+    target = ActivationScenario(scenario)
+    activations = EvaluationActivations(target.access, target.serving, Lock())
 
     # Active commit is 1 after rollback, so delayed cleanup for commit 3 must keep commit 2's marker.
     evaluations.pending["ev2"] = FakePending("ev2", 200.0, make_request("a2"))
-    results.activations.clear_older_pending_activations("s", "weights", 300.0, commit_number=3)
+    activations.clear_older_pending_activations("s", "weights", 300.0, commit_number=3)
 
     assert "ev2" in evaluations.pending

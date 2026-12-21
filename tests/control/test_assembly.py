@@ -22,7 +22,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundActivation
 from reef.control.scenario.access import ScenarioAccess
-from reef.control.scenario.factory import RecipeLoader
+from reef.control.scenario.factory import RecipeLoader, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -183,19 +183,15 @@ def build_assembly_context(
     services = ServiceSet.of(components)
     active_live = LiveObjects() if live is None else live
     target = RecordingControlTarget()
-    registry = ScenarioRegistry(
+    factory = ScenarioFactory(
         backend,
         live=active_live,
-        local_artifact_dir=None,
         scenario_storage=storage,
-        allow_implicit_creation=True,
         experiment_tracker=NullExperimentTracker(),
-        admission=None,
-        lifecycle=target,
         served_models=coordination.served_models,
         training_requests=TrainingRequestQueue(coordination.work_queue),
-        recipes=None,
     )
+    registry = ScenarioRegistry(factory, lifecycle=target)
     access = ScenarioAccess(registry, runs_control=services.runs_control)
     local_workers = LocalTrainingWorkers(registry, TrainingErrors(), held=True, automatic_jobs=True)
     return AssemblyContext(

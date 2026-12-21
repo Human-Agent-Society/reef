@@ -9,7 +9,6 @@ created with no record starts its worker when its pipeline starts such a job.
 
 from __future__ import annotations
 
-import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -35,6 +34,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.status import TrainingStatus
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_errors import TrainingErrors, local_error_source
 from reef.control.workers import training as training_workers
@@ -89,40 +89,25 @@ def scenario_double(
     )
 
 
-def registry_double(
-    scenario: SimpleNamespace, experiment_reports=None, others: Mapping[str, SimpleNamespace] | None = None
-) -> SimpleNamespace:
-    """A registry of ``scenario``, named ``s``, and of ``others`` after it, by name; ``experiment_reports`` is what
-    ``Dispatcher.close`` closes."""
+def registry_double(scenario: SimpleNamespace, others: Mapping[str, SimpleNamespace] | None = None) -> SimpleNamespace:
+    """A registry with one scenario named s followed by the other scenarios in insertion order."""
     scenarios = {"s": scenario, **(others or {})}
     return SimpleNamespace(
         training_status_scenario_names=tuple(scenarios),
-        experiment_reports=experiment_reports,
         get_optional=scenarios.get,
         loaded_scenarios=lambda: tuple(scenarios.values()),
         preload_errors={},
     )
 
 
-def bound_dispatcher(scenario: SimpleNamespace, others: Mapping[str, SimpleNamespace] | None = None) -> Dispatcher:
-    root = Path(tempfile.mkdtemp(prefix="reef-artifacts-"))
-    initial = root / "initial"
-    initial.mkdir()
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(directory=root / "repository"),
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-    )
-    dispatcher.registry = registry_double(scenario, dispatcher.registry.experiment_reports, others)
-    dispatcher.local_workers.registry = dispatcher.registry
-    dispatcher.training_status.registry = dispatcher.registry
-    return dispatcher
+def training_status(scenario: SimpleNamespace, others: Mapping[str, SimpleNamespace] | None = None) -> TrainingStatus:
+    return TrainingStatus(LiveObjects(), registry_double(scenario, others), TrainingErrors())
 
 
 def test_status_exposes_the_ready_state() -> None:
-    dispatcher = bound_dispatcher(scenario_double(job_data_ready=True))
+    reader = training_status(scenario_double(job_data_ready=True))
 
-    assert dispatcher.build_training_status()["scenarios"]["s"]["job_data_ready"] is True
+    assert reader.build()["scenarios"]["s"]["job_data_ready"] is True
 
 
 def test_status_exposes_the_last_training_commit() -> None:
@@ -131,9 +116,9 @@ def test_status_exposes_the_last_training_commit() -> None:
         "recorded_at": 1_756_400_000.0,
         "metrics": {"skipped": "no proposal", "selection": {"reason": "candidate lost"}},
     }
-    dispatcher = bound_dispatcher(scenario_double(last_training_commit=committed))
+    reader = training_status(scenario_double(last_training_commit=committed))
 
-    assert dispatcher.build_training_status()["scenarios"]["s"]["last_training_commit"] == committed
+    assert reader.build()["scenarios"]["s"]["last_training_commit"] == committed
 
 
 def test_status_names_the_served_artifact_and_the_inference_admission() -> None:
@@ -147,24 +132,24 @@ def test_status_names_the_served_artifact_and_the_inference_admission() -> None:
 
     runtime = Runtime()
     scenario = scenario_double(runtime=runtime)
-    dispatcher = bound_dispatcher(scenario)
+    reader = training_status(scenario)
 
-    status = dispatcher.build_training_status()["scenarios"]["s"]
+    status = reader.build()["scenarios"]["s"]
     assert status["served_artifact_id"] == "base"
     assert status["inference_admission"] == {"open": False, "active": 0}
 
     scenario.served_artifact_id = lambda: "trained"
     runtime.open = True
-    status = dispatcher.build_training_status()["scenarios"]["s"]
+    status = reader.build()["scenarios"]["s"]
     assert status["served_artifact_id"] == "trained"
     assert status["inference_admission"] == {"open": True, "active": 0}
 
 
 def test_status_exposes_terminal_processor_outcomes() -> None:
     outcome = {"failed_steps": [{"step": 1, "reason": "mixed_artifact_ids", "artifact_ids": ["old", "new"]}]}
-    dispatcher = bound_dispatcher(scenario_double(pipeline_status=outcome))
+    reader = training_status(scenario_double(pipeline_status=outcome))
 
-    assert dispatcher.build_training_status()["scenarios"]["s"]["pipeline"] == outcome
+    assert reader.build()["scenarios"]["s"]["pipeline"] == outcome
 
 
 def test_status_reports_the_running_job_and_the_finished_jobs_of_a_job_trainer() -> None:
@@ -175,9 +160,9 @@ def test_status_reports_the_running_job_and_the_finished_jobs_of_a_job_trainer()
     )
     running = JobLoopState("stub:base", jobs, finished_jobs=2, last_job=finished)
     loop = JobLoop(StubTrainingComponent(), scenario="s")
-    dispatcher = bound_dispatcher(scenario_double(job_loop=loop, state=running.to_dict()))
+    reader = training_status(scenario_double(job_loop=loop, state=running.to_dict()))
 
-    status = dispatcher.build_training_status()["scenarios"]["s"]
+    status = reader.build()["scenarios"]["s"]
     assert status["training_jobs"] == [{**job.to_dict(), "backend": "stub"} for job in jobs]
     assert status["training_jobs"][1] == {
         "job_id": "job-4",
@@ -188,10 +173,10 @@ def test_status_reports_the_running_job_and_the_finished_jobs_of_a_job_trainer()
     }
     assert status["finished_jobs"] == 2
 
-    dispatcher.registry.get_optional("s").trainer.state = JobLoopState(
+    reader.registry.get_optional("s").trainer.state = JobLoopState(
         "stub:base", finished_jobs=3, last_job=finished
     ).to_dict()
-    status = dispatcher.build_training_status()["scenarios"]["s"]
+    status = reader.build()["scenarios"]["s"]
     assert status["training_jobs"] == []
     assert status["finished_jobs"] == 3
 
@@ -210,58 +195,48 @@ class ResidencyRuntime(StubInferenceRuntime):
         return self.residency
 
 
-def serving_status(live: LiveObjects, tmp_path: Path) -> Mapping[str, object]:
-    """The ``serving`` block of the status that a dispatcher of ``live`` builds."""
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=live,
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-    )
-    try:
-        return dispatcher.build_training_status()["serving"]
-    finally:
-        dispatcher.close()
+def serving_status(live: LiveObjects) -> Mapping[str, object]:
+    return TrainingStatus(live, registry_double(scenario_double()), TrainingErrors()).serving_status()
 
 
-def test_status_reports_the_adapter_residency_that_the_runtime_of_the_weights_reports(tmp_path: Path) -> None:
+def test_status_reports_the_adapter_residency_that_the_runtime_of_the_weights_reports() -> None:
     residency = {"resident": 1, "capacity": 2}
     resident = live_objects(runtime=ResidencyRuntime(residency))
 
-    assert serving_status(resident, tmp_path) == {"adapters": residency}
+    assert serving_status(resident) == {"adapters": residency}
     # A deployment that also evolves a harness reports the residency of its weights the same way.
     with_harness = replace(resident, harness=DeclaredFacts(name="harness"))
-    assert serving_status(with_harness, tmp_path) == {"adapters": residency}
+    assert serving_status(with_harness) == {"adapters": residency}
     # A runtime that reports no residency, and a deployment that trains no weights, add nothing.
-    assert serving_status(live_objects(), tmp_path) == {}
-    assert serving_status(LiveObjects(runtime=ResidencyRuntime(residency)), tmp_path) == {}
+    assert serving_status(live_objects()) == {}
+    assert serving_status(LiveObjects(runtime=ResidencyRuntime(residency))) == {}
     # A runtime that cannot answer leaves the rest of the status readable.
     failing = live_objects(runtime=ResidencyRuntime(failure=RuntimeError("engines are down")))
-    assert serving_status(failing, tmp_path) == {"error": "RuntimeError: engines are down"}
+    assert serving_status(failing) == {"error": "RuntimeError: engines are down"}
 
 
 def test_status_of_a_trainer_without_a_job_loop_has_no_job_fields() -> None:
-    status = bound_dispatcher(scenario_double()).build_training_status()["scenarios"]["s"]
+    status = training_status(scenario_double()).build()["scenarios"]["s"]
 
     assert "training_jobs" not in status
     assert "finished_jobs" not in status
 
 
 def test_status_reports_build_failure_instead_of_raising() -> None:
-    dispatcher = bound_dispatcher(scenario_double())
+    reader = training_status(scenario_double())
 
     def fail() -> bool:
         raise RuntimeError("processor status is unavailable")
 
-    dispatcher.registry.get_optional("s").trainer.job_data_ready = fail
+    reader.registry.get_optional("s").trainer.job_data_ready = fail
 
-    status = dispatcher.build_training_status()
+    status = reader.build()
 
     assert status["scenarios"] == {}
     assert status["error"] == "s: RuntimeError: processor status is unavailable"
 
-    dispatcher.registry.get_optional("s").trainer.job_data_ready = lambda: False
-    recovered = dispatcher.build_training_status()
+    reader.registry.get_optional("s").trainer.job_data_ready = lambda: False
+    recovered = reader.build()
     assert recovered["error"] is None
     assert "s" in recovered["scenarios"]
 
@@ -274,30 +249,30 @@ def test_one_scenario_whose_status_fails_leaves_the_status_of_the_others() -> No
         raise KeyError("held sample")
 
     failing.trainer.job_data_ready = fail
-    dispatcher = bound_dispatcher(first, {"u": failing, "v": last})
+    reader = training_status(first, {"u": failing, "v": last})
 
-    status = dispatcher.build_training_status()
+    status = reader.build()
 
     assert set(status["scenarios"]) == {"s", "v"}
     assert status["scenarios"]["v"]["job_data_ready"] is True
     assert status["error"] == "u: KeyError: 'held sample'"
     # A second failure is reported beside the first.
     first.trainer.job_data_ready = fail
-    status = dispatcher.build_training_status()
+    status = reader.build()
     assert set(status["scenarios"]) == {"v"}
     assert status["error"] == "s: KeyError: 'held sample'\nu: KeyError: 'held sample'"
 
 
 def test_status_reports_training_and_build_failures() -> None:
-    dispatcher = bound_dispatcher(scenario_double())
-    dispatcher.errors.record("s", "RuntimeError: backend failed", local_error_source(None))
+    reader = training_status(scenario_double())
+    reader.errors.record("s", "RuntimeError: backend failed", local_error_source(None))
 
     def fail() -> bool:
         raise RuntimeError("processor status is unavailable")
 
-    dispatcher.registry.get_optional("s").trainer.job_data_ready = fail
+    reader.registry.get_optional("s").trainer.job_data_ready = fail
 
-    assert dispatcher.build_training_status()["error"] == (
+    assert reader.build()["error"] == (
         "s: RuntimeError: backend failed\ns: RuntimeError: processor status is unavailable"
     )
 

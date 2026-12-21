@@ -254,7 +254,7 @@ def register_scenario_changes(
         scenario = request.match_info["scenario"]
         artifact_id, component = artifact_selection(await read_object(request))
         start = await asyncio.to_thread(
-            request_handling.dispatcher.settings.train_from, scenario, artifact_id, component
+            request_handling.dispatcher.artifacts.train_from, scenario, artifact_id, component
         )
         return web.json_response(
             {"scenario": scenario, "component": start.component, "artifact_id": start.artifact_id}

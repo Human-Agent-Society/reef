@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -13,36 +13,29 @@ from typing import Any, Self
 from reef.artifact.artifact import ArtifactNotFoundError, SnapshotNotRestorableError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.artifacts import ArtifactOperations
 from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
-from reef.control.candidates import ScenarioCandidates
-from reef.control.dispatcher_lifecycle import DispatcherLifecycle, DispatcherLifecycleHost
-from reef.control.dispatcher_manager import DispatcherManager, DispatcherManagerHost
-from reef.control.dispatcher_records import DispatcherRecords, DispatcherRecordsHost
-from reef.control.dispatcher_settings import DispatcherSettings, DispatcherSettingsHost
+from reef.control.dispatcher_lifecycle import DispatcherLifecycle
+from reef.control.dispatcher_manager import DispatcherManager
+from reef.control.dispatcher_records import DispatcherRecords
+from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
 from reef.control.recipe.round_loop import RoundActivation, RoundChoiceError, RoundLoop
-from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
-from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader
-from reef.control.scenario.live_objects import LiveObjects, close_runtimes
-from reef.control.scenario.registry import ScenarioRegistry
+from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory
+from reef.control.scenario.live_objects import LiveObjects, close_runtimes, refuses_images
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
 from reef.control.trainers.memory_store import memory_data_store
-from reef.control.training_errors import TrainingErrors
 from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
-from reef.control.workers.store_changes import StoreChanges
-from reef.control.workers.training import LocalTrainingWorkers
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.samples.service import request_selection
 from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.store import Coordination
-from reef.storage.data.artifact_items import request_artifact_copy
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.scenario.records import RecordAccess
@@ -69,11 +62,6 @@ class BackgroundThreads:
 
 
 class Dispatcher(
-    DispatcherLifecycleHost,
-    DispatcherRecordsHost,
-    DispatcherSettingsHost,
-    DispatcherManagerHost,
-    StoreChanges,
     ControlInstance,
     ScenarioUses,
     RoundActivation,
@@ -92,16 +80,17 @@ class Dispatcher(
     ``scenario_idle_unload_seconds``. It also unloads one when scenario
     admission needs a load slot.
 
-    The dispatcher holds these parts. ``__init__`` builds them in this order:
+    The dispatcher assembles these parts for one deployment:
 
     - The process and its shared stores: ``services``, ``coordination``, ``queue``, ``workers``.
-    - Storage: ``storage``, ``record_storage``, ``record_access``, ``data_store``, ``job_directory_store``.
+    - Storage: ``storage``, ``record_storage``, ``records.record_access``, ``data_store``, ``job_directory_store``.
     - Training: ``job_components`` and their training workers, ``live`` (the trainers' view of the live objects),
       ``experiment_tracker``.
     - Scenarios: ``registry``, ``access``, ``candidates``, ``errors``, ``local_workers``.
     - Control's workers: ``publisher``, ``sweeper``, and the samples service's
       ``sample_workers``. Each is None in a process that does not run its service.
-    - Reads: ``serving``, ``training_status``, ``operational_metrics``.
+    - Operations: ``records``, ``settings``, ``artifacts``, ``manager`` and ``serving``.
+    - Reads: ``training_status``, ``operational_metrics``.
     - Lifecycle: ``lease_lost``, ``background_threads``, ``started``, ``closed``, ``close_done``.
     """
 
@@ -212,10 +201,7 @@ class Dispatcher(
         live = LiveObjects() if live is None else live
         self.storage = scenario_storage
         self.record_storage = scenario_storage if record_storage is None else record_storage
-        self.record_access = record_access
         self.data_store = live.data_store
-        #: Keeps record retention from racing scenario file moves (``prune_record_archives``).
-        self.record_retention_lock = Lock()
         #: The store of the job data directories of the training jobs: the data store, or one in memory.
         self.job_directory_store: DataStore = memory_data_store() if self.data_store is None else self.data_store
 
@@ -253,32 +239,33 @@ class Dispatcher(
         self.experiment_tracker = tracker
 
         # Scenarios.
-        #: Scenario lifecycle, deletion, idle unload, archive pruning, and preload.
-        self.lifecycle = DispatcherLifecycle(self)
-        self.registry = ScenarioRegistry(
+        factory = ScenarioFactory(
             backend_factory,
             live=self.live,
             local_artifact_dir=local_artifact_dir,
             scenario_storage=scenario_storage,
-            allow_implicit_creation=allow_implicit_creation,
             experiment_tracker=self.experiment_tracker,
-            admission=scenario_admission,
-            lifecycle=self.lifecycle,
             served_models=coordination.served_models,
             training_requests=TrainingRequestQueue(self.queue),
             recipes=recipes,
         )
-        #: Gives each scenario its recipe, and the environment that the samples classes read (``stage_environ``).
-        self.recipe_loader = recipes
-        #: Holds each loaded scenario under its lock at its newest commit (``locked_scenario``).
-        self.access = ScenarioAccess(self.registry, runs_control=self.services.runs_control)
-        #: The evaluation service's reads of the scenarios, and the evaluation data of their rollouts.
-        self.candidates = ScenarioCandidates(self.access, scenario_storage, self.data_store)
-        self.errors = TrainingErrors()
-        # With a training manager, a trainer in ``auto`` mode starts no job by Reef's own rule.
-        self.local_workers = LocalTrainingWorkers(
-            self.registry, self.errors, held=hold_local_cycles, automatic_jobs=training_manager is None
+        self.lifecycle = DispatcherLifecycle(
+            factory,
+            queue=self.queue,
+            data_store=self.data_store,
+            admission=scenario_admission,
+            allow_implicit_creation=allow_implicit_creation,
+            runs_control=self.services.runs_control,
+            hold_local_cycles=hold_local_cycles,
+            automatic_jobs=training_manager is None,
         )
+        self.recipe_loader = recipes
+        self.registry = self.lifecycle.registry
+        self.access = self.lifecycle.access
+        self.candidates = self.lifecycle.candidates
+        self.errors = self.lifecycle.errors
+        self.local_workers = self.lifecycle.local_workers
+        work = self.lifecycle.work
 
         # Control's workers. They are None before the build: the publisher takes the control lease while it is
         # built, and a lease loss calls ``control_lease_lost``, which sets ``lease_lost``.
@@ -292,12 +279,6 @@ class Dispatcher(
         self.sample_workers: HostedSampleWorkers | None = None
         #: Control's round loop of the recipe runs, when this process runs control.
         self.round_loop: RoundLoop | None = None
-        #: Training manager views/actions and artifact import/sync operations.
-        self.manager = DispatcherManager(self)
-        #: Record reads, record/request acceptance, cancellation, and sample listings.
-        self.records = DispatcherRecords(self)
-        #: Scenario settings, ownership, item sync, and contract queries.
-        self.settings = DispatcherSettings(self)
         self.publisher = assemble_control_publisher(
             self.workers,
             services=self.services,
@@ -308,6 +289,12 @@ class Dispatcher(
             control_instance=self,
             start=start,
         )
+        self.lifecycle.publisher = self.publisher
+        self.serving = ScenarioServing(self.registry, coordination.served_models, self.publisher)
+        self.records = DispatcherRecords(work, record_access, refuses_images=refuses_images(self.live))
+        self.artifacts = ArtifactOperations(work)
+        self.manager = DispatcherManager(self.records, self.artifacts)
+        self.settings = DispatcherSettings(work, self.serving)
         assembled = assemble_service_workers(
             self.workers,
             services=self.services,
@@ -318,7 +305,7 @@ class Dispatcher(
             access=self.access,
             backend_factory=backend_factory,
             record_storage=self.record_storage,
-            record_retention_lock=self.record_retention_lock,
+            record_retention_lock=self.lifecycle.record_retention_lock,
             local_workers=self.local_workers,
             local_artifact_dir=local_artifact_dir,
             publisher=self.publisher,
@@ -326,12 +313,13 @@ class Dispatcher(
             training_manager=training_manager,
             data_store=self.data_store,
             recipes=recipes,
-            store_changes=self,
+            store_changes=work,
             item_sync=self.settings,
             managed_training=self.manager,
             round_activation=self,
         )
         self.sweeper = assembled.sweeper
+        self.lifecycle.sweeper = self.sweeper
         self.sample_workers = assembled.sample_workers
         self.round_loop = assembled.round_loop
         # The lease can be lost while the workers are built, before ``round_loop`` is set.
@@ -339,8 +327,6 @@ class Dispatcher(
             self.round_loop.begin_stop()
 
         # Reads.
-        #: What each scenario serves, and the changes to it.
-        self.serving = ScenarioServing(self.registry, coordination, self.publisher, self.lifecycle)
         self.training_status = TrainingStatus(self.live, self.registry, self.errors)
         self.operational_metrics = OperationalMetrics(self.registry, self.errors, self.local_workers.closed)
 
@@ -405,7 +391,10 @@ class Dispatcher(
             )
         if self.scenario_idle_unload_seconds is not None:
             self.background_threads.idle_unload_thread = start_daemon_thread(
-                "reef-idle-unload", self.lifecycle.run_idle_unload, self.scenario_idle_unload_seconds
+                "reef-idle-unload",
+                self.lifecycle.run_idle_unload,
+                self.scenario_idle_unload_seconds,
+                self.idle_unload_check_seconds,
             )
         self.workers.start()
 
@@ -496,11 +485,6 @@ class Dispatcher(
         current = self.registry.set_recipe(scenario, recipe)
         return {"recipe": current.recipe_setting}
 
-    def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
-        """Ask the data service to copy artifacts of ``scenario`` to artifact items, when there is a data store."""
-        if self.data_store is not None:
-            request_artifact_copy(self.queue, scenario, artifact_ids=artifact_ids)
-
     def control_lease_lost(self) -> None:
         """Another control instance took the lease: no local cycle of this instance runs or commits any more, and
         ``lease_lost`` is set for the process that owns the dispatcher."""
@@ -508,16 +492,6 @@ class Dispatcher(
         self.local_workers.stop()
         if self.round_loop is not None:
             self.round_loop.begin_stop()
-
-    def records_added(self, current: Scenario) -> None:
-        """Another process appended records to ``current``: ask for their samples."""
-        self.request_samples(current, "records")
-
-    def wake_training(self, scenario: str) -> None:
-        """Wake local training workers for a store change without loading an idle scenario."""
-        current = self.registry.get_loaded(scenario)
-        if current is not None:
-            self.local_workers.wake(current)
 
     def stage_environ(self) -> Mapping[str, str]:
         """The environment that the samples classes read when they are built (``Samples.from_config``), as the samples
@@ -533,13 +507,6 @@ class Dispatcher(
             except (ValueError, ArtifactNotFoundError, SnapshotNotRestorableError) as exc:
                 raise RoundChoiceError(str(exc)) from exc
             self.serving.activate(scenario, artifact_id, component)
-
-    def request_samples(self, current: Scenario, trigger: str) -> None:
-        """Queue a record selection of the new records of each trainer of ``current`` that trains,
-        because of ``trigger`` (``reef.core.work.samples.TRIGGERS``)."""
-        for component_trainer in current.trainers:
-            if component_trainer.trainer.trains:
-                request_selection(self.queue, current.name, component_trainer.component, trigger=trigger)
 
     # -- Background workers ---------------------------------------------
 

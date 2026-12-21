@@ -334,6 +334,11 @@ class FixedRecipe(RecipeLoader):
 class ScenarioFactory:
     """Register, assemble, and recover complete scenario instances.
 
+    Dispatcher builds the factory for ScenarioRegistry. The ArtifactBackend in backend_factory
+    opens scenario repositories. The ScenarioStorage in storage holds their records and settings.
+    All instances share one TrainingSlot (training_slot) and ExperimentReportQueue (experiment_reports).
+    The factory uses the supplied queue or creates one for its experiment tracker.
+
     Inference loads each selected snapshot. ``served_models`` supplies the actual serving artifact for training.
     ``live`` holds the runtime, the job components and the data store that the scenarios use; the default has none,
     which fits a recipe that only reads records. ``recipes`` gives each scenario its recipe (``scenario_recipe``);
@@ -363,10 +368,10 @@ class ScenarioFactory:
         #: The training requests of every scenario; None builds scenarios that take no request.
         self._training_requests = training_requests
         self.served_models = served_models
-        self._backend_factory = backend_factory
+        self.backend_factory = backend_factory
         self._local_artifact_dir = local_artifact_dir
         self._experiment_tracker = experiment_tracker
-        self._storage = scenario_storage
+        self.storage = scenario_storage
         self.experiment_reports = (
             experiment_reports if experiment_reports is not None else ExperimentReportQueue(experiment_tracker)
         )
@@ -413,7 +418,7 @@ class ScenarioFactory:
 
     def has_registration(self, scenario: str) -> bool:
         """True when the scenario is durably registered with the backend."""
-        return self._backend_factory.has_registration(scenario)
+        return self.backend_factory.has_registration(scenario)
 
     def load_or_create(self, scenario: str, start: ItemStart | ModelStart | None = None) -> Scenario:
         """Recover the scenario ``scenario``, or create it when the backend has no registration of it.
@@ -423,13 +428,13 @@ class ScenarioFactory:
         scenario was deleted is never registered again: ``ScenarioDeletedError``
         (``ArtifactBackend.has_archived_registration``).
         """
-        backend = self._backend_factory(scenario)
+        backend = self.backend_factory(scenario)
         metadata = backend.metadata()
         registration = None if metadata is None else metadata.get(SCENARIO_METADATA_KEY)
         # The deployment declares the components of every scenario.
         components = scenario_components(self.live)
         if registration is None:
-            if self._backend_factory.has_archived_registration(scenario):
+            if self.backend_factory.has_archived_registration(scenario):
                 raise ScenarioDeletedError(
                     f"scenario {scenario!r} was deleted, and its ID is not used again; create a scenario with a new ID"
                 )
@@ -475,7 +480,7 @@ class ScenarioFactory:
                 check_root_start(self.live, ScenarioRoot(root, source))
             elif (
                 start is None
-                and self.request_component(scenario, self._storage.read_settings(scenario)) == HARNESS_COMPONENT
+                and self.request_component(scenario, self.storage.read_settings(scenario)) == HARNESS_COMPONENT
             ):
                 # The scenario's harness trainer starts from the default root when it loads. The backend's default
                 # is the empty tree, which an adapter whose tree needs files refuses: refuse the scenario now, not at
@@ -522,11 +527,11 @@ class ScenarioFactory:
                 return stored, source
             item = (component, stored)
             # The item fills one component; the default start fills the others.
-            default = default_start(self.scenario_recipe(scenario, self._storage.read_settings(scenario)), self.live)
+            default = default_start(self.scenario_recipe(scenario, self.storage.read_settings(scenario)), self.live)
         else:
             model = None if start is None else start.model
             default = default_start(
-                self.scenario_recipe(scenario, self._storage.read_settings(scenario)), self.live, model
+                self.scenario_recipe(scenario, self.storage.read_settings(scenario)), self.live, model
             )
             source = RootSource("default", inputs=default.inputs)
         tree = work / "default"
@@ -590,10 +595,10 @@ class ScenarioFactory:
         # What served after the backend head's commit; the activations of the commit history come after it.
         served_at_head = served_snapshot(registration, checkpoint_head=checkpoint_head)
         start_artifact = backend.resolve_snapshot(start_artifact.revision)
-        settings = self._storage.read_settings(name)
+        settings = self.storage.read_settings(name)
         recipe = self.scenario_recipe(name, settings)
         requested = self.request_component(name, settings)
-        store = self._storage.open(name)
+        store = self.storage.open(name)
         store.use_snapshots(RepositoryCommitSnapshots(backend, start_artifact))
         scenario: Scenario | None = None
         trainers: tuple[ComponentTrainer, ...] = ()
@@ -800,7 +805,7 @@ class ScenarioFactory:
                 sample_listing=None if data_service is None else data_service.sample_listing(name),
                 data_service=data_service,
                 artifacts=ScenarioArtifactFiles(name=name, store=store, repository=repository, components=components),
-                samples=self._storage.sample_store(name, store),
+                samples=self.storage.sample_store(name, store),
                 root=ScenarioRoot(repository.snapshot(start_artifact), root_source),
                 model=root_model(root_source.inputs),
                 training_slot=self.training_slot,

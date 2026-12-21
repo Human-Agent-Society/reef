@@ -1104,7 +1104,7 @@ def test_the_samples_service_of_another_process_follows_the_commits_of_control(d
     records, control's commit names them, and that stage then reads the job's end and releases them."""
     dispatcher, _ = dispatchers.open(hold_local_cycles=True)
     control = loaded(dispatcher)
-    samples_process = dispatcher.registry._scenario_factory.load_or_create("agent")
+    samples_process = dispatcher.registry.factory.load_or_create("agent")
     try:
         ended: list[str] = []
         pipeline = samples_process.trainer_for(WEIGHTS).pipeline

@@ -890,7 +890,7 @@ def _import_weights(control: Dispatcher, tmp_path: Path) -> str:
     (weights / "model.safetensors").write_bytes(b"w9")
     directory = tmp_path / "store"
     directory.mkdir()
-    imported = control.manager.import_artifact(
+    imported = control.artifacts.import_artifact(
         "math",
         DirectorySource(weights, source_version="", link=False),
         None,
@@ -930,7 +930,7 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
         with data.locked_scenario("math") as loaded:
             behind = loaded
         artifact_id = _import_weights(control, tmp_path)
-        factory = data.registry._scenario_factory
+        factory = data.registry.factory
         load_or_create = factory.load_or_create
         loads: list[str] = []
         started, release = threading.Event(), threading.Event()
@@ -995,7 +995,7 @@ def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next
         control.get_or_create_scenario("math")
         _listed(data)
         artifact_id = _import_weights(control, tmp_path)
-        factory = data.registry._scenario_factory
+        factory = data.registry.factory
         load_or_create = factory.load_or_create
         failures = [OSError("the repository is not reachable")]
 

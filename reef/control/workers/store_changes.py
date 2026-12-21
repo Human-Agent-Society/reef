@@ -13,21 +13,27 @@ nothing.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 
+from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
+from reef.control.workers.training import LocalTrainingWorkers
 from reef.core.work.inference import SERVE_KIND_CONTRACT, SERVING_KIND, SERVING_QUEUE
 from reef.core.work.samples import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE
 from reef.core.work.training import JOBS_QUEUE
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.execution.workers import IntervalWorker
+from reef.samples.service import request_selection
 from reef.storage.coordination.work_queue import WorkQueue
+from reef.storage.data.artifact_items import request_artifact_copy
+from reef.storage.data.store import DataStore
 
 
 class StoreChanges(ABC):
     """What control does when the shared store changes.
 
-    The dispatcher implements these two operations for one control instance. The watcher
+    ScenarioWork implements these two operations for one control instance. The watcher
     reports records on a loaded scenario for selection. Changes to samples, training requests,
     jobs and serving routes wake training by name only if the scenario is still loaded.
     """
@@ -39,6 +45,52 @@ class StoreChanges(ABC):
     @abstractmethod
     def wake_training(self, scenario: str) -> None:
         """Wake the local workers of a loaded scenario to handle new input, job progress or published routes."""
+
+
+class ScenarioWork(StoreChanges):
+    """Schedule work for scenarios in one deployment.
+
+    DispatcherLifecycle supplies ScenarioAccess (access) and LocalTrainingWorkers (local_workers).
+    They must share a registry, so ``access.registry is local_workers.registry``.
+    The deployment's WorkQueue (queue) carries sample selections and, when data_store is a DataStore
+    instead of None, artifact copies. Store notifications only wake workers for loaded scenarios.
+    """
+
+    def __init__(
+        self,
+        access: ScenarioAccess,
+        queue: WorkQueue,
+        local_workers: LocalTrainingWorkers,
+        data_store: DataStore | None,
+    ) -> None:
+        if access.registry is not local_workers.registry:
+            raise ValueError("access and local training workers must use the same scenario registry")
+        self.access = access
+        self.queue = queue
+        self.local_workers = local_workers
+        self.data_store = data_store
+
+    def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
+        """Ask the data service to copy artifacts of ``scenario`` to artifact items, when there is a data store."""
+        if self.data_store is not None:
+            request_artifact_copy(self.queue, scenario, artifact_ids=artifact_ids)
+
+    def records_added(self, current: Scenario) -> None:
+        """Another process appended records to ``current``: ask for their samples."""
+        self.request_samples(current, "records")
+
+    def wake_training(self, scenario: str) -> None:
+        """Wake local training workers for a store change without loading an idle scenario."""
+        current = self.access.registry.get_loaded(scenario)
+        if current is not None:
+            self.local_workers.wake(current)
+
+    def request_samples(self, current: Scenario, trigger: str) -> None:
+        """Queue a record selection of the new records of each trainer of ``current`` that trains,
+        because of ``trigger`` (``reef.core.work.samples.TRIGGERS``)."""
+        for component_trainer in current.trainers:
+            if component_trainer.trainer.trains:
+                request_selection(self.queue, current.name, component_trainer.component, trigger=trigger)
 
 
 class StoreChangesWatcher(IntervalWorker):

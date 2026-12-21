@@ -68,9 +68,9 @@ def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, mon
         train(value, 1)
         monkeypatch.setattr(tracker, "record_train_from", blocked)
         trained = scenario.serving_artifact_id()
-        value.settings.train_from("math", base_artifact)
+        value.artifacts.train_from("math", base_artifact)
         assert entered.wait(5)
-        value.settings.train_from("math", trained)
+        value.artifacts.train_from("math", trained)
         value.serving.activate("math", base_artifact)
         assert value.get_or_create_scenario("math") is scenario
         assert tracker.starts == []

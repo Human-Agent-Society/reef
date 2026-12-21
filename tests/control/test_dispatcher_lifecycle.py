@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from threading import Thread
+from threading import Lock, Thread
 
 import pytest
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher as dispatcher_module
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
-from reef.control.dispatcher_settings import DispatcherSettings
+from reef.control.operations.evaluation_activations import EvaluationActivations
+from reef.control.workers.store_changes import ScenarioWork
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -26,15 +27,23 @@ def make_dispatcher(tmp_path: Path, *, start: bool) -> Dispatcher:
 
 
 @pytest.mark.unit
-def test_settings_reject_workers_for_another_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_scenario_work_rejects_workers_for_another_registry(tmp_path: Path) -> None:
     with (
         make_dispatcher(tmp_path / "first", start=False) as first,
         make_dispatcher(tmp_path / "second", start=False) as second,
-        monkeypatch.context() as patch,
+        pytest.raises(ValueError, match="same scenario registry"),
     ):
-        patch.setattr(first, "local_workers", second.local_workers)
-        with pytest.raises(ValueError, match="same scenario registry"):
-            DispatcherSettings(first)
+        ScenarioWork(first.access, first.queue, second.local_workers, first.data_store)
+
+
+@pytest.mark.unit
+def test_activation_rejects_serving_from_another_registry(tmp_path: Path) -> None:
+    with (
+        make_dispatcher(tmp_path / "first", start=False) as first,
+        make_dispatcher(tmp_path / "second", start=False) as second,
+        pytest.raises(ValueError, match="same scenario registry"),
+    ):
+        EvaluationActivations(first.access, second.serving, Lock())
 
 
 @pytest.mark.unit

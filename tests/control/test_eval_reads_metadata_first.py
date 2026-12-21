@@ -4,13 +4,8 @@ from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
-from tests.support.rollout_worker import rollout
 
-from reef.control.dispatcher import Dispatcher
-from reef.control.operations.evaluation_reads import EvaluationReads
-from reef.control.operations.evaluation_results import EvaluationResults
-from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE
-from reef.core.work.queue import WorkItem
+from reef.control.operations.evaluation_reads_calls import verifier_files
 from reef.storage.data.items import StoredItem
 from reef.storage.data.store import DataStore
 
@@ -36,20 +31,8 @@ def verifier_names(data: MagicMock, page: list[StoredItem]) -> list[str]:
         return tuple(item for item in page if item.sequence > after)
 
     data.query.side_effect = _query
-    dispatcher = MagicMock(spec=Dispatcher)
-    dispatcher.data_store = data
-    dispatcher.scenario_owner.return_value = "owner"
-    value = rollout(repeat=1)
-    dispatcher.queue = MagicMock()
-    dispatcher.queue.read.return_value = WorkItem(
-        EVALUATIONS_QUEUE, value.item_id(), value.scenario, EVALUATION_ROLLOUT_KIND, value.to_json()
-    )
-    reads = EvaluationReads(EvaluationResults(dispatcher))
-    views = reads.trajectories_json(
-        value.scenario, value.evaluation_id, value.task_index, value.repeat, caller="verifier"
-    )
-    assert views is not None
-    return [view["extra"]["reef"]["evaluation"]["file"] for view in views]
+    files = verifier_files(data, "owner", "s", "e1", task_index=2, repeat=1)
+    return [item.metadata["evaluation"]["name"] for item in files]
 
 
 @pytest.mark.parametrize("matches", [True, False], ids=["matching-files", "no-match"])

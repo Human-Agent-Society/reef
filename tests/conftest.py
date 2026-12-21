@@ -93,6 +93,25 @@ def imported_module_patches() -> Iterator[ImportedModulePatches]:
         yield ImportedModulePatches(patch)
 
 
+@pytest.fixture
+def idle_dispatcher(tmp_path):
+    """Give service tests real dependencies without starting workers or opening a network listener."""
+    from reef.control.dispatcher import build_default_dispatcher
+    from reef.storage.sql.coordination.store import memory_coordination
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+
+    dispatcher = build_default_dispatcher(
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        local_artifact_dir=tmp_path / "artifacts",
+        start=False,
+    )
+    try:
+        yield dispatcher
+    finally:
+        dispatcher.close()
+
+
 @pytest.fixture(autouse=True)
 def close_open_dispatchers(imported_module_patches: ImportedModulePatches) -> Iterator[None]:
     """Close each dispatcher that the test built and left open.

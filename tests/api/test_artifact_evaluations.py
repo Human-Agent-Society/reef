@@ -191,6 +191,8 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
 ) -> None:
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     dispatcher = dispatcher_for(tmp_path, Recipe(), factory, live=served_weights_live(ArtifactRuntime()))
+    if interruption == "expired":
+        monkeypatch.setattr(dispatcher, "work_retention_seconds", 0.000001)
     evaluations = ArtifactEvaluations(dispatcher, pin_task_files=True)
     evaluation_reads = EvaluationReads(evaluations.results)
     original_append = dispatcher.queue.append
@@ -236,15 +238,13 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
                     dispatcher.queue.finish(
                         EVALUATIONS_QUEUE, first.id, worker, {"score": RolloutScore(1.0).to_json()}
                     )
-                    with monkeypatch.context() as patch:
-                        patch.setattr(dispatcher, "work_retention_seconds", 0.000001)
-                        dispatcher.queue.maintenance.delete_final(finished_before=time.time())
-                        assert dispatcher.queue.read(EVALUATIONS_QUEUE, first.id) is None
-                        replay = evaluations.start("s", restored_body)
-                        assert replay.evaluation_id == stored.evaluation_id
-                        assert replay.state == "failed" and replay.error == STOPPED_ERROR
-                        assert replay.stop_reason == "service_stopped"
-                        assert not dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s")
+                    dispatcher.queue.maintenance.delete_final(finished_before=time.time())
+                    assert dispatcher.queue.read(EVALUATIONS_QUEUE, first.id) is None
+                    replay = evaluations.start("s", restored_body)
+                    assert replay.evaluation_id == stored.evaluation_id
+                    assert replay.state == "failed" and replay.error == STOPPED_ERROR
+                    assert replay.stop_reason == "service_stopped"
+                    assert not dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s")
             if interruption == "before_append":
                 replacement = write_harbor_task(task_for("add", "record-2", 9000), tmp_path / "changed")
                 changed = dispatcher.data_store.replace_task("s", "add", replacement)
@@ -695,7 +695,7 @@ def test_an_evaluation_keeps_at_most_its_max_concurrent_rollouts_in_the_queue(tm
 
     async def run() -> None:
         # No worker runs: the test takes and ends each rollout itself.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {
@@ -856,7 +856,7 @@ def test_a_failed_template_item_still_adds_its_tasks_rollouts_and_a_cancel_ends_
     queue = dispatcher.queue
 
     async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "sandbox": "e2b"}
@@ -896,7 +896,7 @@ def test_a_resume_of_an_e2b_evaluation_needs_the_rollouts_of_the_tasks_before_it
     queue = dispatcher.queue
 
     async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "sandbox": "e2b"}
@@ -933,7 +933,7 @@ def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(tmp_p
     queue = dispatcher.queue
 
     async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "sandbox": "e2b"}
@@ -967,7 +967,7 @@ def test_the_template_worker_builds_for_the_owner_of_the_scenarios_record_not_it
     )
 
     async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             # The scenario's name says nothing of the owner whose data holds its tasks.
             artifact_id = await created(client, tmp_path, "add", owner="workspace-7")
@@ -1151,7 +1151,7 @@ def test_an_evaluation_on_a_collection_runs_its_eval_tasks_and_scores_each_bench
 
     async def run() -> None:
         # No worker runs: the test takes and ends each rollout itself.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort", "sum")
             for item_id, benchmarks in (("add", ["lite", "full"]), ("sort", ["full"])):
@@ -1362,7 +1362,7 @@ def test_an_evaluation_with_num_samples_runs_that_many_tasks_chosen_by_their_nam
 
     async def run() -> None:
         # No worker runs: the test reads the accepted requests only.
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=ArtifactEvaluations(dispatcher)))
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort", "sum")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "rollouts_per_task": 2}

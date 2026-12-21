@@ -1,29 +1,16 @@
-"""Training manager actions and artifact import/sync for ``Dispatcher``."""
+"""Build training manager views and apply training actions."""
 
 from __future__ import annotations
 
 import logging
 import uuid
-from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
-from reef.artifact.artifact import Artifact
-from reef.artifact.sources import SourceFiles
-from reef.control.dispatcher_lifecycle import DispatcherLifecycle
+from reef.control.artifacts import ArtifactOperations
 from reef.control.dispatcher_records import DispatcherRecords
-from reef.control.dispatcher_settings import DispatcherSettings
-from reef.control.scenario.access import ScenarioAccess
-from reef.control.scenario.committer_artifacts import ComponentArtifact
-from reef.control.scenario.registry import InstanceState, ScenarioRegistry
+from reef.control.scenario.registry import InstanceState
 from reef.control.workers.training_manager import ManagedTraining
-from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import ScenarioNotFoundError
-from reef.core.snapshot import ItemIdentity
 from reef.core.work.jobs import JobRequestSummary
-from reef.storage.coordination.work_queue import WorkQueue
-from reef.storage.data.store import DataStore
 from reef.train.manager import (
     MANAGER_REQUEST_PREFIX,
     MANAGER_SESSION,
@@ -44,44 +31,27 @@ def managed_request(request: JobRequestSummary | None) -> bool:
     return request is not None and request.id.startswith(MANAGER_REQUEST_PREFIX)
 
 
-class DispatcherManagerHost(ABC):
-    """Supply the scenario and work stores of one dispatcher's training manager.
-
-    ``access`` locks instances in ``registry``. The queue, lifecycle, settings and records
-    belong to that dispatcher. The data store is optional. Artifact copy requests name
-    scenarios in the same registry.
-    """
-
-    registry: ScenarioRegistry
-    access: ScenarioAccess
-    queue: WorkQueue
-    data_store: DataStore | None
-    lifecycle: DispatcherLifecycle
-    records: DispatcherRecords
-    settings: DispatcherSettings
-
-    @abstractmethod
-    def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
-        """Queue artifact copy work for ``scenario``."""
-
-
 class DispatcherManager(ManagedTraining):
-    """Training manager views/actions, artifact import/sync, and copy requests for ``Dispatcher``.
+    """Build views of loaded jobs and apply manager actions within one deployment.
 
-    Values: ``dispatcher`` is the owning dispatcher (``DispatcherManagerHost``).
-
-    Purpose: ``Dispatcher`` owns one as ``manager`` to serve training manager views/actions and
-    artifact import/sync operations without mixin inheritance.
+    Dispatcher constructs this service for TrainingManagerWorker. The worker reads manager views
+    and applies the resulting actions. The records field is a DispatcherRecords and artifacts is
+    an ArtifactOperations. Both must use the same ScenarioWork instance, stored as work.
+    Thus ``work is records.work is artifacts.work``.
     """
 
-    def __init__(self, dispatcher: DispatcherManagerHost) -> None:
-        self.dispatcher = dispatcher
+    def __init__(self, records: DispatcherRecords, artifacts: ArtifactOperations) -> None:
+        if records.work is not artifacts.work:
+            raise ValueError("manager actions must use the same scenario work queue and registry")
+        self.records = records
+        self.artifacts = artifacts
+        self.work = records.work
 
     def manager_views(self) -> tuple[ManagerView, ...]:
         """One view for each trainer that trains, of each loaded scenario in ``auto`` mode (``ManagedTraining``)."""
         views: list[ManagerView] = []
-        for loaded in self.dispatcher.registry.loaded_scenarios():
-            with self.dispatcher.registry.lock_instance(loaded) as state:
+        for loaded in self.work.access.registry.loaded_scenarios():
+            with self.work.access.registry.lock_instance(loaded) as state:
                 if state is not InstanceState.CURRENT or loaded.training_mode != "auto":
                     continue
                 queued = () if loaded.training_requests is None else loaded.training_requests.queued()
@@ -92,7 +62,7 @@ class DispatcherManager(ManagedTraining):
                         payload.train_from_artifact_id,
                         managed_request(payload.request),
                     )
-                    for item, payload in unended_jobs(self.dispatcher.queue, loaded.name)
+                    for item, payload in unended_jobs(self.work.queue, loaded.name)
                 )
                 artifacts, starts = loaded.artifacts(), loaded.artifact_status()
                 for component_trainer in loaded.trainers:
@@ -120,20 +90,20 @@ class DispatcherManager(ManagedTraining):
         an ID that starts with ``MANAGER_REQUEST_PREFIX``, a ``TrainFrom`` action sets the training start, and a ``Cancel`` action
         cancels the job."""
         if isinstance(action, TrainFrom):
-            self.dispatcher.settings.train_from(view.scenario, action.artifact_id, view.component)
+            self.artifacts.train_from(view.scenario, action.artifact_id, view.component)
         elif isinstance(action, Cancel):
-            cancel_scenario_job(self.dispatcher.queue, view.scenario, action.job_id)
+            cancel_scenario_job(self.work.queue, view.scenario, action.job_id)
         else:
             self.file_manager_request(view, action, job_limit)
 
     def file_manager_request(self, view: ManagerView, action: Train, job_limit: int) -> None:
         """File the request of ``action``, unless the scenario has ``job_limit`` manager requests whose jobs wait or
         run, or that wait for a job. The count is read now, since ``view`` can be old."""
-        with self.dispatcher.access.locked(view.scenario) as current:
+        with self.work.access.locked(view.scenario) as current:
             queued = () if current.training_requests is None else current.training_requests.queued()
             waiting = sum(request.id.startswith(MANAGER_REQUEST_PREFIX) for request in queued)
         running = sum(
-            managed_request(payload.request) for item, payload in unended_jobs(self.dispatcher.queue, view.scenario)
+            managed_request(payload.request) for item, payload in unended_jobs(self.work.queue, view.scenario)
         )
         if waiting + running >= job_limit:
             logger.info(
@@ -152,64 +122,4 @@ class DispatcherManager(ManagedTraining):
             payload["parameters"] = dict(action.parameters)
         if action.train_from is not None:
             payload["train_from"] = action.train_from
-        self.dispatcher.records.accept_request(
-            view.scenario, payload, request_id=f"{MANAGER_REQUEST_PREFIX}{uuid.uuid4().hex}"
-        )
-
-    def import_target(self, scenario: str, component: str | None) -> str:
-        """The component of ``scenario`` an import into ``component`` lands in; raise as ``import_artifact`` does.
-
-        Raise ``ScenarioNotFoundError`` for an unknown scenario, and ``ValueError`` for an unknown component or one
-        that takes no import. An unknown scenario is refused before its lock is made, so a request for any name adds
-        none.
-        """
-        if not self.dispatcher.registry.has(scenario):
-            raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-        with self.dispatcher.registry.lock_for(scenario):
-            return self.dispatcher.registry.require(scenario).import_target(component)
-
-    def import_artifact(
-        self,
-        scenario: str,
-        files: SourceFiles,
-        component: str | None,
-        *,
-        source: Mapping[str, str],
-        directory: Path,
-        item: ItemIdentity | None = None,
-    ) -> ComponentArtifact:
-        """Publish ``files`` as an artifact of ``component`` in ``scenario``, stored in the empty ``directory``.
-
-        Nothing serves or trains it yet; see :meth:`ScenarioCommitter.import_artifact`.
-        """
-        with self.dispatcher.registry.lock_for(scenario):
-            imported = self.dispatcher.registry.require(scenario).import_artifact(
-                files, component, source=source, directory=directory, item=item
-            )
-        self.dispatcher.request_artifact_copy(scenario, artifact_ids=(imported.artifact_id,))
-        return imported
-
-    def sync_artifact(
-        self,
-        scenario: str,
-        artifact: Artifact,
-        *,
-        component: str,
-        expected_selection: ArtifactSelection,
-        metrics: Mapping[str, Any],
-    ) -> ComponentArtifact:
-        """Make a person's merged ``component`` tree ``scenario``'s active selection and training start, under the
-        scenario's lock, and write what the scenario serves now; see :meth:`ScenarioCommitter.sync_artifact`."""
-        with self.dispatcher.registry.lock_for(scenario):
-            current = self.dispatcher.registry.require(scenario)
-            published = current.sync_artifact(
-                artifact, component=component, expected_selection=expected_selection, metrics=metrics
-            )
-            self.dispatcher.lifecycle.scenario_committed(current)
-            return published
-
-    def current_artifact(self, scenario: str) -> Artifact:
-        current = self.dispatcher.registry.get_or_create(scenario)
-        if current is None:
-            raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-        return Artifact(current.repository.require_current_artifact(), current.repository)
+        self.records.accept_request(view.scenario, payload, request_id=f"{MANAGER_REQUEST_PREFIX}{uuid.uuid4().hex}")

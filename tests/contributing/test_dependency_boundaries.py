@@ -63,6 +63,26 @@ def _imports_of(targets: list[str], forbidden_prefix: str) -> list[str]:
 METHOD_PACKAGES = ("harness_evolve", "openclawrl", "sao", "tttd")
 
 
+def test_control_services_do_not_import_the_dispatcher() -> None:
+    """Only assembly and public entry points need the dispatcher to construct these services."""
+    control = REPO_ROOT / "reef/control"
+    paths = [
+        *(control / name for name in ("artifacts.py", "candidates.py", "serving.py")),
+        *control.glob("dispatcher_*.py"),
+        *(control / "operations").glob("evaluation_*.py"),
+        control / "operations/automatic_evaluations.py",
+    ]
+    for directory in ("scenario", "trainers", "workers"):
+        paths.extend((control / directory).rglob("*.py"))
+    for path in paths:
+        if path == control / "operations/evaluation_results.py":
+            # EvaluationResults(dispatcher) is a public plugin constructor.
+            continue
+        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
+        imports = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
+        assert not _imports_of(imports, "reef.control.dispatcher"), path
+
+
 def test_routing_never_imports_the_entry_layer() -> None:
     # Service HTTP adapters and process assembly import routing; routing uses only model-level inference.
     offenders: list[str] = []

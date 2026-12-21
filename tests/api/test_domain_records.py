@@ -104,10 +104,10 @@ def test_assembly_selects_record_access_for_remote_control_only(tmp_path, monkey
     dispatcher = startup.build_dispatcher(settings, environ=environment, components=frozenset({component}))
     try:
         if component == "control" and use_http:
-            assert isinstance(dispatcher.record_access, RemoteRecords)
-            assert dispatcher.record_access.http is dispatcher.queue.http
+            assert isinstance(dispatcher.records.record_access, RemoteRecords)
+            assert dispatcher.records.record_access.http is dispatcher.queue.http
         else:
-            assert dispatcher.record_access is None
+            assert dispatcher.records.record_access is None
     finally:
         dispatcher.close()
 
@@ -287,7 +287,7 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
     async def run():
         async with TestServer(record_app(data)) as server:
             with closing(control_client(server)) as transport:
-                control.record_access = RemoteRecords(transport)
+                control.records.record_access = RemoteRecords(transport)
                 try:
                     handling = RequestHandling(control)
                     first = await asyncio.to_thread(
@@ -316,7 +316,7 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
                     assert handled == ["append", "append", "append-batch", "read", "list"]
                     assert wakeups == ["s", "s"]
                 finally:
-                    control.record_access = None
+                    control.records.record_access = None
 
     asyncio.run(run())
 
