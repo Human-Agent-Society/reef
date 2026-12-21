@@ -583,12 +583,12 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add"]
             assert len(items) == result["trajectory_count"], "a second start of the run writes no duplicate items"
 
-            # A set from before generation keys still belongs to its original evaluation.
+            # Legacy source keys also survive edits that remove all source metadata.
             legacy, _ = store.stored_sets.create(
                 "s",
                 "trajectory_set",
                 source_key="recipe-run:s:run-2",
-                attributes={"source": {"kind": "recipe_run", "scenario": "s", "evaluation_id": evaluation_id}},
+                attributes={"title": "edited"},
             )
             # Without min_score, every scored rollout stays in the older run's set.
             await asyncio.to_thread(

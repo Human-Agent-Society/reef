@@ -43,7 +43,8 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
     Operations: ``start`` requires an ended evaluation on every attempt. A repeat in the same
     scenario generation returns without rewriting completed conversations. After restart, the
     same run reuses its set by source key, independent of edits to its title or source description.
-    A recreated scenario gets a separate set when its run ID was used before. ``end`` returns the
+    Generation keys separate recreated scenarios. Pre-generation runs retain their original
+    scenario and run ID binding because their keys do not record the generation. ``end`` returns the
     result or raises ``ReefError`` for a run absent from the current generation in this process.
 
     Purpose: the recipe call runner uses this processor to build trajectory sets from scored rollouts.
@@ -85,9 +86,9 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
         if existing:
             (written,) = existing
         else:
-            # Before generation keys, only the evaluation ID distinguished an older scenario's run.
+            # Legacy keys do not encode a generation. Preserve their original binding on replay.
             legacy = sets.read(owner, TRAJECTORY_SET, source_key=f"recipe-run:{scenario}:{run_id}")
-            if legacy and legacy[0].attributes.get("source") == source:
+            if legacy:
                 (written,) = legacy
             else:
                 written, _ = sets.create(
