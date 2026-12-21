@@ -40,6 +40,7 @@ The first three have these defaults. The method takes part in the recipe's check
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
@@ -53,6 +54,7 @@ from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
 from reef.core.plugins import PluginConfigError, PluginReference, class_reference
+from reef.core.recipe_references import move_harness_method
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.values import deep_merge
 from reef.evaluation.activation import AlwaysActivate
@@ -245,8 +247,11 @@ class HarnessEvolutionRecipe(Recipe):
         ``RecipeConfigError``: the section names no method, or a name or a reference that resolves to none."""
         if self.evolution.method is None:
             raise RecipeConfigError("evolution.method must name the HarnessAlgorithm that evolves the tree")
+        # A retry must submit the original job parameters, including any retired class paths.
+        method = self.evolution.method
+        selection = move_harness_method(method if isinstance(method, str) else deepcopy(dict(method)))
         try:
-            return method_reference(self.evolution.method, setting="evolution.method")
+            return method_reference(selection, setting="evolution.method")
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
 

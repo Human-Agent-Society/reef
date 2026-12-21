@@ -1,7 +1,7 @@
 """Upgrade stored class selections in scenario recipes and queued harness jobs.
 
-The SQL upgrade owns the stored mount. Training reads a private copy of job settings so the
-original payload and the job identity stay unchanged. Neither operation imports a plugin.
+SQL upgrades mount and pipeline references. Control and training resolve harness selections on
+private copies so retries keep the original job parameters. No operation here imports a plugin.
 """
 
 from __future__ import annotations

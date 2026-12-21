@@ -12,7 +12,7 @@ from copy import deepcopy
 from sqlalchemy import Table, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
-from reef.core.recipe_references import move_class, move_harness_classes
+from reef.core.recipe_references import move_class
 from reef.core.serving_config import ServingConfig
 from reef.protocol.base import JsonValue
 from reef.storage.scenario.commit_history import Closeable
@@ -48,8 +48,8 @@ def move_older_recipes(connection: Connection, table: Table) -> None:
     """Rewrite each stored mount of the ``recipe`` rows of the settings ``table`` that a Reef before the removal of
     the built-in recipes wrote, so that it loads with the same values.
 
-    - Move class references in the mount, its pipeline stages and its evolution method, scorer and GEPA
-      feedback. Keep plugin configuration opaque outside those selections. Older references starting with
+    - Move class references in the mount and its pipeline stages. Leave evolution settings intact because
+      they contribute to the job ID. Older references starting with
       ``reef.recipe.`` use ``reef.control.recipe.`` instead.
     - A mount, or a component of a composite mount (``config.components.<name>``), whose ``implementation`` is a key
       of ``OLDER_BUILTIN_RECIPES`` names ``WEIGHT_TRAINING_RECIPE`` instead, with the class's values. A component
@@ -72,9 +72,6 @@ def move_older_recipes(connection: Connection, table: Table) -> None:
         stages = (config if component else mount).get("pipeline")
         move_class(stages, "samples")
         move_class(stages, "jobs")
-        evolution = config.get("evolution")
-        if isinstance(evolution, dict):
-            move_harness_classes(evolution)
         components = config.get("components")
         if isinstance(components, dict):
             config["components"] = {
@@ -129,7 +126,10 @@ def move_older_recipes(connection: Connection, table: Table) -> None:
             continue
         key = [column == row[column.name] for column in table.primary_key.columns]
         value_json = json.dumps(mount, ensure_ascii=False)
-        connection.execute(update(table).where(*key).values(value_json=value_json))
+        # Control can replace this row while a PostgreSQL store opens.
+        connection.execute(
+            update(table).where(*key, table.c.value_json == row["value_json"]).values(value_json=value_json)
+        )
 
 
 class SQLScenarioDatabase(Closeable):

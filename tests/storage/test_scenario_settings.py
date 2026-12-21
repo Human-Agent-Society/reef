@@ -234,20 +234,17 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
             "jobs": {"module": "custom:Jobs", "config": custom_settings},
         },
     }
+    custom = {
+        "implementation": "custom:Recipe",
+        "config": {"evolution": {"method": "reef.samples:NoSamples"}},
+    }
     harness = {
         "implementation": "reef.plugins.recipe_host:HarnessEvolutionRecipe",
-        "config": {
-            "evolution": {
-                "method": {
-                    "module": "gepa",
-                    "config": {"feedback": "reef.train.harness_backend.methods.gepa:ScoreFeedback"},
-                },
-                "evaluation": {"scorer": "reef.evaluation.harness:VerifierRewardScorer"},
-            }
-        },
+        "config": {"evolution": {"method": "reef.train.harness_backend.methods.gepa:GEPA"}},
     }
     with closing(open_storage()) as storage:
         storage.write_settings("harness", ScenarioSettings(recipe=harness))
+        storage.write_settings("custom", ScenarioSettings(recipe=custom))
         storage.write_settings("previous", ScenarioSettings(recipe=previous))
         storage.write_settings("math", ScenarioSettings(recipe=older_composite))
         storage.write_settings("data", ScenarioSettings(recipe=older_dataset))
@@ -259,12 +256,8 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
             assert storage.read_settings("math") == ScenarioSettings(recipe=composite)
             assert storage.read_settings("data").recipe == dataset
             assert storage.read_settings("code").recipe == dataset
-            evolution = storage.read_settings("harness").recipe["config"]["evolution"]
-            assert (
-                evolution["method"]["config"]["feedback"]
-                == "reef.train.harness_backend.methods.gepa.feedback:ScoreFeedback"
-            )
-            assert evolution["evaluation"]["scorer"] == "reef.plugins.evaluation:VerifierRewardScorer"
+            assert storage.read_settings("custom").recipe == custom
+            assert storage.read_settings("harness").recipe == harness
             assert storage.read_settings("previous").recipe == {
                 "implementation": "reef.plugins.samples:WeightTrainingRecipe",
                 "report": "reef.plugins.samples:TeacherContextReport",

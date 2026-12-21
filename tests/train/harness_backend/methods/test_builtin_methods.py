@@ -13,7 +13,6 @@ from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer
-from reef.evaluation.harness.settings import EvaluationSettings
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.methods import BUILTIN_METHODS, build_method, method_reference
 from reef.train.harness_backend.methods.ace.algorithm import ACE
@@ -51,10 +50,16 @@ def test_queued_harness_jobs_resolve_retired_references_without_changing_the_pay
     method = "reef.train.harness_backend.methods.gepa:GEPA"
     feedback = "reef.train.harness_backend.methods.gepa:ScoreFeedback"
     scorer = "reef.evaluation.harness:VerifierRewardScorer"
-    payload = HarnessJobSettings(
-        method={"module": method, "config": {"feedback": feedback}},
-        evaluation=EvaluationSettings(tasks=("math",), scorer=scorer),
-    ).to_json()
+
+    class CustomRecipe(HarnessEvolutionRecipe):
+        algorithm = "gepa"
+
+    evolution = {
+        "method": {"module": method, "config": {"feedback": feedback}},
+        "evaluation": {"tasks": ["math"], "scorer": scorer, "policy": "compare", "statistic": "mean"},
+    }
+    recipe = load_recipe(CustomRecipe, {"evolution": evolution}, {})
+    payload = recipe.job_settings().to_json()
 
     settings = HarnessJobSettings.of_parameters({"harness": payload})
     algorithm = build_method(settings.method, setting="evolution.method")

@@ -350,11 +350,12 @@ def test_implementation_modules_export_only_their_own_names() -> None:
         ):
             continue
         source = path.read_text(encoding="utf-8")
-        if "__all__" not in unicodedata.normalize("NFKC", source):
+        if path.name != "__init__.py" and "__all__" not in unicodedata.normalize("NFKC", source):
             continue
         imported = set()
-        for node in ast.parse(source).body:
-            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("reef."):
+        tree = ast.parse(source)
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and (node.level or (node.module or "").startswith("reef.")):
                 imported.update(alias.asname or alias.name for alias in node.names)
             if isinstance(node, ast.Assign) and any(
                 isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
@@ -362,6 +363,12 @@ def test_implementation_modules_export_only_their_own_names() -> None:
                 for name in ast.literal_eval(node.value):
                     if name in imported:
                         forwarded.append(f"{path.relative_to(root)} exports {name}")
+        if path.name == "__init__.py":
+            used = {
+                node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+            }
+            for name in sorted(imported - used):
+                forwarded.append(f"{path.relative_to(root)} imports unused {name}")
     assert not forwarded
 
 
