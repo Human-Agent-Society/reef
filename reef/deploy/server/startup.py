@@ -455,7 +455,9 @@ def add_server_workers(
         dispatcher.workers.add(
             EvaluationRolloutWorker(
                 dispatcher.queue,
-                LocalCandidateEndpoints(dispatcher.candidates),
+                LocalCandidateEndpoints(
+                    dispatcher.candidates, sources=ArtifactSources.from_setting(settings.artifact_sources)
+                ),
                 worker_id=instance_id("evaluation"),
                 trial_observer=(
                     None

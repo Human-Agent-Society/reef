@@ -101,6 +101,22 @@ class ScenarioCandidates(CandidateArtifacts):
             raise ReefError(f"the files with digest {digest} do not belong to task {task_name!r}")
         return path
 
+    def package_uri(self, owner: str, item: str) -> str:
+        current = self.data_store.read(owner, item) if self.data_store is not None else None
+        if (
+            current is None
+            or current.kind != "artifact"
+            or not current.content
+            or current.content.get("kind") != "harness"
+            or "harbor_package" not in current.metadata
+            or current.metadata.get("adapter") not in (None, "harbor")
+        ):
+            raise ValueError("the Harbor package is no longer available to this workspace")
+        uri = current.content.get("source_uri")
+        if not isinstance(uri, str) or not uri:
+            raise ValueError("the Harbor package has no source")
+        return uri
+
     def task_owner(self, scenario: str) -> str | None:
         """The owner that the record of ``scenario`` stores, or None (``CandidateArtifacts``). Unlike
         ``scenario_owner``, it does not give the scenario's own name for a record without an owner."""

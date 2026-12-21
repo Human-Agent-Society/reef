@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from reef.core.work.evaluation import (
     agent_timeout_multiplier,
     agent_timeout_seconds,
 )
+from reef.execution.sandbox.task_environment import e2b_trial_environment
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.releases import (
     COMPOSE,
@@ -32,6 +34,7 @@ from reef.harness.harbor.releases import (
     package_digest,
     release_root,
     scope_of,
+    staged_package,
 )
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
 from reef.harness.harbor.runner import tree_agent
@@ -94,8 +97,29 @@ def artifact_agent(data: bytes) -> Mapping[str, object]:
 RELEASE_AGENT = "reef.harness.harbor.release_agent:ReleaseAgent"
 
 
-def package_agent(files: ArtifactFiles, owner: str) -> Mapping[str, object]:
+def require_isolation() -> None:
+    """Require the deployment's E2B environment to explicitly support private application projects."""
+    from harbor.utils.import_path import import_class
+
+    environment = import_class(e2b_trial_environment(os.environ))
+    supports = getattr(environment, "supports_harbor_packages", None)
+    if supports is None or supports() is not True:
+        raise ValueError("this sandbox does not support isolated Harbor packages")
+
+
+def package_agent(files: ArtifactFiles, owner: str, *, item: str | None = None) -> Mapping[str, object]:
     """Pin a workspace-approved agent in rollout work, without carrying user settings or paths."""
+    if item is not None:
+        from reef.artifact.files import directory_checksum
+
+        with staged_package(files) as staged:
+            check_layout(staged)
+            if (staged / "agent.json").is_file():
+                artifact_agent((staged / "agent.json").read_bytes())
+            return {
+                "name": PACKAGE,
+                "kwargs": {"scope": scope_of(owner), "release": directory_checksum(staged), "item": item},
+            }
     scope, digest = scope_of(owner), package_digest(files)
     root = release_root(scope, digest)
     check_layout(root)
@@ -108,19 +132,22 @@ def package_agent(files: ArtifactFiles, owner: str) -> Mapping[str, object]:
 def resolve_package(
     agent: Mapping[str, object], owner: str | None, sandbox: str, task: Path
 ) -> tuple[Mapping[str, object], dict[str, Any]]:
-    """Recheck the workspace grant and task before starting a Docker trial or serving the candidate."""
+    """Recheck the workspace grant and task before starting a trial or serving the candidate."""
     from harbor.models.task.config import TaskConfig
+    from harbor.models.task.verifier_mode import task_has_any_shared_verifier
 
     params = agent.get("kwargs")
     if not owner or not isinstance(params, dict) or params.get("scope") != scope_of(owner):
         raise ValueError("Harbor package does not belong to this workspace")
     digest = params.get("release")
-    if not isinstance(digest, str) or sandbox != "docker":
-        raise ValueError("a Harbor release requires Docker and a pinned digest")
-    root = release_root(scope_of(owner), digest)
+    if sandbox == "e2b":
+        require_isolation()
+    if not isinstance(digest, str) or sandbox not in ("docker", "e2b"):
+        raise ValueError("a Harbor release requires Docker or an isolated sandbox and a pinned digest")
+    root = release_root(scope_of(owner), digest, isolated=sandbox == "e2b")
     compose = check_layout(root)
     config = TaskConfig.model_validate_toml((task / "task.toml").read_text(encoding="utf-8"))
-    if config.verifier.environment_mode != "separate":
+    if task_has_any_shared_verifier(config):
         raise ValueError("Harbor packages require a separate verifier")
     if any((task / "environment" / filename).exists() for filename in COMPOSE):
         raise ValueError("a task with its own Compose file cannot add application services")

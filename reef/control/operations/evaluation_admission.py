@@ -31,7 +31,13 @@ from reef.core.evaluation import (
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, EvaluationRollout, candidate_work
-from reef.evaluation.service.harnesses import TreeHarness, artifact_agent, harbor_agent, package_agent
+from reef.evaluation.service.harnesses import (
+    TreeHarness,
+    artifact_agent,
+    harbor_agent,
+    package_agent,
+    require_isolation,
+)
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
@@ -172,8 +178,12 @@ class EvaluationAdmission:
                 f"artifact item {item_id!r} has no source_uri: only a published artifact can be evaluated"
             )
         if "harbor_package" in item.metadata:
-            if adapter not in (None, "harbor") or env or config or api != "openai" or sandbox != "docker":
-                raise ValueError("a Harbor package requires Docker, openai and no overrides")
+            if adapter not in (None, "harbor") or env or config or api != "openai" or sandbox not in ("docker", "e2b"):
+                raise ValueError("a Harbor package requires Docker or an isolated sandbox, openai and no overrides")
+            if sandbox == "e2b":
+                require_isolation()
+                files = self.sources.reader(uri).open_harbor_package(uri, owner)
+                return package_agent(files, owner, item=item_id)
             catalog()
             return package_agent(self.sources.open(uri), owner)
         if not isinstance(adapter, str):

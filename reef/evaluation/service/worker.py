@@ -72,7 +72,7 @@ from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
 from reef.core.work.queue import WorkItem
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
 from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints
-from reef.evaluation.service.harnesses import TreeHarness, resolve_package
+from reef.evaluation.service.harnesses import TreeHarness, require_isolation, resolve_package
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.prepared_images import TaskImages
@@ -86,7 +86,7 @@ from reef.execution.workers import (
     WorkerStoppedError,
 )
 from reef.harness.adapters import get_adapter
-from reef.harness.harbor.releases import PACKAGE
+from reef.harness.harbor.releases import PACKAGE, bind_release, scope_of
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.harness.harbor.runner import task_agent_tools, trial_directory
 from reef.protocol.base import JsonValue, ReefError
@@ -525,16 +525,33 @@ class EvaluationRolloutWorker(QueueWorker):
         failed attempt."""
         template = self.prepared_template(rollout)
         # The trial reads the task directory again when its verifier starts, so the directory stays until it ends.
-        with self.endpoints.held_task_version(rollout) as (task_directory, task_digest):
+        with (
+            self.endpoints.held_task_version(rollout) as (task_directory, task_digest),
+            contextlib.ExitStack() as resources,
+        ):
             if rollout.task_digest is not None and task_digest != rollout.task_digest:
                 raise ItemFailedError("the task resolver returned different files from the pinned version")
             prepared_images = prepared_task_images(template, task_digest)
             effective, services = rollout, None
             if rollout.agent is not None and rollout.agent.get("name") == PACKAGE:
                 try:
-                    agent, services = resolve_package(
-                        rollout.agent, self.endpoints.task_owner(rollout), rollout.sandbox, task_directory
-                    )
+                    owner = self.endpoints.task_owner(rollout)
+                    if rollout.sandbox == "e2b":
+                        require_isolation()
+                        args = rollout.agent.get("kwargs")
+                        if (
+                            not owner
+                            or owner != rollout.owner
+                            or not isinstance(args, dict)
+                            or args.get("scope") != scope_of(owner)
+                        ):
+                            raise ValueError("the application workspace changed")
+                        item, digest = args.get("item"), args.get("release")
+                        if not isinstance(item, str) or not isinstance(digest, str):
+                            raise ValueError("a managed package requires a pinned item")
+                        files = self.endpoints.package_files(owner, item)
+                        resources.enter_context(bind_release(owner, digest, files))
+                    agent, services = resolve_package(rollout.agent, owner, rollout.sandbox, task_directory)
                     effective = replace(rollout, agent=agent)
                 except (ValueError, OSError) as exc:
                     raise ItemFailedError(str(exc)) from exc
@@ -554,7 +571,9 @@ class EvaluationRolloutWorker(QueueWorker):
                 self.endpoints.open(rollout, served) as endpoint,
             ):
                 runner = self.rollout_runner(effective, endpoint, Path(work), task_directory, prepared_images, calls)
-                if services is not None:
+                if services is not None and rollout.sandbox == "e2b":
+                    runner.application_services = services
+                elif services is not None:
                     overlay_path = Path(work) / "services.yaml"
                     overlay_path.write_text(json.dumps(services), encoding="utf-8")
                     runner.application_overlay = overlay_path

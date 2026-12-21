@@ -102,3 +102,56 @@ def test_zip_counts_directories_before_allocating_members(tmp_path: Path, monkey
     path.write_bytes(data)
     with pytest.raises(ValueError, match="central directory"):
         package_digest(DirectoryFiles(tmp_path))
+
+
+def test_isolated_upload_is_private_and_pinned(tmp_path: Path) -> None:
+    from reef.harness.harbor.releases import staged_package
+
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "agent.json").write_text('{"name":"terminus-2"}')
+    (root / "compose.yaml").write_text(json.dumps({"services": {"index": {"image": IMAGE}}}))
+    digest = directory_checksum(root)
+    upload = tmp_path / "upload"
+    upload.mkdir()
+    with zipfile.ZipFile(upload / "app.zip", "w") as archive:
+        for path in root.iterdir():
+            archive.write(path, "app/" + path.name)
+    for source in (root, upload):
+        with staged_package(DirectoryFiles(source), digest) as staged:
+            assert directory_checksum(staged) == digest
+            assert staged != root
+        assert not staged.exists()
+    (root / "agent.json").write_text("{}")
+    with pytest.raises(ValueError, match="changed"), staged_package(DirectoryFiles(root), digest):
+        pytest.fail("a changed upload ran")
+
+
+def test_managed_backend_does_not_fall_back_to_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REEF_HARBOR_RELEASES", str(tmp_path))
+    monkeypatch.delenv("REEF_E2B_TRIAL_ENVIRONMENT", raising=False)
+    with pytest.raises(ValueError, match="isolated"):
+        resolve_package(
+            {"kwargs": {"scope": scope_of("test"), "release": "sha256:" + "a" * 64}}, "test", "e2b", tmp_path
+        )
+
+
+def test_attempt_grant_expires_on_failure(tmp_path: Path) -> None:
+    from reef.harness.harbor.releases import bind_release, release_root
+
+    (tmp_path / "agent.json").write_text("{}")
+    digest = directory_checksum(tmp_path)
+    with pytest.raises(RuntimeError, match="cancelled"), bind_release("owner", digest, DirectoryFiles(tmp_path)):
+        root = release_root(scope_of("owner"), digest, isolated=True)
+        with pytest.raises(ValueError, match="workspace"):
+            release_root(scope_of("other"), digest)
+        raise RuntimeError("cancelled")
+    assert not root.exists()
+    with pytest.raises(ValueError, match="missing isolated"):
+        release_root(scope_of("owner"), digest, isolated=True)
+
+
+def test_no_yaml_aliases_in_application_services(tmp_path: Path) -> None:
+    (tmp_path / "compose.yml").write_text(f"services:\n  one: &s {{image: {IMAGE}}}\n  two: *s")
+    with pytest.raises(ValueError, match="aliases"):
+        overlay(tmp_path)

@@ -1,7 +1,7 @@
 """Match a workspace upload to a read-only Harbor release installed by the deployment.
 
-Only the digest and workspace scope go into work. The uploaded bytes never become a host path, agent
-import, or Compose input. Each worker independently verifies its copy before launching a trial.
+Work contains a workspace scope, a release digest and, for isolated trials, an item ID. Only
+the deployment selects the source reader, sandbox and agent class. Each worker verifies its copy.
 """
 
 from __future__ import annotations
@@ -13,8 +13,12 @@ import os
 import re
 import stat
 import struct
+import tempfile
 import zipfile
 import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -69,13 +73,52 @@ def check_zip_directory(data: bytes) -> None:
         raise ValueError("inconsistent Harbor ZIP central directory count")
 
 
-def package_digest(files: ArtifactFiles) -> str:
+def write_member(root: Path, name: str, data: bytes) -> None:
+    """Create a regular file below a fresh attempt directory. Never follow archive links."""
+    if (
+        not name
+        or "\x00" in name
+        or "\\" in name
+        or ":" in name
+        or any(part in ("", ".", "..") for part in name.split("/"))
+    ):
+        raise ValueError("invalid Harbor package path")
+    target = root / name
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as stream:
+            stream.write(data)
+    except (FileExistsError, NotADirectoryError, IsADirectoryError) as exc:
+        raise ValueError("conflicting Harbor package paths") from exc
+
+
+@contextmanager
+def staged_package(files: ArtifactFiles, expected: str | None = None) -> Iterator[Path]:
+    """Hold a bounded, private copy of the uploaded directory for one admission or attempt."""
+    with tempfile.TemporaryDirectory(prefix="reef-package-") as work:
+        root = Path(work)
+        digest = package_digest(files, destination=root)
+        if expected is not None and digest != expected:
+            raise ValueError("the Harbor package changed after admission")
+        yield root
+
+
+def package_digest(files: ArtifactFiles, *, destination: Path | None = None) -> str:
     """Return the same directory checksum for a directory and its ZIP, without extracting user files."""
     paths = files.paths()
     if not 1 <= len(paths) <= 1000:
         raise ValueError("a Harbor package needs 1 to 1000 files")
     if len(paths) != 1 or not paths[0].lower().endswith(".zip"):
-        return files.checksum()
+        if destination is None:
+            return files.checksum()
+        size = 0
+        for path in paths:
+            content = files.read_bytes(path)
+            size += len(content)
+            if size > MAX_BYTES:
+                raise ValueError("a Harbor package exceeds 100 MiB")
+            write_member(destination, path, content)
+        return directory_checksum(destination)
     data = files.read_bytes(paths[0])
     if len(data) > 64 * 1024 * 1024:
         raise ValueError("a Harbor ZIP exceeds 64 MiB")
@@ -100,6 +143,9 @@ def package_digest(files: ArtifactFiles) -> str:
                     or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
                 ):
                     raise ValueError("invalid path or member in Harbor ZIP")
+                if destination is not None:
+                    write_member(destination, name, archive.read(entry))
+                    continue
                 with archive.open(entry) as stream:
                     digest = hashlib.sha256()
                     while chunk := stream.read(1024 * 1024):
@@ -107,14 +153,38 @@ def package_digest(files: ArtifactFiles) -> str:
                     hashes[name] = digest.hexdigest()
     except (zipfile.BadZipFile, EOFError, NotImplementedError, zlib.error) as exc:
         raise ValueError("invalid Harbor ZIP") from exc
+    if destination is not None:
+        return directory_checksum(destination)
     pairs = [(path, hashes[path]) for path in sorted(hashes, key=path_order)]
     return "sha256:" + hashlib.sha256(json.dumps(pairs).encode()).hexdigest()
 
 
-def release_root(scope: str, digest: str) -> Path:
+# The installed agent runs in the trial's async context. Never accept a host path in agent kwargs.
+_active_release: ContextVar[tuple[str, str, Path] | None] = ContextVar("active_release", default=None)
+
+
+@contextmanager
+def bind_release(owner: str, digest: str, files: ArtifactFiles) -> Iterator[None]:
+    """Bind only the pinned bytes for this attempt, including during ACP installation."""
+    with staged_package(files, digest) as root:
+        token = _active_release.set((scope_of(owner), digest, root))
+        try:
+            yield
+        finally:
+            _active_release.reset(token)
+
+
+def release_root(scope: str, digest: str, *, isolated: bool = False) -> Path:
     """Check the grant and all the files again on this host. Removal revokes new attempts."""
     if not re.fullmatch("[0-9a-f]{64}", scope) or not re.fullmatch("sha256:[0-9a-f]{64}", digest):
         raise ValueError("invalid Harbor release identity")
+    active = _active_release.get()
+    if active is not None:
+        if active[:2] != (scope, digest):
+            raise ValueError("wrong workspace or release for this trial")
+        return active[2]
+    if isolated:
+        raise ValueError("missing isolated Harbor package")
     mount = catalog()
     path = mount / scope / digest[7:]
     if path.parent.is_symlink() or path.is_symlink() or not path.is_dir():
@@ -136,8 +206,11 @@ def overlay(root: Path) -> dict[str, Any]:
     if len(paths) != 1 or paths[0].stat().st_size > 65536:
         raise ValueError("expected one Compose document up to 64 KiB")
     try:
-        document = yaml.safe_load(paths[0].read_bytes())
-    except yaml.YAMLError as exc:
+        content = paths[0].read_bytes()
+        if any(isinstance(token, yaml.tokens.AliasToken) for token in yaml.scan(content)):
+            raise ValueError("a Harbor Compose document cannot contain aliases")
+        document = yaml.safe_load(content)
+    except (yaml.YAMLError, RecursionError) as exc:
         raise ValueError("invalid Harbor Compose document") from exc
     if not isinstance(document, dict) or document.keys() != {"services"}:
         raise ValueError("only the Compose services mapping is supported")
@@ -190,7 +263,10 @@ def check_layout(root: Path) -> dict[str, Any]:
         return compose
     if manifest.stat().st_size > 65536:
         raise ValueError("ACP manifest exceeds 64 KiB")
-    acp = AcpSourceManifest.model_validate(strict_json_object(manifest.read_bytes()))
+    try:
+        acp = AcpSourceManifest.model_validate(strict_json_object(manifest.read_bytes()))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid Harbor ACP manifest") from exc
     project = root / acp.runtime.project
     if not all((project / name).is_file() for name in ("pyproject.toml", "uv.lock")):
         raise ValueError("the ACP project needs pyproject.toml and uv.lock")

@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from reef.artifact.artifact import Artifact
+from reef.artifact.files import ArtifactFiles
+from reef.artifact.sources import ArtifactSources
 from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout
@@ -74,6 +76,10 @@ class CandidateEndpoints(ABC):
         method, and keeps the directory from removal in the block.
         """
         yield self.task_version(rollout)
+
+    def package_files(self, owner: str, item: str) -> ArtifactFiles:
+        """Open an isolated package after checking the current item and workspace grant."""
+        raise ValueError("these endpoints cannot open a Harbor package")
 
     def task_owner(self, rollout: EvaluationRollout) -> str | None:
         """The owner that the record of ``rollout``'s scenario stores now, whose data holds the task's item; None when
@@ -136,6 +142,10 @@ class CandidateArtifacts(ABC):
         not exist or its record stores no owner. It never puts the scenario's name in place of a missing owner."""
         return None
 
+    def package_uri(self, owner: str, item: str) -> str:
+        """The current source of a workspace Harbor package. Reject deleted or replaced items."""
+        raise ValueError("this provider cannot read a Harbor package")
+
     def hold_task(self, task_directory: Path) -> AbstractContextManager[None]:
         """Keep ``task_directory``, which ``candidate_task_version`` or ``candidate_task_for_digest`` returned, on
         disk until the block ends (``TaskFileStore.hold``). The default holds nothing."""
@@ -165,8 +175,9 @@ class LocalCandidateEndpoints(CandidateEndpoints):
     endpoints of all its rollouts share. Purpose: the evaluation worker opens it around each rollout.
     """
 
-    def __init__(self, artifacts: CandidateArtifacts) -> None:
+    def __init__(self, artifacts: CandidateArtifacts, *, sources: ArtifactSources | None = None) -> None:
         self.artifacts = artifacts
+        self.sources = sources
         self.cooldowns = ProviderCooldowns()
 
     def task_version(self, rollout: EvaluationRollout) -> tuple[Path, str | None]:
@@ -184,6 +195,12 @@ class LocalCandidateEndpoints(CandidateEndpoints):
             rollout.scenario, rollout.task_name, rollout.task_digest, stored=True
         )
         return task_directory, rollout.task_digest
+
+    def package_files(self, owner: str, item: str) -> ArtifactFiles:
+        if self.sources is None:
+            raise ValueError("no source reader for isolated Harbor packages")
+        uri = self.artifacts.package_uri(owner, item)
+        return self.sources.reader(uri).open_harbor_package(uri, owner)
 
     def task_owner(self, rollout: EvaluationRollout) -> str | None:
         return self.artifacts.task_owner(rollout.scenario)
