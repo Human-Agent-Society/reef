@@ -111,6 +111,28 @@ def test_nested_http_adapters_can_import_lower_domains(structure: ModuleType, ne
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("control/domain.py", "reef.control.api.routes"),
+        ("inference/domain.py", "reef.inference.api.routes"),
+        ("control/api/routes.py", "reef.inference.api.routes"),
+    ],
+)
+def test_nested_http_ownership_keeps_reverse_edges_in_the_cycle_graph(
+    structure: ModuleType, nested_repository: Path, source: str, target: str
+) -> None:
+    source_module = "reef." + source.removesuffix(".py").replace("/", ".")
+    target_path = nested_repository / (target.replace(".", "/") + ".py")
+    target_path.write_text(f"import {source_module}\n")
+    assert structure.check(nested_repository) == []
+    (nested_repository / "reef" / source).write_text(f"def load():\n    import {target}\n")
+    (error,) = (message for message in structure.check(nested_repository) if "dependency cycle" in message)
+    assert target in error and source_module in error
+    assert ".api" in error
+
+
+@pytest.mark.unit
 def test_nested_http_adapter_labels_fit_their_diagram_boxes(structure: ModuleType, nested_repository: Path) -> None:
     page = structure.read_structure((nested_repository / structure.PAGE).read_text())
     for theme in structure.DIAGRAMS:
@@ -148,6 +170,7 @@ def test_domain_imports_of_nested_http_adapters_remain_upward(
 
 @pytest.mark.unit
 def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repository: Path) -> None:
+    write(repository / "reef/__init__.py", '"""Reef."""\ndef load():\n    import recipes.sao\n')
     write(repository / "reef/execution/__init__.py", '"""Workers."""\n')
     shutil.rmtree(repository / "reef/api/routes")
     write(repository / "reef/api/pages/__init__.py", "")
@@ -160,6 +183,7 @@ def test_each_disagreement_with_the_code_is_reported(structure: ModuleType, repo
         f"reef/execution/ is missing from {structure.PAGE}",
         f"{structure.PAGE} is missing reef/api/pages/",
         f"{structure.PAGE} names reef/api/routes/, which is not a subpackage",
+        "reef/__init__.py imports recipes.sao: reef never imports a method or an example",
         "reef/api/pages/__init__.py has no docstring: give the package's responsibility and contract",
         "reef/core/facade.py imports reef.Scenario: import the owning module, not the reef facade or the CLI",
         "reef/core/facade.py imports recipes.sao: reef never imports a method or an example",
