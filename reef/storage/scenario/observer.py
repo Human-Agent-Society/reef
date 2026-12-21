@@ -48,7 +48,13 @@ class RecordObserver(CommitObserver):
 
 
 class ObservedRecordStore(RecordStore):
-    """A record store that reports first-time inserts."""
+    """Report first-time inserts into the record store ``inner``.
+
+    ``observers`` is an ordered tuple of zero or more record observers. For each entry, report
+    newly inserted records in batch order. Repeated entries receive repeated notifications.
+    If ``inner`` also observes records, its notifications run first. Observer errors are logged
+    and do not prevent later notifications. Reads and close go directly to ``inner``.
+    """
 
     def __init__(self, inner: RecordStore, *observers: RecordObserver) -> None:
         self.inner = inner
@@ -122,7 +128,15 @@ class ObservedRecordStore(RecordStore):
 
 
 class ObservedScenarioStore(ScenarioStore):
-    """A scenario session whose record inserts and landed commits are reported."""
+    """Report successful commits and first-time record inserts for one scenario session.
+
+    ``inner`` is the underlying session. Wrapping another observed session keeps its underlying
+    session and prepends its observers to the supplied ones. The resulting ``observers`` tuple
+    contains zero or more commit observers in notification order, including repeated entries.
+    Each receives the stored commit after append succeeds. An observer failure is logged and
+    the remaining entries still run. Only record observers receive insert notifications.
+    Closing the session closes ``inner``. The storage owns the observers.
+    """
 
     def __init__(self, inner: ScenarioStore, *observers: CommitObserver) -> None:
         # A session can add experiment reporting to the deployment's observers.
