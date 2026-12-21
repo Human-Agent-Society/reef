@@ -117,6 +117,9 @@ class ObservedRecordStore(RecordStore):
     ) -> tuple[StoredRecord, ...]:
         return self.inner.audit_page(scenario, after_sequence=after_sequence, limit=limit, request_type=request_type)
 
+    def trajectory(self, scenario: str, agent_record_id: str) -> tuple[str, ...]:
+        return self.inner.trajectory(scenario, agent_record_id)
+
     def links(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, RecordLink]:
         return self.inner.links(scenario, agent_record_ids)
 
