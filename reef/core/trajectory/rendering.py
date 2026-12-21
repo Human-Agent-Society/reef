@@ -400,9 +400,14 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[T
     arguments = recorded_template_arguments(sample)
     sample_template = template.with_arguments(arguments) if arguments else template
     teacher = TeacherRequest.of_sample(sample)
+    candidates = teacher_candidates(sample)
     records = sample.metadata.get("records")
+    # The sampled IDs are the student's own tokens: they apply when every teacher of the sample reads the student's
+    # own sequence, the singular teacher or each candidate, so the teacher scores exactly what the student sampled.
+    requests = [teacher] if teacher is not None else [request for _, request in candidates]
+    own_sequence = bool(requests) and all(request.messages is None for request in requests)
     use_sampled_ids = False
-    if teacher is not None and teacher.messages is None and isinstance(records, list) and len(records) == 1:
+    if own_sequence and isinstance(records, list) and len(records) == 1:
         try:
             payload = recorded_payloads(sample)[0]
         except ValueError:
@@ -421,7 +426,6 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[T
     max_tokens = sample.metadata.get("max_tokens")
     if isinstance(max_tokens, int) and max_tokens > 0 and any(len(part.tokens) > max_tokens for part in segments):
         return None
-    candidates = teacher_candidates(sample)
     if len(segments) > 1:
         if teacher is not None or candidates:
             return None
