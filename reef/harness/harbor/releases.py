@@ -201,16 +201,16 @@ class _ServiceLoader(yaml.SafeLoader):
     """Reject ambiguous service definitions before PyYAML discards the first value of a repeated key."""
 
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
-        # PyYAML removes merge keys here, including in nested mappings, before constructing the dict.
-        if sum(key.tag == "tag:yaml.org,2002:merge" for key, _ in node.value) > 1:
-            raise ValueError("duplicate key in Harbor services")
+        # Each mapping can override its merged defaults. Check its own keys before PyYAML
+        # expands those defaults, including when it visits a nested merge.
+        seen: set[str] = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                raise ValueError("Harbor service keys must be strings")
+            if key.value in seen:
+                raise ValueError("duplicate key in Harbor services")
+            seen.add(key.value)
         super().flatten_mapping(node)
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-        result = super().construct_mapping(node, deep=deep)
-        if len(result) != len(node.value):
-            raise ValueError("duplicate key in Harbor services")
-        return result
 
 
 def overlay(root: Path) -> dict[str, Any]:

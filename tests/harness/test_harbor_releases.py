@@ -252,14 +252,23 @@ def test_attempt_grant_expires_on_failure(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "fields",
     [
+        f"image: {IMAGE}, command: [old], command: [new]",
+        f"image: {IMAGE}, <<: {{command: [old], command: [new]}}",
         f"<<: {{image: {IMAGE}}}, <<: {{command: [serve]}}",
         f"<<: {{<<: {{image: {IMAGE}}}, <<: {{command: [serve]}}}}",
     ],
 )
-def test_duplicate_yaml_merge_keys_in_services(tmp_path: Path, fields: str) -> None:
+def test_duplicate_yaml_keys_in_services(tmp_path: Path, fields: str) -> None:
     (tmp_path / "compose.yml").write_text(f"services:\n  one: {{{fields}}}")
     with pytest.raises(ValueError, match="duplicate key"):
         overlay(tmp_path)
+
+
+def test_explicit_service_field_overrides_an_inline_yaml_default(tmp_path: Path) -> None:
+    (tmp_path / "compose.yml").write_text(
+        f"services:\n  one:\n    image: {IMAGE}\n    <<: {{command: [old]}}\n    command: [new]\n"
+    )
+    assert overlay(tmp_path)["services"]["one"]["command"] == ["new"]
 
 
 def test_no_yaml_aliases_in_application_services(tmp_path: Path) -> None:
