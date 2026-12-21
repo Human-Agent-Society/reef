@@ -545,6 +545,14 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 replies = [step for step in steps if step["source"] == "agent" and not step.get("is_copied_context")]
                 assert len(replies) == (2 if key == "whole" else 1), key
 
+            # A reward goes without a samples class too, which takes each reward from its report.
+            body = {
+                "key": "bad",
+                "records": [{"record": "r0", "reward": 0.5}],
+                "samples": {"class": "reef.plugins.samples:ScoredRolloutSamples"},
+            }
+            answer = await client.post(f"{ROUND}/sets", headers=src, json=body)
+            assert answer.status == 400 and "reward goes without samples" in await answer.text()
             # A teacher request describes one call: it goes without a samples class.
             samples = {"class": "reef.plugins.samples:ScoredRolloutSamples"}
             body = {"key": "bad", "records": [{"record": "r0", "teacher": teacher}], "samples": samples}

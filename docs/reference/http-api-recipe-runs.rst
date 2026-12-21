@@ -297,7 +297,8 @@ decides of it, in place of what a samples class gives:
 - ``weight``: a finite number from 0, the sample's weight in a distillation loss. A sample of weight 0 adds nothing
   to the loss.
 - ``reward``: a finite number, the trajectory's reward, in place of a report's score: for a record that no report
-  scores, such as a call that the script judged itself.
+  scores, such as a call that the script judged itself. It goes without ``samples``: a samples class takes each
+  reward from its report.
 
 Each trajectory is in the scenario's train split, with its group when it has one. The groups, teachers, weights and
 rewards are part of the request: another one with the key returns 409.

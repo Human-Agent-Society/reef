@@ -339,6 +339,9 @@ def register_set(
     if built_in is not None and any(choice.teacher is not None for choice in chosen.values()):
         # A samples class makes its own samples, and a teacher request describes one call: the two do not go together.
         raise ValueError("a record's teacher goes without samples")
+    if built_in is not None and any(choice.reward is not None for choice in chosen.values()):
+        # A samples class takes each reward from its report, and may refuse a report without a score.
+        raise ValueError("a record's reward goes without samples")
     request: dict[str, JsonValue] = {"key": key, "records": list(record_ids), "title": title}
     if built_in is not None:
         request["samples"] = built_in.document()
@@ -438,8 +441,8 @@ class RecordChoice:
     a samples class gives; a record with a teacher gives each call that it ends alone, without the calls before it, and
     goes without a samples class. ``weight`` is None or a finite number from 0: the sample's weight in a distillation
     loss (the training field ``distill_sample_weight``). ``reward`` is None or a finite number: the trajectory's reward
-    (``extra.reef.reward``), in place of a report's score, for a record that no report scores. At least one is not
-    None.
+    (``extra.reef.reward``), in place of a report's score, for a record that no report scores; it goes without a
+    samples class. At least one is not None.
     Purpose: ``set_records`` reads it from a record ``{record, group?, teacher?, weight?, reward?}``, and
     ``set_trajectories`` applies it to the record's trajectories (``applied``). Its ``document`` is part of the
     request's fingerprint.
