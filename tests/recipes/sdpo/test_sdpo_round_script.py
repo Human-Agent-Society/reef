@@ -21,9 +21,11 @@ def reef(tmp_path: Path):
         served.close()
 
 
-def accept_grid(reef: ServedReef, step: int, groups: int, rollouts: int, *, leave_out: int = 0) -> None:
+def accept_grid(
+    reef: ServedReef, step: int, groups: int, rollouts: int, *, leave_out: int = 0, as_float: bool = False
+) -> None:
     """The reports of the grid of ``step``, of the version v1, but the last ``leave_out`` ones; one correct attempt
-    per question."""
+    per question. With ``as_float``, each report gives its coordinates as integral floats, such as 1.0."""
     places = [(group, rollout) for group in range(groups) for rollout in range(rollouts)]
     for group, rollout in places[: len(places) - leave_out]:
         name = f"{step}-{group}-{rollout}"
@@ -31,6 +33,8 @@ def accept_grid(reef: ServedReef, step: int, groups: int, rollouts: int, *, leav
         called = inference(f"i{name}", scenario="s", messages=messages, response=REPLY)
         reef.dispatcher.records.accept_record(replace(called, artifact_id="v1"))
         metadata = {"step": step, "group": group, "rollout": rollout}
+        if as_float:
+            metadata = {name: float(value) for name, value in metadata.items()}
         score = float(rollout == 0)
         reef.dispatcher.records.accept_record(
             report(f"r{name}", f"i{name}", scenario="s", score=score, metadata=metadata)
@@ -42,7 +46,8 @@ def test_a_round_trains_the_first_complete_step_and_leaves_an_older_incomplete_o
     reef: ServedReef, tmp_path: Path
 ) -> None:
     accept_grid(reef, 0, 2, 2, leave_out=1)
-    accept_grid(reef, 1, 2, 2)
+    # Integral floats are coordinates too, as the report type reads them.
+    accept_grid(reef, 1, 2, 2, as_float=True)
     run_id = run_round(tmp_path, reef, "sdpo", {"groups_per_step": 2, "rollouts_per_group": 2})
 
     rounds = scenario_rounds(reef.dispatcher, "s", run_id)

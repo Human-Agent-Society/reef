@@ -279,9 +279,10 @@ one step: a step trains only when the request names a report at each place of it
 and the attempts at each question have one request. Another group, or an incomplete one, trains nothing. So a step
 fits in one request: at most 1000 reports.
 
-With ``jobs`` too, a built-in job data class makes one job's data of all the samples, as it makes it for a recipe
-file that names it in ``pipeline.jobs``, and the set holds the samples that it returns. ``jobs`` is ``{"class": ...,
-"config": {...}}``:
+With ``jobs`` too, a built-in job data class makes one job's data of the samples of each group that trains, as it
+makes it for a recipe file that names it in ``pipeline.jobs``, and the set holds the samples that it returns. So a
+set of two grid steps holds two jobs' data, and an attempt reads a demonstration of its own step only. ``jobs`` is
+``{"class": ..., "config": {...}}``:
 
 - ``class``: ``reef.plugins.samples:SiblingDemonstrationJobData`` (SDPO: each attempt's teacher reads a correct
   sibling's response, and the sample's weight says whether it trains). It needs ``GridSamples``.
@@ -304,7 +305,9 @@ no trajectory:
   artifacts.
 
 A set may so have no trajectory. The set gets all its trajectories at once or none of them, so a call that stopped
-leaves no half-written set: the same request then finishes it, also when retention removed its records since. A
+leaves no half-written set: the same request then finishes it, also when retention removed its records since. When
+the call stopped before any item was written, the request makes the set again of the records that the scenario keeps
+then, and answers with what it wrote. A
 record that is no report when ``samples`` is given, ``jobs`` without the samples class that it needs, and a class or
 config that is not one of the above, return 400.
 

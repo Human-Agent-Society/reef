@@ -47,6 +47,14 @@ if groups_per_step * rollouts_per_group > SET_RECORDS:
     raise SystemExit(f"groups_per_step times rollouts_per_group is at most {SET_RECORDS}, the records of one set")
 
 
+def coordinate(value: object) -> int | None:
+    """A grid coordinate of a report: an integral number as an int, such as 3 or 3.0; None for another value, a bool
+    included."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or not float(value).is_integer():
+        return None
+    return int(value)
+
+
 def make_plan() -> dict:
     """What this round does, from the state that the rounds before left: the key of the last job, and the cursor,
     ``through``, the sequence of the last report that a job took."""
@@ -67,8 +75,8 @@ def make_plan() -> dict:
     for report in reef.records(after_sequence=plan["through"], request_type="report"):
         plan["read"] = report["sequence"]
         metadata = reef.record(report["agent_record_id"])["payload"].get("metadata") or {}
-        step, group, rollout = (metadata.get(name) for name in ("step", "group", "rollout"))
-        if not all(isinstance(value, int) for value in (step, group, rollout)):
+        step, group, rollout = (coordinate(metadata.get(name)) for name in ("step", "group", "rollout"))
+        if step is None or group is None or rollout is None:
             # Reef refuses such a report when it comes; one of another kind trains nothing here.
             continue
         if not (0 <= group < groups_per_step and 0 <= rollout < rollouts_per_group):

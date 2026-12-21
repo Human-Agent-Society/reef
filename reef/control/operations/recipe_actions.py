@@ -25,7 +25,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Hashable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
@@ -335,11 +335,12 @@ def register_set(
     them for a recipe class: the report's set holds the calls of the trajectories that it references, in reference
     order, then the report. The class's grouping then decides which reports train, as the samples stage decides
     (``grouped_reports``). With ``jobs`` too (``BuiltInJobs``), a built-in job data class makes one job's data of the
-    samples, and the set holds the samples that it returns. Each trajectory is in the scenario's train split, with the
-    sample's group when it has one. The result is ``{set, records, trajectory_count, skipped}``: the set's name, to
-    pass to ``train``, the counts, and the records that give no trajectory: a record or a call that the scenario no
-    longer keeps, as retention removes the oldest records, and, with ``samples``, a report that the report type or the
-    samples class refuses, or that its group does not let train. A set may have no trajectory.
+    samples of each group that trains, and the set holds the samples that it returns. Each trajectory is in the
+    scenario's train split, with the sample's group when it has one. The result is ``{set, records, trajectory_count,
+    skipped}``: the set's name, to pass to ``train``, the counts, and the records that give no trajectory: a record or
+    a call that the scenario no longer keeps, as retention removes the oldest records, and, with ``samples``, a report
+    that the report type or the samples class refuses, or that its group does not let train. A set may have no
+    trajectory.
 
     The set is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``, whose ``source.request``
     is the fingerprint of the request (``fingerprint_of``). A request goes through three writes, each safe to send
@@ -406,33 +407,38 @@ def register_set(
     )
     if plan is None or not written:
         trajectories, skipped = set_trajectories(dispatcher, scenario, record_ids, built_in, built_jobs)
-        if plan is None:
-            name = found[0].name if found else uuid.uuid4().hex
-            plan = SetPlan(fingerprint, name, len(record_ids), len(trajectories), tuple(skipped))
-            # A title that the set refuses fails here, before the plan or an item is written.
-            check_set_attributes({"title": title, "source": set_source(plan, scenario, run_id, key)})
-            with dispatcher.registry.lock_for(scenario):
-                rounds = scenario_rounds(dispatcher, scenario, run_id)
-                stored = rounds.set_plan(key)
-                if stored is None:
-                    rounds.write_set_plan(key, plan)
-                elif stored.request != fingerprint:
-                    raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
-                else:
-                    plan = stored
+        name = plan.set_name if plan is not None else found[0].name if found else uuid.uuid4().hex
+        plan = SetPlan(fingerprint, name, len(record_ids), len(trajectories), tuple(skipped))
+        # A title that the set refuses fails here, before the plan or an item is written.
+        check_set_attributes({"title": title, "source": set_source(plan, scenario, run_id, key)})
+        with dispatcher.registry.lock_for(scenario):
+            rounds = scenario_rounds(dispatcher, scenario, run_id)
+            stored = rounds.set_plan(key)
+            if stored is not None and stored.request != fingerprint:
+                raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
+            if stored is not None and data.query(owner, kind="trajectory", trajectory_set=stored.set_name, limit=1):
+                # Another call wrote the items of its plan meanwhile: that plan holds, and this call writes none.
+                plan, trajectories = stored, []
+            else:
+                # The plan says what this call writes. A call that stopped before its items answered nothing, so a
+                # retry keeps the plan of the trajectories that it builds now, of the records that the scenario
+                # keeps.
+                plan = plan if stored is None else replace(plan, set_name=stored.set_name)
+                rounds.write_set_plan(key, plan)
         # The scenario trains on the items: its train split holds them.
         metadata = {"kind": "trajectory", "scenarios": {scenario: "train"}, "trajectory_sets": [plan.set_name]}
-        data.create(
-            owner,
-            [
-                NewItem(
-                    f"recipe-round/{plan.set_name}/{name}",
-                    trajectory,
-                    metadata if group_id is None else {**metadata, "group_id": group_id},
-                )
-                for name, trajectory, group_id in trajectories
-            ],
-        )
+        if trajectories:
+            data.create(
+                owner,
+                [
+                    NewItem(
+                        f"recipe-round/{plan.set_name}/{name}",
+                        trajectory,
+                        metadata if group_id is None else {**metadata, "group_id": group_id},
+                    )
+                    for name, trajectory, group_id in trajectories
+                ],
+            )
     made, _ = data.stored_sets.create(
         owner,
         TRAJECTORY_SET,
@@ -499,14 +505,19 @@ def set_trajectories(
             trajectories.append((f"{record_id}.{index}", trajectory, None))
     if made is None or context is None:
         return trajectories, skipped
-    trained = grouped_reports(made, {record_id: context_of for record_id, (context_of, _) in reports.items()})
+    # The job data class is built, and its config checked, whether or not a report trains.
+    jobs = None if built_jobs is None else built_jobs.build(context, made, environ)
+    units = grouped_reports(made, {record_id: context_of for record_id, (context_of, _) in reports.items()})
+    trained = {record_id for unit in units for record_id in unit}
     skipped += [record_id for record_id in reports if record_id not in trained]
-    made_samples = [
-        sample for record_id, (_, samples) in reports.items() if record_id in trained for sample in samples
-    ]
-    if built_jobs is not None and made_samples:
-        job_data = built_jobs.build(context, made, environ).make_job_data(tuple(made_samples), f"{scenario}:data:set")
-        made_samples = [sample for sample in job_data.samples if isinstance(sample, TrajectorySample)]
+    made_samples: list[TrajectorySample] = []
+    for number, unit in enumerate(units):
+        unit_samples = [sample for record_id in unit for sample in reports[record_id][1]]
+        if jobs is not None:
+            # One group is one job's data, as in the stage: a grid step's demonstrations come from its own attempts.
+            job_data = jobs.make_job_data(tuple(unit_samples), f"{scenario}:data:set-{number}")
+            unit_samples = [sample for sample in job_data.samples if isinstance(sample, TrajectorySample)]
+        made_samples += unit_samples
     # A sample's last source record is its report; the samples of one report keep their order.
     counts: dict[str, int] = {}
     for sample in made_samples:
@@ -516,19 +527,20 @@ def set_trajectories(
     return trajectories, skipped
 
 
-def grouped_reports(made: ReportSamples, contexts: Mapping[str, ReportContext]) -> set[str]:
-    """The reports of ``contexts`` that train, by the grouping of ``made``, as the samples stage groups them: a report
-    that the grouping places in no group trains by itself; a group keeps the first report of each slot, in the order
+def grouped_reports(made: ReportSamples, contexts: Mapping[str, ReportContext]) -> list[list[str]]:
+    """The reports of ``contexts`` that train, by the grouping of ``made``, as the samples stage groups them, in units
+    that each make one job's data: each ready group, in the order of its first report, then the reports that the
+    grouping places in no group, which train each by itself. A group keeps the first report of each slot, in the order
     of ``contexts``, and trains only when ``decide`` finds it ready. A group that is incomplete or that ``decide``
     discards, such as a grid step whose calls name more than one artifact, trains nothing."""
     grouping = made.grouping
-    trained: set[str] = set()
+    alone: list[str] = []
     groups: dict[Hashable, list[str]] = {}
     slots: set[tuple[Hashable, Hashable]] = set()
     for record_id, context in contexts.items():
         key, slot = grouping.placement(context)
         if key is None:
-            trained.add(record_id)
+            alone.append(record_id)
             continue
         place = (key, record_id if slot is None else slot)
         if place in slots:
@@ -536,13 +548,14 @@ def grouped_reports(made: ReportSamples, contexts: Mapping[str, ReportContext]) 
             continue
         slots.add(place)
         groups.setdefault(key, []).append(record_id)
+    units: list[list[str]] = []
     for key, members in groups.items():
         decision = grouping.decide(key, tuple(contexts[record_id] for record_id in members))
         if decision is GroupDecision.READY:
-            trained.update(members)
+            units.append(members)
         else:
             logger.info("register_set skips the group %r of %d reports: %s", key, len(members), decision.value)
-    return trained
+    return [*units, alone] if alone else units
 
 
 def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:

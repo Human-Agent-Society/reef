@@ -325,6 +325,37 @@ def test_a_built_in_job_data_class_makes_one_job_of_the_samples_of_a_set(tmp_pat
             weights = {name: metadata["training"]["distill_sample_weight"] for name, metadata in by_name.items()}
             assert weights == {"r0.0": 1.0, "r1.0": 0.0}
 
+            # Steps 0 and 2 in one set: each step is one job's data, so step 2's wrong attempts read no answer of step 0.
+            for number, step in ((4, 2), (5, 2)):
+                reply = {"choices": [{"message": {"role": "assistant", "content": "5"}, "finish_reason": "stop"}]}
+                called = inference(
+                    f"i{number}", scenario="s", messages=[{"role": "user", "content": "2+2?"}], response=reply
+                )
+                dispatcher.records.accept_record(replace(called, artifact_id="v1"))
+                metadata = {"step": step, "group": 0, "rollout": number % 2}
+                dispatcher.records.accept_record(
+                    report(f"r{number}", f"i{number}", scenario="s", score=0.0, metadata=metadata)
+                )
+            body = {"key": "k-two-steps", "records": ["r0", "r1", "r4", "r5"], "samples": samples, "jobs": jobs}
+            made = await client.post(f"{ROUND}/sets", headers=src, json=body)
+            assert made.status == 200, await made.text()
+            items = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+            by_name = {item.item_id.rsplit("/", 1)[-1]: dict(item.content)["extra"]["reef"] for item in items}
+            assert by_name["r0.0"]["training"]["distill_sample_weight"] == 1.0
+            for name in ("r4.0", "r5.0"):
+                assert by_name[name]["teacher"]["messages"][-1]["content"] == "2+2?"
+                assert by_name[name]["training"]["distill_sample_weight"] == 0.0
+
+            # The job data class's config is checked whether or not a report trains.
+            body = {
+                "key": "k-bad-jobs",
+                "records": ["r0"],
+                "samples": samples,
+                "jobs": {**jobs, "config": {"job_samples": 0}},
+            }
+            refused = await client.post(f"{ROUND}/sets", headers=src, json=body)
+            assert refused.status == 400 and "jobs.config" in await refused.text(), await refused.text()
+
             # A step of two versions never trains, as the samples stage discards it; nor does an incomplete step.
             for key, records in (("k-mixed", ["r2", "r3"]), ("k-incomplete", ["r0"])):
                 body = {"key": key, "records": records, "samples": samples, "jobs": jobs}
@@ -480,6 +511,22 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
             finished = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
             assert finished.status == 200 and (await finished.json())["set"] == plan.set_name
+            monkeypatch.setattr(records, "read_for_audit", kept)
+
+            # A call stopped after its plan, before its items; retention then removed a record. The retry writes the
+            # items of the records that the scenario keeps, and its plan, and its answer, say so.
+            data_create = dispatcher.data_store.create
+            monkeypatch.setattr(dispatcher.data_store, "create", stopped)
+            body = {"key": "k4", "records": ["i1", "i2"]}
+            assert (await client.post(f"{ROUND}/sets", headers=src, json=body)).status == 500
+            monkeypatch.setattr(dispatcher.data_store, "create", data_create)
+            monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "i2" else kept(s, r))
+            retried = await client.post(f"{ROUND}/sets", headers=src, json=body)
+            assert retried.status == 200, await retried.text()
+            result = await retried.json()
+            assert (result["trajectory_count"], result["skipped"]) == (1, ["i2"])
+            assert len(dispatcher.data_store.query("s", kind="trajectory", trajectory_set=result["set"])) == 1
+            assert await (await client.post(f"{ROUND}/sets", headers=src, json=body)).json() == result
             monkeypatch.setattr(records, "read_for_audit", kept)
 
             # A title that the set refuses writes neither a plan nor an item.
