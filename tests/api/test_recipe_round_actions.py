@@ -493,6 +493,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             # A call record reads as a chat template reads it: what a script writes a teacher request from.
             detail = await (await client.get(f"{ROUND}/records/i0", headers=src)).json()
             assert detail["call"] == {"messages": [{"role": "user", "content": "2+2?"}], "tools": None, "reply": "4"}
+            assert detail["trajectory"] == [{"record": "i0", "artifact_id": None, "kept": True}]
             assert "call" not in await (await client.get(f"{ROUND}/records/r0", headers=src)).json()
 
             teacher = {"messages": [{"role": "user", "content": "2+2? Correct solution: 4"}], "max_tokens": 64}
