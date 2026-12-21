@@ -102,11 +102,14 @@ class DeploymentPolicy:
     If the router rejects or fails to activate a candidate before the deadline, the handler
     attempts to restore the committed policy. A publication or persistence error raises
     ``RoutingDeploymentError`` and leaves admission closed. A stop interrupts the update
-    and leaves any pending journal entry for the next startup.
+    and leaves any pending journal entry for the next startup. ``pending_activation`` is None
+    except while the outcome of a child activation request is unknown. It names the candidate
+    until the child confirms activation or its close response identifies the active snapshot.
     """
 
     def __init__(self, host: DeploymentPolicyHost) -> None:
         self._host = host
+        self.pending_activation: str | None = None
 
     def check_router_policy(self, deadline: float | None = None) -> str:
         """Confirm the router runs the committed policy, and return its verified runtime hash.
@@ -267,6 +270,7 @@ class DeploymentPolicy:
                 self._host.policy_store.write(PolicyState(activated, replace(pending, phase="publishing")))
                 if self._host.stop_requested:
                     raise InterruptedError("routing stop arrived before policy publication")
+                self.pending_activation = candidate.version
                 control.request(
                     "activate",
                     publication={
@@ -279,6 +283,7 @@ class DeploymentPolicy:
                 )
                 # Shutdown must drain the active child even if clearing the pending journal entry fails.
                 self._host.snapshot_version = candidate.version
+                self.pending_activation = None
                 self._host.policy_store.write(PolicyState(activated))
                 # Opening checks each enabled target, so the committed catalog sets how long an open may take.
                 # A rollback keeps the committed policy, and with it this allowance.

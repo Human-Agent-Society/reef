@@ -952,9 +952,10 @@ def test_another_writer_stops_the_update_closed_without_overwriting_it(case: Pol
     assert case.state()["pending"]["snapshot_version"] != case.startup_version
 
 
-def test_publication_failure_stays_closed_with_the_activated_pair_committed(case: PolicyCase) -> None:
+@pytest.mark.parametrize("applied", [False, True])
+def test_publication_failure_stays_closed_with_the_activated_pair_committed(case: PolicyCase, applied: bool) -> None:
     write_source(case.source, keyword="escalate")
-    case.control.activation_error = RoutingControlError("REEF lifecycle returned HTTP 409", status_code=409)
+    case.control.activation_error = RoutingControlError("activation reply lost")
     with pytest.raises(RoutingDeploymentError, match="publication or persistence"):
         reload(case)
     assert "control:open" not in case.actions
@@ -964,6 +965,11 @@ def test_publication_failure_stays_closed_with_the_activated_pair_committed(case
     assert state["committed"]["router_etag"] == etag(case.router.document)
     assert state["committed"]["snapshot_version"] == state["pending"]["snapshot_version"]
     assert RoutingSnapshot.load(case.controller.startup_source()).version == state["committed"]["snapshot_version"]
+    if applied:
+        # The child applied the request before the connection broke.
+        case.control.snapshot_version = state["pending"]["snapshot_version"]
+    case.controller.drain(recovery=False)
+    assert case.controller.snapshot_version == case.control.snapshot_version
 
 
 @pytest.mark.parametrize("failing_write", [1, 2, 3])

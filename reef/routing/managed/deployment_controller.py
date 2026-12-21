@@ -643,8 +643,16 @@ class RoutingDeploymentController(DeploymentPolicyHost):
         A failed lifecycle request propagates its control error. Neither failure permits removal
         during recovery. Shutdown records the failure and continues cleanup.
         """
-        _, control = self.require_clients()
-        control.request("close")
+        ownership, control = self.require_clients()
+        closed = control.request("close")
+        # Close supersedes the activation revision. Its reply settles a lost activation reply.
+        if self.policy_updates.pending_activation is not None:
+            if closed.deployment_id != ownership.deployment_id or closed.generation != ownership.generation:
+                raise RoutingDeploymentError("REEF generation or routing snapshot mismatch")
+            if closed.snapshot_version == self.policy_updates.pending_activation:
+                self.snapshot_version = closed.snapshot_version
+            self.check_status(closed)
+            self.policy_updates.pending_activation = None
         self.event("draining", recovery=recovery)
         deadline = time.monotonic() + self.policy.drain_timeout_seconds
         while time.monotonic() < deadline and not self.force_stop_requested:
