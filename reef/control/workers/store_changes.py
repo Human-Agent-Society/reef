@@ -12,8 +12,6 @@ nothing.
 
 from __future__ import annotations
 
-import logging
-import threading
 from abc import ABC, abstractmethod
 
 from reef.control.scenario.registry import ScenarioRegistry
@@ -22,10 +20,8 @@ from reef.core.work.inference import SERVE_KIND_CONTRACT, SERVING_KIND, SERVING_
 from reef.core.work.samples import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_CONTRACT, SAMPLES_QUEUE
 from reef.core.work.training import JOBS_QUEUE
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
-from reef.execution.workers import ServiceWorker
+from reef.execution.workers import IntervalWorker
 from reef.storage.coordination.work_queue import WorkQueue
-
-logger = logging.getLogger(__name__)
 
 
 class StoreChanges(ABC):
@@ -51,7 +47,7 @@ class StoreChanges(ABC):
         """A process queued a training request of ``scenario``."""
 
 
-class StoreChangesWatcher(ServiceWorker):
+class StoreChangesWatcher(IntervalWorker):
     """Reads the record store and the samples queue for changes that other processes make.
 
     Values: ``registry`` holds the loaded scenarios; ``queue`` is the work queue; ``changes`` is called for each
@@ -66,41 +62,21 @@ class StoreChangesWatcher(ServiceWorker):
     def __init__(
         self, registry: ScenarioRegistry, queue: WorkQueue, changes: StoreChanges, *, interval_seconds: float = 1.0
     ) -> None:
-        if interval_seconds <= 0:
-            raise ValueError("interval_seconds is positive")
+        super().__init__(
+            thread_name="reef-store-changes",
+            interval_seconds=interval_seconds,
+            round_error="could not read the changes of the shared store",
+        )
         self.registry = registry
         self.queue = queue
         self.changes = changes
-        self.interval_seconds = interval_seconds
         self.record_sequences: dict[str, int] = {}
         self.queue_sequence = 0
         self.jobs_sequence = 0
         self.request_sequence = 0
         self.serving_sequence = 0
-        self.stopped = threading.Event()
-        self.thread: threading.Thread | None = None
 
-    def start(self) -> None:
-        if self.thread is not None:
-            return
-        self.thread = threading.Thread(target=self.run, name="reef-store-changes", daemon=True)
-        self.thread.start()
-
-    def stop(self) -> None:
-        self.stopped.set()
-        if self.thread is not None:
-            self.thread.join()
-            self.thread = None
-
-    def run(self) -> None:
-        while not self.stopped.is_set():
-            try:
-                self.run_once()
-            except Exception:
-                logger.exception("could not read the changes of the shared store")
-            self.stopped.wait(self.interval_seconds)
-
-    def run_once(self) -> None:
+    def run_round(self) -> None:
         """One round: report the scenarios with new records, then those with new samples, then those whose jobs
         saved a checkpoint or ended, then those with new training requests.
 

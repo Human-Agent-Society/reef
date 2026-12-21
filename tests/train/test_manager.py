@@ -72,7 +72,7 @@ def test_the_manager_values_check_their_conditions():
 @pytest.mark.unit
 def test_a_round_runs_each_views_actions_in_order_and_a_failed_view_does_not_stop_the_others():
     target = RecordingTarget((view("bad"), view("good")))
-    TrainingManagerWorker(TrainThenFail(), target).manage()
+    TrainingManagerWorker(TrainThenFail(), target).run_round()
     assert target.ran == [
         ("good", Train((TrainingSource("set", "x"), TrainingSource("set", "y")), "enough samples wait"), 3),
         ("good", TrainFrom("a1"), 3),
