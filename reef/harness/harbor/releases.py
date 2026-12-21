@@ -200,6 +200,12 @@ def release_root(scope: str, digest: str, *, isolated: bool = False) -> Path:
 class _ServiceLoader(yaml.SafeLoader):
     """Reject ambiguous service definitions before PyYAML discards the first value of a repeated key."""
 
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        # PyYAML removes merge keys here, including in nested mappings, before constructing the dict.
+        if sum(key.tag == "tag:yaml.org,2002:merge" for key, _ in node.value) > 1:
+            raise ValueError("duplicate key in Harbor services")
+        super().flatten_mapping(node)
+
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
         result = super().construct_mapping(node, deep=deep)
         if len(result) != len(node.value):

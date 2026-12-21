@@ -184,15 +184,14 @@ def resolve_package(
     if task_compose:
         overlay = combined_overlay(environment, compose)
     if compose["services"]:
-        from harbor.models.task.artifacts import sidecar_services
+        from harbor.models.task.artifacts import sidecar_services as artifact_services
 
-        # A task may collect evidence from its own services only. A name it references must not
-        # acquire a meaning just because this candidate brings a service by that name.
+        # A task may collect files only from its own services, independent of the candidate.
         for phase in (config, *(config.steps or [])):
-            evidence = sidecar_services(phase.artifacts)
-            evidence.update(hook.service for hook in phase.verifier.collect if hook.service != "main")
-            if evidence & compose["services"].keys():
-                raise ValueError("a task cannot collect evidence from an application service")
+            sources = artifact_services(phase.artifacts)
+            sources.update(hook.service for hook in phase.verifier.collect if hook.service != "main")
+            if sources & compose["services"].keys():
+                raise ValueError("a task cannot collect files from an application service")
     if (root / "agent.json").is_file():
         return artifact_agent((root / "agent.json").read_bytes(), deps), overlay
     if not (catalog() / "runner").is_dir():

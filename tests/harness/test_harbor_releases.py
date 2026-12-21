@@ -249,6 +249,19 @@ def test_attempt_grant_expires_on_failure(tmp_path: Path) -> None:
         release_root(scope_of("owner"), digest, isolated=True)
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        f"<<: {{image: {IMAGE}}}, <<: {{command: [serve]}}",
+        f"<<: {{<<: {{image: {IMAGE}}}, <<: {{command: [serve]}}}}",
+    ],
+)
+def test_duplicate_yaml_merge_keys_in_services(tmp_path: Path, fields: str) -> None:
+    (tmp_path / "compose.yml").write_text(f"services:\n  one: {{{fields}}}")
+    with pytest.raises(ValueError, match="duplicate key"):
+        overlay(tmp_path)
+
+
 def test_no_yaml_aliases_in_application_services(tmp_path: Path) -> None:
     (tmp_path / "compose.yml").write_text(f"services:\n  one: &s {{image: {IMAGE}}}\n  two: *s")
     with pytest.raises(ValueError, match="aliases"):
@@ -317,10 +330,10 @@ def test_only_an_opted_in_environment_gets_a_combined_project(tmp_path: Path, mo
     task = tmp_path / "task.toml"
     config = task.read_text()
     task.write_text(config + '\n[[verifier.collect]]\nservice = "index"\ncommand = "true"')
-    with pytest.raises(ValueError, match="collect evidence"):
+    with pytest.raises(ValueError, match="collect files"):
         resolve_package(agent, "owner", "docker", tmp_path)
     project.unlink()
-    with pytest.raises(ValueError, match="collect evidence"):
+    with pytest.raises(ValueError, match="collect files"):
         resolve_package(agent, "owner", "docker", tmp_path)
     task.write_text(config)
     for names in (["index"], ["main"], [f"search-{i}" for i in range(8)]):
