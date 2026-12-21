@@ -100,7 +100,7 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
         training_requests.file(request("one"))
         training_requests.file(request("two"))
         give_requests(training_requests, trainer)
-        assert len(trainer.pipeline.training_requests) == 2
+        assert len(trainer.pipeline.requests.queued) == 2
         make_samples(trainer)
         # The commit that submits a job consumes its request; the job's end is the next commit.
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
@@ -112,7 +112,7 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
         give_requests(training_requests, trainer)
         assert [batch.request_id for batch in component.batches] == ["one", "two"] and training_requests.queued() == ()
-        assert trainer.pipeline.training_requests == {}
+        assert trainer.pipeline.requests.queued == {}
     finally:
         trainer.close()
         records.close()
@@ -127,13 +127,13 @@ def test_a_new_pipeline_reads_a_stored_request_failure_and_a_consumed_request_le
 
     restarted = TrainingPipeline(PipelineContext("s"))
     restarted.queue_requests(requests.queued(), requests.failures())
-    assert restarted.request_failure("poison") == "RuntimeError: poison method"
-    assert restarted.request_failure("fine") is None
+    assert restarted.requests.failure("poison") == "RuntimeError: poison method"
+    assert restarted.requests.failure("fine") is None
 
     requests.settle(["poison"])
     assert requests.failures() == {}
     restarted.queue_requests(requests.queued(), requests.failures())
-    assert restarted.request_failure("poison") is None
+    assert restarted.requests.failure("poison") is None
 
 
 def test_retrying_a_request_written_before_artifact_identity_keeps_its_item():

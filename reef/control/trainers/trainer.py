@@ -339,7 +339,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
             pending = self.pending_commit
             if not isinstance(pending, JobDataReservation) or pending.data.request is None:
                 return None
-            self._pipeline.mark_request_failed(pending.data.request.id, error)
+            self._pipeline.requests.mark_failed(pending.data.request.id, error)
             return pending.data.request.id
 
     @property

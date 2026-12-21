@@ -267,7 +267,7 @@ def test_the_pipeline_keeps_requests_and_sends_records_through_its_stage() -> No
         [TrainingRequest.from_json({"text": "train-1", "session": "s-1", "artifact_id": "r-1"}, request_id="train-1")]
     )
     assert processor.samples.assembled == ["i1"]
-    assert len(processor.training_requests) == 1
+    assert len(processor.requests.queued) == 1
     assert processor.stage.releasable_record_ids() == {"drop-1"}
 
 
@@ -971,7 +971,7 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
     assert held == [], "a check reads no sample content"
     # A sample that left the scenario does not stop the pipeline from taking the request.
     gone = replace(training_request("gone", names[0]), id="with-gone")
-    processor.consume_request(request.id)
+    processor.job_data.discard_request(request.id)
     processor.queue_requests([gone])
     assert processor.holds_job_data(None)
 
@@ -1033,8 +1033,13 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     processor = TrainingPipeline(context, jobs=BatchedUploadJobData(context, None, None))
     names = [f"upload-{index}" for index in range(3)]
     upload(processor.store.store, *names)
-    processor.queue_requests([training_request(*names)])
+    request = training_request(*names)
+    other = replace(request, id="other")
+    processor.queue_requests([request, other])
     first = processor.build_job_data(None)
+    with pytest.raises(ValueError, match="reserved"):
+        processor.job_data.discard_request(request.id)
+    assert processor.job_data.discard_request(other.id) == {other.id}
     written = processor.job_data.directory
 
     read, reads = SampleStore.read, []
@@ -1056,9 +1061,14 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     processor.release_job_data(again.data_id)
     store = processor.store.store
     store.data.update(store.owner, [names[0]], {"group_id": "g1"})
-    processor.build_job_data(None)
+    changed = processor.build_job_data(None)
     assert reads, "a changed sample is read again"
     assert processor.job_data.directory != written, "and its rows give another directory"
+
+    # A refresh can still see both requests before the commit reaches the queue.
+    processor.acknowledge(changed.data_id)
+    processor.queue_requests([request, other])
+    assert not processor.holds_job_data(None)
 
 
 @pytest.mark.unit
@@ -1079,7 +1089,7 @@ def test_the_data_of_a_failed_request_holds_no_sample_and_reads_none(monkeypatch
     assert (data.data_id, data.samples, data.request) == (f"s:request:{request.id}", (), request)
     # The trainer releases the data and consumes the request alone (``TrainerJobs.skip_failed_request``).
     processor.release_job_data(data.data_id)
-    assert processor.discard_request(request.id) == frozenset({request.id})
+    assert processor.job_data.discard_request(request.id) == frozenset({request.id})
     assert not processor.holds_job_data(None)
 
 

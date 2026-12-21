@@ -9,6 +9,7 @@
   (``reef.control.recipe.interface``). It gives the recipe the records, the time, the job ends and the served artifacts,
   answers its reads (``PipelineQueries``), carries out its decisions on the scenario's sample store, and writes the
   data of each job that the recipe plans.
+- ``pipeline_requests`` tracks queued requests, selection results, failures and consumption until commit.
 - ``job_loop`` holds ``JobLoop``: it submits each job of one trainer to its training component, and turns each
   saved checkpoint and each job end into a commit. ``JobLoopState`` is the state of its jobs.
 - ``recipe_calls`` holds ``RecipeCalls``: the calls that control makes for a trainer's recipe outside the trainer's

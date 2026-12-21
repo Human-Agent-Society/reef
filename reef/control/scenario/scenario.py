@@ -383,7 +383,7 @@ class Scenario:
         component = component_trainer.component
         request = data.request
         # A failed request submits no job, so it takes no start: an import that failed must not fail again.
-        if request is None or request.train_from is None or trainer.pipeline.request_failure(request.id) is not None:
+        if request is None or request.train_from is None or trainer.pipeline.requests.failure(request.id) is not None:
             # The job listing names the artifact of the training start, which the commit history holds.
             return trainer.jobs.submit_job(
                 data, train_from_artifact_id=self.artifact_status()[component]["training_start"]
