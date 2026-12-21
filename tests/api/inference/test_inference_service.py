@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.serving import serve_payload
+from tests.support.serving import serve_payload, take_inference_owner
 from tests.support.tokenizers import FakeTokenizer
 
 from reef.core.http.wire import ARTIFACT_HEADER, ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
@@ -291,6 +291,7 @@ def test_startup_status_follows_work_and_a_retry_remains_starting(tmp_path: Path
                     taken,
                     "worker",
                     {ACTIVE: ServedArtifact("artifact-1", "http://engine", "math")},
+                    owner=take_inference_owner(queue, "worker"),
                     serving_config={},
                     stop_delay_seconds=60,
                 )
@@ -555,7 +556,12 @@ def test_a_ready_status_names_the_engine_state_that_its_handler_reports(tmp_path
         queue.start(SERVING_QUEUE, taken.id, "worker")
         served = ServedArtifact("artifact-1", "http://127.0.0.1:9", "math")
         coordination.serving_requests.complete_request(
-            taken, "worker", {ACTIVE: served}, serving_config={}, stop_delay_seconds=60
+            taken,
+            "worker",
+            {ACTIVE: served},
+            owner=take_inference_owner(queue, "worker"),
+            serving_config={},
+            stop_delay_seconds=60,
         )
         app = build_inference_app(coordination, storage, ColdEngines(), tokens=TOKEN)
         try:

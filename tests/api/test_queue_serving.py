@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession
 from tests.support.queue_transport import headers, queue_server, remote
+from tests.support.serving import take_inference_owner
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation import PolicyModel
@@ -36,7 +37,7 @@ def test_remote_serving_publishes_recovers_withdraws_and_completes_cleanup(tmp_p
             lease = SQLControlLease(queue.database)
             holder = lease.acquire("control-1")
             assert holder is not None
-            local = SQLServedModels(queue.database, lease)
+            local = SQLServedModels(queue, lease)
             with (
                 closing(remote(server, "control")) as control_queue,
                 closing(remote(server, "inference")) as inference_queue,
@@ -51,12 +52,9 @@ def test_remote_serving_publishes_recovers_withdraws_and_completes_cleanup(tmp_p
                     control.request, "demo", selection("a1"), control_lease_number=holder.number
                 )
                 assert unchanged.id == selected.id
-                await asyncio.to_thread(
-                    inference_queue.request, "inference-owner", "inference", "inference-owner", "inference-owner", {}
-                )
-                owner = await asyncio.to_thread(inference_queue.take, "inference-owner", "worker", {"inference-owner"})
+                owner = await asyncio.to_thread(take_inference_owner, inference_queue, "worker")
                 item = await asyncio.to_thread(inference_queue.take, "serving", "worker", {"serve"})
-                assert owner is not None and item is not None
+                assert item is not None
                 route = ServedArtifact("a1", "http://engine:8000", "demo-a1")
                 finished = await asyncio.to_thread(
                     inference.complete_request,
@@ -111,7 +109,7 @@ def test_serving_idempotency_and_stale_owner_do_not_republish(tmp_path: Path) ->
             lease = SQLControlLease(queue.database)
             holder = lease.acquire("control-1")
             assert holder is not None
-            local = SQLServedModels(queue.database, lease)
+            local = SQLServedModels(queue, lease)
             path = server.make_url("/internal/v1/serving/request")
             body = {
                 "scenario": "demo",
@@ -153,12 +151,9 @@ def test_serving_idempotency_and_stale_owner_do_not_republish(tmp_path: Path) ->
             assert len(queue.items("serving")) == 1
             with closing(remote(server, "inference")) as inference_queue:
                 inference = RemoteServingRequests(inference_queue)
-                await asyncio.to_thread(
-                    inference_queue.request, "inference-owner", "inference", "inference-owner", "inference-owner", {}
-                )
-                owner = await asyncio.to_thread(inference_queue.take, "inference-owner", "worker", {"inference-owner"})
+                owner = await asyncio.to_thread(take_inference_owner, inference_queue, "worker")
                 item = await asyncio.to_thread(inference_queue.take, "serving", "worker", {"serve"})
-                assert owner is not None and item is not None
+                assert item is not None
                 queue.give_back("inference-owner", owner.id, "worker", claim=owner)
                 replacement = queue.take("inference-owner", "replacement", {"inference-owner"})
                 assert replacement is not None
@@ -184,7 +179,7 @@ def test_superseded_serving_claim_finishes_without_publishing(tmp_path: Path) ->
             lease = SQLControlLease(queue.database)
             holder = lease.acquire("control-1")
             assert holder is not None
-            local = SQLServedModels(queue.database, lease)
+            local = SQLServedModels(queue, lease)
             with (
                 closing(remote(server, "control")) as control_queue,
                 closing(remote(server, "inference")) as inference_queue,
@@ -192,12 +187,9 @@ def test_superseded_serving_claim_finishes_without_publishing(tmp_path: Path) ->
                 control = RemoteServingRequests(control_queue)
                 inference = RemoteServingRequests(inference_queue)
                 await asyncio.to_thread(control.request, "demo", selection("a1"), control_lease_number=holder.number)
-                await asyncio.to_thread(
-                    inference_queue.request, "inference-owner", "inference", "inference-owner", "inference-owner", {}
-                )
-                owner = await asyncio.to_thread(inference_queue.take, "inference-owner", "worker", {"inference-owner"})
+                owner = await asyncio.to_thread(take_inference_owner, inference_queue, "worker")
                 item = await asyncio.to_thread(inference_queue.take, "serving", "worker", {"serve"})
-                assert owner is not None and item is not None
+                assert item is not None
                 newer = await asyncio.to_thread(
                     control.request, "demo", selection("a2"), control_lease_number=holder.number
                 )
@@ -225,7 +217,7 @@ def test_failed_withdrawal_rolls_back_routes_work_and_receipt(tmp_path: Path, mo
             lease = SQLControlLease(queue.database)
             holder = lease.acquire("control-1")
             assert holder is not None
-            local = SQLServedModels(queue.database, lease)
+            local = SQLServedModels(queue, lease)
             route = ServedArtifact("a1", "http://engine:8000", "demo")
             local.write(ScenarioModel("demo", "active"), route, control_lease_number=holder.number)
             original = SQLServedModels.write_serving_config

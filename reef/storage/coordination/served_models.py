@@ -162,14 +162,14 @@ class ServingRequests(ServingStatus):
         *,
         serving_config: Mapping[str, JsonValue],
         stop_delay_seconds: float,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         """Publish ``models`` and ``serving_config`` for ``item.scenario`` and finish its serving work in one
         transaction.
 
         The item must be held by ``worker_id`` in the same attempt; otherwise raise ``WorkLeaseLostError``.
-        When supplied, ``owner`` must also be held in the same attempt.
+        The worker must also hold the current inference lease for the attempt in ``owner``.
         Superseded work finishes with an empty result and changes no route. Schedule its unreferenced endpoints for cleanup.
         Each model name is non-empty. Schedule unreferenced replaced routes after ``stop_delay_seconds``.
         The delay must be finite and non-negative.
@@ -183,14 +183,14 @@ class ServingRequests(ServingStatus):
         worker_id: str,
         stop: ScheduledStop,
         *,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         """Remove ``stop`` and finish its held cleanup work in one transaction.
 
         A later stop of the same endpoint stays when its ``stop_after`` differs.
         An expired lease or another attempt raises ``WorkLeaseLostError`` without changing anything.
-        When supplied, ``owner`` must also be held in the same attempt.
+        The worker must also hold the current inference lease for the attempt in ``owner``.
         """
 
     @abstractmethod

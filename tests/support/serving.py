@@ -4,8 +4,17 @@ from tests.support.polling import wait_until
 
 from reef.control.dispatcher import Dispatcher
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.work.inference import SERVE_KIND_CONTRACT, ServedBesideArtifact, ServePayload, ServeRequest
+from reef.core.messages import EmptyMessage
+from reef.core.work.inference import (
+    INFERENCE_OWNER_QUEUE,
+    SERVE_KIND_CONTRACT,
+    ServedBesideArtifact,
+    ServePayload,
+    ServeRequest,
+)
+from reef.core.work.queue import WorkItem
 from reef.inference.contracts import InferenceBackend
+from reef.storage.coordination.work_queue import WorkQueue
 
 
 class Engines(InferenceBackend):
@@ -55,6 +64,21 @@ class Engines(InferenceBackend):
 
     def loads(self) -> list:
         return [event for event in self.events if event[0] == "load"]
+
+
+def take_inference_owner(queue: WorkQueue, worker_id: str, *, now: float | None = None) -> WorkItem:
+    """Acquire the inference lease before publishing routes or completing a stop."""
+    queue.request(
+        INFERENCE_OWNER_QUEUE,
+        "inference",
+        INFERENCE_OWNER_QUEUE,
+        INFERENCE_OWNER_QUEUE,
+        EmptyMessage().to_json(),
+        now=now,
+    )
+    owner = queue.take(INFERENCE_OWNER_QUEUE, worker_id, [INFERENCE_OWNER_QUEUE], now=now)
+    assert owner is not None
+    return owner
 
 
 def serve_payload(

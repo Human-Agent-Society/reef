@@ -33,12 +33,7 @@ from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter, ServingRequests
 from reef.storage.coordination.work_queue import clock
 from reef.storage.sql.coordination.control_lease import SQLControlLease
-from reef.storage.sql.coordination.database import (
-    SERVED_SEQUENCE,
-    WORK_SEQUENCE,
-    CoordinationDatabase,
-    SequenceCounter,
-)
+from reef.storage.sql.coordination.database import SERVED_SEQUENCE, WORK_SEQUENCE, SequenceCounter
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.coordination.work_queue_rows import item_from_row
 
@@ -48,13 +43,21 @@ def served_from_row(row: RowMapping) -> ServedArtifact:
 
 
 class SQLServedModels(ServedModelsWriter, ServingRequests):
-    """Serving work and routes in one database. Each write checks its control or work lease in its transaction."""
+    """Read and change serving work and routes in one coordination database.
 
-    def __init__(self, database: CoordinationDatabase, lease: SQLControlLease) -> None:
-        self.database = database
-        self.tables = database.tables
+    Values: ``work`` and the control ``lease`` share the same ``database`` and its ``tables``.
+    Control selects requests under its lease. The inference worker completes each request
+    or stop under both its work claim and its inference lease. The checks and writes use
+    one transaction so a route change and its work result commit together.
+    """
+
+    def __init__(self, work: SQLWorkQueue, lease: SQLControlLease) -> None:
+        if work.database is not lease.database:
+            raise ValueError("serving work and the control lease must share a coordination database")
+        self.work = work
         self.lease = lease
-        self.work = SQLWorkQueue(database)
+        self.database = work.database
+        self.tables = self.database.tables
 
     def request_in(self, connection: Connection, scenario: str) -> WorkItem | None:
         table = self.tables.work_item
@@ -222,7 +225,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         *,
         serving_config: Mapping[str, JsonValue],
         stop_delay_seconds: float,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         if item.queue != SERVING_QUEUE or item.kind != SERVING_KIND:
@@ -231,8 +234,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
             raise ValueError("stop_delay_seconds must be finite and non-negative")
         moment = clock(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            if owner is not None:
-                self.checked_owner(connection, owner, worker_id, moment)
+            self.checked_owner(connection, owner, worker_id, moment)
             held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
             current = self.request_in(connection, item.scenario)
             result = ServeResult({})
@@ -263,15 +265,14 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         worker_id: str,
         stop: ScheduledStop,
         *,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         if item.queue != SERVING_QUEUE or item.kind != STOP_SERVING_KIND:
             raise ValueError("only serving cleanup work can complete a stop")
         moment = clock(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            if owner is not None:
-                self.checked_owner(connection, owner, worker_id, moment)
+            self.checked_owner(connection, owner, worker_id, moment)
             held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
             with self.database.counter(connection, SERVED_SEQUENCE) as served_counter:
                 deleted = connection.execute(

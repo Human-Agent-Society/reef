@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.serving import serve_payload
+from tests.support.serving import serve_payload, take_inference_owner
 
 from reef.artifact.artifact import Artifact
 from reef.core.http.wire import ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
@@ -246,7 +246,12 @@ def published_client(tmp_path: Path, handler: InferenceHandler) -> TestClient:
     item = coordination.work_queue.take(SERVING_QUEUE, "worker", [SERVING_KIND])
     served = ServedArtifact("artifact-1", "http://engine.invalid", "engine-model")
     coordination.serving_requests.complete_request(
-        item, "worker", {ACTIVE: served, "artifact-1": served}, serving_config=SERVING_CONFIG, stop_delay_seconds=0
+        item,
+        "worker",
+        {ACTIVE: served, "artifact-1": served},
+        owner=take_inference_owner(coordination.work_queue, "worker"),
+        serving_config=SERVING_CONFIG,
+        stop_delay_seconds=0,
     )
     storage = SQLiteScenarioStorage(tmp_path / "records")
     replica = InferenceReplica(

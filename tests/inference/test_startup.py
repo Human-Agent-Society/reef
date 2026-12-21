@@ -21,7 +21,7 @@ from tests.support.runtime_stubs import (
     StubTrainingComponent,
     live_objects,
 )
-from tests.support.serving import Engines
+from tests.support.serving import Engines, take_inference_owner
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.components import ComponentSpec, TextFileTree
@@ -401,10 +401,15 @@ def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_re
     control, worker, runtime, inference_app = startup
     control.create_scenario("math")
     queue = control.coordination.work_queue
+    previous_owner = take_inference_owner(queue, "previous-process")
     abandoned = queue.take(SERVING_QUEUE, "previous-process", [SERVING_KIND])
     assert abandoned is not None
     queue.start(SERVING_QUEUE, abandoned.id, "previous-process")
-    assert queue.maintenance.requeue_expired(now=abandoned.lease_expires_at + 1)[0].state == "queued"
+    expired = queue.maintenance.requeue_expired(now=abandoned.lease_expires_at + 1)
+    assert {(item.queue, item.id): item.state for item in expired} == {
+        (INFERENCE_OWNER_QUEUE, previous_owner.id): "queued",
+        (SERVING_QUEUE, abandoned.id): "queued",
+    }
     runtime.release.set()
 
     async def run() -> None:
@@ -418,7 +423,7 @@ def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_re
             assert completed.result and control.coordination.served_models.read_scenario("math")
             with pytest.raises(WorkLeaseLostError):
                 control.coordination.serving_requests.complete_request(
-                    abandoned, "previous-process", {}, serving_config={}, stop_delay_seconds=0
+                    abandoned, "previous-process", {}, owner=previous_owner, serving_config={}, stop_delay_seconds=0
                 )
             assert not await asyncio.to_thread(worker.run_once)
             assert await (await client.get(STATUS)).json() == ready

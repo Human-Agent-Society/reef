@@ -13,6 +13,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.job_data import job_data_ref
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
+from tests.support.serving import serve_payload
 
 from reef.artifact.artifact import Artifact
 from reef.config.settings import ServiceSettings
@@ -21,6 +22,7 @@ from reef.control.recipe import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
+from reef.core.http.data import task_response
 from reef.core.work.samples import SAMPLES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.data.client import RemoteWorkQueue
@@ -215,6 +217,7 @@ def test_standalone_workers_receive_remote_queue_and_app_cleanup_closes_it(
     monkeypatch.setattr(TrainingCheckWorker, "start", lambda worker: workers.append(worker))
     coordination = memory_coordination()
     local_routes, local_lease = coordination.served_models, coordination.control_lease
+    local_requests = coordination.serving_requests
     monkeypatch.setattr(services, "open_service_coordination", lambda settings: coordination)
 
     async def run() -> None:
@@ -232,12 +235,23 @@ def test_standalone_workers_receive_remote_queue_and_app_cleanup_closes_it(
                 def unavailable(method, path, body):
                     raise OSError("Data is unavailable")
 
-                monkeypatch.setattr(coordination.work_queue.http, "request_json", unavailable)
-                response = await client.get(
-                    "/reef/scenarios/math/inference/status", headers={"Authorization": "Bearer public-service-token"}
-                )
-                assert response.status == 503
-                assert await response.text() == "Inference startup status is unavailable."
+                def malformed(method, path, body):
+                    return {}
+
+                lease = local_lease.acquire("control")
+                other = local_requests.request("other", serve_payload("private"), control_lease_number=lease.number)
+
+                def wrong_scenario(method, path, body):
+                    return {"current": task_response(other)}
+
+                for request_json in (unavailable, malformed, wrong_scenario):
+                    monkeypatch.setattr(coordination.work_queue.http, "request_json", request_json)
+                    response = await client.get(
+                        "/reef/scenarios/math/inference/status",
+                        headers={"Authorization": "Bearer public-service-token"},
+                    )
+                    assert response.status == 503
+                    assert await response.text() == "Inference startup status is unavailable."
 
     asyncio.run(run())
     assert isinstance(coordination.database, QueueTransportResources)

@@ -214,7 +214,7 @@ class InferenceReplica:
         """
         try:
             item = self.serving_status.current_request(scenario)
-        except (SQLAlchemyError, ReefError, OSError) as exc:
+        except (SQLAlchemyError, ReefError, OSError, ValueError) as exc:
             logger.warning("Could not read inference startup status for %s: %s", scenario, type(exc).__name__)
             raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
         if item is None:

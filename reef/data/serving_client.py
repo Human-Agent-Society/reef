@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 
+from reef.core.http.data import work_item
 from reef.core.http.resources import data_path
 from reef.core.serving import ServedArtifact
-from reef.core.work.inference import INFERENCE_OWNER_QUEUE, ScheduledStop, ServePayload
+from reef.core.work.inference import INFERENCE_OWNER_QUEUE, SERVING_KIND, SERVING_QUEUE, ScheduledStop, ServePayload
 from reef.core.work.queue import WorkItem
 from reef.data.client import RemoteWorkQueue
 from reef.protocol.base import JsonValue
@@ -24,9 +25,9 @@ class RemoteServingRequests(ServingRequests):
     def __init__(self, queue: RemoteWorkQueue) -> None:
         self.queue = queue
 
-    def owner_claim(self, owner: WorkItem | None, worker_id: str) -> dict[str, object]:
+    def owner_claim(self, owner: WorkItem, worker_id: str) -> dict[str, object]:
         """Require the inference-owner credential acquired through this same HTTP client."""
-        if owner is None or owner.queue != INFERENCE_OWNER_QUEUE or owner.kind != INFERENCE_OWNER_QUEUE:
+        if owner.queue != INFERENCE_OWNER_QUEUE or owner.kind != INFERENCE_OWNER_QUEUE:
             raise WorkLeaseLostError("HTTP serving operations require the inference owner")
         _item, credential = self.queue.held_claim(owner.queue, owner.id, worker_id, owner)
         return {"owner_id": owner.id, "claim": credential}
@@ -38,7 +39,12 @@ class RemoteServingRequests(ServingRequests):
         if response is None or "current" not in response:
             raise ValueError("serving response must contain current")
         current = response["current"]
-        return None if current is None else self.queue.response_item(current)
+        if current is None:
+            return None
+        item = work_item(current)
+        if item.queue != SERVING_QUEUE or item.kind != SERVING_KIND or item.scenario != scenario:
+            raise ValueError("Data returned a different serving request")
+        return item
 
     def request(
         self,
@@ -73,7 +79,7 @@ class RemoteServingRequests(ServingRequests):
         *,
         serving_config: Mapping[str, JsonValue],
         stop_delay_seconds: float,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         _item, credential = self.queue.held_claim(item.queue, item.id, worker_id, item)
@@ -97,7 +103,7 @@ class RemoteServingRequests(ServingRequests):
         worker_id: str,
         stop: ScheduledStop,
         *,
-        owner: WorkItem | None = None,
+        owner: WorkItem,
         now: float | None = None,
     ) -> WorkItem:
         _item, credential = self.queue.held_claim(item.queue, item.id, worker_id, item)

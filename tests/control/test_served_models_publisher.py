@@ -95,8 +95,9 @@ class Instance(ControlInstance):
 def coordination(*, lease_seconds: float = 30.0) -> Coordination:
     database = SQLiteCoordinationDatabase(None)
     lease = SQLControlLease(database, lease_seconds=lease_seconds)
-    serving = SQLServedModels(database, lease)
-    return Coordination(database, SQLWorkQueue(database), serving, lease, serving_requests=serving)
+    queue = SQLWorkQueue(database)
+    serving = SQLServedModels(queue, lease)
+    return Coordination(database, queue, serving, lease, serving_requests=serving)
 
 
 def fail_current_request(store: Coordination, *, now: float) -> str:
