@@ -26,8 +26,6 @@ from reef.storage.scenario.evaluations import (
     StoredEvaluation,
 )
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
-from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 REQUEST = ArtifactEvaluationRequest("r1", "weights", harness={"name": "terminus-2"}, rollouts_per_task=2)
 RESULT = PolicyEvaluation(
@@ -35,14 +33,6 @@ RESULT = PolicyEvaluation(
     PolicyModel("qwen", "tinker://run/sampler"),
     RolloutScores((("add", (RolloutScore.scored(1.0), RolloutScore.failed())),)),
 )
-
-
-@pytest.fixture(params=["sqlite", "postgres"])
-def open_durable_storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        return lambda: PostgresScenarioStorage(url, tmp_path / "files", schema=schema)
-    return lambda: SQLiteScenarioStorage(tmp_path / "files")
 
 
 @pytest.mark.parametrize(("average", "mean"), [("task", 0.5), ("benchmark", 0.75)])

@@ -37,7 +37,6 @@ from reef.storage.data.tasks import (
     TaskStoreError,
 )
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def generated(name: str, *, instruction: str = "", sources: tuple[str, ...] = ("record-1",)) -> HarborTask:
@@ -250,14 +249,6 @@ def test_a_closed_session_opens_no_task_store(storage):
     session.close()
     with pytest.raises(RuntimeError, match="closed"):
         session.tasks.open("tasks")
-
-
-@pytest.fixture(params=["sqlite", "postgres"])
-def open_durable_storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        return lambda: PostgresScenarioStorage(url, tmp_path, schema=schema)
-    return lambda: SQLiteScenarioStorage(tmp_path)
 
 
 def test_tasks_survive_a_restart_and_archive_retires_them(open_durable_storage, tmp_path):

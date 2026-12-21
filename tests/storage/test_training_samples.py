@@ -71,14 +71,6 @@ def scenario(request, tmp_path):
         yield Scenario(session, data, SampleStore(data, "acme", "math", session.training_state), tmp_path)
 
 
-@pytest.fixture(params=["sqlite", "postgres"])
-def open_durable_storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        return lambda: PostgresScenarioStorage(url, tmp_path / "files", schema=schema)
-    return lambda: SQLiteScenarioStorage(tmp_path / "files")
-
-
 def test_a_scenario_reads_the_items_that_it_uses_in_use_order(scenario):
     data = scenario.data
     data.create("acme", [upload("t1", math="train"), upload("t2"), upload("t3", other="train")])
