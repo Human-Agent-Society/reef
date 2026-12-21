@@ -47,12 +47,20 @@ async def control_call[T](group: EngineGroup, function: Callable[[], T], *, muta
 class EngineControl:
     """The control state shared by engine and weight routes in one server process.
 
-    The server supplies its validated control token. Each valid group name maps to one engine group
-    after its first control request. The owner sequence starts at zero and tracks the greatest accepted
-    sequence across all groups, including across engine restarts.
+    ``token`` is the server's nonempty bearer token for control requests. ``groups`` starts empty
+    and maps each requested name matching ``ENGINE_GROUP_NAME`` to one group. ``owner_sequence``
+    starts at zero and tracks the greatest accepted positive sequence across engine restarts.
+
+    ``authorized_group`` rejects bad credentials with HTTP 401 and invalid names with 404.
+    It finds or creates the group and returns it after ``check_owner`` accepts the request.
+    A missing required sequence, invalid sequence or superseded owner raises HTTP 412.
+    A higher sequence quarantines all pinned groups. ``lock`` rechecks ownership after
+    acquisition, yields exclusive access until exit and raises HTTP 503 on timeout.
     """
 
     def __init__(self, token: str) -> None:
+        if not isinstance(token, str) or not token:
+            raise ValueError("the remote inference component needs a non-empty control token")
         self.token = token
         self.groups: dict[str, EngineGroup] = {}
         self.owner_sequence = 0

@@ -81,7 +81,7 @@ class RemoteInferenceServer:
     ) -> None:
         if not engine:
             raise ValueError("the remote inference component needs the engine backend it may start")
-        if not control_token or not inference_token or control_token == inference_token:
+        if not isinstance(inference_token, str) or not inference_token or control_token == inference_token:
             raise ValueError("the remote inference component needs two different non-empty tokens")
         if num_gpus is not None and (isinstance(num_gpus, bool) or not isinstance(num_gpus, int) or num_gpus <= 0):
             raise ValueError("the GPU count of a remote inference component must be a positive int")
