@@ -16,6 +16,7 @@ from tests.support.samples import data_storage, sample_store
 from tests.support.task_service_stubs import task_for
 
 from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.core.plugins import class_reference
 from reef.core.tasks import HarborTask
 from reef.core.work.samples import (
     GENERATE_TASKS_KIND,
@@ -58,7 +59,6 @@ from reef.samples.service import (
     StoredSampleSources,
     TaskGeneration,
 )
-from reef.samples.service.making import class_reference
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs import JobsSettings
 

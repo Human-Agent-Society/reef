@@ -31,7 +31,7 @@ from typing import Any, Literal, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation import PolicyEvaluation
-from reef.core.plugins import PluginConfigError, PluginReference, import_plugin_class
+from reef.core.plugins import PluginConfigError, PluginReference, class_reference, import_plugin_class
 from reef.protocol.evaluation.scores import RolloutScores
 from reef.protocol.evaluation.selection import Evaluation, VersionScores
 
@@ -325,7 +325,7 @@ def activation_setting(reference: PluginReference | None) -> dict[str, object]:
         return {"module": "always", "config": {}}
     plugin_class = ActivationRule.referenced_class(reference)
     names = {rule_class: name for name, rule_class in BUILT_IN_RULES.items()}
-    module = names.get(plugin_class, f"{plugin_class.__module__}:{plugin_class.__qualname__}")
+    module = names.get(plugin_class, class_reference(plugin_class))
     config = dict(reference.config)
     if plugin_class is EvaluatedActivation and config.get("min_scored_share") == 0:
         config.pop("min_scored_share")

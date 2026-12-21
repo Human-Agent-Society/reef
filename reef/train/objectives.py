@@ -14,7 +14,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, TypeVar
 
-from reef.core.plugins import import_plugin_class
+from reef.core.plugins import class_reference, import_plugin_class
 from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.step_scheduling import StepScheduling
 
@@ -120,11 +120,6 @@ def next_steps(state: Mapping[str, Any]) -> int:
 
 #: What a recipe's ``algorithm`` attribute holds: no algorithm, a built-in name or a reference, or its classes.
 AlgorithmDeclaration = None | str | type[WeightAlgorithm] | tuple[type[WeightAlgorithm], ...]
-
-
-def class_reference(declared: type) -> str:
-    """The ``package.module:Name`` reference of a class, by which another process imports it."""
-    return f"{declared.__module__}:{declared.__qualname__}"
 
 
 def declared_classes(algorithm: AlgorithmDeclaration) -> dict[str, type[WeightAlgorithm]]:

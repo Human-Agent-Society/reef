@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.control.recipe.sources import RecipeSourceError, check_source_digest
-from reef.core.plugins import Plugin, PluginConfigError, PluginReference
+from reef.core.plugins import Plugin, PluginConfigError, PluginReference, class_reference
 from reef.samples import NoSamples, Samples
 from reef.train.jobs import Jobs, NoJobData
 
@@ -79,7 +79,7 @@ def stage_class_name(stage: StageReference) -> str:
     """The ``package.module:ClassName`` of the class of ``stage``."""
     if isinstance(stage, NamedStage):
         return stage.module
-    return f"{stage.plugin_class.__module__}:{stage.plugin_class.__qualname__}"
+    return class_reference(stage.plugin_class)
 
 
 @dataclass(frozen=True)

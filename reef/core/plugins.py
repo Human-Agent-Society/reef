@@ -81,6 +81,11 @@ def plugin_reference(
     return PluginReference(plugin_class, dict(config))
 
 
+def class_reference(declared: type) -> str:
+    """Return the module and qualified class name in Reef's ``module:ClassName`` format."""
+    return f"{declared.__module__}:{declared.__qualname__}"
+
+
 def import_plugin_class(reference: str, base: type[BaseT] | tuple[type[BaseT], ...], *, setting: str) -> type[BaseT]:
     """Import the class that the reference ``package.module:ClassName`` names.
 
@@ -256,6 +261,7 @@ __all__ = [
     "PluginConfigError",
     "PluginReference",
     "PluginSettings",
+    "class_reference",
     "import_plugin_class",
     "plugin_class_reference",
     "plugin_reference",

@@ -17,6 +17,7 @@ from tests.support.runtime_stubs import RunningEngines
 from reef.artifact.artifact import Artifact
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError, RuntimeConfigError
+from reef.core.plugins import class_reference
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.core.work.jobs import job_id_for
 from reef.deploy.orchestrator import resolve_deployment_config
@@ -30,7 +31,7 @@ from reef.integration.tinker.weights import TinkerSamplerWeights
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
-from reef.train.objectives import TrainingSignal, class_reference
+from reef.train.objectives import TrainingSignal
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment

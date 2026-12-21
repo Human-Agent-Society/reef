@@ -52,7 +52,7 @@ from reef.control.recipe.stages import PipelineSettings
 from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
-from reef.core.plugins import PluginConfigError, PluginReference
+from reef.core.plugins import PluginConfigError, PluginReference, class_reference
 from reef.core.reports import ScoredRolloutReport
 from reef.core.values import deep_merge
 from reef.evaluation.activation import AlwaysActivate
@@ -77,7 +77,6 @@ from reef.train.harness_backend.settings import (
 )
 from reef.train.jobs.base import Jobs
 from reef.train.jobs.traces import TraceJobData, TraceJobDataSettings, TrainTaskJobData
-from reef.train.objectives import class_reference
 
 
 def evolution_section(sections: Mapping[str, Settings]) -> EvolutionSettings:
