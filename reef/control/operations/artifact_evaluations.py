@@ -108,15 +108,14 @@ class ArtifactEvaluations:
     scenario's settings, or is None for no automatic evaluation.
     ``admission`` checks and queues each new evaluation. It holds the deployment's settings for them:
     ``task_sandbox_provider``, ``sources``, ``requires_prepared_templates`` and ``pin_task_files``.
-    ``results`` ends each evaluation as its rollouts end. ``reader`` is the thread that reads ``new_artifacts`` while
-    the object is open, else None.
+    ``results`` ends each evaluation as its rollouts end. ``automatic`` uses the same ``admission`` to evaluate
+    new artifacts and track automatic evaluations. ``reader`` is its thread when automatic evaluation is
+    running, else None.
 
     Purpose: the evaluation write routes call ``supports_keyed_start``, ``start``, ``cancel``, ``retry`` and
     ``resume``, and the scenario update route calls ``configure``. The app gives ``results`` to the
     ``EvaluationReads`` of the evaluation read routes. ``open`` starts ``results`` and the reader of
     ``new_artifacts``; ``close`` stops them. No method reads through ``EvaluationReads``.
-    The methods that change evaluations or their settings are ``start``, ``cancel``, ``retry``, ``resume``,
-    ``run_again``, ``configure``, ``accept``, ``evaluate_new`` and ``read_new_artifacts``.
     """
 
     def __init__(
@@ -654,7 +653,7 @@ class ArtifactEvaluations:
         ``ReefError`` for settings that the scenario cannot run.
         """
         with self.dispatcher.locked_scenario(scenario) as current:
-            stored = self.dispatcher.settings.stored_settings(scenario)
+            stored = self.dispatcher.storage.read_settings(scenario)
             artifact_evaluation = stored.artifact_evaluation
             value = changes.get("artifact_evaluation")
             if value is not None:

@@ -743,7 +743,7 @@ def test_the_recipes_mode_survives_a_reload_and_a_restart(tmp_path, open_dispatc
     loaded = restarted.get_or_create_scenario("s")
     assert loaded.commit_number == 2 and loaded.trainer.pipeline.training_mode == "manual"
     assert restarted.settings.scenario_settings("s")["training_mode"] == "manual"
-    assert restarted.settings.stored_settings("s").training_mode is None
+    assert restarted.storage.read_settings("s").training_mode is None
     restarted.close()
 
 

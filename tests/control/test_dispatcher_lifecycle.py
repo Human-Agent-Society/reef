@@ -10,6 +10,7 @@ import pytest
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher as dispatcher_module
 from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.dispatcher_settings import DispatcherSettings
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -22,6 +23,18 @@ def make_dispatcher(tmp_path: Path, *, start: bool) -> Dispatcher:
         coordination=memory_coordination(),
         start=start,
     )
+
+
+@pytest.mark.unit
+def test_settings_reject_workers_for_another_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with (
+        make_dispatcher(tmp_path / "first", start=False) as first,
+        make_dispatcher(tmp_path / "second", start=False) as second,
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(first, "local_workers", second.local_workers)
+        with pytest.raises(ValueError, match="same scenario registry"):
+            DispatcherSettings(first)
 
 
 @pytest.mark.unit

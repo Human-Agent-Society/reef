@@ -100,7 +100,7 @@ class AutomaticEvaluations:
         Return None when the scenario has no settings, or when the artifact catalog lists ``new`` at an earlier
         snapshot: the commit carried that component, and it was evaluated when it was made.
         """
-        stored = self.dispatcher.settings.stored_settings(new.scenario).artifact_evaluation
+        stored = self.dispatcher.storage.read_settings(new.scenario).artifact_evaluation
         if stored is None:
             return None
         with self.dispatcher.locked_scenario(new.scenario) as current:
