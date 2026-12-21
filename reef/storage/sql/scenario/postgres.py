@@ -138,24 +138,33 @@ class PostgresRecordDatabase:
             ).scalar_one_or_none()
         return None if storage_id is None else str(storage_id)
 
+    def lock_generation(self, connection: Connection, name: str) -> tuple[str, str | None]:
+        """Lock this schema's name until commit. Return the active key and the current ID, if any."""
+        # No row exists at first open. Both creators and archivers must serialize before checking for one.
+        digest = hashlib.sha256(f"reef-record-generation:{self.schema}:{name}".encode()).digest()
+        lock_id = int.from_bytes(digest[:8], "big", signed=True)
+        connection.execute(select(func.pg_advisory_xact_lock(lock_id)))
+        key = hashlib.sha256(name.encode("utf-8")).hexdigest()
+        active = connection.execute(
+            select(self._stores.c.name, self._stores.c.storage_id)
+            .where(self._stores.c.active_key == key)
+            .with_for_update()
+        ).one_or_none()
+        if active is None:
+            return key, None
+        if active.name != name:
+            raise ReefError("record store name hash collision")
+        return key, str(active.storage_id)
+
     def storage_id(self, name: str) -> str:
         """Open or create a named store generation, safely across connections. ``ScenarioDeletedError`` for a name
         with no active generation and an archived one: a deleted scenario is not opened again."""
         if not isinstance(name, str) or not name:
             raise ValueError("record store name must be a non-empty string")
-        key = hashlib.sha256(name.encode("utf-8")).hexdigest()
         with self.transaction() as connection:
-            # Serialize the absent-row case with other creators and archivers.
-            connection.execute(select(func.pg_advisory_xact_lock(int(key[:15], 16))))
-            active = (
-                connection.execute(select(self._stores).where(self._stores.c.active_key == key).with_for_update())
-                .mappings()
-                .one_or_none()
-            )
+            key, active = self.lock_generation(connection, name)
             if active is not None:
-                if active["name"] != name:
-                    raise ReefError("record store name hash collision")
-                return str(active["storage_id"])
+                return active
             archived = connection.execute(
                 select(self._stores.c.storage_id).where(self._stores.c.name == name).limit(1)
             ).first()
@@ -187,12 +196,8 @@ class PostgresRecordDatabase:
 
     def archive(self, name: str) -> str | None:
         """Retire a generation while preserving its records and retry receipts."""
-        key = hashlib.sha256(name.encode("utf-8")).hexdigest()
         with self.transaction() as connection:
-            connection.execute(select(func.pg_advisory_xact_lock(int(key[:15], 16))))
-            storage_id = connection.execute(
-                select(self._stores.c.storage_id).where(self._stores.c.active_key == key).with_for_update()
-            ).scalar_one_or_none()
+            _, storage_id = self.lock_generation(connection, name)
             if storage_id is not None:
                 connection.execute(
                     self._stores.update()

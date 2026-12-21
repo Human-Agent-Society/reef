@@ -4,8 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from threading import Barrier
+from time import monotonic, sleep
 
 import pytest
+from sqlalchemy import Connection, func, select, text
 
 from reef.config.layout import translate_layout
 from reef.config.loading import load_config
@@ -38,11 +40,13 @@ def test_concurrent_database_initialization(postgres_config):
 
     def initialize():
         barrier.wait(timeout=5)
-        PostgresRecordDatabase(url, schema=schema).close()
+        with closing(PostgresRecordDatabase(url, schema=schema)) as database:
+            barrier.wait(timeout=5)
+            return database.storage_id("math")
 
     with ThreadPoolExecutor(2) as pool:
-        for result in [pool.submit(initialize) for _ in range(2)]:
-            result.result()
+        first, second = pool.submit(initialize), pool.submit(initialize)
+        assert first.result() == second.result()
 
 
 def test_schema_version_and_database_close(postgres_config):
@@ -199,27 +203,39 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
             dispatcher.close()
 
 
+def wait_for_blocked_session(connection: Connection, blocker: int) -> int:
+    """Return a session waiting for blocker while the test holds a transaction open."""
+    deadline = monotonic() + 5
+    while True:
+        connection.execute(select(func.pg_stat_clear_snapshot()))
+        waiting = connection.scalar(
+            text("SELECT pid FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))"), {"pid": blocker}
+        )
+        if waiting is not None:
+            return int(waiting)
+        assert monotonic() < deadline, "no database session blocked on the held transaction"
+        sleep(0.01)
+
+
 def test_open_waiting_for_archive_cannot_recreate_a_deleted_scenario(postgres_config):
-    from time import monotonic, sleep
-
-    from sqlalchemy import func, select, text
-
     url, schema = postgres_config
-    with closing(PostgresRecordDatabase(url, schema=schema)) as database, ThreadPoolExecutor(1) as pool:
+    with (
+        closing(PostgresRecordDatabase(url, schema=schema)) as database,
+        closing(PostgresRecordDatabase(url, schema=f"{schema}_data")) as independent,
+        ThreadPoolExecutor(3) as pool,
+    ):
         storage_id = database.storage_id("math")
         with database.transaction() as connection:
-            stores = database.settings_table.metadata.tables[f"{schema}.record_store"]
-            connection.execute(stores.update().where(stores.c.storage_id == storage_id).values(active_key=None))
+            # Hold the generation so archive cannot finish before the opener arrives.
+            database.check_store(connection, storage_id, write=True)
             blocker = connection.scalar(select(func.pg_backend_pid()))
+            archive = pool.submit(database.archive, "math")
+            archiver = wait_for_blocked_session(connection, blocker)
             opening = pool.submit(database.storage_id, "math")
-            deadline = monotonic() + 5
-            while not connection.scalar(
-                text("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid)))"),
-                {"pid": blocker},
-            ):
-                connection.execute(select(func.pg_stat_clear_snapshot()))
-                assert monotonic() < deadline, "opening did not wait for the archive transaction"
-                sleep(0.01)
+            wait_for_blocked_session(connection, archiver)
+            other = pool.submit(independent.storage_id, "math")
+            assert other.result(timeout=5) == independent.active_storage_id("math")
+        assert archive.result(timeout=5) == storage_id
         with pytest.raises(ScenarioDeletedError):
             opening.result(timeout=5)
         assert database.active_storage_id("math") is None
