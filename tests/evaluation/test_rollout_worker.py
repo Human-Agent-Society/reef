@@ -80,7 +80,7 @@ from reef.evaluation.service.endpoints import (
     CandidateEndpoints,
     LocalCandidateEndpoints,
 )
-from reef.evaluation.service.harnesses import TREE_AGENT_TIMEOUT_S, TreeHarness
+from reef.evaluation.service.harnesses import TREE_AGENT_TIMEOUT_S, TreeHarness, artifact_agent
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
@@ -95,7 +95,7 @@ from reef.evaluation.service.worker import (
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.task_environment import environment_config
 from reef.execution.workers import ItemDeferredError, ItemFailedError, ServiceWorkers, WorkerStoppedError
-from reef.harness.harbor.rollouts import RolloutRow, TaskLab
+from reef.harness.harbor.rollouts import DEFAULT_AGENT, RolloutRow, TaskLab
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.http import HttpInferenceHandler
 from reef.protocol.base import JsonValue, MessageError, ReefError
@@ -3299,3 +3299,35 @@ def test_rollout_calls_name_the_cause_of_a_refusal_that_leaves_no_score(status, 
     calls.call_captured(turn("/v1/chat/completions", status, response))
     calls.close()
     assert calls.refusal_and_cause(trial_failed=False) == (calls.refusal(trial_failed=False), cause)
+
+
+def test_harbor_item_options_preserve_the_model_route_and_leave_defaults_alone() -> None:
+    options = {"max_turns": 8, "temperature": 0, "enable_summarize": False}
+    agent = artifact_agent(json.dumps({"name": "terminus-2", "kwargs": options}).encode())
+    assert agent == {**DEFAULT_AGENT, "kwargs": {**DEFAULT_AGENT["kwargs"], **options}}
+    assert artifact_agent(b'{"name":"terminus-2"}') == DEFAULT_AGENT
+    assert "max_turns" not in DEFAULT_AGENT["kwargs"]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"[" * 17000,
+        b'{"name":"terminus-2","name":"terminus-2"}',
+        b'{"name":"missing"}',
+        b'{"name":"terminus-2","import_path":"module:Class"}',
+        b'{"name":"terminus-2","base_url":"other"}',
+        b'{"name":"terminus-2","kwargs":{"llm_kwargs":{}}}',
+        b'{"name":"terminus-2","kwargs":{"api_base":"other"}}',
+        b'{"name":"terminus-2","kwargs":{"max_turns":true}}',
+        b'{"name":"terminus-2","kwargs":{"max_turns":0}}',
+        b'{"name":"terminus-2","kwargs":{"max_turns":1001}}',
+        b'{"name":"terminus-2","kwargs":{"enable_summarize":"false"}}',
+        b'{"name":"terminus-2","kwargs":{"temperature":-1}}',
+        b'{"name":"terminus-2","kwargs":{"temperature":NaN}}',
+        b'{"name":"terminus-2","kwargs":null}',
+    ],
+)
+def test_harbor_item_rejects_unbound_agents_and_unsupported_options(data: bytes) -> None:
+    with pytest.raises(ValueError):
+        artifact_agent(data)

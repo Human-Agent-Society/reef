@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.evaluation import PolicyHarness
+from reef.core.values import strict_json_object
 from reef.core.work.evaluation import (
     EvaluationRollout,
     TreeHarnessSpec,
@@ -42,6 +43,35 @@ def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
     if dict(harness) == {"name": DEFAULT_AGENT["name"]}:
         return DEFAULT_AGENT
     return harness
+
+
+def artifact_agent(data: bytes) -> Mapping[str, object]:
+    """Resolve an uploaded Harbor AgentConfig to a runnable agent with Reef's model binding.
+
+    An item can select a built-in agent and its supported options. The deployment supplies all model,
+    credential and execution settings. Check the input keys before Harbor can discard unknown fields.
+    """
+    from harbor.models.trial.config import AgentConfig
+
+    if len(data) > 16384:
+        raise ValueError("agent.json exceeds 16 KiB")
+    raw = strict_json_object(data)
+    if raw.keys() - {"name", "kwargs"} or raw.get("name") != DEFAULT_AGENT["name"]:
+        raise ValueError("agent.json requires name terminus-2 and accepts only optional kwargs")
+    options = raw.get("kwargs", {})
+    if not isinstance(options, dict) or options.keys() - {"max_turns", "temperature", "enable_summarize"}:
+        raise ValueError("agent.json kwargs accepts only max_turns, temperature and enable_summarize")
+    turns = options.get("max_turns", 1)
+    if isinstance(turns, bool) or not isinstance(turns, int) or not 1 <= turns <= 1000:
+        raise ValueError("max_turns must be an integer from 1 to 1000")
+    temperature = options.get("temperature", 0)
+    if isinstance(temperature, bool) or not isinstance(temperature, (float, int)) or not 0 <= temperature <= 2:
+        raise ValueError("temperature must be a number from 0 to 2")
+    if not isinstance(options.get("enable_summarize", True), bool):
+        raise ValueError("enable_summarize must be a boolean")
+    agent = AgentConfig.model_validate(raw)
+    defaults = AgentConfig.model_validate(DEFAULT_AGENT)
+    return {**DEFAULT_AGENT, "kwargs": {**defaults.kwargs, **agent.kwargs}}
 
 
 def agent_harness(agent: Mapping[str, object]) -> PolicyHarness:
@@ -127,4 +157,4 @@ def rollout_harness(rollout: EvaluationRollout) -> PolicyHarness:
     return agent_harness(rollout.agent)
 
 
-__all__ = ["TreeHarness", "agent_harness", "harbor_agent", "rollout_harness"]
+__all__ = ["TreeHarness", "agent_harness", "artifact_agent", "harbor_agent", "rollout_harness"]
