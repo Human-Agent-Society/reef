@@ -113,7 +113,7 @@ Shared building blocks that the layers above use.
   - `training/`: input selectors, requests, job data and outcomes.
 - **`storage/`**: stores records, data and work queues in SQLite or PostgreSQL.
   - `scenario/`: commit records, recovery and record access for one scenario.
-  - `data/`: user data items and training job directories and their batch summaries.
+  - `data/`: the data store interface, item types, read and write checks, training job directories and batch summaries.
   - `coordination/`: the shared work queues, served models and the control lease.
   - `sql/`: SQLite and PostgreSQL implementations of the three stores, including atomic work request receipts.
 - **`artifact/`**: stores each published version of the weights or the harness.
