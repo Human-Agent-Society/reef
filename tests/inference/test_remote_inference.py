@@ -739,7 +739,7 @@ def test_owner_change_during_recovery_url_lookup_rejects_old_owner(component, se
 
     monkeypatch.setattr(FakeEngines, "inference_url", take_ownership)
     with pytest.raises(RuntimeError, match="superseded"):
-        backend.recover()
+        backend.control.call("POST", "recover")
 
 
 def test_owner_change_during_drain_prevents_the_old_adapter_unload(component, server, tmp_path):
