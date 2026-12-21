@@ -728,6 +728,14 @@ def test_adapter_restore_retries_every_scenario_after_a_partial_failure(
         runtime.shutdown()
 
 
+@pytest.mark.parametrize("control_token", ["", 42])
+def test_remote_server_rejects_invalid_control_credentials(tmp_path, control_token):
+    with pytest.raises(ValueError, match="control token"):
+        RemoteInferenceServer(
+            engine="toy", control_token=control_token, inference_token=INFERENCE_TOKEN, work_dir=tmp_path
+        )
+
+
 def test_owner_change_during_recovery_url_lookup_rejects_old_owner(component, server, monkeypatch):
     backend = pinned_service(component, server)[1]
     new_owner = RemoteControl(group_url(component[0]), CONTROL_TOKEN)
