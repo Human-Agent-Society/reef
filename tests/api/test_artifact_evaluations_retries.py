@@ -1246,9 +1246,18 @@ def test_a_changed_rollout_of_a_deleted_scenario_is_no_failure(tmp_path: Path, c
         dispatcher.close()
 
 
+class IsolatedTrial:
+    """A trial deployment that can run the internal network checked below."""
+
+    @classmethod
+    def supports_harbor_packages(cls) -> bool:
+        return True
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("acp", [True, False])
-def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acp: bool) -> None:
+@pytest.mark.parametrize("sandbox", ["docker", "e2b"])
+def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acp: bool, sandbox: str) -> None:
     """A ZIP resolves by content, the worker binds the model, and the evaluation receives the score."""
     import shutil
     import zipfile
@@ -1256,7 +1265,10 @@ def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     from tests.support import artifact_evaluations as support
 
     from reef.artifact.files import directory_checksum
-    from reef.harness.harbor.releases import PACKAGE, scope_of
+    from reef.artifact.sources import ArtifactSources, FileReader
+    from reef.evaluation.service.endpoints import LocalCandidateEndpoints
+    from reef.evaluation.service.template_worker import TaskTemplateWorker
+    from reef.harness.harbor.releases import PACKAGE, release_root, scope_of
 
     task = support.task_for("add", "record-1", 9000)
     task = replace(task, config={"verifier": {"environment_mode": "separate"}})
@@ -1292,8 +1304,15 @@ def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     class ApplicationLab(ModelCallingLab):
         async def run(self, task_path, agent, *, key, tags, overrides):
-            [path] = overrides["environment"]["extra_docker_compose"]
-            overlay = json.loads(Path(path).read_text())
+            environment = overrides["environment"]
+            if sandbox == "e2b":
+                assert "extra_docker_compose" not in environment
+                assert environment["kwargs"]["builds_templates"] is False
+                overlay = environment["kwargs"]["harbor_application"]
+                assert directory_checksum(release_root(scope_of("s"), digest, isolated=True)) == digest
+            else:
+                [path] = environment["extra_docker_compose"]
+                overlay = json.loads(Path(path).read_text())
             assert overlay["networks"]["default"]["internal"]
             assert overlay["services"]["index"]["read_only"]
             if acp:
@@ -1304,8 +1323,31 @@ def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
 
+    reads = []
+
+    def authorized(reader, uri, owner):
+        reads.append((uri, owner))
+        return reader.open(uri)
+
+    if sandbox == "e2b":
+        monkeypatch.setenv("REEF_E2B_TRIAL_ENVIRONMENT", f"{__name__}:IsolatedTrial")
+        dispatcher.workers.add(
+            TaskTemplateWorker(
+                dispatcher.queue,
+                LocalCandidateEndpoints(dispatcher.candidates),
+                support.OwnerTemplates(),
+                worker_id="templates",
+            )
+        )
+
     async def run() -> None:
-        server, evaluations = evaluating_server(dispatcher, ApplicationLab({"add": 1.0}))
+        server, evaluations = evaluating_server(
+            dispatcher,
+            ApplicationLab({"add": 1.0}),
+            task_sandbox_provider=sandbox,
+            requires_prepared_templates=sandbox == "e2b",
+            sources=ArtifactSources.from_setting(()),
+        )
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add")
             item = NewItem(
@@ -1317,14 +1359,23 @@ def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             route = "/reef/scenarios/s/evaluations"
             body = {"artifact_id": artifact_id, "harness": {"item": "upload-app"}}
             refused = await client.post(route, headers=AUTH, json=body)
-            assert refused.status == 400 and "not approved" in await refused.text()
-            shutil.copytree(root, releases / scope_of("s") / digest[7:])
+            assert refused.status == 400, await refused.text()
+            if sandbox == "e2b":
+                assert "does not authorize" in await refused.text()
+                monkeypatch.setattr(FileReader, "open_harbor_package", authorized)
+            else:
+                assert "not approved" in await refused.text()
+                shutil.copytree(root, releases / scope_of("s") / digest[7:])
             response = await client.post(route, headers=AUTH, json=body)
             assert response.status == 202, await response.text()
             answer = await finished(client, (await response.json())["evaluation_id"])
             assert answer["state"] == "finished", answer
             assert answer["policy_evaluation"]["scores"] == [{"task": "add", "scores": [1.0]}]
             [row] = evaluations.results.rollouts(answer["evaluation_id"], "s")
-            assert row.payload["agent"] == {"name": PACKAGE, "kwargs": {"scope": scope_of("s"), "release": digest}}
+            expected = {"scope": scope_of("s"), "release": digest}
+            if sandbox == "e2b":
+                expected["item"] = "upload-app"
+                assert reads == [(upload.as_uri() + "/", "s")] * 2
+            assert row.payload["agent"] == {"name": PACKAGE, "kwargs": expected}
 
     asyncio.run(run())

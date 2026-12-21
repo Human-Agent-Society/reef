@@ -132,6 +132,27 @@ def test_the_default_endpoints_hold_the_task_directory_in_its_task_file_store(tm
         pass
 
 
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])
+def test_package_staging_defers_only_capacity_failures(tmp_path, monkeypatch, code):
+    from reef.harness.harbor.releases import PACKAGE, scope_of
+
+    endpoints = OpenEndpoints(tmp_path)
+    worker = ServedWorker(memory_coordination().work_queue, endpoints, worker_id="w")
+    kwargs = {"scope": scope_of("owner"), "release": "sha256:" + "a" * 64, "item": "app"}
+    work = replace(rollout(), owner="owner", sandbox="e2b", agent={"name": PACKAGE, "kwargs": kwargs})
+    monkeypatch.setattr("reef.evaluation.service.worker.require_isolation", lambda: None)
+    monkeypatch.setattr(endpoints, "task_owner", lambda rollout: "owner")
+    files = Mock()
+    monkeypatch.setattr(endpoints, "package_files", lambda owner, item: files)
+    files.paths.return_value = ["agent.json"]
+    files.read_bytes.side_effect = OSError(code, "no space")
+    with pytest.raises(ItemDeferredError, match="waiting for Harbor package space"):
+        worker.score(work, threading.Event(), 1)
+    files.read_bytes.side_effect = ValueError("grant revoked")
+    with pytest.raises(ItemFailedError, match="grant revoked"):
+        worker.score(work, threading.Event(), 1)
+
+
 def test_the_scenario_candidates_hold_a_task_directory_in_the_deployments_task_file_store(tmp_path) -> None:
     store = Mock()
     candidates = Mock(data_store=Mock(task_files=store))

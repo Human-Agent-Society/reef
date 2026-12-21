@@ -154,7 +154,10 @@ def evaluating_server(dispatcher: Dispatcher, lab: TaskLab, **options: Any) -> t
     evaluations = ArtifactEvaluations(dispatcher, **options)
     dispatcher.workers.add(
         EvaluationRolloutWorker(
-            dispatcher.queue, LocalCandidateEndpoints(dispatcher.candidates), worker_id="evaluation-test", lab=lab
+            dispatcher.queue,
+            LocalCandidateEndpoints(dispatcher.candidates, sources=options.get("sources")),
+            worker_id="evaluation-test",
+            lab=lab,
         )
     )
     return TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations)), evaluations

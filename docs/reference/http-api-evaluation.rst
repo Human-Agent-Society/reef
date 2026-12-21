@@ -60,15 +60,31 @@ Starts an evaluation.
        Compose and set ``[verifier].environment_mode = "separate"``. Preinstall Python 3.12 for ACP
        or tmux and asciinema for Terminus in the task image. Packages cannot initialize runtimes.
 
-       Operators enable this path by mounting a read-only ``REEF_HARBOR_RELEASES`` directory on control
+       For Docker, operators enable this path by mounting a read-only ``REEF_HARBOR_RELEASES`` directory on control
        and workers. Each approved release is a reviewed directory at
        ``<mount>/<sha256(owner)>/<directory_checksum without sha256:>``. Use the UTF-8 workspace owner
        and ``reef.artifact.files.directory_checksum`` of the package root. Never auto-promote uploads.
        Both sides verify the grant and contents. Remove a release to refuse new attempts. Workers also
        need ``<mount>/runner/`` with Linux wheels for ``agent-client-protocol==0.12.1`` and its dependencies
        matching the task architecture. The project's frozen sync runs offline, so vendor dependencies.
-       Reef supplies its checked uv archive. Unconfigured deployments and non-Docker sandboxes reject
-       packages. Existing profile and tree items need no release catalog.
+       Reef supplies its checked uv archive. Existing profile and tree items need no release catalog.
+
+       A deployment can also authorize uploads on an isolated E2B-compatible backend. This path requires
+       two explicit capabilities. The selected trial class must return true from the class method
+       ``supports_harbor_packages()``. It must apply the validated ``harbor_application`` environment
+       keyword only to the agent sandbox, preserve the task image and private network, and keep host
+       secrets and application services out of the verifier. The configured source reader must implement
+       ``open_harbor_package(uri, owner)``. Check the workspace, storage prefix and size limits before
+       reading any bytes. Return a bounded source or reject the request. The built-in readers reject it.
+
+       The worker needs the same reader and offline ACP runner wheels. No per-upload catalog copy is
+       required on this path. Each attempt reads the item in the scenario owner's workspace and verifies
+       the bytes against the digest pinned at admission. Deleting an item, changing its bytes or revoking
+       the grant stops new attempts. Only the item ID, workspace scope and digest enter the agent settings.
+       The worker checks the grant before opening the candidate endpoint and removes the private copy
+       after the trial. Dedicated evaluations can reserve model capacity before rollouts start. Revocation
+       blocks the trial and its model calls but does not prevent this earlier reservation. Deploy workers
+       before enabling admission.
 
        For a tree item, the adapter installs with npm, uv or git and fits the runtime's dialect. Optional
        ``env`` holds shell variables without ``${`` (``REEF_CONTEXT_WINDOW``,
