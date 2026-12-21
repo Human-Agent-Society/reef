@@ -62,12 +62,12 @@ recipe directory on the scenario ``demo``:
 
    export REEF_TOKEN=reef-local
    curl -f http://127.0.0.1:8900/healthz
-   reef recipe run demo recipes/minimal --model Qwen/Qwen2.5-1.5B-Instruct \
+   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
      --config @recipes/minimal/examples/slime/config.json
 
 ``reef recipe run`` sends the token of ``$REEF_TOKEN``. It uploads the directory, creates the scenario with the
 model of ``--model``, and starts a run of the recipe. It prints the run, with its ``run_id`` and the state
-``running``. This is the manifest of the recipe (`recipe.yml <../../recipes/minimal/recipe.yml>`__):
+``running``. This is the manifest of the recipe (`recipe.yml <../../recipes/minimal/recipe/recipe.yml>`__):
 
 .. code:: yaml
 
@@ -111,7 +111,7 @@ In a second terminal, from the checkout root, when ``/healthz`` answers:
 
    source .venv/bin/activate
    export REEF_TOKEN=reef-local
-   reef recipe run demo recipes/minimal --model Qwen/Qwen3-8B
+   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B
 
 `The deployment file <../reference/configuration.rst>`__ lists every key of ``serve.yaml``, and `Write a recipe
 <../developer-guide/write-a-recipe.rst>`__ every key of ``recipe.yml``.
@@ -347,7 +347,7 @@ Common tasks
    * - Go back to an earlier version
      - `Set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__, as in step 5
    * - Run a second workload
-     - ``reef recipe run <scenario> recipes/minimal --model <model>``. On Slime, the scenarios take turns on the training GPUs
+     - ``reef recipe run <scenario> recipes/minimal/recipe --model <model>``. On Slime, the scenarios take turns on the training GPUs
        (`The five ideas <../getting-started/concepts.rst#the-five-ideas>`__, idea 2)
    * - Keep the records in PostgreSQL
      - `Keep the state <production.rst#keep-the-state>`__

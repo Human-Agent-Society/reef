@@ -19,7 +19,9 @@ A training algorithm, such as a loss on Slime or Tinker or a harness evolution m
 
 ## A new recipe
 
-Copy the recipe directory `recipes/minimal/`. [Write a recipe](../docs/developer-guide/write-a-recipe.rst)
+Copy `recipes/minimal/`. A cookbook recipe keeps its recipe directory in `recipe/` (`recipe.yml`,
+`environment/`, `src/` and optional `tests/`), which `reef recipe run` uploads, and its `README.md` and `examples/`
+beside it, which Reef does not upload. [Write a recipe](../docs/developer-guide/write-a-recipe.rst)
 gives the parts of a recipe directory, how to test it, and how to run it. Its `recipe.yml` lists the built-in
 objectives that its rounds may train, such as `sft`, in `permissions.objectives`. The same page describes the recipe
 classes of the other recipes.

@@ -52,25 +52,27 @@ whole contract: the stages of a round, the states of the scripts, and what happe
 The recipe directory
 --------------------
 
-A recipe directory holds a manifest, an image and a script:
+A recipe directory holds a manifest, an image and a script. In the cookbook, each recipe keeps it in ``recipe/``,
+beside its README and examples, so ``reef recipe run`` uploads the recipe alone:
 
 .. code:: text
 
    recipes/minimal/
-     recipe.yml           the manifest: the script, the config, and what the script may do
-     environment/
-       Dockerfile         the image of each round
-     src/
-       run.py             the script of each round
-     tests/               optional: the script that decides which candidate serves
-     examples/            deployment files and a client; Reef does not read them
+     recipe/              the recipe directory: what reef recipe run uploads, and nothing else
+       recipe.yml         the manifest: the script, the config, and what the script may do
+       environment/
+         Dockerfile       the image of each round
+       src/
+         run.py           the script of each round
+       tests/             optional: the script that decides which candidate serves
+     examples/            deployment files and a client; Reef does not upload them
      README.md            what the recipe trains and how to run it
 
 The manifest
 ~~~~~~~~~~~~
 
 ``recipe.yml`` names the script, gives the config that the script reads, and says what the script may do
-(`recipe.yml <../../recipes/minimal/recipe.yml>`__):
+(`recipe.yml <../../recipes/minimal/recipe/recipe.yml>`__):
 
 .. code:: yaml
 
@@ -114,7 +116,7 @@ The image
 
 Each round runs in a container of the image of ``environment/Dockerfile``. The image holds what the script needs:
 for ``minimal``, Python and ``reef-client``, whose ``reef_client.recipe`` the script imports
-(`Dockerfile <../../recipes/minimal/environment/Dockerfile>`__):
+(`Dockerfile <../../recipes/minimal/recipe/environment/Dockerfile>`__):
 
 .. code:: dockerfile
 
@@ -129,7 +131,7 @@ The round script
 
 Reef gives the script the address of the round API, a token of the round, and the round's context, in environment
 variables. ``Reef.from_env()`` of ``reef_client.recipe`` reads them. ``reef.config`` is the run's config, and
-``reef.round.round`` the number of the round, from 0 (`run.py <../../recipes/minimal/src/run.py>`__):
+``reef.round.round`` the number of the round, from 0 (`run.py <../../recipes/minimal/recipe/src/run.py>`__):
 
 .. code:: python
 
@@ -248,7 +250,7 @@ Start the deployment (`Use Reef <../user-guide/use-reef.rst>`__). Then start the
 
 .. code:: bash
 
-   reef recipe run demo recipes/minimal --model Qwen/Qwen2.5-1.5B-Instruct \
+   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
      --config @recipes/minimal/examples/slime/config.json
 
 ``reef recipe run`` checks ``recipe.yml``, uploads the directory, creates the scenario with the model of
@@ -283,11 +285,11 @@ of your recipe, a lower case name such as ``strict``, in place of ``<name>``.
 
          cp -R recipes/minimal recipes/<name>
 
-   #. Change ``name`` in ``recipes/<name>/recipe.yml`` to ``<name>``. Change ``REEF_MINIMAL_STATE_DIR`` in the two
+   #. Change ``name`` in ``recipes/<name>/recipe/recipe.yml`` to ``<name>``. Change ``REEF_MINIMAL_STATE_DIR`` in the two
       ``serve.yaml`` files of ``examples/``, and the paths ``recipes/minimal`` in their comments.
 
-   #. Change ``src/run.py``, and ``config`` and ``permissions`` of ``recipe.yml`` with it. Install each new package
-      of the script in ``environment/Dockerfile``.
+   #. Change ``recipe/src/run.py``, and ``config`` and ``permissions`` of ``recipe/recipe.yml`` with it. Install
+      each new package of the script in ``recipe/environment/Dockerfile``.
 
    #. Add the tests of your recipe in ``tests/recipes/<name>/``, such as a copy of ``test_minimal_recipe.py`` that
       checks your manifest.

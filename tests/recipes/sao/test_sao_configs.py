@@ -119,7 +119,10 @@ def recipe_file_for(config_path: Path) -> Path:
     from reef.core.recipe_rounds.manifest import read_recipe_manifest
 
     beside = recipe_file_of(config_path)
-    directory = next((parent for parent in config_path.parents if (parent / "recipe.yml").is_file()), None)
+    # A cookbook recipe keeps its recipe directory in recipe/, beside the examples/ of its deployments.
+    directory = next(
+        (parent / "recipe" for parent in config_path.parents if (parent / "recipe" / "recipe.yml").is_file()), None
+    )
     if beside.is_file() or directory is None:
         return beside
     manifest = read_recipe_manifest(directory)

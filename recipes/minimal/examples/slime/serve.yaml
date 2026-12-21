@@ -1,7 +1,7 @@
 # The minimal recipe on two GPUs: Slime trains on one GPU, and an SGLang engine serves on the other.
 # See recipes/minimal/README.md. Start it, then run the recipe directory on the client's scenario:
 #   reef serve -c recipes/minimal/examples/slime/serve.yaml
-#   reef recipe run demo recipes/minimal --model Qwen/Qwen2.5-1.5B-Instruct --config @recipes/minimal/examples/slime/config.json
+#   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct --config @recipes/minimal/examples/slime/config.json
 reef:
   host: 127.0.0.1
   port: 8900

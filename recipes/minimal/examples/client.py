@@ -1,7 +1,7 @@
 """A client of the minimal recipe: call the served model, report each run with a score, wait for the new version.
 
 Run it against a deployment of the recipe, such as ``examples/slime/serve.yaml`` or ``examples/tinker/serve.yaml``,
-after ``reef recipe run demo recipes/minimal`` started the recipe on the scenario ``demo``.
+after ``reef recipe run demo recipes/minimal/recipe`` started the recipe on the scenario ``demo``.
 See ``docs/user-guide/use-reef.rst``.
 """
 
@@ -11,7 +11,7 @@ import time
 from reef_client import ReefClient
 
 SCENARIO = "demo"
-RUNS_OF_A_JOB = 4  # config.job_samples of recipes/minimal/recipe.yml
+RUNS_OF_A_JOB = 4  # config.job_samples of recipes/minimal/recipe/recipe.yml
 client = ReefClient("http://127.0.0.1:8900", token=os.environ["REEF_TOKEN"], timeout_s=600)
 
 

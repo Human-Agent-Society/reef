@@ -223,7 +223,7 @@ Example. Run the `minimal recipe <../../recipes/minimal/README.md>`__ on Tinker:
 
 .. code:: bash
 
-   reef recipe run demo recipes/minimal --model Qwen/Qwen3-8B
+   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B
 
 On success, each command prints Reef's answer as JSON, such as the run with its ``run_id`` and the state
 ``running``, and exits with status 0. On a refusal, or when Reef is not reached, it prints ``[reef] ERROR:`` with

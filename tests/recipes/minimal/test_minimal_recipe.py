@@ -23,8 +23,10 @@ from reef.deploy import orchestrator
 from reef.deploy.recipe_cli import read_recipe_directory_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-RECIPE = REPO_ROOT / "recipes" / "minimal"
-EXAMPLES = RECIPE / "examples"
+MINIMAL = REPO_ROOT / "recipes" / "minimal"
+# The recipe directory that reef recipe run uploads; the examples beside it are not part of it.
+RECIPE = MINIMAL / "recipe"
+EXAMPLES = MINIMAL / "examples"
 EXAMPLE = EXAMPLES / "tinker" / "serve.yaml"
 SLIME_EXAMPLE = EXAMPLES / "slime" / "serve.yaml"
 CLIENT = EXAMPLES / "client.py"

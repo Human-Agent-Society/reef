@@ -36,7 +36,7 @@ Examples:
   reef serve -c path/to/local-sglang.yaml
   reef serve -c path/to/external-provider.yaml
   reef scenario mount demo path/to/recipe.yaml
-  reef recipe run demo recipes/minimal --model Qwen/Qwen3-8B
+  reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B
 """
 
 

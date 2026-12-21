@@ -1,7 +1,7 @@
 # Minimal recipe
 
 The smallest complete recipe directory. It fine-tunes the served model on the agent runs that pass your own check,
-such as a test suite. Reef runs it on a scenario in rounds: each round runs `src/run.py` in a container of the
+such as a test suite. Reef runs it on a scenario in rounds: each round runs `recipe/src/run.py` in a container of the
 recipe's image. [Write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains it step by step. To start a
 new recipe, copy it as [Start your own recipe](../../docs/developer-guide/write-a-recipe.rst#start-your-own-recipe)
 says.
@@ -30,12 +30,12 @@ run the client. On Slime:
 
 ```bash
 export REEF_TOKEN=reef-local
-reef recipe run demo recipes/minimal --model Qwen/Qwen2.5-1.5B-Instruct \
+reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
   --config @recipes/minimal/examples/slime/config.json
 python recipes/minimal/examples/client.py
 ```
 
-On Tinker, start the run with `reef recipe run demo recipes/minimal --model Qwen/Qwen3-8B`.
+On Tinker, start the run with `reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B`.
 
 `reef recipe run` uploads the directory, creates the scenario with the model, and prints the run, with its `run_id`
 and the state `running`. The client sends runs until four have scored 1, and prints `a new version serves` when a
@@ -60,7 +60,7 @@ address of Docker's bridge, `http://172.17.0.1:8900`.
 The served model's weights, with supervised fine-tuning on the agent runs that pass a check of the client. A client
 reports every run, with the last call of the run and the score of its check.
 
-Each round of `src/run.py` does two things:
+Each round of `recipe/src/run.py` does two things:
 
 1. When the round before started a training job, and the job finished, it proposes the job's artifact. The recipe
    has no `tests/`, so the last candidate of a round serves.
@@ -80,7 +80,7 @@ To train on target responses that you write, use [SFT](../../docs/user-guide/rec
 
 ## Configuration
 
-Recipe (`config` of `recipe.yml`, which `--config` of `reef recipe run` changes key by key):
+Recipe (`config` of `recipe/recipe.yml`, which `--config` of `reef recipe run` changes key by key):
 
 - `min_score`: the lowest score of a run that trains (1.0).
 - `job_samples`: the runs of one job (4).
@@ -109,12 +109,13 @@ No measured results. The recipe is an example of the recipe directory format.
 
 ```text
 minimal/
-  recipe.yml             the manifest: the script, the config, and the actions and objectives that it may use
-  environment/
-    Dockerfile           the image of each round: Python and reef-client
-  src/
-    run.py               one round: propose the finished job's artifact, then train on the runs that passed
-  examples/
+  recipe/                the recipe directory that reef recipe run uploads, and nothing else
+    recipe.yml           the manifest: the script, the config, and the actions and objectives that it may use
+    environment/
+      Dockerfile         the image of each round: Python and reef-client
+    src/
+      run.py             one round: propose the finished job's artifact, then train on the runs that passed
+  examples/              deployment files and clients, which Reef does not upload
     client.py            calls the model, reports each run, waits for the new version
     agent.py             the same loop for an agent whose run is two model calls
     versions.py          lists the versions, and serves the first one again

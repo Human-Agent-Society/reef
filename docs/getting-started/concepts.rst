@@ -128,7 +128,7 @@ The manifest of the recipe names the script of each round and the config that it
      actions: [register_set, train]
      objectives: [sft]
 
-``reef recipe run demo recipes/minimal --model Qwen/Qwen2.5-1.5B-Instruct`` starts the recipe on the scenario
+``reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct`` starts the recipe on the scenario
 ``demo``, which serves and trains this model. `Use Reef <../user-guide/use-reef.rst>`__ starts this deployment, runs
 this recipe, and runs the client that calls the model and reports. After four runs that pass, a round of the recipe
 trains a new version, and the next round serves it. The example needs Docker, and two GPUs or a Tinker key.

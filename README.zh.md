@@ -183,7 +183,7 @@ reef serve -c recipes/minimal/examples/slime/serve.yaml
 ```bash
 export REEF_TOKEN=reef-local
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
-reef recipe run demo recipes/minimal --model Qwen/Qwen2.5-1.5B-Instruct \
+reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
   --config @recipes/minimal/examples/slime/config.json
 ```
 

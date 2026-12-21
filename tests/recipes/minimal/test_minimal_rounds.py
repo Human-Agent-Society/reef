@@ -40,7 +40,7 @@ from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.storage.data.training_job import TrainingJob
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-MINIMAL = REPO_ROOT / "recipes" / "minimal"
+MINIMAL = REPO_ROOT / "recipes" / "minimal" / "recipe"
 TOKEN = "service-token"
 REPLY = {"choices": [{"message": {"role": "assistant", "content": "4"}, "finish_reason": "stop"}]}
 
@@ -89,7 +89,7 @@ class Served:
 def recipe_with_local_client(tmp_path: Path) -> Path:
     """A copy of the minimal recipe whose image installs reef-client from the submodule instead of PyPI."""
     recipe = tmp_path / "minimal"
-    shutil.copytree(MINIMAL, recipe, ignore=shutil.ignore_patterns("__pycache__", "examples", "README.md"))
+    shutil.copytree(MINIMAL, recipe, ignore=shutil.ignore_patterns("__pycache__"))
     environment = recipe / "environment"
     subprocess.run(
         ["uv", "build", "--wheel", "--out-dir", str(environment), str(REPO_ROOT / "third_party" / "reef-client")],
