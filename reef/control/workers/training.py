@@ -72,7 +72,8 @@ class ScenarioCycles:
 class LocalTrainingWorkers:
     """Own worker lifetime and cycles, and scenario replacement.
 
-    Service starts held or running. Opening releases held workers; stopping and closed never reopen.
+    Workers start held or running. During opening, threads can start but cannot train until all launches
+    succeed. A failed launch leaves cycles held for retry. Stopping and closed workers never reopen.
     Each scenario runs one cycle at a time under its cycle lock. Replaced
     instances close only after the cycle that uses them releases its lock.
 
@@ -91,7 +92,7 @@ class LocalTrainingWorkers:
         self.automatic_jobs = automatic_jobs
         #: The coordination lock.
         self.lock = Lock()
-        self.phase: Literal["held", "running", "stopping", "closed"] = "held" if held else "running"
+        self.phase: Literal["held", "opening", "running", "stopping", "closed"] = "held" if held else "running"
         self.closed = Event()
         self.workers: dict[tuple[str, str | None], LocalBackendWorker] = {}
         #: Ready events that start() set on an already registered worker and wait() has not yet consumed.
@@ -125,17 +126,18 @@ class LocalTrainingWorkers:
         return worker
 
     def start(self, scenario: str, component: str | None = None) -> None:
-        """Start or wake this component only while cycles run. Opening wakes all loaded trainers."""
+        """Start threads during opening or normal operation. Only running workers process cycles."""
         with self.lock:
-            if self.phase != "running":
+            if self.phase not in ("opening", "running"):
                 return
             key = (scenario, component)
             worker = self.workers.get(key)
             if worker is None:
                 worker = self._launch_worker_locked(scenario, component)
-            else:
+            elif self.phase == "running":
                 self.pending_wakes.add(worker.ready)
-            worker.ready.set()
+            if self.phase == "running":
+                worker.ready.set()
 
     def wake(self, current: Scenario) -> None:
         """Wake the worker of each trainer of ``current`` that trains."""
@@ -189,13 +191,24 @@ class LocalTrainingWorkers:
             return self.phase != "closed" and worker is not None and worker.ready is ready
 
     def open(self) -> None:
-        """Wake loaded trainers on each release so a caller can retry a failed thread launch."""
+        """Launch the loaded trainers before releasing any cycle. The dispatcher serializes calls."""
         with self.lock:
-            if self.phase in ("stopping", "closed"):
+            if self.phase != "held":
                 return
-            self.phase = "running"
-        for current in self.registry.loaded_scenarios():
-            self.wake(current)
+            self.phase = "opening"
+        try:
+            for current in self.registry.loaded_scenarios():
+                self.wake(current)
+        except BaseException:
+            with self.lock:
+                if self.phase == "opening":
+                    self.phase = "held"
+            raise
+        with self.lock:
+            if self.phase == "opening":
+                self.phase = "running"
+                for worker in self.workers.values():
+                    worker.ready.set()
 
     def stop(self) -> None:
         with self.lock:

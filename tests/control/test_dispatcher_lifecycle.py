@@ -7,8 +7,7 @@ from pathlib import Path
 from threading import Lock, Thread
 
 import pytest
-from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
+from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live, two_trainer_recipe
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher as dispatcher_module
@@ -33,38 +32,59 @@ def make_dispatcher(tmp_path: Path) -> Dispatcher:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("hold_local_cycles", [False, True])
+@pytest.mark.parametrize("fail_launch", [False, True])
 def test_preloaded_training_waits_for_control_start(
-    tmp_path: Path, hold_local_cycles: bool, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, hold_local_cycles: bool, fail_launch: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with assemble_dispatcher(
         InMemoryRepositoryBackend.factory(),
-        live=live_objects(StubTrainingComponent()),
+        live=two_trainer_live({name: ComponentJobs(name, tmp_path / "candidates") for name in (WEIGHTS, HARNESS)}),
         local_artifact_dir=tmp_path / "artifacts",
-        scenario_storage=SQLiteScenarioStorage(),
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
+        recipes=FixedRecipe(two_trainer_recipe()),
         hold_local_cycles=hold_local_cycles,
     ) as dispatcher:
         dispatcher.registry.get_or_create("math")
         assert not dispatcher.local_workers.workers
         dispatcher.open_local_cycles()
         assert not dispatcher.local_workers.cycles_run()
-        dispatcher.start()
-        assert dispatcher.coordination.control_lease.current() is not None
+        if not fail_launch:
+            dispatcher.start()
+            assert dispatcher.local_workers.cycles_run() is not hold_local_cycles
+            if hold_local_cycles:
+                dispatcher.open_local_cycles()
+            assert dispatcher.local_workers.cycles_run()
+            assert len(dispatcher.local_workers.workers) == 2
+            return
         if hold_local_cycles:
+            dispatcher.start()
+            assert dispatcher.coordination.control_lease.current() is not None
             assert not dispatcher.local_workers.cycles_run()
 
-            class FailedTrainerThread(Thread):
-                def start(self) -> None:
+        class FailedSecondTrainer(Thread):
+            def start(self) -> None:
+                if len(dispatcher.local_workers.workers) == 2:
+                    assert dispatcher.local_workers.phase != "running"
                     raise RuntimeError("cannot start trainer")
+                super().start()
 
-            with monkeypatch.context() as patch:
-                patch.setattr(training, "Thread", FailedTrainerThread)
-                with pytest.raises(RuntimeError, match="cannot start trainer"):
+        with monkeypatch.context() as patch:
+            patch.setattr(training, "Thread", FailedSecondTrainer)
+            with pytest.raises(RuntimeError, match="cannot start trainer"):
+                if hold_local_cycles:
                     dispatcher.open_local_cycles()
+                else:
+                    dispatcher.start()
+        assert not dispatcher.local_workers.cycles_run()
+        if hold_local_cycles:
             dispatcher.open_local_cycles()
-        assert dispatcher.local_workers.cycles_run()
-        assert dispatcher.local_workers.workers
+            assert dispatcher.local_workers.cycles_run()
+            assert len(dispatcher.local_workers.workers) == 2
+        else:
+            assert dispatcher.closed
+            assert dispatcher.lifecycle.publisher is not None
+            assert not dispatcher.lifecycle.publisher.held
 
 
 @pytest.mark.unit
