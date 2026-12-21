@@ -643,7 +643,7 @@ const docDescriptions: Partial<Record<string, string>> = {
   "reference/python-protocols":
     "Find the reef.protocol types for feedback, samples, jobs and evaluation.",
   "developer-guide/write-a-recipe":
-    "Turn passing runs into training samples and test the recipe offline.",
+    "Write a recipe directory that trains on passing runs, test it, and run it on a scenario.",
   "developer-guide/write-an-algorithm":
     "Use JobData to assign an advantage to each trajectory and test the loss without a GPU.",
   "user-guide/recipes/recipe-classes":

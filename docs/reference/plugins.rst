@@ -267,7 +267,7 @@ Import from ``reef.plugins.inference_runtime``.
 recipe_host
 -----------
 
-Control gives each event of a scenario (``RecipeEvent``) to its recipe (``RecipeAlgorithm``) and carries out the decisions (``RecipeDecision``) that the recipe returns; the recipe reads the scenario through ``ControlQueries``. A ``RecipeHost`` says where each recipe runs: in control's process, in a child process, or, for a ``ProcessHost`` of a deployment, in a process that the deployment starts and reaches through a ``RecipeConnection``. ``RecipeSources`` keeps the source of each mounted recipe.
+Control gives each event of a scenario (``RecipeEvent``) to its recipe (``RecipeAlgorithm``) and carries out the decisions (``RecipeDecision``) that the recipe returns; the recipe reads the scenario through ``ControlQueries``. A ``RecipeHost`` says where each recipe runs: in control's process, in a child process, or, for a ``ProcessHost`` of a deployment, in a process that the deployment starts and reaches through a ``RecipeConnection``. ``RecipeSources`` keeps the source of each mounted recipe and each recipe directory that a recipe run names; the built-in ``DirectorySources`` keeps them as files of a directory (``reef.recipe_sources``).
 
 Import from ``reef.plugins.recipe_host``.
 
@@ -289,7 +289,7 @@ Import from ``reef.plugins.recipe_host``.
 
 **Built-in classes to build on or to select**
 
-``RecipeChannel``, ``SocketConnection``.
+``DirectorySources``, ``RecipeChannel``, ``SocketConnection``.
 
 **Functions**
 

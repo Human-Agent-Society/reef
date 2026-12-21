@@ -6,19 +6,24 @@ algorithm options and the rule that activates new artifacts. A scenario mounts i
 minimal file, how to mount it, and each of its sections. The `settings reference
 <../../reference/configuration-settings.rst#recipe-file>`__ lists the keys and defaults.
 
+A recipe directory, such as the ``minimal`` recipe, has no recipe file: ``reef recipe run`` starts it on a scenario
+(`Write a recipe <../../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
+
 A minimal file
 --------------
 
-This recipe file (``recipe.yaml``) trains with the ``minimal`` recipe of the cookbook:
+This recipe file (``recipe.yaml``) trains Qwen3-8B with the TTT-Discover recipe of the cookbook:
 
 .. code:: yaml
 
+   model: Qwen/Qwen3-8B  # the model that the scenario serves and trains
    recipe:
-     implementation: recipes.minimal.recipe:MinimalRecipe
+     implementation: recipes.tttd.recipe:TTTDRecipe
      samples:
-       min-score: 1.0  # a run trains when your check scores it 1 or more
+       groups-per-step: 1  # the grid of one step: one group of four rollouts
+       rollouts-per-group: 4
      jobs:
-       job-samples: 4  # four such runs make one training job
+       job-samples: 4  # one job is the whole grid
 
 Mount it on the scenario ``demo`` of a running Reef:
 
@@ -69,7 +74,7 @@ The model
 
    model: code-student
    recipe:
-     implementation: recipes.minimal.recipe:MinimalRecipe
+     implementation: recipes.tttd.recipe:TTTDRecipe
 
 - On a provider, Reef sends each of the scenario's requests under this name. The deployment file keeps the
   provider's address and key, ``inference.upstream-url`` and its key.

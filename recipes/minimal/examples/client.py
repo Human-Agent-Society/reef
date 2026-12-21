@@ -1,6 +1,7 @@
 """A client of the minimal recipe: call the served model, report each run with a score, wait for the new version.
 
-Run it against a deployment of the recipe, such as ``examples/slime/serve.yaml`` or ``examples/tinker/serve.yaml``.
+Run it against a deployment of the recipe, such as ``examples/slime/serve.yaml`` or ``examples/tinker/serve.yaml``,
+after ``reef recipe run demo recipes/minimal`` started the recipe on the scenario ``demo``.
 See ``docs/user-guide/use-reef.rst``.
 """
 
@@ -10,7 +11,7 @@ import time
 from reef_client import ReefClient
 
 SCENARIO = "demo"
-RUNS_OF_A_JOB = 4  # recipe.jobs.job-samples of the recipe file
+RUNS_OF_A_JOB = 4  # config.job_samples of recipes/minimal/recipe.yml
 client = ReefClient("http://127.0.0.1:8900", token=os.environ["REEF_TOKEN"], timeout_s=600)
 
 
@@ -31,16 +32,15 @@ def report(receipt: str, score: float) -> None:
     client.report(SCENARIO, {"score": score}, references=[receipt])
 
 
-def trained_version() -> dict | None:
-    """The commit of the version that training made, once the scenario serves it."""
-    commits = client.get(f"/reef/scenarios/{SCENARIO}/commits")["commits"]
-    made = [commit for commit in commits if commit["operation"] == "training" and commit["activated"]]
-    return made[-1] if made else None
+def serving_artifact() -> str:
+    """The artifact that the scenario serves now."""
+    return client.get(f"/reef/scenarios/{SCENARIO}/inference/status")["artifact_id"]
 
 
 # A scenario holds one workload: its records, its samples and its versions.
 client.post("/reef/scenarios", SCENARIO, {"name": SCENARIO})
 wait_until_the_model_serves()
+first = serving_artifact()
 
 # 1. Call and report. The recipe trains only the runs that score 1, and one job trains four runs.
 #    So the client sends runs until four have scored 1.
@@ -52,10 +52,10 @@ while passed < RUNS_OF_A_JOB:
     print(f"{left} + 2 -> {answer!r}: score {score}")
     passed, left = passed + int(score), left + 1
 
-# 2. Reef trains one job on the four runs, commits the new version and serves it.
-while (commit := trained_version()) is None:
+# 2. A round of the recipe trains one job on the four runs; the next round serves the new version.
+while (served := serving_artifact()) == first:
     time.sleep(10)
-print(f"a new version serves: commit {commit['commit_number']}, train/loss {commit['metrics'].get('train/loss')}")
+print(f"a new version serves: {served}")
 
 # 3. The next call gets the new version.
 wait_until_the_model_serves()

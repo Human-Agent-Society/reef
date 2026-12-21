@@ -1,7 +1,7 @@
 Reef CLI
 ========
 
-The ``reef`` command has two subcommands. This page gives the synopsis, the options and an example of each.
+The ``reef`` command has three subcommands. This page gives the synopsis, the options and an example of each.
 
 .. list-table::
    :header-rows: 1
@@ -13,6 +13,8 @@ The ``reef`` command has two subcommands. This page gives the synopsis, the opti
      - Starts Reef from a deployment file, or from flags alone.
    * - `reef scenario mount <#reef-scenario-mount>`__
      - Mounts a recipe file on a scenario of a running Reef.
+   * - `reef recipe <#reef-recipe>`__
+     - Runs a recipe directory on a scenario of a running Reef, reads its runs, and stops one.
 
 ``reef --version`` prints the installed version. ``reef --help`` lists the commands.
 
@@ -167,3 +169,62 @@ On failure, the command prints ``[reef] ERROR:`` with the reason, and exits with
      - ``Reef refused the recipe (401): invalid service token``
    * - The command cannot reach Reef at ``--url``
      - ``cannot reach Reef at http://127.0.0.1:8900: [Errno 61] Connection refused``
+
+``reef recipe``
+---------------
+
+.. code:: text
+
+   reef recipe run SCENARIO DIRECTORY [--model MODEL] [--config JSON | --config @PATH] [--url URL] [--token TOKEN]
+   reef recipe status SCENARIO [RUN_ID] [--url URL] [--token TOKEN]
+   reef recipe stop SCENARIO RUN_ID [--url URL] [--token TOKEN]
+
+``reef recipe run`` starts a run of the recipe directory ``DIRECTORY``, which holds ``recipe.yml``, on the scenario
+``SCENARIO`` of a running Reef (`HTTP API: recipe runs <http-api-recipe-runs.rst>`__). It does four steps:
+
+#. It reads ``recipe.yml`` and stops at a key or value that Reef refuses.
+#. It packs the directory as a ``tar.gz``, without caches such as ``__pycache__`` and ``.git``, and uploads it to
+   ``PUT /reef/recipe-sources/{sha256}``. The same files give the same digest.
+#. It creates the scenario when it does not exist, with ``--model`` as its model.
+#. It starts the run with ``POST /reef/scenarios/{scenario}/recipe-runs``, with ``--config`` merged into the
+   ``config`` of ``recipe.yml``.
+
+``reef recipe status`` prints the runs of the scenario, or the run ``RUN_ID``. ``reef recipe stop`` stops the run
+``RUN_ID``. Each command takes the service token. The Reef server must keep recipe sources (``reef.recipe-sources``)
+and run rounds (``reef.recipe-api-url``, and the evaluation service with Harbor).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 50 25
+
+   * - Argument or option
+     - What it is
+     - Default
+   * - ``SCENARIO``
+     - The scenario's name.
+     - Required
+   * - ``DIRECTORY``
+     - The recipe directory: ``recipe.yml``, ``environment/Dockerfile``, ``src/`` and, optionally, ``tests/``.
+     - Required (``run``)
+   * - ``--model MODEL``
+     - The model that a new scenario serves. An existing scenario must serve it already (409).
+     - None: the deployment's own model, if it names one
+   * - ``--config``
+     - A JSON object, or ``@PATH`` of a JSON file that holds one, merged into the ``config`` of ``recipe.yml``.
+     - None
+   * - ``--url URL``
+     - The Reef server.
+     - ``http://127.0.0.1:8900``
+   * - ``--token TOKEN``
+     - The service token.
+     - ``$REEF_TOKEN``
+
+Example. Run the `minimal recipe <../../recipes/minimal/README.md>`__ on Tinker:
+
+.. code:: bash
+
+   reef recipe run demo recipes/minimal --model Qwen/Qwen3-8B
+
+On success, each command prints Reef's answer as JSON, such as the run with its ``run_id`` and the state
+``running``, and exits with status 0. On a refusal, or when Reef is not reached, it prints ``[reef] ERROR:`` with
+Reef's message, and exits with status 2.

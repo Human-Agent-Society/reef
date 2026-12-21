@@ -27,6 +27,9 @@ method, belongs to the training backend: the recipe names it. You write the reci
 A scenario *mounts* a recipe file while Reef runs, with ``reef scenario mount``. You can mount another recipe at any
 time. A scenario that mounts no recipe keeps its records and trains nothing.
 
+A recipe can also be a **recipe directory**: a manifest, ``recipe.yml``, an image and a script. Reef runs it on a
+scenario in rounds, and the script decides what each round trains and serves. You start it with ``reef recipe run``.
+
 **4. Records and reports.** Each model call through Reef is stored as a **record**. Reef returns its ID, the
 **receipt**, in the response header ``x-reef-agent-record-id``. Your code then sends a **report** on the run, with
 the receipt and your feedback: a score, a correction or a demonstration. The recipe decides what a report must hold.
@@ -53,8 +56,8 @@ scenario does with its feedback. A few choices change per scenario through the H
    * - You want to set
      - Where
    * - The model of a scenario
-     - Recipe file: ``model`` (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). Each scenario names
-       its model.
+     - Recipe file: ``model`` (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__), or ``--model`` of
+       ``reef recipe run`` for a recipe directory. Each scenario names its model.
    * - The GPUs, the inference engine or the provider
      - Deployment file: ``inference`` (`Inference <../reference/configuration-inference.rst>`__)
    * - The training backend (Slime, Tinker or your own)
@@ -87,8 +90,8 @@ scenario does with its feedback. A few choices change per scenario through the H
 The smallest complete example
 -----------------------------
 
-The ``minimal`` recipe fine-tunes a model on the runs that pass your own check. Its two files are in
-`recipes/minimal/examples/slime/ <../../recipes/minimal/examples/slime/>`__.
+The ``minimal`` recipe fine-tunes a model on the runs that pass your own check. It is a recipe directory,
+`recipes/minimal/ <../../recipes/minimal/README.md>`__, with two example deployment files in its ``examples/``.
 
 The deployment file names the GPUs, the training backend and the storage. It names no model. These are its main
 lines. ``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a directory for Reef's state:
@@ -96,6 +99,8 @@ lines. ``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a d
 .. code:: yaml
 
    # serve.yaml: what Reef runs
+   reef:
+     recipe-api-url: http://host.docker.internal:8900  # where the recipe's rounds reach Reef
    inference:
      num-gpus: 1
    training:
@@ -103,27 +108,30 @@ lines. ``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a d
    storage:
      artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
 
-The recipe file names the scenario's model, the recipe class and its settings. This is the file, with one of
-Slime's training hyperparameters:
+The manifest of the recipe names the script of each round and the config that it reads:
 
 .. code:: yaml
 
-   # recipe.yaml: how the scenario learns
-   model: Qwen/Qwen2.5-1.5B-Instruct  # the model that the scenario serves and trains
-   recipe:
-     implementation: recipes.minimal.recipe:MinimalRecipe
-     config:
-       job-parameters:
-         options:
-           global-batch-size: 4  # one optimizer step of four samples
-     samples:
-       min-score: 1.0  # a run trains when your check scores it 1 or more
-     jobs:
-       job-samples: 4  # four such runs make one training job
+   # recipe.yml: how the scenario learns
+   schema: reef.recipe/1
+   name: minimal
+   version: "1"
+   target: weights
+   src:
+     entry: src/run.py  # the script of each round
+     timeout_sec: 600
+   config:
+     min_score: 1.0  # a run trains when your check scores it 1 or more
+     job_samples: 4  # four such runs make one training job
+     job_parameters: {}
+   permissions:
+     actions: [register_set, train]
+     objectives: [sft]
 
-`Use Reef <../user-guide/use-reef.rst>`__ starts this deployment, mounts this recipe, and runs the client that calls
-the model and reports. After four runs that pass, Reef trains a new version and serves it. The example needs two GPUs
-or a Tinker key.
+``reef recipe run demo recipes/minimal --model Qwen/Qwen2.5-1.5B-Instruct`` starts the recipe on the scenario
+``demo``, which serves and trains this model. `Use Reef <../user-guide/use-reef.rst>`__ starts this deployment, runs
+this recipe, and runs the client that calls the model and reports. After four runs that pass, a round of the recipe
+trains a new version, and the next round serves it. The example needs Docker, and two GPUs or a Tinker key.
 
 Next
 ----

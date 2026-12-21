@@ -30,8 +30,10 @@ ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_M
 
 
 def minimal() -> OfflinePipeline:
-    example = REPO_ROOT / "recipes" / "minimal" / "examples" / "tinker"
-    return OfflinePipeline.from_deployment(example / "serve.yaml", example / "recipe.yaml")
+    """The runs that pass a check train, four a job (``data/scored_runs.recipe.yaml``), on the Tinker deployment of the
+    minimal recipe."""
+    deployment = REPO_ROOT / "recipes" / "minimal" / "examples" / "tinker" / "serve.yaml"
+    return OfflinePipeline.from_deployment(deployment, Path(__file__).with_name("data") / "scored_runs.recipe.yaml")
 
 
 def sdft() -> OfflinePipeline:

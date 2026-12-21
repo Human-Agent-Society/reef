@@ -1,16 +1,18 @@
 # Minimal recipe
 
-The smallest complete recipe. It fine-tunes the served model on the agent runs that pass your own check, such as a
-test suite. [Write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains it step by step. To start a new
-recipe, copy it and rename every `minimal` as
-[Start your own recipe](../../docs/developer-guide/write-a-recipe.rst#start-your-own-recipe) lists.
+The smallest complete recipe directory. It fine-tunes the served model on the agent runs that pass your own check,
+such as a test suite. Reef runs it on a scenario in rounds: each round runs `src/run.py` in a container of the
+recipe's image. [Write a recipe](../../docs/developer-guide/write-a-recipe.rst) explains it step by step. To start a
+new recipe, copy it as [Start your own recipe](../../docs/developer-guide/write-a-recipe.rst#start-your-own-recipe)
+says.
 
-- **You will:** send runs until four pass, and see Reef train and serve a new version of the model.
-- **You need** one of these, from a Reef checkout:
+- **You will:** send runs until four pass, and see a round of the recipe train and serve a new version of the model.
+- **You need**, from a Reef checkout:
+  - **Docker** on the host of Reef. Each round runs in a Docker container, with Harbor, which installs with Reef.
   - **Two GPUs**, one to serve the model and one to train it, inside the Reef GPU image
     (`docker/Dockerfile.reef`). Reef downloads `Qwen/Qwen2.5-1.5B-Instruct` from Hugging Face; to use a local
-    copy, name its directory in `model` of `recipe.yaml`.
-  - **A Tinker account** with access to `Qwen/Qwen3-8B`, its key in `TINKER_API_KEY`, and the Tinker extra:
+    copy, give its directory to `--model`.
+  - Or **a Tinker account** with access to `Qwen/Qwen3-8B`, its key in `TINKER_API_KEY`, and the Tinker extra:
     `uv pip install -e '.[tinker]' -e ./third_party/reef-client`.
 
 ## Run the example
@@ -23,80 +25,111 @@ export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
 reef serve -c recipes/minimal/examples/slime/serve.yaml    # or examples/tinker/serve.yaml
 ```
 
-When `/healthz` answers, open a second terminal. Mount the recipe file beside the deployment file on the client's
-scenario, `demo`, and run the client:
+When `/healthz` answers, open a second terminal. Start the recipe directory on the client's scenario, `demo`, and
+run the client. On Slime:
 
 ```bash
 export REEF_TOKEN=reef-local
-reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml    # or examples/tinker/recipe.yaml
+reef recipe run demo recipes/minimal --model Qwen/Qwen2.5-1.5B-Instruct \
+  --config @recipes/minimal/examples/slime/config.json
 python recipes/minimal/examples/client.py
 ```
 
-The client sends runs until four have scored 1, and prints `a new version serves` when Reef has trained them.
+On Tinker, start the run with `reef recipe run demo recipes/minimal --model Qwen/Qwen3-8B`.
+
+`reef recipe run` uploads the directory, creates the scenario with the model, and prints the run, with its `run_id`
+and the state `running`. The client sends runs until four have scored 1, and prints `a new version serves` when a
+round has trained them and the next round has served the new version.
 [Use Reef](../../docs/user-guide/use-reef.rst) goes through each step.
+
+Read the runs of the scenario, and stop one:
+
+```bash
+reef recipe status demo
+reef recipe stop demo RUN_ID
+```
+
+Each round runs in a Docker container on the host of Reef, and reaches Reef at `reef.recipe-api-url` of
+`serve.yaml`: `http://host.docker.internal:8900`. Docker Desktop gives the host this name. On Linux, Docker does not
+give it by default: bind Reef to an address that the container reaches, such as `reef.host: 0.0.0.0` (Reef then
+needs a token), and set `reef.recipe-api-url` to an address of the host that the container reaches, such as the
+address of Docker's bridge, `http://172.17.0.1:8900`.
 
 ## What it trains
 
-The served model's weights, with supervised fine-tuning on the agent runs that pass a check of the client.
-A client reports every run, with the last call of the run and the score of its check.
+The served model's weights, with supervised fine-tuning on the agent runs that pass a check of the client. A client
+reports every run, with the last call of the run and the score of its check.
 
-Each run that scores at least `min-score` becomes one sample. Each job trains every reply of the served model in its
-runs, with cross-entropy (the built-in `sft` algorithm).
+Each round of `src/run.py` does two things:
+
+1. When the round before started a training job, and the job finished, it proposes the job's artifact. The recipe
+   has no `tests/`, so the last candidate of a round serves.
+2. It reads the reports that came since the last job. When at least `job_samples` runs scored `min_score` or more,
+   it registers them as a trajectory set and trains the built-in `sft` objective on it. Each job trains every reply
+   of the served model in its runs, with cross-entropy.
+
+The next round opens when the job ends. Without a job, it opens when the records of `job_samples` more runs came.
+A round that fails runs again, and repeats the same calls with the same keys.
 
 ## When to use it
 
-- As the starting point of a new recipe.
+- As the starting point of a new recipe directory.
 - To train on the runs that pass a check of your own, such as a test suite (rejection-sampling fine-tuning).
 
 To train on target responses that you write, use [SFT](../../docs/user-guide/recipes/sft.rst).
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
+Recipe (`config` of `recipe.yml`, which `--config` of `reef recipe run` changes key by key):
 
-- `model`: the model that the scenario serves and trains ([The model](../../docs/user-guide/recipes/recipe-file.rst#the-model)).
-  Neither example's `serve.yaml` names a model.
-- `recipe.samples.min-score`: the lowest score of a run that trains (1.0).
-- `recipe.jobs.job-samples`: the runs of one job (4 in the example).
-- `recipe.config.job-parameters.options`: on Slime, the training hyperparameters of each job, such as
-  `global-batch-size` and `lr`. Keep `global-batch-size` equal to `job-samples`.
+- `min_score`: the lowest score of a run that trains (1.0).
+- `job_samples`: the runs of one job (4).
+- `job_parameters`: the parameters of each training job, which the training backend checks. On Slime, its
+  `options` are the training hyperparameters, such as `global-batch-size` and `lr`
+  ([`examples/slime/config.json`](examples/slime/config.json)). Keep `global-batch-size` equal to `job_samples`.
+
+`--model` names the model of a new scenario. Neither example's `serve.yaml` names a model.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
+- `reef.recipe-sources`: where Reef keeps the recipe directories that `reef recipe run` uploads.
+- `reef.recipe-api-url`: the address at which a round's container reaches Reef.
 - `training.backend`: `slime` or `tinker`, one in each example directory.
 - `training.options`: the backend's options. On Slime, they set the GPUs, the parallelism and the model flags;
   `reef serve` refuses the training hyperparameters here. On Tinker, they include `batch-size` and
   `learning-rate` (see [Train with Tinker](../../docs/user-guide/production.rst#train-with-tinker)).
 
+The [settings reference](../../docs/reference/configuration-settings.rst) lists every key of `serve.yaml`.
+
 ## Results
 
-No measured results. The recipe is an example of the recipe contract.
+No measured results. The recipe is an example of the recipe directory format.
 
 ## Files
 
 ```text
 minimal/
-  __init__.py            exports MinimalRecipe, PassedRuns and RunReport
-  recipe.py              MinimalRecipe: the four classes, of which Reef has two (sft and the evaluation)
-  report.py              control: RunReport, what a report holds
-  samples.py             samples: PassedRuns, what a report becomes
+  recipe.yml             the manifest: the script, the config, and the actions and objectives that it may use
+  environment/
+    Dockerfile           the image of each round: Python and reef-client
+  src/
+    run.py               one round: propose the finished job's artifact, then train on the runs that passed
   examples/
     client.py            calls the model, reports each run, waits for the new version
     agent.py             the same loop for an agent whose run is two model calls
     versions.py          lists the versions, and serves the first one again
     slime/serve.yaml     a deployment on two GPUs
-    slime/recipe.yaml    its recipe, which the client's scenario mounts
+    slime/config.json    the Slime job parameters, for --config of reef recipe run
     tinker/serve.yaml    a deployment on Tinker
-    tinker/recipe.yaml   its recipe
 ```
 
 The tests are in [`tests/recipes/minimal/`](../../tests/recipes/minimal/):
 
-- [`test_recipe.py`](../../tests/recipes/minimal/test_recipe.py): the template to copy for a new recipe's test. It
-  checks which runs became samples, so it fails when the samples rule is wrong.
-  [Write a recipe](../../docs/developer-guide/write-a-recipe.rst#write-the-test) explains it.
+- [`test_minimal_rounds.py`](../../tests/recipes/minimal/test_minimal_rounds.py): runs the rounds in Docker with
+  Harbor against a Reef server with a stub trainer, and checks that the runs that passed train and the new version
+  serves. It runs only with `REEF_HARBOR_E2E=1`.
+- [`test_minimal_recipe.py`](../../tests/recipes/minimal/test_minimal_recipe.py): the checks of the directory and its
+  examples, and of the guides that quote them.
 - [`test_evaluation.py`](../../tests/recipes/minimal/test_evaluation.py) and
   [`test_algorithm.py`](../../tests/recipes/minimal/test_algorithm.py): templates for a test of an evaluation class
   and of an algorithm.
-- [`test_minimal_recipe.py`](../../tests/recipes/minimal/test_minimal_recipe.py): the checks of this recipe and its
-  examples, and of the guides that quote them. Do not copy it.

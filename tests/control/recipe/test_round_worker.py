@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import time
+import tomllib
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -76,6 +77,7 @@ def test_a_round_runs_with_its_context_tokens_secrets_and_carried_files(tmp_path
         seen["src_context"] = json.loads((task.directory / "solution" / "round.json").read_text())
         seen["tests_context"] = json.loads((task.directory / "tests" / "round.json").read_text())
         seen["carried"] = (task.directory / "solution" / "carry" / "work" / "notes").read_text()
+        seen["task"] = tomllib.loads((task.directory / "task.toml").read_text())
         seen.update(tokens=tokens, secrets=secrets, environment=environment, timeout=timeout_seconds)
         left = tmp_path / "left"
         left.write_text("from round 1\n")
@@ -90,6 +92,9 @@ def test_a_round_runs_with_its_context_tokens_secrets_and_carried_files(tmp_path
     left = unpack_carry(result.carry, (PurePosixPath("/work/notes"),), tmp_path / "next")
     assert left[PurePosixPath("/work/notes")].read_text() == "from round 1\n"
     assert seen["carried"] == "from round 0\n"
+    # Each script reaches the round routes of its own scenario.
+    for phase in ("solution", "verifier"):
+        assert seen["task"][phase]["env"]["REEF_RECIPE_API_URL"] == "https://reef.test/reef/scenarios/s/rounds/v1"
     # src sees the feedback of earlier rounds; only the tests see their metrics and reasons.
     assert seen["src_context"]["history"] == [
         {

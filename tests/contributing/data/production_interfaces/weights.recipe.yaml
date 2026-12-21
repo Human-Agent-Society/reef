@@ -2,7 +2,7 @@
 # of this repository. The guide "Production interfaces" shows lines of this file, and
 # tests/contributing/test_guide_code_blocks.py mounts it as a scenario mounts it.
 recipe:
-  implementation: recipes.minimal.recipe:MinimalRecipe
+  implementation: reef.plugins.samples:WeightTrainingRecipe
   jobs:
     job-samples: 4
 activation:
