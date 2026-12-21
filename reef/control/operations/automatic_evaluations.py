@@ -1,4 +1,4 @@
-"""Automatic evaluation observer and tracking mixin for ``ArtifactEvaluations``."""
+"""The automatic evaluations of ``ArtifactEvaluations``: evaluate each new artifact, and track those evaluations."""
 
 from __future__ import annotations
 

@@ -44,7 +44,7 @@ Samples classes, each with its stage:
   as served, into one unscored trace sample, for harness evolution without reports. ``FinishedRunSamples``, in the
   same module, keeps only the calls that end a run with a final reply.
 * ``DistillSamples`` (``distill.py``): one report into one distillation sample, the student's sample plus the
-  teacher sequence. ``TeacherRenderer`` renders the teacher's request with the served model's chat template.
+  teacher's request (``TeacherRequest``), which the training component renders with the chat template.
   ``DemonstrationSamples`` adds the report's demonstration to the teacher's request, and ``StudentSequenceSamples``
   gives the teacher the student's own sequence.
 * ``GridSamples`` (``grid.py``): the reports of one complete sampling grid (``GridRolloutReport``), one sample for
