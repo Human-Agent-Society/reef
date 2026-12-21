@@ -80,8 +80,7 @@ def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monke
         components = SimpleNamespace(single=True, components={"model": SimpleNamespace(kind="model")})
         repository = SimpleNamespace(snapshot_uri=lambda ref: f"file:///{ref}/")
 
-        def artifacts(self) -> list[dict]:
-            return rows
+        artifact_catalog = SimpleNamespace(artifacts=lambda: rows)
 
         def resolve_artifact(self, artifact_id: str, component: str):
             return None, SimpleNamespace(ref=artifact_id)
