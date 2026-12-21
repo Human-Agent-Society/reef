@@ -12,7 +12,9 @@ nothing.
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -32,13 +34,20 @@ from reef.storage.data.store import DataStore
 from reef.storage.scenario.store import ScenarioSettings
 
 
+logger = logging.getLogger(__name__)
+
+
 class StoreChanges(ABC):
     """What control does when the shared store changes.
 
-    ScenarioWork implements these two operations for one control instance. The watcher
+    ScenarioWork implements these operations for one control instance. The watcher
     reports records on a loaded scenario for selection. Changes to samples, training requests,
     jobs and serving routes wake training by name only if the scenario is still loaded.
     """
+
+    @abstractmethod
+    def retry_owner_copies(self) -> None:
+        """Retry incomplete owner copies for scenarios that are still loaded."""
 
     @abstractmethod
     def records_added(self, current: Scenario) -> None:
@@ -56,6 +65,8 @@ class ScenarioWork(StoreChanges):
     They must share a registry, so ``access.registry is local_workers.registry``.
     The deployment's WorkQueue (queue) carries sample selections and, when data_store is a DataStore
     instead of None, artifact copies. Store notifications only wake workers for loaded scenarios.
+    Failed loads append their instance to copy_retries. Only the store watcher drains it.
+    Stored settings own the pending step across restarts.
     """
 
     def __init__(
@@ -71,6 +82,28 @@ class ScenarioWork(StoreChanges):
         self.queue = queue
         self.local_workers = local_workers
         self.data_store = data_store
+        self.copy_retries: deque[Scenario] = deque()
+
+    def copy_on_load(self, current: Scenario) -> None:
+        """Request artifact items under the scenario lock. A queue outage must not prevent loading."""
+        try:
+            self.copy_loaded_owner(current.name, self.access.registry.storage.read_settings(current.name))
+        except Exception:
+            self.copy_retries.append(current)
+            logger.exception("scenario %r: will retry the artifact copy on the next store check", current.name)
+
+    def retry_owner_copies(self) -> None:
+        """Try each failed load once per round, skipping replaced instances and deferring busy scenarios."""
+        registry = self.access.registry
+        for _ in range(len(self.copy_retries)):
+            current = self.copy_retries.popleft()
+            if registry.get_loaded(current.name) is not current:
+                continue
+            with registry.lock_for(current.name, blocking=False) as acquired:
+                if not acquired:
+                    self.copy_retries.append(current)
+                elif registry.get_loaded(current.name) is current:
+                    self.copy_on_load(current)
 
     def copy_loaded_owner(self, scenario: str, settings: ScenarioSettings) -> None:
         """Under the scenario lock, request a copy for the loaded owner and retire its pending step.
@@ -143,6 +176,7 @@ class StoreChangesWatcher(IntervalWorker):
 
         A sequence advances only after its report returns, so a report that raises comes again next round.
         """
+        self.changes.retry_owner_copies()
         loaded = {current.name: current for current in self.registry.loaded_scenarios()}
         for name in set(self.record_sequences) - set(loaded):
             self.record_sequences.pop(name)

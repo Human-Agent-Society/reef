@@ -28,7 +28,12 @@ from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker, ItemSync
 from reef.control.workers.samples import LocalSampleProducers
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup, DeletedScenarioFollower
-from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher, take_control_lease
+from reef.control.workers.served_models import (
+    ControlInstance,
+    ServedModelsPublisher,
+    take_control_lease,
+    wait_for_control_lease,
+)
 from reef.control.workers.serving import ServingWorker
 from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
 from reef.control.workers.training import LocalTrainingWorkers
@@ -38,7 +43,6 @@ from reef.core.work.inference import CACHE_SECONDS
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.samples.service import SampleMaker, SamplesWorker, StoredSampleSources, TaskGeneration
-from reef.storage.coordination.control_lease import ControlLeaseState
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
@@ -137,7 +141,7 @@ def assemble_control_publisher(
     coordination: Coordination,
     live: LiveObjects,
     registry: ScenarioRegistry,
-    control_lease: ControlLeaseState | None,
+    wait_for_control: bool,
     control_instance: ControlInstance,
 ) -> ServedModelsPublisher | None:
     """Take the control lease and register ``ServedModelsPublisher`` when ``services.runs_control`` is true.
@@ -147,22 +151,26 @@ def assemble_control_publisher(
     """
     if not services.runs_control:
         return None
-    lease = (
-        take_control_lease(coordination.control_lease, instance_id("control"))
-        if control_lease is None
-        else control_lease
-    )
     runtime = live.runtime
     request_timeout_seconds = 300.0 if runtime is None else runtime.inference_timeout_s
-    publisher = ServedModelsPublisher(
-        registry,
-        coordination,
-        control_instance,
-        lease,
-        instance_id=lease.instance_id,
-        stop_delay_seconds=CACHE_SECONDS + request_timeout_seconds,
-    )
-    workers.add(publisher)
+    control_id = instance_id("control")
+    if wait_for_control:
+        lease = wait_for_control_lease(coordination.control_lease, control_id)
+    else:
+        lease = take_control_lease(coordination.control_lease, control_id)
+    try:
+        publisher = ServedModelsPublisher(
+            registry,
+            coordination,
+            control_instance,
+            lease,
+            instance_id=lease.instance_id,
+            stop_delay_seconds=CACHE_SECONDS + request_timeout_seconds,
+        )
+        workers.add(publisher)
+    except BaseException:
+        coordination.control_lease.release(control_id)
+        raise
     return publisher
 
 
@@ -298,7 +306,7 @@ def assemble_dispatcher(
     scenario_idle_unload_seconds: float | None = None,
     scenario_admission: ScenarioAdmission | None = None,
     coordination: Coordination,
-    control_lease: ControlLeaseState | None = None,
+    wait_for_control: bool = False,
     components: frozenset[str] = frozenset(SERVICE_NAMES),
     work_retention_seconds: float = 7 * 24 * 3600.0,
     training_max_jobs: int = 1,
@@ -308,6 +316,7 @@ def assemble_dispatcher(
     """Build an idle dispatcher. Start or close it promptly because control takes its lease here.
 
     The caller supplies the scenario and coordination stores. An omitted backend stores artifacts in memory.
+    A standby sets wait_for_control to wait for the active instance. Otherwise a busy lease raises ReefError.
     Control renews its lease only after start. The dispatcher closes the supplied resources on shutdown.
     """
     if backend_factory is None:
@@ -391,7 +400,7 @@ def assemble_dispatcher(
         coordination=coordination,
         live=trainer_live,
         registry=registry,
-        control_lease=control_lease,
+        wait_for_control=wait_for_control,
         control_instance=lifecycle,
     )
     try:
@@ -438,7 +447,7 @@ def assemble_dispatcher(
             live=trainer_live,
             experiment_tracker=experiment_tracker,
             lifecycle=lifecycle,
-            recipe_loader=recipes,
+            stage_environ=stage_environ,
             serving=serving,
             records=records,
             artifacts=artifacts,

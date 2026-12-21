@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
 from typing import Any, ClassVar, Self
 
@@ -17,7 +17,6 @@ from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
-from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes
 from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.control.scenario.scenario import Scenario
@@ -54,7 +53,8 @@ class Dispatcher:
 
     Assembly supplies the services, workers, stores, backend and live resources for one process.
     The lifecycle owns the scenario registry, access and local workers shared by all operations.
-    The optional recipe loader and hosted sample workers are present only when configured.
+    Stage builders share the environment read at assembly, empty when no loader supplies one.
+    Hosted sample workers are present only when configured.
     Retention is in seconds. The idle timeout is positive or None to keep scenarios loaded.
     Start transitions an idle dispatcher to running. Close is terminal, including after a failed start.
     """
@@ -70,7 +70,7 @@ class Dispatcher:
     live: LiveObjects
     experiment_tracker: ExperimentTracker
     lifecycle: DispatcherLifecycle
-    recipe_loader: RecipeLoader | None
+    stage_environ: Mapping[str, str] = field(repr=False)
     serving: ScenarioServing
     records: DispatcherRecords
     artifacts: ArtifactOperations
@@ -226,11 +226,6 @@ class Dispatcher:
             raise ValueError("recipe must be an object or null")
         current = self.registry.set_recipe(scenario, recipe)
         return {"recipe": current.recipe_setting}
-
-    def stage_environ(self) -> Mapping[str, str]:
-        """The environment that the samples classes read when they are built (``Samples.from_config``), as the samples
-        service builds them: a recipe round's ``register_set`` builds a built-in samples class with it."""
-        return {} if self.recipe_loader is None else self.recipe_loader.stage_environ()
 
     # -- Lifecycle -------------------------------------------------------
 

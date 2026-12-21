@@ -160,10 +160,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
             # Another process runs control: this one loaded the scenario only to make its samples.
             return
         self.publish_and_select(instance)
-        try:
-            self.work.copy_loaded_owner(instance.name, self.registry.storage.read_settings(instance.name))
-        except Exception:
-            logger.exception("scenario %r: could not request the artifact copy on load", instance.name)
+        self.work.copy_on_load(instance)
         self.local_workers.resume(instance)
         if any(component_trainer.trainer.holds_untrained_records() for component_trainer in instance.trainers):
             self.local_workers.wake(instance)

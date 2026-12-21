@@ -547,7 +547,7 @@ def set_trajectories(
     choice (``chosen``) applies to each of its trajectories. It reads every record and writes nothing, so a refusal
     (``ValueError``) leaves no trace."""
     records = dispatcher.registry.require(scenario).records
-    made = None if built_in is None else built_in.build(built_in.context(scenario), dispatcher.stage_environ())
+    made = None if built_in is None else built_in.build(built_in.context(scenario), dispatcher.stage_environ)
     trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
     skipped: list[str] = []
     for record_id in record_ids:

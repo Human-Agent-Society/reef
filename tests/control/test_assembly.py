@@ -111,6 +111,9 @@ class RecordingControlTarget(
     def unload_if_idle(self, scenario: str) -> bool:
         return False
 
+    def retry_owner_copies(self) -> None:
+        return
+
     def records_added(self, current: Scenario) -> None:
         return
 
@@ -218,7 +221,7 @@ def call_assemble_service_workers(context: AssemblyContext) -> AssembledWorkers:
         coordination=context.coordination,
         live=context.live,
         registry=context.registry,
-        control_lease=None,
+        wait_for_control=False,
         control_instance=context.target,
     )
     return assemble_service_workers(
@@ -355,7 +358,8 @@ def test_control_lease_loss_stops_an_assembled_dispatcher() -> None:
         assert not dispatcher.local_workers.cycles_run()
 
 
-def test_recipe_environment_is_loaded_before_reserving_control() -> None:
+@pytest.mark.parametrize("wait_for_control", [False, True])
+def test_recipe_environment_is_loaded_before_reserving_control(wait_for_control) -> None:
     class BrokenRecipes(RecipeLoader):
         """A recipe loader whose stage environment is unavailable during assembly."""
 
@@ -371,7 +375,25 @@ def test_recipe_environment_is_loaded_before_reserving_control() -> None:
     storage = SQLiteScenarioStorage()
     try:
         with pytest.raises(ValueError, match="missing stage environment"):
-            assemble_dispatcher(scenario_storage=storage, coordination=coordination, recipes=BrokenRecipes())
+            assemble_dispatcher(
+                scenario_storage=storage,
+                coordination=coordination,
+                recipes=BrokenRecipes(),
+                wait_for_control=wait_for_control,
+            )
+        assert coordination.control_lease.acquire("replacement") is not None
+    finally:
+        storage.close()
+        coordination.close()
+
+
+def test_invalid_publisher_interval_releases_the_standby_lease():
+    coordination = memory_coordination()
+    coordination.control_lease.lease_seconds = 0.5
+    storage = SQLiteScenarioStorage()
+    try:
+        with pytest.raises(ValueError, match="shorter than the control lease"):
+            assemble_dispatcher(scenario_storage=storage, coordination=coordination, wait_for_control=True)
         assert coordination.control_lease.acquire("replacement") is not None
     finally:
         storage.close()

@@ -430,6 +430,9 @@ class Changes(StoreChanges):
         self.records: list[str] = []
         self.woken: list[str] = []
 
+    def retry_owner_copies(self) -> None:
+        return
+
     def records_added(self, current) -> None:
         self.records.append(current.name)
 

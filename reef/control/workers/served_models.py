@@ -64,8 +64,8 @@ def take_control_lease(lease: ControlLease, instance_id: str) -> ControlLeaseSta
     if state is None:
         holder = lease.current()
         raise ReefError(
-            f"control instance {None if holder is None else holder.instance_id} holds the control lease: a standby "
-            "waits for it (wait_for_control_lease) and gives the dispatcher its state"
+            f"control instance {None if holder is None else holder.instance_id} holds the control lease: set wait_for_control=True "
+            "to start a standby"
         )
     return state
 
