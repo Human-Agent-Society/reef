@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import pytest
-from tests.support.records import memory_records
+from tests.support.records import memory_records, report, token_inference
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
 from tests.support.samples_service import make_samples
-from tests.support.threshold_pipeline import ThresholdJobData
+from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipeline
 
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -13,60 +13,39 @@ from reef.core.evaluation import UpdateCandidate
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.index import RecordLink
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import TrainingComponent
 from reef.train.harness_backend.job_values import PreparedHarnessJob
-from reef.train.types import TrainingCommit
-
-
-class ExamplePipeline(TrainingPipeline):
-    @property
-    def required_request_types(self) -> frozenset[RequestType]:
-        return frozenset({RequestType.REPORT})
-
-    def __init__(self, context: PipelineContext, events: list[str]) -> None:
-        # The stage gives the job size only: one report is one job.
-        super().__init__(context, jobs=ThresholdJobData(context, None, 1))
-        self.events = events
-        self.items: list[AgentRecord] = []
-        self.pending: JobData | None = None
-
-    def push(self, item: AgentRecord, link: RecordLink | None = None) -> None:
-        self.events.append(f"push:{item.agent_record_id}")
-        self.items.append(item)
-
-    def ready(self, sample_count: int) -> bool:
-        return len(self.items) >= sample_count
-
-    def build_job_data(self, sample_count: int) -> JobData:
-        self.events.append("build")
-        self.pending = JobData(data_id="batch-1")
-        return self.pending
-
-    def acknowledge(self, data_id: str) -> frozenset[str]:
-        self.events.append(f"ack:{data_id}")
-        consumed = frozenset(item.agent_record_id for item in self.items)
-        self.items.clear()
-        self.pending = None
-        return consumed
 
 
 class ExampleComponent(StubTrainingComponent):
-    """A training component that logs each job it takes, as ``submit:<data_id>``, and ends it without a checkpoint."""
-
-    def __init__(self, events: list[str]) -> None:
-        super().__init__(name="example")
-        self.events = events
+    """Complete a submitted job without producing any checkpoints."""
 
     def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
-        self.events.append(f"submit:{job.data_id}")
         return ()
 
 
-def example_jobs(events: list[str]) -> JobLoop:
-    return JobLoop(ExampleComponent(events), scenario="math")
+@pytest.fixture
+def report_trainer():
+    records = memory_records("math")
+    component = ExampleComponent(name="example")
+    trainer = Trainer.build(
+        "math",
+        records,
+        pipeline_factory=lambda context: threshold_pipeline(context, job_samples=1),
+        job_loop=JobLoop(component, scenario="math"),
+        root=STUB_ROOT,
+    )
+    try:
+        records.append(token_inference("inference"))
+        records.append(report("report", "inference"))
+        make_samples(trainer)
+        yield trainer, component, records
+    finally:
+        trainer.close()
+        component.close()
+        records.close()
 
 
 @pytest.mark.unit
@@ -104,91 +83,67 @@ def test_prepared_step_enforces_its_single_outcome() -> None:
 
 @pytest.mark.unit
 def test_custom_pipelines_default_to_releasing_no_records() -> None:
-    processor = ExamplePipeline(PipelineContext("math"), [])
-
-    assert processor.stage.releasable_record_ids() == frozenset()
+    processor = threshold_pipeline(PipelineContext("math"))
+    try:
+        assert processor.stage.releasable_record_ids() == frozenset()
+    finally:
+        processor.close()
 
 
 @pytest.mark.unit
 def test_trainer_dispatches_only_required_data_types() -> None:
-    events: list[str] = []
+    class ReportJobs(ThresholdJobData):
+        """Request reports alone so an inference must advance the cursor without reaching the pipeline."""
+
+        required_request_types = frozenset({RequestType.REPORT})
+
+    received = []
+
+    class RecordingPipeline(TrainingPipeline):
+        """Record the IDs delivered by the trainer without retaining record bodies."""
+
+        def push(self, item: AgentRecord, link: RecordLink | None = None) -> None:
+            received.append(item.agent_record_id)
+
     records = memory_records("math")
+    component = ExampleComponent(name="example")
     trainer = Trainer.build(
         "math",
         records,
-        pipeline_factory=lambda context: ExamplePipeline(context, events),
-        job_loop=example_jobs(events),
+        pipeline_factory=lambda context: RecordingPipeline(context, jobs=ReportJobs(context, None, 1)),
+        job_loop=JobLoop(component, scenario="math"),
         root=STUB_ROOT,
     )
-
-    assert isinstance(trainer, Trainer)
-
-    records.append(
-        AgentRecord.create(
-            scenario="math", request_type=RequestType.INFERENCE, payload={}, agent_record_id="inference"
-        )
-    )
-    records.append(
-        AgentRecord.create(
-            scenario="math", request_type=RequestType.REPORT, payload={"score": 1}, agent_record_id="report"
-        )
-    )
-    make_samples(trainer)
-    trainer.jobs.advance_job()
-
-    assert "push:report" in events
-    assert "push:inference" not in events
-    assert trainer.data_offset == 2
+    try:
+        records.append(token_inference("inference"))
+        records.append(report("report", "inference"))
+        make_samples(trainer)
+        assert received == ["report"]
+        assert trainer.data_offset == 2
+    finally:
+        trainer.close()
+        component.close()
+        records.close()
 
 
 @pytest.mark.unit
-def test_trainer_waits_for_commit_before_acknowledging_batch() -> None:
-    events: list[str] = []
-    records = memory_records("math")
-    trainer = Trainer.build(
-        "math",
-        records,
-        pipeline_factory=lambda context: ExamplePipeline(context, events),
-        job_loop=example_jobs(events),
-        root=STUB_ROOT,
-    )
-    records.append(
-        AgentRecord.create(
-            scenario="math", request_type=RequestType.REPORT, payload={"score": 1}, agent_record_id="report"
-        )
-    )
-    make_samples(trainer)
-
+def test_trainer_waits_for_commit_before_acknowledging_batch(report_trainer) -> None:
+    trainer, component, _ = report_trainer
     result = trainer.jobs.advance_job()
-
     assert result is not None
     assert result.metrics["training_job"]["event"] == "submitted"
-    assert events == ["push:report", "build", "submit:batch-1"]
-    events.append("commit:math")
+    assert len(component.submitted) == 1
+    assert not trainer.consumed_record_ids
     prepared = trainer.jobs.prepare_commit(result)
+    assert any(item.startswith("sample:") for item in prepared.consumed_ids)
+    assert not trainer.consumed_record_ids
     trainer.jobs.settle_commit(prepared)
-    assert events == ["push:report", "build", "submit:batch-1", "commit:math", "ack:batch-1"]
+    assert trainer.consumed_record_ids == prepared.consumed_ids
 
 
 @pytest.mark.unit
-def test_a_job_without_a_checkpoint_ends_without_an_artifact() -> None:
-    records = memory_records("math")
-    records.append(
-        AgentRecord.create(
-            scenario="math",
-            request_type=RequestType.REPORT,
-            payload={"score": 1},
-            agent_record_id="report",
-        )
-    )
-    trainer = Trainer.build(
-        "math",
-        records,
-        pipeline_factory=lambda context: ExamplePipeline(context, []),
-        job_loop=example_jobs([]),
-        root=STUB_ROOT,
-    )
-    make_samples(trainer)
+def test_a_job_without_a_checkpoint_ends_without_an_artifact(report_trainer) -> None:
+    trainer, _, _ = report_trainer
     submitted = trainer.jobs.advance_job()
     assert submitted is not None
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(submitted))
@@ -202,62 +157,28 @@ def test_a_job_without_a_checkpoint_ends_without_an_artifact() -> None:
 
 
 @pytest.mark.unit
-def test_trainer_keeps_pending_result_when_external_commit_fails() -> None:
-    events: list[str] = []
-    records = memory_records("math")
-
-    def fail_commit(result: TrainingCommit) -> None:
-        events.append("commit")
-        raise RuntimeError("storage failed")
-
-    trainer = Trainer.build(
-        "math",
-        records,
-        pipeline_factory=lambda context: ExamplePipeline(context, events),
-        job_loop=example_jobs(events),
-        root=STUB_ROOT,
-    )
-    records.append(
-        AgentRecord.create(
-            scenario="math", request_type=RequestType.REPORT, payload={"score": 1}, agent_record_id="report"
-        )
-    )
-    make_samples(trainer)
-
+def test_retry_before_settlement_reuses_the_prepared_result_without_resubmitting(report_trainer) -> None:
+    trainer, component, _ = report_trainer
     result = trainer.jobs.advance_job()
     assert result is not None
-    with pytest.raises(RuntimeError, match="storage failed"):
-        fail_commit(result)
-
-    assert "ack:batch-1" not in events
+    prepared = trainer.jobs.prepare_commit(result)
     assert trainer.state == JobLoopState("example:base").to_dict()
     assert trainer.jobs.advance_job() is result
+    assert trainer.jobs.prepare_commit(result) is prepared
+    assert len(component.submitted) == 1
 
 
 @pytest.mark.unit
-def test_trainer_reads_only_new_records() -> None:
-    events: list[str] = []
-    records = memory_records("math")
-    report = AgentRecord.create(
-        scenario="math", request_type=RequestType.REPORT, payload={"score": 1}, agent_record_id="report"
-    )
-    records.append(report)
-    trainer = Trainer.build(
-        "math",
-        records,
-        pipeline_factory=lambda context: ExamplePipeline(context, events),
-        job_loop=example_jobs(events),
-        root=STUB_ROOT,
-    )
-
-    make_samples(trainer)
+def test_trainer_reads_only_new_records(report_trainer) -> None:
+    trainer, component, records = report_trainer
     first = trainer.jobs.advance_job()
     assert first is not None
-    prepared = trainer.jobs.prepare_commit(first)
-    trainer.jobs.settle_commit(prepared)
-    records.append(report)
+    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(first))
+    records.append(report("report", "inference"))
     make_samples(trainer)
-    trainer.jobs.advance_job()
-
-    assert events.count("push:report") == 1
-    assert trainer.data_offset == 1
+    ended = trainer.jobs.advance_job()
+    assert ended is not None
+    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
+    assert trainer.jobs.advance_job() is None
+    assert len(component.submitted) == 1
+    assert trainer.data_offset == 2
