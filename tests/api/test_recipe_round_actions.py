@@ -563,6 +563,8 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 [{"record": "i0", "teachers": []}],
                 [{"record": "i0", "teachers": [hinted] * 17}],
                 [{"record": "i0", "teachers": [{"hint": 3, "messages": None}]}],
+                [{"record": "i0", "teachers": [{}]}],
+                [{"record": "i0", "teachers": [{"hint": "Add units."}]}],
                 [{"record": "i0", "teachers": [{"hint": "", "messages": "text"}]}],
                 [{"record": "i0", "teachers": [hinted], "teacher": teacher}],
             ):

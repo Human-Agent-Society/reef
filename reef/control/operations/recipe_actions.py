@@ -565,12 +565,16 @@ def teacher_candidates(value: JsonValue) -> tuple[tuple[str, TeacherRequest], ..
         raise ValueError(f"a record's teachers are a list of 1 to {MAX_TEACHERS} teacher requests")
     candidates = []
     for candidate in value:
-        if not isinstance(candidate, dict) or not isinstance(candidate.get("hint", ""), str):
+        if not isinstance(candidate, dict) or not {"hint", "messages"} <= set(candidate):
+            raise ValueError(
+                "a record's teacher candidate is {hint, messages, tools?, max_prompt_tokens?, max_tokens?}"
+            )
+        if not isinstance(candidate["hint"], str):
             raise ValueError(
                 "a record's teacher candidate is {hint, messages, tools?, max_prompt_tokens?, max_tokens?}"
             )
         request = {key: item for key, item in candidate.items() if key != "hint"}
-        candidates.append((str(candidate.get("hint", "")), teacher_request(request, own_sequence=True)))
+        candidates.append((candidate["hint"], teacher_request(request, own_sequence=True)))
     return tuple(candidates)
 
 
