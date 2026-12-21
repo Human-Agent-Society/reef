@@ -6,7 +6,7 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
   # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
   recipe-sources:
     module: reef.plugins.recipe_host:DirectorySources

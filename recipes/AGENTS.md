@@ -221,7 +221,7 @@ minimal record-only config (no training stack) is:
 reef:
   host: 127.0.0.1
   port: ${REEF_PORT}
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
 inference:
   upstream-url: ${REEF_UPSTREAM_URL:?}
   upstream-api-key: ${REEF_UPSTREAM_API_KEY}

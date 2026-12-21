@@ -24,7 +24,7 @@ of each plug point except the activation rule. The recipe file holds that one, s
      - Base class to write your own
    * - `The client contract <#the-client-contract-http>`__
      - inference and control answer the client
-     - The client's base URL and token; ``reef.token``
+     - The client's base URL and token from ``reef.tokens``
      - Any OpenAI, Responses or Anthropic client; ``reef-client``
      - None: two HTTP calls
    * - `Serving runtime <#serving-runtime>`__
@@ -140,7 +140,7 @@ Control answers each report, and checks it with the recipe's
    * - ``Authorization: Bearer <token>``
      - Both calls: request header
      - Yes, when the deployment sets a token
-     - A token of ``reef.token`` or ``reef.tokens``. ``x-api-key`` holds it for a client that sends no
+     - One entry in ``reef.tokens``. ``x-api-key`` holds it for a client that sends no
        ``Authorization`` header.
    * - ``x-reef-scenario``
      - Both calls: request header
@@ -197,7 +197,7 @@ deployment file, ``serve.yaml``, sets the address and the tokens
      host: 0.0.0.0
      port: 8900
      # Use tokens: [...] to accept several credentials during rotation.
-     token: ${REEF_TOKEN}
+     tokens: ["${REEF_TOKEN}"]
 
 .. list-table::
    :header-rows: 1

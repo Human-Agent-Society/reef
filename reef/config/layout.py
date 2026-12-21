@@ -67,6 +67,7 @@ DEPLOYMENT_SECTIONS = frozenset(
 )
 #: The settings that moved to the ``sandbox`` section: each old public path, and what a deployment file sets instead.
 MOVED_SETTINGS: Mapping[tuple[str, ...], str] = {
+    ("reef", "token"): "reef.tokens to a list of bearer tokens",
     ("harness", "executor"): "sandbox.harness-runs.provider (local is now none, and sandbox is now host)",
     ("harness", "sandbox"): "sandbox.harness-runs, beside its provider",
     ("harness", "agent", "sandbox"): "sandbox.harness-agent.provider (bwrap and seatbelt are now host)",

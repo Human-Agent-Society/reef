@@ -10,7 +10,7 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: reef-local
+  tokens: ["reef-local"]
   run-dir: ${TTTD_STATE_DIR}/stack
   # The in-process Tinker runtime saves the initial checkpoint and fetches
   # tokenizer files before /healthz answers.

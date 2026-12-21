@@ -58,8 +58,8 @@ its request, response, errors and an example. ``reef serve`` runs every `service
 Authentication
 --------------
 
-Send ``Authorization: Bearer <token>``, or ``x-api-key`` without an ``Authorization`` header. ``reef.tokens`` and
-``reef.token`` set the tokens (`Server settings <configuration-settings.rst#server>`__); without one,
+Send ``Authorization: Bearer <token>``, or ``x-api-key`` without an ``Authorization`` header. Set accepted tokens in
+``reef.tokens`` (`Server settings <configuration-settings.rst#server>`__); without one,
 authentication is off. Each token opens every route; a gateway in front of Reef sets per-user permissions.
 ``/healthz``, ``/readyz`` and CORS preflights need no token. A failed check returns 401 ``invalid service token``.
 

@@ -8,7 +8,7 @@ reef:
   host: 127.0.0.1
   port: 8900
   run-dir: ${OPD_RUN_DIR:?}/runtime
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
 inference:
   # A 30720-token evaluation response can wait over an hour behind the other requests when the KV
   # cache is full, so the request deadline covers that queue and the full decode.

@@ -7,7 +7,7 @@ reef:
   host: 127.0.0.1
   port: 8901
   # Unset REEF_TOKEN leaves the loopback service without authentication; set it to require a Bearer token.
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
   run-dir: ~/.reef/reefine/stack
 
 harness:

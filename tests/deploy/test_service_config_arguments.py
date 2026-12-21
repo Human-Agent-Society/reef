@@ -56,7 +56,7 @@ def test_parser_defaults_come_from_settings():
     defaults, supplied = parse_service_arguments({})
     assert not supplied
     for argument in service_config_arguments():
-        if argument.name in {"token", "routing_deployment"}:
+        if argument.name == "routing_deployment":
             continue
         field = next(field for field in fields(ServiceSettings) if field.name == argument.name)
         assert defaults[argument.name] == getattr(ServiceSettings(), field.name)

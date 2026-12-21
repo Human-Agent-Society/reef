@@ -36,7 +36,7 @@ reef:
   ready-timeout: 3600
   host: 0.0.0.0
   port: 28900
-  token: ${REEF_TOKEN}                 # run.sh mints one per run
+  tokens: ["${REEF_TOKEN}"]                 # run.sh mints one per run
 inference:
   num-gpus: "1"
   tensor-parallel-size: "1"

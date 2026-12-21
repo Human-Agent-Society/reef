@@ -3,7 +3,7 @@
 reef:
   host: 127.0.0.1
   port: 18900
-  token: package-smoke
+  tokens: ["package-smoke"]
   run-dir: .reef/run
 
 inference:
