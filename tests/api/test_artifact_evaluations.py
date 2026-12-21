@@ -61,6 +61,37 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
 
 
 @pytest.mark.integration
+def test_package_capabilities_use_no_model_or_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    path = "/reef/scenarios/s/evaluation-capabilities?harbor_packages="
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await created(client, tmp_path, "add")
+            assert (await client.get(path + "invalid", headers=AUTH)).status == 400
+            monkeypatch.setenv("REEF_HARBOR_PACKAGE_SOURCES", '{"docker":"workspace"}')
+            details = await client.get(path + "1", headers=AUTH)
+            assert details.headers["Cache-Control"] == "no-store"
+            assert (await details.json())["harbor_packages"] == {
+                "source": "workspace",
+                "standalone": True,
+                "services": True,
+                "task_services": False,
+            }
+            monkeypatch.setenv("REEF_HARBOR_PACKAGE_SOURCES", "{}")
+            disabled = await client.get(path + "1", headers=AUTH)
+            assert (await disabled.json())["harbor_packages"] == {
+                "source": "disabled",
+                "standalone": False,
+                "services": False,
+                "task_services": False,
+            }
+            assert dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
 def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_request(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     route = "/reef/scenarios/s/evaluations"

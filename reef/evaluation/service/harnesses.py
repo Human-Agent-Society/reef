@@ -31,6 +31,7 @@ from reef.harness.harbor.releases import (
     PACKAGE,
     catalog,
     check_layout,
+    combined_overlay,
     package_digest,
     release_root,
     scope_of,
@@ -173,12 +174,24 @@ def resolve_package(
     compose = check_layout(root)
     if deps and package_deps(root) != deps:
         raise ValueError("the pinned dependencies differ from the Harbor release")
-    overlay = compose if package_needs_overlay(sandbox, compose=bool(compose["services"])) else None
     config = TaskConfig.model_validate_toml((task / "task.toml").read_text(encoding="utf-8"))
     if task_has_any_shared_verifier(config):
         raise ValueError("Harbor packages require a separate verifier")
-    if any((task / "environment" / filename).exists() for filename in COMPOSE):
-        raise ValueError("a task with its own Compose file cannot add application services")
+    environment = task / "environment"
+    task_compose = any((environment / filename).exists() for filename in COMPOSE)
+    needs_overlay = package_needs_overlay(sandbox, compose=bool(compose["services"]), task_compose=task_compose)
+    overlay = compose if needs_overlay else None
+    if task_compose:
+        overlay = combined_overlay(environment, compose)
+    if compose["services"]:
+        from harbor.models.task.artifacts import sidecar_services as artifact_services
+
+        # A task may collect files only from its own services, independent of the candidate.
+        for phase in (config, *(config.steps or [])):
+            sources = artifact_services(phase.artifacts)
+            sources.update(hook.service for hook in phase.verifier.collect if hook.service != "main")
+            if sources & compose["services"].keys():
+                raise ValueError("a task cannot collect files from an application service")
     if (root / "agent.json").is_file():
         return artifact_agent((root / "agent.json").read_bytes(), deps), overlay
     if not (catalog() / "runner").is_dir():

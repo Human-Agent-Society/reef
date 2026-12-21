@@ -186,6 +186,10 @@ function terminologySource(path, source) {
   if (path === "reef/harness/harbor/release_agent.py") {
     source = source.replace(/^(    def )_source_provenance(?=\(self\))/m, "$1_source_metadata");
   }
+  // Exempt only the imported Harbor symbol. Its local alias and all call sites remain checked.
+  if (path === "reef/evaluation/service/harnesses.py") {
+    source = source.replace(/^( +from harbor\.models\.task\.artifacts import )sidecar_services(?= as )/m, "$1artifact_services");
+  }
   // Preserve SR's JSON field spelling only at its wire boundary and in its tests.
   // Surrounding text and identifiers still follow the repository's terminology.
   if ([

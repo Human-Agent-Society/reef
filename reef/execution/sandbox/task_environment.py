@@ -345,7 +345,31 @@ def package_source(environment: str) -> str:
     return source
 
 
-def package_needs_overlay(environment: str, *, compose: bool) -> bool:
+def package_capabilities(environment: str) -> dict[str, str | bool]:
+    """Static deployment checks for the default task environment. No package, trial or model is opened."""
+    try:
+        source = package_source(environment)
+    except ValueError:
+        source = "disabled"
+
+    def accepts(*, compose: bool, task: bool = False) -> bool:
+        if source == "disabled":
+            return False
+        try:
+            package_needs_overlay(environment, compose=compose, task_compose=task)
+        except ValueError:
+            return False
+        return True
+
+    return {
+        "source": source,
+        "standalone": accepts(compose=False),
+        "services": accepts(compose=True),
+        "task_services": accepts(compose=True, task=True),
+    }
+
+
+def package_needs_overlay(environment: str, *, compose: bool, task_compose: bool = False) -> bool:
     """Check provider restrictions before startup and return whether the agent needs a Compose file.
 
     Harbor validates instance capabilities when it constructs the actual environment. For a standalone
@@ -363,8 +387,13 @@ def package_needs_overlay(environment: str, *, compose: bool) -> bool:
         raise ValueError(f"the Harbor environment for {environment} is unavailable") from exc
     check = getattr(provider, "validate_harbor_package", None)
     if check is not None:
-        check(compose=compose)
-    return compose or environment == "docker"
+        check(compose=compose or task_compose)
+    if task_compose:
+        # Native Compose support alone does not tell Harbor to use the checked project in place of the raw task.
+        supports = getattr(provider, "supports_harbor_task_services", None)
+        if not callable(supports) or supports() is not True:
+            raise ValueError("this environment cannot combine a Harbor package with task services")
+    return compose or task_compose or environment == "docker"
 
 
 def environment_config(
