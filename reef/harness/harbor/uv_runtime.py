@@ -1,9 +1,7 @@
-"""The uv that Reef gives a task container.
+"""Checked Linux archives for uv agents and the model relay.
 
-Reef downloads one uv build on its own host, checks it, and uploads it into
-the container. The container then needs no download tool for uv: a task image
-without ``curl`` still gets the bridge's relay and a uv or git agent. The
-builds are static, so one build runs on a glibc image and on a musl image.
+The host fetches the same standalone CPython distribution that uv uses.
+A task without Python can then start the relay with no network access.
 """
 
 from __future__ import annotations
@@ -27,7 +25,7 @@ DOWNLOAD_TIMEOUT_SECONDS = 120.0
 
 
 class UvRuntimeError(ReefError):
-    """No uv build fits the container or the version, or the build cannot be downloaded or fails its checksum."""
+    """A uv or Python build is unsupported, unavailable or fails verification."""
 
 
 @dataclass(frozen=True)
@@ -90,26 +88,55 @@ def uv_archive(name: str, cache: Path) -> Path:
     ``UvRuntimeError`` when the download fails or the checksum differs; no archive is kept then.
     """
     build = UV_BUILDS[name]
-    archive = cache / f"uv-{UV_VERSION}-linux-{name}.tar.gz"
+    return checked_archive(build.url, build.sha256, cache / f"uv-{UV_VERSION}-linux-{name}.tar.gz")
+
+
+#: SHA-256 digests of Astral's CPython install_only_stripped release assets, by Linux architecture and libc.
+PYTHON_RELEASE = "20261124"
+PYTHON_VERSION = "3.12.16"
+PYTHON_DIGESTS = {
+    ("x86_64", "gnu"): "7e1adaea26c959d13aa1120be1ae62a1ea1bb52adcb382679fffe9217e22adff",
+    ("x86_64", "musl"): "da7afb8381ddd5c4356c9c09cd54fe2f79f868c181f04df94264e7965f472db7",
+    ("aarch64", "gnu"): "518e24b37e356775d82d5609cd9d48e27e211381a39ae416381ba696bf76c25c",
+    ("aarch64", "musl"): "58c596296e8d5a60474e04ff2d9ae601d706860cde2e5a92f065c57d2ce90b2b",
+}
+
+
+def relay_python_archive(machine: str, musl: bool, cache: Path) -> Path:
+    """Return the checked, relocatable CPython archive for the task's machine and C library."""
+    cpu = MACHINES.get(machine)
+    if cpu is None:
+        raise UvRuntimeError(f"Reef has no relay Python for a container that reports {machine!r}")
+    libc = "musl" if musl else "gnu"
+    name = f"cpython-{PYTHON_VERSION}+{PYTHON_RELEASE}-{cpu}-unknown-linux-{libc}-install_only_stripped.tar.gz"
+    url = f"https://github.com/astral-sh/python-build-standalone/releases/download/{PYTHON_RELEASE}/{name}"
+    return checked_archive(url, PYTHON_DIGESTS[cpu, libc], cache / name)
+
+
+def checked_archive(url: str, sha256: str, archive: Path) -> Path:
+    """Download once on the host and publish only a complete archive with the pinned digest."""
     with download_lock:
         if archive.is_file():
-            return archive
-        cache.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="uv-download-", dir=cache) as work:
-            published = Path(work) / "uv.tar.gz"
+            with archive.open("rb") as cached:
+                if hashlib.file_digest(cached, "sha256").hexdigest() == sha256:
+                    return archive
+            archive.unlink(missing_ok=True)
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="runtime-download-", dir=archive.parent) as work:
+            published = Path(work) / archive.name
             digest = hashlib.sha256()
             try:
                 with (
-                    urllib.request.urlopen(build.url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response,
+                    urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response,
                     published.open("wb") as file,
                 ):
                     while chunk := response.read(1 << 20):
                         digest.update(chunk)
                         file.write(chunk)
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                raise UvRuntimeError(f"cannot download {build.url}: {exc}") from exc
-            if digest.hexdigest() != build.sha256:
-                raise UvRuntimeError(f"{build.url} does not have the SHA-256 {build.sha256}")
+                raise UvRuntimeError(f"cannot download {url}: {exc}") from exc
+            if digest.hexdigest() != sha256:
+                raise UvRuntimeError(f"{url} does not have the SHA-256 {sha256}")
             published.replace(archive)
     return archive
 
@@ -119,6 +146,7 @@ __all__ = [
     "UV_VERSION",
     "UvBuild",
     "UvRuntimeError",
+    "relay_python_archive",
     "uv_archive",
     "uv_build_name",
     "uv_cache_directory",

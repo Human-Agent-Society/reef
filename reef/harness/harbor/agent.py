@@ -55,7 +55,7 @@ from reef.harness.harbor.node_runtime import (
     node_cpu,
 )
 from reef.harness.harbor.rollouts import COMMAND_FILE
-from reef.harness.harbor.uv_runtime import uv_archive, uv_build_name, uv_cache_directory
+from reef.harness.harbor.uv_runtime import relay_python_archive, uv_archive, uv_build_name, uv_cache_directory
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import write_rendered
 from reef.harness.runs.trajectory import reader_for
@@ -91,7 +91,7 @@ CONTAINER_NODE = f"{CONTAINER_NPM_ROOT}/node"
 CONTAINER_NODE_ARCHIVE = "/tmp/reef-node.tar.gz"
 CONTAINER_AGENT_ARCHIVE = "/tmp/reef-agent.tar.gz"
 #: The shell command that succeeds when the container's ``python3`` can run the bridge's relay and its client.
-RELAY_PYTHON_CHECK = "python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))'"
+RELAY_PYTHON_CHECK = "python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 7))'"
 #: The shell command that drops ``SSL_CERT_DIR`` when it names no directory. uv trusts no certificate then, and it
 #: uses its own certificates without the variable. Modal sets the variable also for an image with no certificates.
 UV_CERTIFICATES = '{ [ -d "${SSL_CERT_DIR:-/}" ] || unset SSL_CERT_DIR; }'
@@ -486,7 +486,9 @@ class AdapterAgent(BridgedAgent):
             command=(
                 f"set -euo pipefail; {unpack_node} && tar -xzf {CONTAINER_AGENT_ARCHIVE} -C {root} && "
                 f"{NPM_AGENT_PATH} && node --version && "
-                f"npm rebuild --global --prefix={CONTAINER_NPM_PREFIX} --no-audit --no-fund && "
+                # Task npm settings such as NPM_CONFIG_IGNORE_SCRIPTS belong to the task alone.
+                f'env -i HOME={root} PATH="$PATH" npm rebuild --global --prefix={CONTAINER_NPM_PREFIX} '
+                "--ignore-scripts=false --no-audit --no-fund && "
                 f"rm -f {CONTAINER_NODE_ARCHIVE} {CONTAINER_AGENT_ARCHIVE}"
             ),
         )
@@ -577,25 +579,20 @@ class AdapterAgent(BridgedAgent):
 
     @override
     async def relay_python(self, environment: BaseEnvironment) -> str:
-        """The command that runs the relay: the container's ``python3`` when it is Python 3.7 or later, which the
-        relay needs, else the path of a Python 3.12 that uv installs. The agent installs uv at the python adapter's
-        pin unless it is the agent's own install. ``RuntimeError`` when uv cannot install the Python."""
+        """Use the image's Python when possible and stage a private interpreter for offline tasks otherwise."""
         if (await environment.exec(command=RELAY_PYTHON_CHECK)).return_code == 0:
-            return "python3"
-        if self.install_kind not in ("uv", "git"):
-            install = get_adapter("python").install
-            if install is None:
-                raise ProgramLaunchError("the python adapter declares no uv install for the bridge's relay")
-            await self.install_uv(environment, install.version)
-        # One install, with its error, in place of a download at each call of the relay and of its client.
-        found = await self.exec_as_agent(
+            return "python3 -I"
+        machine = (await environment.exec(command="uname -m")).stdout or ""
+        musl = (await environment.exec(command=MUSL_CHECK)).return_code == 0
+        archive = await asyncio.to_thread(relay_python_archive, machine.strip(), musl, uv_cache_directory())
+        packed = f"{RELAY_DIR}/python.tar.gz"
+        await environment.upload_file(archive, packed)
+        python = f"{RELAY_DIR}/python/bin/python3 -I"
+        await self.exec_as_agent(
             environment,
-            command=(
-                f'set -euo pipefail; {UV_CERTIFICATES}; "{CONTAINER_UV}" python install --quiet 3.12 && '
-                f'"{CONTAINER_UV}" python find --no-project 3.12'
-            ),
+            command=f"tar -xzf {packed} -C {RELAY_DIR} && rm -f {packed} && {python} --version",
         )
-        return shlex.quote((found.stdout or "").strip().splitlines()[-1])
+        return python
 
     def git_install_command(self) -> str:
         """The shell command that installs the agent from a checkout at the pinned ref, as Reef does on a person's
